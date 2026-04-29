@@ -1,0 +1,79 @@
+"""Domain Admins enumeration (recursive group expansion)."""
+
+from __future__ import annotations
+
+import logging
+
+from queries._registry import register_query
+from queries.base import BaseQuery
+from queries.constants import DOMAIN_ADMIN_RIDS_RE
+from utils.formatting import print_status_row
+from utils.timestamp import format_lastlogon_age
+
+logger = logging.getLogger(__name__)
+
+
+@register_query("domain_admins")
+class DomainAdminsQuery(BaseQuery):
+    title = "Enumerating all domains admins (rid:512|519|544) (recursive)"
+
+    def execute(self) -> None:
+        # Restrict to User/Computer principals; nested Groups are not actual
+        # admin members and produce confusing "(group)" rows.
+        query = f"""
+        MATCH p=(n:Group{self.domain_filter})<-[:MemberOf*1..]-(m)
+        WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}"
+        AND (m:User OR m:Computer)
+        RETURN DISTINCT m.name,m.enabled,m.hasspn,m.dontreqpreauth,
+                       m.unconstraineddelegation,m.lastlogontimestamp,m.owned
+        ORDER BY m.enabled DESC,m.name
+        """
+        self.process_rows(
+            self.run_query(query),
+            self._render,
+            min_columns=7,
+            context="Domain Admin row",
+        )
+
+    @staticmethod
+    def _render(row) -> None:
+        name, enabled, hasspn, dontreqpreauth, unconstrained, lastlogon, owned = row[:7]
+        if name is None:
+            return
+        flags: list[str] = []
+        if hasspn:
+            flags.append("SPN")
+        if dontreqpreauth:
+            flags.append("ASREP")
+        if unconstrained:
+            flags.append("UNCONSTRAINED")
+        if owned:
+            flags.append("OWNED")
+        # Last-logon belongs in structured ``extra`` and the on-screen suffix
+        # — not in the flag list (which is for badges/markers only).
+        extra: dict[str, object] = {}
+        suffix = ""
+        if lastlogon is not None:
+            try:
+                age_str = format_lastlogon_age(lastlogon)
+                extra["last_logon"] = age_str
+                try:
+                    extra["lastlogon_ts"] = int(lastlogon)
+                except (TypeError, ValueError):
+                    pass
+                suffix = f" (lastlog {age_str})"
+            except (ValueError, TypeError, OSError, OverflowError) as exc:
+                logger.debug("Error formatting timestamp: %s", exc)
+        # Domain is parseable from name@DOMAIN.
+        domain = ""
+        if isinstance(name, str) and "@" in name:
+            domain = name.rsplit("@", 1)[1]
+        print_status_row(
+            "Domain admins",
+            name,
+            enabled=enabled,
+            flags=flags,
+            suffix=suffix,
+            domain=domain,
+            extra=extra or None,
+        )

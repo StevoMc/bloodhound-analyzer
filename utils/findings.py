@@ -1,0 +1,287 @@
+"""Structured findings model and process-wide sink.
+
+This module defines the immutable data model used end-to-end by the
+analyzer and the reporters:
+
+* :class:`Finding` — one security finding produced by a query.
+* :class:`FindingSink` — thread-safe accumulator owned by the analyzer.
+* :class:`QuerySummaryRow` — one row in the per-query roll-up table.
+* :class:`ReportSummary` — typed payload handed to every reporter.
+* :class:`RunMeta` — execution metadata (timestamps, tool version, scope).
+* :class:`ReportContext` — per-run options for reporter execution.
+
+Queries do not import this module directly. They call
+``BaseQuery.record(...)`` which forwards to the bound sink (if any).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from threading import Lock
+
+
+@dataclass(frozen=True)
+class Finding:
+    """A single security finding produced by a query.
+
+    All fields are kept as plain JSON-serialisable types (str / tuple /
+    dict-of-scalars) so the ``json`` reporter does not need a custom
+    encoder.
+    """
+
+    query: str
+    severity: str  # "critical" | "info"
+    title: str
+    source: str = ""
+    target: str = ""
+    domain: str = ""
+    flags: tuple[str, ...] = ()
+    detail: str = ""
+    extra: Mapping[str, object] = field(default_factory=dict)
+
+    def as_dict(self, *, drop_empty: bool = False) -> dict[str, object]:
+        """Return a plain dict suitable for json/csv serialisation.
+
+        When ``drop_empty=True`` empty strings, empty flag tuples, and
+        empty ``extra`` dicts are omitted to keep on-disk output compact.
+        Field iteration order is fixed (no alphabetisation) so JSON
+        diffs stay readable.
+        """
+        items: list[tuple[str, object]] = [
+            ("severity", self.severity),
+            ("query", self.query),
+            ("title", self.title),
+            ("source", self.source),
+            ("target", self.target),
+            ("domain", self.domain),
+            ("detail", self.detail),
+            ("flags", list(self.flags)),
+            ("extra", dict(self.extra)),
+        ]
+        if drop_empty:
+            return {k: v for k, v in items if v not in ("", [], {}, None)}
+        return dict(items)
+
+
+class FindingSink:
+    """In-memory append-only collector for :class:`Finding` records.
+
+    The sink is intentionally small: a list, a lock, and a couple of
+    accessors. Reporters read it once, after analysis completes.
+    """
+
+    def __init__(self) -> None:
+        self._findings: list[Finding] = []
+        self._lock = Lock()
+
+    def record(self, finding: Finding) -> None:
+        """Append ``finding`` to the sink. Safe to call from any thread."""
+        with self._lock:
+            self._findings.append(finding)
+
+    def all(self) -> list[Finding]:
+        """Return a snapshot copy of all recorded findings."""
+        with self._lock:
+            return list(self._findings)
+
+    def by_query(self) -> dict[str, list[Finding]]:
+        """Group findings by their originating query name (insertion order)."""
+        grouped: dict[str, list[Finding]] = {}
+        for f in self.all():
+            grouped.setdefault(f.query, []).append(f)
+        return grouped
+
+    def __len__(self) -> int:  # pragma: no cover - trivial
+        with self._lock:
+            return len(self._findings)
+
+
+# ---------------------------------------------------------------------------
+# Reporter-facing data model
+# ---------------------------------------------------------------------------
+
+
+SCHEMA_VERSION = 2
+
+
+# Severity ordering used for stable, diff-friendly emission across reporters.
+_SEVERITY_RANK: dict[str, int] = {"critical": 0, "info": 1}
+
+
+def _finding_sort_key(f: "Finding") -> tuple[int, str, str, str, str]:
+    """Stable ordering: severity → query → title → source → target."""
+    return (
+        _SEVERITY_RANK.get(f.severity, 99),
+        f.query,
+        f.title,
+        f.source or "",
+        f.target or "",
+    )
+
+
+@dataclass(frozen=True)
+class QuerySummaryRow:
+    """One row in the per-query roll-up table.
+
+    ``count`` is the total finding count across both severities (kept for
+    backward-compat); ``critical`` and ``info`` give the breakdown so
+    mixed-severity queries (e.g. ``acl_analysis``) are no longer
+    misrepresented as a single tier.
+    """
+
+    query: str
+    severity: str  # "critical" | "info"
+    count: int
+    critical: int = 0
+    info: int = 0
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "query": self.query,
+            "severity": self.severity,
+            "count": self.count,
+            "critical": self.critical,
+            "info": self.info,
+        }
+
+
+@dataclass(frozen=True)
+class RunMeta:
+    """Execution metadata recorded with every report."""
+
+    schema_version: int = SCHEMA_VERSION
+    tool_version: str = ""
+    started_at: str = ""           # ISO-8601 UTC
+    finished_at: str = ""          # ISO-8601 UTC
+    duration_seconds: float = 0.0
+    bolt_url: str = ""             # host only (no creds)
+    domain_filter: str = ""
+    heavy: bool = False
+    limit: int | None = None
+    host: str = ""
+    argv: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "tool_version": self.tool_version,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "duration_seconds": round(self.duration_seconds, 3),
+            "bolt_url": self.bolt_url,
+            "domain_filter": self.domain_filter,
+            "heavy": self.heavy,
+            "limit": self.limit,
+            "host": self.host,
+            "argv": list(self.argv),
+        }
+
+
+@dataclass(frozen=True)
+class ReportSummary:
+    """Typed payload passed to every reporter."""
+
+    critical_total: int
+    info_total: int
+    queries: tuple[QuerySummaryRow, ...]
+    findings: tuple[Finding, ...]
+    schema_version: int = SCHEMA_VERSION
+    meta: RunMeta | None = None
+
+    @classmethod
+    def from_counts(
+        cls,
+        rows: Iterable[tuple[str, str, int]],
+        findings: Iterable[Finding],
+        *,
+        meta: RunMeta | None = None,
+        include_empty: bool = False,
+    ) -> ReportSummary:
+        """Build a summary from ``(query_name, default_severity, count)`` triples.
+
+        Severity-breakdown is computed from the actual ``findings`` so
+        mixed-severity queries report both tiers correctly. Zero-count
+        rows are dropped unless ``include_empty=True``.
+        Findings are sorted by severity → query → title → source → target
+        for diff-friendly output.
+        """
+        all_findings = list(findings)
+        # severity breakdown per query name, sourced from the sink.
+        breakdown: dict[str, dict[str, int]] = {}
+        for f in all_findings:
+            tier = "critical" if f.severity == "critical" else "info"
+            breakdown.setdefault(f.query, {"critical": 0, "info": 0})[tier] += 1
+
+        query_rows: list[QuerySummaryRow] = []
+        for name, default_sev, count in rows:
+            if count <= 0 and not include_empty:
+                continue
+            sev_counts = breakdown.get(name, {"critical": 0, "info": 0})
+            # Reported "tier" is critical if any critical row exists, else
+            # falls back to the registry default.
+            tier = "critical" if sev_counts["critical"] > 0 else default_sev
+            query_rows.append(
+                QuerySummaryRow(
+                    query=name,
+                    severity=tier,
+                    count=count,
+                    critical=sev_counts["critical"],
+                    info=sev_counts["info"],
+                )
+            )
+        # Stable ordering: criticals first, then by descending count, then name.
+        query_rows.sort(key=lambda r: (r.severity != "critical", -r.count, r.query))
+
+        critical_total = sum(r.critical for r in query_rows) or sum(
+            1 for f in all_findings if f.severity == "critical"
+        )
+        info_total = sum(r.info for r in query_rows) or sum(
+            1 for f in all_findings if f.severity != "critical"
+        )
+
+        sorted_findings = sorted(all_findings, key=_finding_sort_key)
+        return cls(
+            critical_total=critical_total,
+            info_total=info_total,
+            queries=tuple(query_rows),
+            findings=tuple(sorted_findings),
+            meta=meta,
+        )
+
+    def as_dict(self, *, drop_empty: bool = True) -> dict[str, object]:
+        """Return the on-disk JSON shape (v2)."""
+        out: dict[str, object] = {
+            "schema_version": self.schema_version,
+            "meta": self.meta.as_dict() if self.meta else {},
+            "summary": {
+                "critical_total": self.critical_total,
+                "info_total": self.info_total,
+                "queries": [r.as_dict() for r in self.queries],
+            },
+            "findings": [f.as_dict(drop_empty=drop_empty) for f in self.findings],
+        }
+        # Backward-compat top-level keys (older tests/consumers may still
+        # read ``critical_total`` / ``info_total`` / ``queries`` directly).
+        out["critical_total"] = self.critical_total
+        out["info_total"] = self.info_total
+        out["queries"] = [r.as_dict() for r in self.queries]
+        return out
+
+
+@dataclass(frozen=True)
+class ReportContext:
+    """Per-run reporter options.
+
+    Bundles the destination directory and the optional captured ANSI
+    stdout transcript so reporter signatures stay narrow even as more
+    options are added.
+    """
+
+    out_dir: Path
+    transcript: str | None = None
+    # Optional file-stem used by single-file reporters (txt/md/json) and as a
+    # prefix by the CSV reporter. When ``None`` the legacy ``report``/
+    # ``summary``/``findings/`` layout is used.
+    basename: str | None = None

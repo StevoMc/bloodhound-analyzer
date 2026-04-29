@@ -1,0 +1,159 @@
+"""Privilege escalation chain detection (short attack paths)."""
+
+from __future__ import annotations
+
+from queries._registry import register_query
+from queries.base import BaseQuery
+from utils.formatting import print_critical, print_no_findings
+
+
+@register_query("privilege_escalation", critical=True)
+class HighPrivilegeChainQuery(BaseQuery):
+    """Attack-path enumeration: short paths from non-admins to admin."""
+
+    title = "Critical: Privilege Escalation Chains"
+
+    def execute(self) -> None:
+        # Short *escalation* paths to Domain Admins.
+        # Length-1 MemberOf paths are existing DA membership, not an attack
+        # path -- exclude both direct DAs and trivial length-1 results.
+        # NOTE: ``shortestPath`` requires the lower bound to be 0 or 1, so we
+        # use a plain variable-length match capped at 3 hops and then keep
+        # the shortest path per (user, target) pair.
+        print(
+            "\n[*] Users with short escalation paths to Domain Admins "
+            "(2 <= path length <= 3, excludes existing DAs)"
+        )
+        query = f"""
+        MATCH (da:Group{self.domain_filter})
+        WHERE da.objectid =~ ".*(?i)S-1-5-.*-512"
+        WITH da
+        OPTIONAL MATCH (existing_da:User{self.domain_filter})-[:MemberOf*1..]->(da)
+        WITH da, COLLECT(DISTINCT existing_da) AS existing_das
+        MATCH p=(u:User{self.domain_filter})-[r:MemberOf|AdminTo|CanPSRemote|CanRDP|ExecuteDCOM|AllowedToDelegate|AddMember|GenericAll|GenericWrite|WriteOwner|WriteDacl|ForceChangePassword|AllowedToAct*2..3]->(da)
+        WHERE u.enabled = TRUE
+        AND NOT u IN existing_das
+        WITH u, da, min(length(p)) AS path_length
+        RETURN DISTINCT u.name, path_length, da.name AS target
+        ORDER BY path_length ASC, u.name
+        LIMIT 50
+        """
+        self._render_chain("User to Domain Admin", self.run_query(query))
+
+        # Computers with direct admin access to other unowned computers
+        print("\n[*] Computers with direct admin path to critical servers")
+        query = f"""
+        MATCH p=(c:Computer{self.domain_filter})-[r:AdminTo]->(target:Computer{self.domain_filter})
+        WHERE target.owned = FALSE
+        AND c.enabled = TRUE
+        RETURN DISTINCT c.name, target.name, c.owned
+        ORDER BY c.owned DESC, c.name
+        LIMIT 30
+        """
+        self._render_admin_to(self.run_query(query))
+
+        # Non-admin users with GenericAll on privileged objects
+        print("\n[*] Non-admin users with GenericAll over privileged objects")
+        query = f"""
+        MATCH p=(u:User{self.domain_filter})-[r:GenericAll]->(target)
+        WHERE u.admincount = FALSE
+        AND u.enabled = TRUE
+        AND (target:User OR target:Computer OR target:Group)
+        RETURN DISTINCT u.name, target.name, labels(target) as target_type, u.owned
+        ORDER BY u.owned DESC, u.name
+        LIMIT 30
+        """
+        self._render_generic_all(self.run_query(query))
+
+        # Dangerous nested group memberships
+        print("\n[*] Dangerous nested group memberships")
+        query = f"""
+        MATCH p=(u:User{self.domain_filter})-[r:MemberOf*1..3]->(g:Group{self.domain_filter})
+        WHERE g.admincount = TRUE
+        AND u.admincount = FALSE
+        AND u.enabled = TRUE
+        RETURN DISTINCT u.name, g.name, length(p) as nested_depth
+        ORDER BY nested_depth ASC, u.name
+        LIMIT 50
+        """
+        self._render_nested(self.run_query(query))
+
+    def _render_chain(self, chain_type: str, results: list) -> None:
+        if not results:
+            print_no_findings(f"No short attack paths found for {chain_type}")
+            return
+
+        def handler(row) -> None:
+            user_name, path_length, target = row[:3]
+            if user_name is None or target is None:
+                return
+            band = "CRITICAL" if path_length is not None and path_length <= 2 else "HIGH"
+            print_critical(
+                "Attack path",
+                source=user_name,
+                target=target,
+                flags=[band],
+                detail=f"length {path_length}",
+                extra={
+                    "path_length": int(path_length) if path_length is not None else None,
+                    "severity_band": band,
+                    "chain_type": chain_type,
+                },
+            )
+
+        self.process_rows(results, handler, min_columns=3, on_empty=None, context="attack chain row")
+
+    def _render_admin_to(self, results: list) -> None:
+        if not results:
+            print_no_findings("No computer-to-computer admin paths found")
+            return
+
+        def handler(row) -> None:
+            computer, target, owned = row[:3]
+            if computer is None or target is None:
+                return
+            print_critical(
+                "AdminTo relationship",
+                source=computer,
+                target=target,
+                flags=["OWNED"] if owned else None,
+            )
+
+        self.process_rows(results, handler, min_columns=3, on_empty=None, context="AdminTo row")
+
+    def _render_generic_all(self, results: list) -> None:
+        if not results:
+            print_no_findings("No users with GenericAll over privileged objects found")
+            return
+
+        def handler(row) -> None:
+            user, target, _target_type, owned = row[:4]
+            if user is None or target is None:
+                return
+            print_critical(
+                "GenericAll privilege",
+                source=user,
+                target=target,
+                flags=["OWNED"] if owned else None,
+            )
+
+        self.process_rows(results, handler, min_columns=4, on_empty=None, context="GenericAll row")
+
+    def _render_nested(self, results: list) -> None:
+        if not results:
+            print_no_findings("No dangerous nested group memberships found")
+            return
+
+        def handler(row) -> None:
+            user, group, depth = row[:3]
+            if user is None or group is None:
+                return
+            print_critical(
+                "Nested admin group",
+                source=user,
+                target=group,
+                detail=f"depth {depth}",
+                extra={"nested_depth": int(depth) if depth is not None else None},
+            )
+
+        self.process_rows(results, handler, min_columns=3, on_empty=None, context="nested-group row")

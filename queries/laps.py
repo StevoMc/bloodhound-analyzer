@@ -1,0 +1,53 @@
+"""Principals with ReadLAPSPassword over computer accounts."""
+
+from __future__ import annotations
+
+from queries._registry import register_query
+from queries.base import BaseQuery
+from utils.formatting import print_relationship_row
+
+
+@register_query("laps")
+class LAPSQuery(BaseQuery):
+    title = "LAPS Readers"
+
+    def execute(self) -> None:
+        query = f"""
+        MATCH (g{self.domain_filter})
+        MATCH (u:Computer{self.domain_filter})
+        MATCH p=allShortestPaths((g)-[r:ReadLAPSPassword*1..]->(u))
+        WHERE u <> g
+        UNWIND r as rr
+        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned
+        """
+        self.process_rows(
+            self.run_query(query),
+            self._render,
+            min_columns=6,
+            context="LAPS row",
+        )
+
+    @staticmethod
+    def _render(row) -> None:
+        g_name, u_name, rel_type, admincount, g_owned, u_owned = row[:6]
+        if g_name is None or u_name is None or rel_type is None:
+            return
+        source_flags = ["OWNED"] if g_owned else None
+        target_flags: list[str] = []
+        if admincount is True:
+            target_flags.append("AdminCount")
+        if u_owned is True:
+            target_flags.append("OWNED")
+        print_relationship_row(
+            "[+] LAPS ACL",
+            g_name,
+            rel_type,
+            u_name,
+            source_flags=source_flags,
+            target_flags=target_flags or None,
+            detail=str(rel_type),
+            extra={
+                "relation": str(rel_type),
+                "target_admincount": bool(admincount) if admincount is not None else False,
+            },
+        )

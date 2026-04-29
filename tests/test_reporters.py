@@ -1,0 +1,156 @@
+"""Tests for the multi-format reporters."""
+
+import csv
+import json
+from pathlib import Path
+
+import pytest
+
+from utils.findings import SCHEMA_VERSION, Finding, QuerySummaryRow, ReportContext, ReportSummary
+from utils.reporters import CsvReporter, JsonReporter, MarkdownReporter, TxtReporter
+from utils.reporters.base import safe_filename
+
+
+def _ctx(tmp_path: Path, *, transcript: str | None = None) -> ReportContext:
+    return ReportContext(out_dir=tmp_path, transcript=transcript)
+
+
+@pytest.fixture
+def sample_findings():
+    return [
+        Finding(
+            query="missing_laps",
+            severity="critical",
+            title="Missing LAPS",
+            source="HOST01.CORP",
+            domain="CORP",
+            flags=("LAPS",),
+            detail="Windows Server 2019",
+        ),
+        Finding(
+            query="missing_laps",
+            severity="critical",
+            title="Missing LAPS",
+            source="=cmd|' /C calc'!A1",  # CSV-injection bait
+            domain="CORP",
+        ),
+        Finding(
+            query="protected_users",
+            severity="info",
+            title="T0 not in Protected Users",
+            source="ADMIN@CORP",
+            domain="CORP",
+        ),
+    ]
+
+
+@pytest.fixture
+def sample_summary(sample_findings):
+    return ReportSummary(
+        critical_total=2,
+        info_total=1,
+        queries=(
+            QuerySummaryRow("missing_laps", "critical", 2),
+            QuerySummaryRow("protected_users", "info", 1),
+        ),
+        findings=tuple(sample_findings),
+    )
+
+
+@pytest.fixture
+def empty_summary():
+    return ReportSummary(
+        critical_total=2,
+        info_total=1,
+        queries=(
+            QuerySummaryRow("missing_laps", "critical", 2),
+            QuerySummaryRow("protected_users", "info", 1),
+        ),
+        findings=(),
+    )
+
+
+def test_safe_filename_strips_traversal():
+    assert safe_filename("../../etc/passwd") == "etc_passwd"
+    assert safe_filename("normal_query") == "normal_query"
+    assert safe_filename("") == "report"
+    assert safe_filename(".hidden") == "hidden"
+
+
+def test_json_reporter_writes_valid_json(tmp_path: Path, sample_summary):
+    written = JsonReporter().write(sample_summary, _ctx(tmp_path))
+    assert len(written) == 1
+    target = tmp_path / "report.json"
+    assert target == written[0]
+    payload = json.loads(target.read_text())
+    assert payload["schema_version"] == SCHEMA_VERSION
+    assert payload["critical_total"] == 2
+    assert len(payload["findings"]) == 3
+    assert payload["findings"][0]["query"] == "missing_laps"
+
+
+def test_csv_reporter_writes_summary_and_per_query(tmp_path: Path, sample_summary):
+    written = CsvReporter().write(sample_summary, _ctx(tmp_path))
+    paths = {p.name for p in written}
+    assert "summary.csv" in paths
+    assert "missing_laps.csv" in paths
+    assert "protected_users.csv" in paths
+
+    # Summary content
+    summary_rows = list(csv.reader((tmp_path / "summary.csv").read_text().splitlines()))
+    assert summary_rows[0] == ["severity", "query", "count", "critical", "info"]
+    assert any(r[:3] == ["critical", "missing_laps", "2"] for r in summary_rows[1:])
+
+
+def test_csv_reporter_guards_against_injection(tmp_path: Path, sample_summary):
+    written = CsvReporter().write(sample_summary, _ctx(tmp_path))
+    # Rolled-up findings file is always written when there are findings.
+    assert tmp_path / "findings.csv" in written
+    rows = list(csv.reader((tmp_path / "findings" / "missing_laps.csv").read_text().splitlines()))
+    # Find the row whose source originally started with "="
+    bait_rows = [r for r in rows if "cmd" in r[3]]
+    assert bait_rows, "expected the injection-bait row to be present"
+    assert bait_rows[0][3].startswith("'="), \
+        f"CSV injection guard missing; got {bait_rows[0][3]!r}"
+
+
+def test_markdown_reporter_escapes_pipes(tmp_path: Path):
+    summary = ReportSummary(
+        critical_total=0,
+        info_total=1,
+        queries=(QuerySummaryRow("q", "info", 1),),
+        findings=(Finding(query="q", severity="info", title="T|itle", source="a|b", flags=("x",)),),
+    )
+    MarkdownReporter().write(summary, _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text()
+    assert "T\\|itle" in text
+    assert "a\\|b" in text
+    assert "## Summary" in text
+    assert "### `q`" in text
+
+
+def test_txt_reporter_synthesises_when_no_transcript(tmp_path: Path, sample_summary):
+    TxtReporter().write(sample_summary, _ctx(tmp_path))
+    text = (tmp_path / "report.txt").read_text()
+    assert "BloodHound Analyzer Report" in text
+    assert "missing_laps" in text
+    assert "HOST01.CORP" in text
+
+
+def test_txt_reporter_strips_ansi_from_transcript(tmp_path: Path, empty_summary):
+    transcript = "\x1b[31m[!] CRITICAL\x1b[0m - Missing LAPS\n"
+    written = TxtReporter().write(empty_summary, _ctx(tmp_path, transcript=transcript))
+    # Primary artifact is now the synthetic summary; transcript goes
+    # to a sidecar.
+    sidecar = tmp_path / "report.transcript.txt"
+    assert sidecar in written
+    text = sidecar.read_text()
+    assert "\x1b[" not in text
+    assert "[!] CRITICAL - Missing LAPS" in text
+
+
+def test_atomic_write_overwrites_existing(tmp_path: Path, empty_summary):
+    (tmp_path / "report.json").write_text("stale")
+    JsonReporter().write(empty_summary, _ctx(tmp_path))
+    payload = json.loads((tmp_path / "report.json").read_text())
+    assert payload["schema_version"] == SCHEMA_VERSION

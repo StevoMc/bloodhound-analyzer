@@ -1,0 +1,75 @@
+"""Reporter base class and shared file-system helpers."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import tempfile
+from abc import ABC, abstractmethod
+from collections.abc import Iterable
+from pathlib import Path
+
+from utils.findings import Finding, ReportContext, ReportSummary
+
+# Filenames are derived from query names. Restrict to a conservative
+# whitelist to defeat any path-traversal attempt that could arrive via
+# a malicious registration.
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def safe_filename(name: str) -> str:
+    """Return ``name`` reduced to ``[A-Za-z0-9_.-]`` characters."""
+    cleaned = _SAFE_NAME_RE.sub("_", name).strip("._") or "report"
+    # Defence in depth: collapse any leading dot so we never produce a
+    # hidden file by accident, and cap length to avoid filesystem limits.
+    return cleaned.lstrip(".")[:120]
+
+
+def atomic_write_text(path: Path, data: str, *, encoding: str = "utf-8") -> None:
+    """Write ``data`` to ``path`` atomically (tempfile + os.replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="") as fh:
+            fh.write(data)
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomic byte write counterpart of :func:`atomic_write_text`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def group_by_query(findings: Iterable[Finding]) -> dict[str, list[Finding]]:
+    """Group findings by ``query`` preserving first-seen order."""
+    grouped: dict[str, list[Finding]] = {}
+    for f in findings:
+        grouped.setdefault(f.query, []).append(f)
+    return grouped
+
+
+class Reporter(ABC):
+    """Persist a :class:`ReportSummary` into one or more files.
+
+    Concrete subclasses implement :meth:`write` and return the list of
+    paths they created (used for logging).
+    """
+
+    @abstractmethod
+    def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
+        """Persist ``report`` into ``ctx.out_dir`` and return written paths."""
+        raise NotImplementedError

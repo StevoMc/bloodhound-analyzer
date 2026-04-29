@@ -1,0 +1,139 @@
+# BloodHound QuickWin (`bhqc`)
+
+A modular BloodHound QuickWin analyzer that connects to a Neo4j database
+populated by [BloodHound](https://github.com/SpecterOps/BloodHound) /
+SharpHound and runs a curated catalogue of Active-Directory attack-path and
+hygiene queries (Kerberoasting, AS-REP, unconstrained / constrained / RBCD
+delegation, DCSync rights, LAPS coverage, stale accounts, weak password
+policy, Tier-0 sessions, and more).
+
+Findings are emitted to stdout (with `rich` colours) and can additionally be
+exported as **txt / md / csv / json** reports.
+
+## Requirements
+
+- Python **3.12+**
+- A reachable Neo4j instance with BloodHound data (`bolt://...`)
+- [`uv`](https://docs.astral.sh/uv/) for environment & dependency management
+
+> Don't have `uv` yet?
+>
+> ```bash
+> curl -LsSf https://astral.sh/uv/install.sh | sh
+> ```
+
+## Quick start
+
+```bash
+# 1. Clone
+git clone https://github.com/kaluche/bloodhound-analyzer.git
+cd bloodhound-analyzer
+
+# 2. Create the virtualenv and install runtime + dev deps from uv.lock
+uv sync
+
+# 3. Run
+uv run bhqc -b bolt://127.0.0.1:7687 -u neo4j
+```
+
+`uv sync` is fully reproducible: it reads `pyproject.toml` + `uv.lock` and
+produces an identical `.venv` on every machine. The Python interpreter is
+pinned by `.python-version` and downloaded automatically by `uv` if missing.
+
+## Common `uv` workflows
+
+| Task                                    | Command                                          |
+| --------------------------------------- | ------------------------------------------------ |
+| Install (runtime + dev)                 | `uv sync`                                        |
+| Install runtime only                    | `uv sync --no-dev`                               |
+| Add a runtime dependency                | `uv add <pkg>`                                   |
+| Add a dev dependency                    | `uv add --group dev <pkg>`                       |
+| Remove a dependency                     | `uv remove <pkg>`                                |
+| Upgrade everything within constraints   | `uv lock --upgrade && uv sync`                   |
+| Run the CLI                             | `uv run bhqc --help`                             |
+| Run any script in the env               | `uv run python -m ...`                           |
+| Run tests                               | `uv run pytest`                                  |
+| Lint / format                           | `uv run ruff check . && uv run ruff format .`    |
+| Type-check                              | `uv run mypy .`                                  |
+| Export a `requirements.txt` (CI/Docker) | `uv export --format requirements-txt -o req.txt` |
+| Build wheel + sdist                     | `uv build`                                       |
+
+A [`Makefile`](Makefile) wraps the most common targets (`make install`,
+`make test`, `make lint`, `make fmt`, `make typecheck`, `make build`,
+`make clean`).
+
+## Usage
+
+```text
+uv run bhqc -h
+```
+
+Key flags:
+
+- `-b/--bolt`           Neo4j bolt URL (env: `BLOODHOUND_BOLT`)
+- `-u/--username`       Neo4j user (env: `BLOODHOUND_USERNAME`)
+- `-p/--password`       Neo4j pass (env: `BLOODHOUND_PASSWORD`, **preferred** — avoids leaking via `ps`)
+- `-d/--domain DOMAIN`  Restrict queries to a single AD domain (UPPERCASE)
+- `--heavy`             Enable expensive queries (ACL graphs, etc.)
+- `--limit N` / `--no-limit`   Per-section row cap (default 50)
+- `--report {txt,csv,md,json}` (repeatable) Write report files
+- `--output-dir DIR`    Where to write reports (default `./bh-report-<UTC>`)
+- `--quiet`             Suppress stdout (reports still written)
+- `--fail-on {never,critical,any}` Exit code policy for CI integration
+- `--log-file PATH`     Mirror logger output to a file
+- `--connect-timeout S` Neo4j connect timeout (default 10s)
+
+### Examples
+
+```bash
+# Interactive run, prompts for password
+uv run bhqc -b bolt://10.0.0.5:7687 -u neo4j
+
+# Headless / CI: env vars + machine output + non-zero exit on critical findings
+BLOODHOUND_PASSWORD='***' uv run bhqc \
+    -b bolt://10.0.0.5:7687 -u neo4j \
+    --heavy \
+    --report md --report json \
+    --output-dir ./reports \
+    --quiet \
+    --fail-on critical
+```
+
+## Project layout
+
+```
+cli.py            argparse front-end (validation, env-var fallback)
+core.py           Orchestrator: discovers queries, runs them, aggregates findings
+main.py           Entry point (`bhqc` / `bloodhound-quickwin` console scripts)
+queries/          One module per detection; auto-discovered via _registry.py
+utils/            Shared helpers: neo4j client, formatting, findings, reporters
+tests/            pytest suite (no live Neo4j required — uses mocks)
+pyproject.toml    Single source of truth for deps, build, lint, test, type config
+uv.lock           Fully-resolved lockfile (commit this!)
+```
+
+## Development
+
+```bash
+uv sync                                     # set up env
+uv run pytest -q                            # run tests
+uv run pytest --cov                         # with coverage
+uv run ruff check . && uv run ruff format . # lint + format
+uv run mypy .                               # type-check
+```
+
+The repo is configured for **ruff** (lint + format, replacing black/isort/flake8),
+**pytest** with coverage, and **mypy**. All tool configuration lives in
+`pyproject.toml`.
+
+## Security notes
+
+- Prefer `BLOODHOUND_PASSWORD` over `-p`; the latter is visible in `ps` output.
+- `-d/--domain` is regex-validated (`^[A-Za-z0-9._-]+$`) before being
+  interpolated into Cypher to prevent injection.
+- `--output-dir` refuses non-empty targets unless `--force` is passed and
+  rejects symlinked targets.
+
+## License
+
+MIT

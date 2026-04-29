@@ -1,0 +1,60 @@
+"""AS-REP Roastable account enumeration."""
+
+from __future__ import annotations
+
+from queries._registry import register_query
+from queries.base import BaseQuery
+from queries.constants import DOMAIN_ADMIN_RIDS_RE
+from utils.formatting import print_status_row
+
+
+@register_query("asrep_roast")
+class ASRepRoastQuery(BaseQuery):
+    title = "Enumerating AS-REP ROASTING Vulnerabilities"
+
+    def execute(self) -> None:
+        # Privileged AS-REP roastable users
+        print("\n[*] Enumerating privileges AS REP ROAST")
+        query = f"""
+        MATCH p=(n:Group{self.domain_filter})<-[:MemberOf*1..]-(m{self.domain_filter})
+        WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}" AND m.dontreqpreauth = TRUE
+        RETURN DISTINCT m.name,m.enabled,m.owned
+        ORDER BY m.enabled DESC,m.name
+        """
+        self.process_rows(
+            self.run_query(query),
+            lambda row: self._render(row, kind="AS-Rep Roast DA", with_admincount=False),
+            min_columns=3,
+            context="AS-REP DA row",
+        )
+
+        # All AS-REP roastable users
+        print("\n[*] Enumerating all AS-REP ROASTING")
+        query = f"""
+        MATCH (u:User{self.domain_filter})
+        WHERE u.dontreqpreauth = TRUE
+        RETURN u.name,u.enabled,u.admincount,u.owned
+        ORDER BY u.enabled DESC,u.name
+        """
+        self.process_rows(
+            self.run_query(query),
+            lambda row: self._render(row, kind="AS-Rep Roast", with_admincount=True),
+            min_columns=4,
+            context="AS-REP user row",
+        )
+
+    @staticmethod
+    def _render(row, *, kind: str, with_admincount: bool) -> None:
+        if with_admincount:
+            name, enabled, admincount, owned = row[:4]
+        else:
+            name, enabled, owned = row[:3]
+            admincount = False
+        if name is None or enabled is None:
+            return
+        flags: list[str] = []
+        if admincount is True:
+            flags.append("AdminCount")
+        if owned:
+            flags.append("OWNED")
+        print_status_row(kind, name, enabled=enabled, flags=flags)

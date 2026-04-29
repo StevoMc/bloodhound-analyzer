@@ -1,0 +1,78 @@
+"""Computers without LAPS deployed (a critical lateral-movement enabler)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+from queries._registry import register_query
+from queries.base import BaseQuery
+from queries.constants import MIN_VALID_LASTLOGON_TS
+from utils.formatting import print_critical, print_no_findings
+
+
+@register_query("missing_laps", critical=True)
+class MissingLAPSQuery(BaseQuery):
+    """Enumerate enabled computers where ``haslaps`` is false.
+
+    Computers without LAPS share a single local-administrator password
+    across the fleet, which turns any local-admin compromise into a
+    domain-wide pivot. Boxes that have logged in within the last 90 days
+    are highlighted as actively in use.
+    """
+
+    title = "Critical: Computers without LAPS"
+
+    ACTIVE_DAYS = 90
+
+    def execute(self) -> None:
+        cutoff = int(
+            (datetime.now() - timedelta(days=self.ACTIVE_DAYS)).timestamp()
+        )
+
+        # Skip uningested partial records (no FQDN) and tombstoned/sentinel
+        # lastlogontimestamps to keep noise out of multi-domain datasets.
+        query = f"""
+        MATCH (c:Computer{self.domain_filter})
+        WHERE c.haslaps = FALSE
+        AND c.enabled = TRUE
+        AND c.name CONTAINS '.'
+        RETURN c.name,
+               c.operatingsystem,
+               c.lastlogontimestamp,
+               c.owned
+        ORDER BY c.lastlogontimestamp DESC
+        """
+        results = self.run_query(query)
+        if not results:
+            print_no_findings("All enabled computers have LAPS deployed")
+            return
+
+        def handler(row) -> None:
+            name, os_name, lastlogon, owned = row[:4]
+            if name is None:
+                return
+            try:
+                ts = int(lastlogon) if lastlogon is not None else 0
+            except (TypeError, ValueError):
+                ts = 0
+            active = ts >= MIN_VALID_LASTLOGON_TS and ts >= cutoff
+            flags = []
+            if active:
+                flags.append("ACTIVE")
+            if os_name:
+                flags.append(str(os_name))
+            if owned:
+                flags.append("OWNED")
+            print_critical(
+                "Missing LAPS",
+                source=name,
+                flags=flags or None,
+            )
+
+        self.process_rows(
+            results,
+            handler,
+            min_columns=4,
+            on_empty=None,
+            context="missing-LAPS row",
+        )

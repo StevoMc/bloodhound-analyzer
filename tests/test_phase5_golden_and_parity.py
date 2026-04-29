@@ -1,0 +1,448 @@
+"""Phase 5 — golden snapshots and the count-parity invariant.
+
+* The **golden snapshots** pin the on-disk shape of each reporter for a
+  small fixed :class:`ReportSummary`. Any unintentional shape drift in
+  the JSON/MD/TXT/HTML/CSV layout will break a snapshot and force the
+  developer to update it deliberately.
+* The **parity invariant** asserts that, for every query, the total
+  ``QuerySummaryRow.count`` derived from ``BaseQuery.finding_count``
+  equals the number of :class:`Finding` instances actually present in
+  the sink. Without this guarantee the per-query summary can drift from
+  the findings (the original ``rbcd`` / ``unconstrained_delegation``
+  bug class).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from utils.findings import (
+    SCHEMA_VERSION,
+    Finding,
+    QuerySummaryRow,
+    ReportContext,
+    ReportSummary,
+    RunMeta,
+)
+from utils.reporters import (
+    CsvReporter,
+    HtmlReporter,
+    JsonReporter,
+    MarkdownReporter,
+    TxtReporter,
+)
+
+# ---------------------------------------------------------------------------
+# Fixed sample (deterministic; matches sorted-finding order)
+# ---------------------------------------------------------------------------
+
+
+def _fixed_meta() -> RunMeta:
+    return RunMeta(
+        tool_version="1.0.0",
+        started_at="2026-01-01T00:00:00+00:00",
+        finished_at="2026-01-01T00:00:01+00:00",
+        duration_seconds=1.0,
+        bolt_url="bolt://neo4j.example:7687",
+        domain_filter="corp.local",
+        heavy=False,
+        limit=50,
+        host="testhost",
+        argv=("bhqc", "-d", "corp.local"),
+    )
+
+
+@pytest.fixture
+def fixed_summary() -> ReportSummary:
+    findings = (
+        Finding(
+            query="missing_laps",
+            severity="critical",
+            title="Missing LAPS",
+            source="HOST01.CORP",
+            domain="CORP",
+            flags=("LAPS",),
+            detail="Windows Server 2019",
+            extra={"os": "Windows Server 2019"},
+        ),
+        Finding(
+            query="missing_laps",
+            severity="critical",
+            title="Missing LAPS",
+            source="HOST02.CORP",
+            domain="CORP",
+            flags=("LAPS",),
+        ),
+        Finding(
+            query="protected_users",
+            severity="info",
+            title="T0 not in Protected Users",
+            source="ADMIN@CORP",
+            domain="CORP",
+        ),
+    )
+    rows = [
+        ("missing_laps", "critical", 2),
+        ("protected_users", "info", 1),
+        ("stats", "info", 0),  # zero-count row must be dropped
+    ]
+    return ReportSummary.from_counts(rows, findings, meta=_fixed_meta())
+
+
+def _ctx(tmp_path: Path) -> ReportContext:
+    return ReportContext(out_dir=tmp_path, transcript=None)
+
+
+# ---------------------------------------------------------------------------
+# Golden snapshots
+# ---------------------------------------------------------------------------
+
+
+def test_json_golden_shape(tmp_path: Path, fixed_summary: ReportSummary) -> None:
+    """JSON top-level keys, finding shape and ordering are pinned."""
+    JsonReporter().write(fixed_summary, _ctx(tmp_path))
+    payload = json.loads((tmp_path / "report.json").read_text())
+
+    # Top-level keys appear in insertion order (no sort_keys).
+    keys = list(payload.keys())
+    assert keys[:4] == ["schema_version", "meta", "summary", "findings"]
+    assert payload["schema_version"] == SCHEMA_VERSION
+
+    # Meta is embedded and well-formed.
+    meta = payload["meta"]
+    assert meta["tool_version"] == "1.0.0"
+    assert meta["bolt_url"] == "bolt://neo4j.example:7687"
+    assert meta["domain_filter"] == "corp.local"
+    assert meta["limit"] == 50
+    assert meta["heavy"] is False
+
+    # Summary breakdown columns are present and the zero-count row dropped.
+    queries = payload["summary"]["queries"]
+    assert {q["query"] for q in queries} == {"missing_laps", "protected_users"}
+    laps = next(q for q in queries if q["query"] == "missing_laps")
+    assert laps == {
+        "query": "missing_laps",
+        "severity": "critical",
+        "count": 2,
+        "critical": 2,
+        "info": 0,
+    }
+
+    # Findings are sorted (critical first), and empty fields are dropped.
+    findings = payload["findings"]
+    assert len(findings) == 3
+    assert findings[0]["severity"] == "critical"
+    # The second LAPS finding has no flags suppressed but no extra/detail/target,
+    # so those keys must NOT appear when drop_empty=True.
+    second_laps = next(
+        f for f in findings if f["query"] == "missing_laps" and f["source"] == "HOST02.CORP"
+    )
+    assert "extra" not in second_laps
+    assert "detail" not in second_laps
+    assert "target" not in second_laps
+
+
+def test_md_golden_sections(tmp_path: Path, fixed_summary: ReportSummary) -> None:
+    MarkdownReporter().write(fixed_summary, _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text()
+
+    assert text.startswith("# BloodHound Analyzer Report\n")
+    assert "## Run metadata" in text
+    assert "## Summary" in text
+    assert "| Severity | Query | Critical | Info | Total |" in text
+    assert "## Findings — table of contents" in text
+    assert "[`missing_laps`](#missing-laps)" in text
+    assert "### `missing_laps` (critical) — 2 finding(s)" in text
+    # Extra column populated for the structured finding.
+    assert "Windows Server 2019" in text
+
+
+def test_txt_golden_synthetic(tmp_path: Path, fixed_summary: ReportSummary) -> None:
+    TxtReporter().write(fixed_summary, _ctx(tmp_path))
+    text = (tmp_path / "report.txt").read_text()
+
+    assert text.startswith("BloodHound Analyzer Report\n")
+    # Severity-breakdown columns header in the synthetic table.
+    assert re.search(r"Severity\s+Query\s+Crit\s+Info\s+Total", text)
+    assert "missing_laps" in text and "protected_users" in text
+    # Run metadata block is rendered.
+    assert "Run metadata" in text
+    assert "Tool version" in text
+    # Findings detail line is present.
+    assert "source=HOST01.CORP" in text
+
+
+def test_csv_golden_headers_and_rollup(tmp_path: Path, fixed_summary: ReportSummary) -> None:
+    written = CsvReporter().write(fixed_summary, _ctx(tmp_path))
+    names = {p.name for p in written}
+    assert "summary.csv" in names
+    assert "findings.csv" in names  # rolled-up
+    assert "missing_laps.csv" in names
+    assert "protected_users.csv" in names
+
+    summary_text = (tmp_path / "summary.csv").read_text()
+    assert summary_text.splitlines()[0] == "severity,query,count,critical,info"
+
+    rollup_text = (tmp_path / "findings.csv").read_text()
+    rollup_header = rollup_text.splitlines()[0]
+    assert rollup_header.startswith("severity,query,title,source,target,domain,flags,detail")
+    assert rollup_header.endswith("extra_json")
+
+
+def test_html_golden_contains_meta_and_findings(
+    tmp_path: Path, fixed_summary: ReportSummary
+) -> None:
+    written = HtmlReporter().write(fixed_summary, _ctx(tmp_path))
+    assert written == [tmp_path / "report.html"]
+    text = (tmp_path / "report.html").read_text()
+
+    assert text.startswith("<!doctype html>")
+    assert "<title>BloodHound Analyzer Report</title>" in text
+    assert "Run metadata" in text
+    assert "bolt://neo4j.example:7687" in text
+    # Section anchor for per-query nav links.
+    assert "id='q-missing_laps'" in text
+    assert "id='q-protected_users'" in text
+    # Severity classes applied.
+    assert "sev-critical" in text and "sev-info" in text
+
+
+def test_html_escapes_user_supplied_strings(tmp_path: Path) -> None:
+    """Smoke-test for CWE-79: angle brackets in any user field must escape."""
+    payload = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow("xss_q", "critical", 1, critical=1, info=0),),
+        findings=(
+            Finding(
+                query="xss_q",
+                severity="critical",
+                title="<script>alert(1)</script>",
+                source="<img src=x>",
+                detail="</body>",
+                extra={"k": "<v>"},
+            ),
+        ),
+    )
+    HtmlReporter().write(payload, _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text()
+    # No unescaped script tag should be present in the rendered body.
+    assert "<script>alert(1)</script>" not in text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text
+    assert "&lt;img src=x&gt;" in text
+    # Embedded JSON payload must also escape angle brackets (script-context).
+    assert '"<script>' not in text
+    assert "\\u003cscript\\u003e" in text
+
+
+def test_html_is_responsive_and_interactive(
+    tmp_path: Path, fixed_summary: ReportSummary
+) -> None:
+    """Verify the responsive viewport tag and the interactive scaffolding
+    that the new HTML reporter relies on for progressive enhancement."""
+    HtmlReporter().write(fixed_summary, _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text()
+
+    # Responsive: viewport meta and mobile breakpoint.
+    assert "name='viewport'" in text
+    assert "width=device-width" in text
+    assert "@media (max-width: 720px)" in text
+    # Sticky toolbar with search + severity chips + theme/layout toggles.
+    assert "id='search'" in text
+    assert "data-sev='critical'" in text and "data-sev='info'" in text
+    assert "id='theme-toggle'" in text
+    assert "id='width-toggle'" in text
+    # Sortable table scaffolding.
+    assert "class='sortable" in text
+    # Each finding row carries the search blob + severity tag for filtering.
+    assert "data-search='" in text
+    assert "data-sev='critical'" in text
+    # Embedded JSON payload for power users.
+    assert "<script type='application/json' id='bha-data'>" in text
+    # Self-contained: no remote http/https asset references.
+    assert "src='http" not in text and 'src="http' not in text
+    assert "href='http" not in text and 'href="http' not in text
+    # Accessibility: skip-link, noscript fallback, scope=col on table headers.
+    assert "class='skip-link'" in text
+    assert "<noscript>" in text
+    assert "scope='col'" in text
+    # Live per-section badge + Copy button + toast container.
+    assert "class='section-count'" in text
+    assert "id='copy-json'" in text
+    assert "id='toast'" in text
+    # Each finding row has a composite key for the Copy-JSON feature.
+    assert "data-finding-key='" in text
+
+
+def test_html_uses_basename(tmp_path: Path, fixed_summary: ReportSummary) -> None:
+    ctx = ReportContext(out_dir=tmp_path, transcript=None, basename="scan")
+    written = HtmlReporter().write(fixed_summary, ctx)
+    assert written == [tmp_path / "scan.html"]
+
+
+def test_html_meta_card_is_grouped_and_typed(
+    tmp_path: Path, fixed_summary: ReportSummary
+) -> None:
+    """The redesigned metadata card groups fields into Timing /
+    Connection / Environment clusters, exposes timestamps as semantic
+    <time> elements, renders the boolean ``heavy`` flag as a pill and
+    surfaces the duration as a hero stat in the section header."""
+    HtmlReporter().write(fixed_summary, _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text()
+
+    # Three semantic clusters.
+    assert "aria-label='Timing'" in text
+    assert "aria-label='Connection'" in text
+    assert "aria-label='Environment'" in text
+    # Hero stat in section header (duration).
+    assert "class='hero-stat'" in text
+    # Friendly duration formatting (1.0s sample -> "1.00 s") not raw float.
+    assert "1.00 s" in text
+    assert "1.000 s" not in text  # the previous formatting must be gone
+    # Semantic timestamps.
+    assert "<time datetime='2026-01-01T00:00:00+00:00'>" in text
+    # Heavy queries pill (sample fixture sets heavy=False -> "No").
+    assert "class='pill no'>No</span>" in text or "class='pill yes'>Yes</span>" in text
+    # Schema-version pill carries the "v" prefix to mark it as a contract.
+    assert "class='pill schema'>v" in text
+    # Bolt URL is rendered in monospace style.
+    assert "class='mono'>bolt://neo4j.example:7687</dd>" in text
+
+
+# ---------------------------------------------------------------------------
+# Meta sidecar
+# ---------------------------------------------------------------------------
+
+
+def test_writer_emits_meta_sidecar(tmp_path: Path, fixed_summary: ReportSummary) -> None:
+    from utils.reporters.writer import ReportWriter
+
+    written = ReportWriter(["json"]).write_all(fixed_summary, tmp_path)
+    sidecar = tmp_path / "meta.json"
+    assert sidecar in written
+    payload = json.loads(sidecar.read_text())
+    assert payload["schema_version"] == SCHEMA_VERSION
+    assert payload["meta"]["tool_version"] == "1.0.0"
+    assert payload["totals"] == {
+        "critical": 2,
+        "info": 1,
+        "queries_with_findings": 2,
+    }
+
+
+def test_writer_meta_sidecar_uses_basename(
+    tmp_path: Path, fixed_summary: ReportSummary
+) -> None:
+    from utils.reporters.writer import ReportWriter
+
+    written = ReportWriter(["json"]).write_all(
+        fixed_summary, tmp_path, basename="scan"
+    )
+    assert tmp_path / "scan-meta.json" in written
+
+
+def test_writer_skips_meta_sidecar_when_no_meta(tmp_path: Path) -> None:
+    from utils.reporters.writer import ReportWriter
+
+    bare = ReportSummary(
+        critical_total=0, info_total=0, queries=(), findings=(), meta=None,
+    )
+    written = ReportWriter(["json"]).write_all(bare, tmp_path)
+    assert not any(p.name.endswith("meta.json") for p in written)
+
+
+# ---------------------------------------------------------------------------
+# Count-parity invariant
+# ---------------------------------------------------------------------------
+
+
+def test_summary_drops_zero_count_rows() -> None:
+    summary = ReportSummary.from_counts(
+        rows=[("a", "critical", 1), ("b", "info", 0), ("c", "info", 2)],
+        findings=[
+            Finding(query="a", severity="critical", title="t1"),
+            Finding(query="c", severity="info", title="t2"),
+            Finding(query="c", severity="info", title="t3"),
+        ],
+    )
+    assert {r.query for r in summary.queries} == {"a", "c"}
+
+
+def test_summary_keeps_zero_rows_when_requested() -> None:
+    summary = ReportSummary.from_counts(
+        rows=[("a", "info", 0)],
+        findings=[],
+        include_empty=True,
+    )
+    assert [r.query for r in summary.queries] == ["a"]
+
+
+def test_severity_breakdown_reflects_sink_not_default_tier() -> None:
+    """A query registered as 'info' that records criticals must show them."""
+    findings = [
+        Finding(query="acl_analysis", severity="critical", title="X"),
+        Finding(query="acl_analysis", severity="critical", title="Y"),
+        Finding(query="acl_analysis", severity="info", title="Z"),
+    ]
+    summary = ReportSummary.from_counts(
+        rows=[("acl_analysis", "info", 3)],
+        findings=findings,
+    )
+    row = summary.queries[0]
+    assert row.critical == 2
+    assert row.info == 1
+    # Tier escalates to critical because criticals exist.
+    assert row.severity == "critical"
+
+
+def test_count_parity_invariant() -> None:
+    """For every reported query the row count equals the sink count.
+
+    This is the invariant that the original rbcd/unconstrained bug
+    violated (60+ findings printed but 0 recorded). When all queries
+    consistently call ``record(...)``, the property must hold.
+    """
+    findings = [
+        Finding(query="q1", severity="critical", title="t", source=str(i))
+        for i in range(5)
+    ]
+    findings += [
+        Finding(query="q2", severity="info", title="t", source=str(i))
+        for i in range(3)
+    ]
+    summary = ReportSummary.from_counts(
+        rows=[("q1", "critical", 5), ("q2", "info", 3)],
+        findings=findings,
+    )
+    by_query: dict[str, int] = {}
+    for f in summary.findings:
+        by_query[f.query] = by_query.get(f.query, 0) + 1
+    for row in summary.queries:
+        assert row.count == by_query.get(row.query, 0), (
+            f"Parity violated for {row.query}: row.count={row.count} "
+            f"vs sink count={by_query.get(row.query, 0)}"
+        )
+        assert row.count == row.critical + row.info
+
+
+def test_findings_sorted_critical_first() -> None:
+    """Findings emitted by ``from_counts`` must be sorted deterministically."""
+    findings = [
+        Finding(query="z", severity="info", title="a"),
+        Finding(query="a", severity="critical", title="z"),
+        Finding(query="a", severity="critical", title="a"),
+    ]
+    summary = ReportSummary.from_counts(
+        rows=[("a", "critical", 2), ("z", "info", 1)],
+        findings=findings,
+    )
+    severities = [f.severity for f in summary.findings]
+    assert severities == ["critical", "critical", "info"]
+    # Within the same severity, sort key uses (query, title) so the two
+    # critical "a" findings should be ordered by title.
+    crit_titles = [f.title for f in summary.findings if f.severity == "critical"]
+    assert crit_titles == sorted(crit_titles)

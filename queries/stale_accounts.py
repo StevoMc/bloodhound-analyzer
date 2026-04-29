@@ -1,0 +1,119 @@
+"""Stale-account detection (DA, service, and computer accounts)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+from queries._registry import register_query
+from queries.base import BaseQuery
+from queries.constants import DOMAIN_ADMIN_RIDS_RE, MIN_VALID_LASTLOGON_TS
+from utils.formatting import print_critical, print_no_findings
+
+
+@register_query("stale_accounts", critical=True)
+class StaleAccountsQuery(BaseQuery):
+    """Detect privileged accounts that haven't logged in for 90+ days."""
+
+    title = "Critical: Stale Privileged Accounts (Not logged in 90+ days)"
+
+    STALE_DAYS = 90
+
+    def execute(self) -> None:
+        # BloodHound stores ``lastlogontimestamp`` as Unix **seconds** (not
+        # milliseconds), so the cutoff and renderer math both work in seconds.
+        cutoff = int(
+            (datetime.now() - timedelta(days=self.STALE_DAYS)).timestamp()
+        )
+
+        print(f"\n[*] Stale Domain Admins (last logon > {self.STALE_DAYS} days ago)")
+        # NOTE: BloodHound stores "never logged in" as -1 (sometimes 0/NULL).
+        # We treat those as stale findings too, but render them differently.
+        query = f"""
+        MATCH p=(n:Group{self.domain_filter})<-[:MemberOf*1..]-(m:User)
+        WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}"
+        AND (
+            m.lastlogontimestamp IS NULL
+            OR m.lastlogontimestamp <= 0
+            OR m.lastlogontimestamp < {cutoff}
+        )
+        AND m.enabled = TRUE
+        RETURN DISTINCT m.name, m.lastlogontimestamp, m.enabled, m.owned
+        ORDER BY m.lastlogontimestamp ASC
+        """
+        self._render("Domain Admin", self.run_query(query))
+
+        print(f"\n[*] Stale Service Accounts with SPN (last logon > {self.STALE_DAYS} days ago)")
+        query = f"""
+        MATCH (u:User{self.domain_filter})
+        WHERE u.hasspn = TRUE
+        AND (
+            u.lastlogontimestamp IS NULL
+            OR u.lastlogontimestamp <= 0
+            OR u.lastlogontimestamp < {cutoff}
+        )
+        AND u.enabled = TRUE
+        RETURN DISTINCT u.name, u.lastlogontimestamp, u.enabled, u.owned
+        ORDER BY u.lastlogontimestamp ASC
+        """
+        self._render("Service Account", self.run_query(query))
+
+        print(f"\n[*] Stale Computer Accounts (last logon > {self.STALE_DAYS} days ago)")
+        # Skip tombstone / orphan objects with no FQDN (no '.') and no '@' —
+        # they're typically uningested partial records and not actionable.
+        query = f"""
+        MATCH (c:Computer{self.domain_filter})
+        WHERE (
+            c.lastlogontimestamp IS NULL
+            OR c.lastlogontimestamp <= 0
+            OR c.lastlogontimestamp < {cutoff}
+        )
+        AND c.enabled = TRUE
+        AND c.name CONTAINS '.'
+        RETURN DISTINCT c.name, c.lastlogontimestamp, c.enabled, c.owned
+        ORDER BY c.lastlogontimestamp ASC
+        LIMIT 20
+        """
+        self._render("Computer", self.run_query(query))
+
+    def _render(self, obj_type: str, results: list) -> None:
+        if not results:
+            print_no_findings(f"No stale {obj_type.lower()} accounts found")
+            return
+
+        def handler(row) -> None:
+            name, lastlogon, _enabled, owned = row[:4]
+            if name is None:
+                return
+            # BloodHound uses NULL, 0, -1 OR a sentinel near epoch (e.g. 1)
+            # to mean "never logged in". Anything before 2000-01-01 is bogus.
+            if (
+                lastlogon is None
+                or lastlogon <= 0
+                or int(lastlogon) < MIN_VALID_LASTLOGON_TS
+            ):
+                detail = "never logged in"
+                days: int | None = None
+            else:
+                days = int(
+                    (datetime.now().timestamp() - lastlogon) / 86400
+                )
+                detail = f"last logon {days} days ago"
+            extra: dict[str, object] = {"account_kind": obj_type}
+            if days is not None:
+                extra["days_since_logon"] = days
+                extra["lastlogon_ts"] = int(lastlogon)
+            print_critical(
+                f"Stale {obj_type}",
+                source=name,
+                flags=["OWNED"] if owned else None,
+                detail=detail,
+                extra=extra,
+            )
+
+        self.process_rows(
+            results,
+            handler,
+            min_columns=4,
+            on_empty=None,  # already handled above
+            context=f"stale {obj_type.lower()} row",
+        )

@@ -1,0 +1,90 @@
+"""KRBTGT password age check (Golden-Ticket exposure window)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from queries._registry import register_query
+from queries.base import BaseQuery
+from queries.constants import MIN_VALID_LASTLOGON_TS
+from utils.formatting import print_critical, print_finding, print_no_findings
+
+
+@register_query("krbtgt_password", critical=True)
+class KrbtgtPasswordQuery(BaseQuery):
+    """Report KRBTGT password age per domain.
+
+    A KRBTGT password older than 180 days extends the validity window of
+    any Golden Ticket forged before the rotation. Microsoft recommends
+    rotating it twice (with a delay between rotations) at least annually.
+    """
+
+    title = "Critical: KRBTGT Password Age"
+
+    WARN_DAYS = 180
+
+    def execute(self) -> None:
+        # Match the krbtgt user by RID (case-insensitive samaccountname is
+        # not always reliable across collectors). RID 502 is fixed.
+        query = f"""
+        MATCH (u:User{self.domain_filter})
+        WHERE u.objectid =~ '(?i).*S-1-5-.*-502$'
+        RETURN u.name, u.domain, u.pwdlastset
+        ORDER BY u.domain ASC
+        """
+        results = self.run_query(query)
+        if not results:
+            print_no_findings("No KRBTGT account found")
+            return
+
+        def handler(row) -> None:
+            name, domain, pwdlastset = row[:3]
+            if name is None:
+                return
+
+            try:
+                ts = int(pwdlastset) if pwdlastset is not None else 0
+            except (TypeError, ValueError):
+                ts = 0
+
+            label = domain or name
+            if ts < MIN_VALID_LASTLOGON_TS:
+                print_critical(
+                    "KRBTGT password never rotated",
+                    source=label,
+                    domain=str(domain) if domain else "",
+                    detail="no pwdlastset value",
+                )
+                return
+
+            last_set = datetime.fromtimestamp(ts, tz=UTC)
+            age_days = (
+                datetime.now(tz=UTC) - last_set
+            ).days
+            stamp = last_set.strftime("%Y-%m-%d")
+
+            if age_days > self.WARN_DAYS:
+                print_critical(
+                    "KRBTGT password rotation overdue",
+                    source=label,
+                    domain=str(domain) if domain else "",
+                    detail=f"{age_days} days old (set {stamp})",
+                    extra={"age_days": age_days, "set_date": stamp},
+                )
+            else:
+                print_finding(
+                    "KRBTGT password",
+                    label,
+                    status="enabled",
+                    domain=str(domain) if domain else "",
+                    detail=f"age {age_days} days, set {stamp}",
+                    extra={"age_days": age_days, "set_date": stamp},
+                )
+
+        self.process_rows(
+            results,
+            handler,
+            min_columns=3,
+            on_empty=None,
+            context="krbtgt row",
+        )

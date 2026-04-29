@@ -1,0 +1,417 @@
+"""Command-line interface for ``bloodhound-quickwin``.
+
+The module is split into four focused units so each can be tested in
+isolation and the help text stays a single source of truth:
+
+* :func:`_build_parser`    — declarative ``argparse`` construction.
+* :func:`_post_validate`   — cross-argument validation and shorthand expansion.
+* :func:`resolve_password` — pure password-resolution helper.
+* :func:`parse_args`       — orchestrator used by ``main.py``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import re
+import sys
+import warnings
+from collections.abc import Mapping
+from pathlib import Path
+from typing import TextIO
+
+__all__ = ["CliError", "parse_args", "resolve_password"]
+
+__version__ = "1.0.0"
+
+# ---------------------------------------------------------------------------
+# Defaults & validators
+# ---------------------------------------------------------------------------
+
+_DEFAULT_BOLT = "bolt://127.0.0.1:7687"
+_DEFAULT_USERNAME = "neo4j"
+_DEFAULT_LIMIT = 50
+_DEFAULT_TIMEOUT = 10.0
+
+_REPORT_FORMATS: tuple[str, ...] = ("txt", "csv", "md", "json", "html")
+_REPORT_CHOICES: tuple[str, ...] = (*_REPORT_FORMATS, "all")
+
+_BOLT_SCHEMES: tuple[str, ...] = (
+    "bolt", "bolt+s", "bolt+ssc", "neo4j", "neo4j+s", "neo4j+ssc",
+)
+
+# Domain filter must be a plain AD/DNS-style identifier. The value is
+# interpolated into Cypher in queries/base.py, so an allow-list defends
+# against injection (CWE-89) regardless of the downstream quoting.
+_DOMAIN_FILTER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_BOLT_SCHEME_RE = re.compile(
+    r"^(?:" + "|".join(re.escape(s) for s in _BOLT_SCHEMES) + r")://", re.IGNORECASE,
+)
+
+
+class CliError(Exception):
+    """User-facing CLI error. ``parse_args`` converts to ``SystemExit(2)``."""
+
+
+def _domain_filter(value: str) -> str:
+    if not value:
+        return ""
+    if not _DOMAIN_FILTER_RE.match(value):
+        raise argparse.ArgumentTypeError(
+            "must contain only letters, digits, '.', '_' or '-'",
+        )
+    return value
+
+
+def _bolt_url(value: str) -> str:
+    if not _BOLT_SCHEME_RE.match(value):
+        raise argparse.ArgumentTypeError(
+            f"scheme must be one of: {', '.join(_BOLT_SCHEMES)}",
+        )
+    return value
+
+
+def _positive_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {value!r}") from e
+    if n <= 0:
+        raise argparse.ArgumentTypeError("must be > 0")
+    return n
+
+
+def _positive_float(value: str) -> float:
+    try:
+        f = float(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"expected a number, got {value!r}") from e
+    if f <= 0:
+        raise argparse.ArgumentTypeError("must be > 0")
+    return f
+
+
+# ---------------------------------------------------------------------------
+# Parser
+# ---------------------------------------------------------------------------
+
+
+_DESCRIPTION = "Triage BloodHound data in Neo4j and surface AD attack paths."
+
+_EPILOG = """\
+Password resolution (first hit wins):
+  1. -p / --password
+  2. --password-stdin            (one line read from stdin)
+  3. $BLOODHOUND_PASSWORD
+  4. $BLOODHOUND_PASSWORD_FILE   (path to a file; first line)
+  5. interactive prompt          (only when stdin is a TTY)
+
+Examples:
+  bhqc -u neo4j --password-stdin <<< "$PW"
+  bhqc -d corp.local --heavy --report all
+  bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,…csv}
+
+Environment:
+  BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
+  BLOODHOUND_PASSWORD_FILE
+"""
+
+
+def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParser:
+    """Build the argparse parser. ``env`` allows test isolation from os.environ."""
+    env = env if env is not None else os.environ
+    bolt_default = env.get("BLOODHOUND_BOLT", _DEFAULT_BOLT)
+    user_default = env.get("BLOODHOUND_USERNAME", _DEFAULT_USERNAME)
+
+    parser = argparse.ArgumentParser(
+        prog="bhqc",
+        description=_DESCRIPTION,
+        epilog=_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=True,
+    )
+    parser.add_argument(
+        "-V", "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="show version and exit",
+    )
+
+    # -- Connection -------------------------------------------------------
+    conn = parser.add_argument_group(
+        "Connection",
+        "How to reach the Neo4j BloodHound database.",
+    )
+    conn.add_argument(
+        "-b", "--bolt",
+        type=_bolt_url, default=bolt_default, metavar="URL",
+        help="Neo4j bolt URL (env: BLOODHOUND_BOLT)",
+    )
+    conn.add_argument(
+        "-u", "--username",
+        type=str, default=user_default, metavar="USER",
+        help="Neo4j username (env: BLOODHOUND_USERNAME)",
+    )
+    conn.add_argument(
+        "-p", "--password",
+        type=str, default=None, metavar="PW",
+        help="Neo4j password (insecure: visible in `ps`; prefer --password-stdin)",
+    )
+    conn.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="read password from stdin (one line)",
+    )
+    conn.add_argument(
+        "--connect-timeout",
+        type=_positive_float, default=_DEFAULT_TIMEOUT, metavar="SECS",
+        help="connection timeout in seconds (>0)",
+    )
+
+    # -- Scope ------------------------------------------------------------
+    scope = parser.add_argument_group(
+        "Scope",
+        "Which queries run, against which slice of the graph.",
+    )
+    scope.add_argument(
+        "-d", "--domain",
+        type=_domain_filter, default="", metavar="FQDN",
+        help="restrict analysis to one AD domain (e.g. corp.local)",
+    )
+    scope.add_argument(
+        "-H", "--heavy",
+        action="store_true",
+        help="include expensive queries (ACL paths, relationships)",
+    )
+
+    # -- Actions ----------------------------------------------------------
+    actions = parser.add_argument_group(
+        "Actions",
+        "Mutually-exclusive top-level actions; default is full analysis.",
+    )
+    actions.add_argument(
+        "-l", "--list-domains",
+        action="store_true",
+        help="list domains visible in the database and exit",
+    )
+
+    # -- Output -----------------------------------------------------------
+    out = parser.add_argument_group(
+        "Output",
+        "On-disk reports. Use -oA for the all-in-one nmap-style layout.",
+    )
+    out.add_argument(
+        "-r", "--report",
+        action="append", choices=_REPORT_CHOICES, default=None, metavar="FMT",
+        help=(
+            f"write a report file. Repeatable. choices: "
+            f"{{{','.join(_REPORT_CHOICES)}}} ('all' = txt+csv+md+json)"
+        ),
+    )
+    out.add_argument(
+        "-o", "--output-dir",
+        type=str, default=None, metavar="DIR",
+        help="directory for reports (default: ./bh-report-<UTC-timestamp>)",
+    )
+    out.add_argument(
+        "-oA", "--output-all",
+        type=str, default=None, metavar="BASENAME",
+        help=(
+            "nmap-style: write all formats as <BASENAME>.{txt,md,json} and "
+            "<BASENAME>-*.csv. BASENAME may be a path. Mutually exclusive "
+            "with -r/--report and -o/--output-dir."
+        ),
+    )
+    out.add_argument(
+        "-f", "--force",
+        action="store_true",
+        help="allow --output-dir to point at a non-empty directory",
+    )
+
+    # -- Behaviour --------------------------------------------------------
+    behav = parser.add_argument_group(
+        "Behaviour",
+        "Verbosity, row caps, and exit-code policy.",
+    )
+    limit = behav.add_mutually_exclusive_group()
+    limit.add_argument(
+        "-n", "--limit",
+        type=_positive_int, default=_DEFAULT_LIMIT, metavar="N",
+        help=f"max rows printed per section (>0, default: {_DEFAULT_LIMIT})",
+    )
+    limit.add_argument(
+        "--no-limit",
+        action="store_true",
+        help="disable the per-section row limit",
+    )
+    behav.add_argument(
+        "-q", "--quiet",
+        action="store_true",
+        help="suppress stdout (logging still goes to stderr)",
+    )
+    behav.add_argument(
+        "-v", "--debug",
+        action="store_true",
+        help="verbose diagnostics on stderr (DEBUG log level)",
+    )
+    behav.add_argument(
+        "--log-file",
+        type=str, default=None, metavar="PATH",
+        help="also mirror stderr logs to PATH",
+    )
+    behav.add_argument(
+        "--fail-on",
+        choices=("never", "critical", "any"), default="never", metavar="LEVEL",
+        help="exit-code policy: never | critical | any (default: never)",
+    )
+    # Hidden legacy flag — kept for backward compatibility, deprecated.
+    behav.add_argument(
+        "--format",
+        choices=("plain", "json"), default="plain",
+        help=argparse.SUPPRESS,
+    )
+
+    return parser
+
+
+# ---------------------------------------------------------------------------
+# Post-parse validation
+# ---------------------------------------------------------------------------
+
+
+def _expand_report_formats(values: list[str]) -> list[str]:
+    """Expand ``all`` shorthand and dedupe while preserving order."""
+    expanded: list[str] = []
+    for fmt in values:
+        if fmt == "all":
+            expanded.extend(_REPORT_FORMATS)
+        else:
+            expanded.append(fmt)
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for fmt in expanded:
+        if fmt not in seen:
+            seen.add(fmt)
+            deduped.append(fmt)
+    return deduped
+
+
+def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Translate ``-oA BASENAME`` into the equivalent ``--report``/``--output-dir``."""
+    if args.report:
+        parser.error("-oA/--output-all is mutually exclusive with -r/--report")
+    if args.output_dir is not None:
+        parser.error("-oA/--output-all is mutually exclusive with -o/--output-dir")
+
+    target = Path(args.output_all).expanduser()
+    if not target.name:
+        parser.error("-oA/--output-all requires a basename, not a bare directory")
+
+    args.output_basename = target.name
+    parent = str(target.parent)
+    args.output_dir = parent if parent not in ("", ".") else "."
+    args.report = list(_REPORT_FORMATS)
+
+
+def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Apply cross-argument validation and normalise the namespace."""
+    # --no-limit collapses --limit to None for downstream consumers.
+    if args.no_limit:
+        args.limit = None
+
+    args.output_basename = None
+    if args.output_all is not None:
+        _apply_output_all(args, parser)
+    elif args.report:
+        args.report = _expand_report_formats(args.report)
+    else:
+        args.report = []
+
+    # Surface the deprecation only when the user asked for legacy stdout JSON.
+    if args.format == "json":
+        warnings.warn(
+            "--format json is deprecated; use '--report json --quiet' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Password resolution
+# ---------------------------------------------------------------------------
+
+
+def resolve_password(
+    args: argparse.Namespace,
+    *,
+    env: Mapping[str, str] | None = None,
+    stdin: TextIO | None = None,
+    prompt: bool = True,
+) -> str:
+    """Resolve the Neo4j password from the configured sources.
+
+    Resolution order matches the help epilog: ``--password`` →
+    ``--password-stdin`` → ``$BLOODHOUND_PASSWORD`` →
+    ``$BLOODHOUND_PASSWORD_FILE`` → interactive ``getpass`` (TTY only).
+
+    Raises:
+        CliError: if no source yielded a password and prompting is impossible.
+    """
+    env = env if env is not None else os.environ
+    in_stream: TextIO | None = stdin if stdin is not None else sys.stdin
+
+    if args.password:
+        return args.password
+
+    if getattr(args, "password_stdin", False):
+        if in_stream is None:
+            raise CliError("--password-stdin given but no stdin is attached")
+        line = in_stream.readline()
+        if not line:
+            raise CliError("--password-stdin given but stdin was empty")
+        return line.rstrip("\r\n")
+
+    pw = env.get("BLOODHOUND_PASSWORD")
+    if pw:
+        return pw
+
+    pw_file = env.get("BLOODHOUND_PASSWORD_FILE")
+    if pw_file:
+        try:
+            content = Path(pw_file).read_text(encoding="utf-8")
+        except OSError as e:
+            raise CliError(f"BLOODHOUND_PASSWORD_FILE unreadable: {e}") from e
+        first_line = content.splitlines()[0] if content.splitlines() else ""
+        if not first_line:
+            raise CliError(f"BLOODHOUND_PASSWORD_FILE is empty: {pw_file}")
+        return first_line
+
+    if prompt and getattr(in_stream, "isatty", lambda: False)():
+        return getpass.getpass("Neo4j password: ")
+
+    raise CliError(
+        "no password supplied. Provide --password, --password-stdin, "
+        "$BLOODHOUND_PASSWORD or $BLOODHOUND_PASSWORD_FILE (stdin is not a TTY).",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments, validate them, and resolve the password.
+
+    The resolved password lives on ``args.password`` to preserve the contract
+    used by ``main.py``.
+    """
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    _post_validate(args, parser)
+    try:
+        args.password = resolve_password(args)
+    except CliError as e:
+        parser.error(str(e))
+    return args

@@ -1,0 +1,111 @@
+"""Orchestrator that resolves the output directory and runs reporters.
+
+Decouples ``main()`` from the reporter dispatch loop and from the
+filesystem-validation logic that used to live inline in the CLI.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+from collections.abc import Iterable
+from pathlib import Path
+
+from utils.findings import ReportContext, ReportSummary
+from utils.reporters import REPORTERS
+from utils.reporters.base import atomic_write_text
+
+
+class OutputDirError(Exception):
+    """Raised when ``--output-dir`` cannot be safely used as-is."""
+
+
+def resolve_output_dir(
+    output_dir: str | None,
+    *,
+    force: bool = False,
+    require_empty: bool = True,
+    now: _dt.datetime | None = None,
+) -> Path:
+    """Return a validated, existing output directory for reports.
+
+    If ``output_dir`` is ``None``, a timestamped folder is created under
+    the current working directory. Existing directories must be empty
+    unless ``force=True`` or ``require_empty=False``. Symlinks are rejected.
+    """
+    if output_dir:
+        target = Path(output_dir).expanduser().resolve()
+    else:
+        ts = (now or _dt.datetime.now(_dt.UTC)).strftime("%Y%m%dT%H%M%SZ")
+        target = Path.cwd() / f"bh-report-{ts}"
+
+    if target.exists():
+        if not target.is_dir():
+            raise OutputDirError(
+                f"--output-dir target exists and is not a directory: {target}"
+            )
+        if target.is_symlink():
+            raise OutputDirError(f"--output-dir must not be a symlink: {target}")
+        if require_empty and any(target.iterdir()) and not force:
+            raise OutputDirError(
+                f"--output-dir {target} is not empty. Re-run with --force to overwrite."
+            )
+    else:
+        target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _write_meta_sidecar(report: ReportSummary, ctx: ReportContext) -> Path | None:
+    """Write a small ``*-meta.json`` sidecar so consumers can read run
+    metadata without parsing the full report. Returns ``None`` when no
+    metadata is attached to the report.
+    """
+    if report.meta is None:
+        return None
+    name = f"{ctx.basename}-meta.json" if ctx.basename else "meta.json"
+    target = ctx.out_dir / name
+    payload = {
+        "schema_version": report.schema_version,
+        "meta": report.meta.as_dict(),
+        "totals": {
+            "critical": report.critical_total,
+            "info": report.info_total,
+            "queries_with_findings": len(report.queries),
+        },
+    }
+    atomic_write_text(target, json.dumps(payload, indent=2, default=str) + "\n")
+    return target
+
+
+class ReportWriter:
+    """Dispatch a :class:`ReportSummary` to one or more reporters."""
+
+    def __init__(self, formats: Iterable[str]) -> None:
+        self._formats = list(formats)
+        unknown = [f for f in self._formats if f not in REPORTERS]
+        if unknown:
+            raise ValueError(f"Unknown report format(s): {unknown}")
+
+    def write_all(
+        self,
+        report: ReportSummary,
+        out_dir: Path,
+        *,
+        transcript: str | None = None,
+        basename: str | None = None,
+    ) -> list[Path]:
+        """Run each configured reporter and return all written paths.
+
+        A small ``meta.json`` (or ``<basename>-meta.json``) sidecar is
+        always written when the report carries a :class:`RunMeta` so
+        downstream tooling can read run metadata without parsing the
+        full ``report.json``.
+        """
+        ctx = ReportContext(out_dir=out_dir, transcript=transcript, basename=basename)
+        written: list[Path] = []
+        for fmt in self._formats:
+            written.extend(REPORTERS[fmt]().write(report, ctx))
+        sidecar = _write_meta_sidecar(report, ctx)
+        if sidecar is not None:
+            written.append(sidecar)
+        return written
