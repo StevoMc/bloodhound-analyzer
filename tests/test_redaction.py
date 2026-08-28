@@ -13,6 +13,7 @@ from utils.redaction import (
     redact,
     register_secret,
     sanitize_url,
+    unregister_secret,
     userinfo_password,
 )
 
@@ -104,7 +105,11 @@ def test_sanitize_url_does_not_echo_a_url_it_cannot_parse():
         ("neo4j+ssc://neo4j:pw@dc01:7687", "pw"),
         ("bolt://neo4j@dc01:7687", ""),
         ("bolt://dc01:7687", ""),
-        ("bolt://dc01:7687/path@x", ""),
+        # host:port/path@x and user:pass/word@host are the same string shape.
+        # The caller hands this function a value already known to carry a
+        # credential, so it resolves greedily; over-masking its own --bolt is
+        # the safe half of an ambiguity that cannot be settled by parsing.
+        ("bolt://dc01:7687/path@x", "7687/path"),
         ("", ""),
     ],
 )
@@ -123,18 +128,28 @@ def test_redact_masks_url_userinfo():
 
 
 @pytest.mark.parametrize(
-    ("text", "expected"),
+    ("text", "expected", "registered"),
     [
         # "@" in the password: a pattern that stops at the first "@" leaves the
-        # rest of the credential behind.
-        ("bolt://neo4j:pa@ss@dc01:7687", "bolt://dc01:7687"),
-        # "/" in the password ends the netloc, hiding it from that pattern too.
-        ("bolt://neo4j:pa/ss@dc01:7687", "bolt://dc01:7687"),
-        ("neo4j+s://neo4j:pa/s/s@dc01:7687", "neo4j+s://dc01:7687"),
-        ("connect to bolt://neo4j:p@ss@dc01:7687 failed", "connect to bolt://dc01:7687 failed"),
+        # rest of the credential behind. The RFC parse still sees this one, so
+        # the sweep resolves it with nothing registered.
+        ("bolt://neo4j:pa@ss@dc01:7687", "bolt://dc01:7687", None),
+        (
+            "connect to bolt://neo4j:p@ss@dc01:7687 failed",
+            "connect to bolt://dc01:7687 failed",
+            None,
+        ),
+        # "/" in the password ends the authority, so no RFC parse can see it.
+        # Guessing at it destroyed legitimate URLs (a path may hold an "@")
+        # while still missing "2024/Summer!"; the by-value layer covers it
+        # instead, from the credential main resolves out of --bolt.
+        ("bolt://neo4j:pa/ss@dc01:7687", "bolt://neo4j:***@dc01:7687", "pa/ss"),
+        ("neo4j+s://neo4j:pa/s/s@dc01:7687", "neo4j+s://neo4j:***@dc01:7687", "pa/s/s"),
     ],
 )
-def test_redact_masks_awkward_userinfo_passwords(text, expected):
+def test_redact_masks_awkward_userinfo_passwords(text, expected, registered):
+    if registered:
+        register_secret(registered)
     assert redact(text) == expected
 
 
@@ -175,10 +190,13 @@ def test_clear_secrets_forgets_registrations():
 
 
 @pytest.mark.parametrize("value", ["a", "ab"])
-def test_register_secret_ignores_a_value_too_short_to_mask_safely(value):
-    """Blind replacement of a 1-2 character secret rewrites every log line."""
+def test_register_secret_masks_a_short_secret(value):
+    """MEDIUM 9: the argv strip had no minimum length, so a 1-2 character
+    password was scrubbed from the run record yet left intact in every log line
+    and traceback. Noisy logs beat a leaked credential, however weak.
+    """
     register_secret(value)
-    assert redact("a stable diagnostic about a batch") == "a stable diagnostic about a batch"
+    assert value not in redact(f"auth failed for {value}")
 
 
 def test_redact_masks_an_overlapping_secret_whole():
@@ -260,3 +278,113 @@ def test_formatter_scrubs_an_exception_traceback():
     rendered = RedactingFormatter("%(message)s").format(record)
     assert "RuntimeError" in rendered
     assert _SECRET not in rendered
+
+
+# ---------------------------------------------------------------------------
+# Round-3 regressions — the "/"-in-password class
+# ---------------------------------------------------------------------------
+
+# An ordinary AD password. ``urlsplit`` reads "neo4j:2024" as host:port, so the
+# RFC parse finds no userinfo at all and ``cli._bolt_url`` accepts the URL
+# (2024 is a valid port). Round 3 wrote this credential into all five formats.
+_SLASH_SECRET = "2024/Summer!"
+_SLASH_URL = f"bolt://neo4j:{_SLASH_SECRET}@dc01.corp.local:7687"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (_SLASH_URL, _SLASH_SECRET),
+        # The lookahead that used to guard the sweep keyed on "digits then /".
+        ("bolt://neo4j:1/2@dc01:7687", "1/2"),
+        ("neo4j+s://neo4j:99/x/y@dc01:7687", "99/x/y"),
+    ],
+)
+def test_userinfo_password_resolves_a_digit_slash_password(url, expected):
+    """CRITICAL 2: a password whose first segment is digits followed by "/"."""
+    assert userinfo_password(url) == expected
+
+
+def test_userinfo_password_resolves_after_a_leading_prefix():
+    """Anchored matching let any leading text defeat resolution entirely."""
+    assert userinfo_password(f"connecting to {_SLASH_URL}") == _SLASH_SECRET
+
+
+def test_sanitize_url_drops_a_path_that_can_carry_a_credential():
+    """CRITICAL 2: urlsplit puts "2024/Summer!@dc01…" in .path, which was echoed."""
+    assert _SLASH_SECRET not in sanitize_url(_SLASH_URL)
+
+
+def test_sanitize_url_emits_only_scheme_host_and_port():
+    """RunMeta.bolt_url is documented "host only"; a path may smuggle userinfo."""
+    assert sanitize_url("bolt://host:7687/neo4j") == "bolt://host:7687"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # MEDIUM 8: the "/"-sweep ate host, port and database, leaving "bolt://thing".
+        "bolt://[::1]:7687/neo4j@thing",
+        "bolt://dc01:7687/neo4j@corp.local",
+    ],
+)
+def test_redact_does_not_corrupt_a_url_whose_path_holds_an_at(text):
+    """A log read during triage must still name the URL that was actually used."""
+    assert redact(text) == text
+
+
+def test_redact_masks_a_digit_slash_password_by_value():
+    """The by-value layer, not a URL regex, is what closes this class."""
+    register_secret(_SLASH_SECRET)
+    assert _SLASH_SECRET not in redact(f"connecting to {_SLASH_URL}")
+
+
+def test_unregister_secret_keeps_a_value_a_second_run_still_holds():
+    """MEDIUM 7: main() cleared the process-global registry outright, so two
+    overlapping runs lost redaction the moment the first one exited.
+    """
+    register_secret(_SECRET)
+    register_secret(_SECRET)
+    unregister_secret(_SECRET)
+    assert _SECRET not in redact(f"still masked: {_SECRET}")
+    unregister_secret(_SECRET)
+    assert _SECRET in redact(f"released: {_SECRET}")
+
+
+def test_unregister_secret_ignores_a_value_never_registered():
+    unregister_secret("never-seen")
+    unregister_secret(None)
+    assert redact("plain text") == "plain text"
+
+
+def test_clear_secrets_is_safe_while_another_thread_registers():
+    """clear_secrets() was only ever exercised single-threaded."""
+    stop = threading.Event()
+    failures: list[BaseException] = []
+
+    def register_more() -> None:
+        for i in range(200_000):
+            if stop.is_set():
+                return
+            try:
+                register_secret(f"concurrent-secret-{i}")
+            except BaseException as exc:  # noqa: BLE001 - recorded, then asserted on
+                failures.append(exc)
+                return
+
+    previous_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    writer = threading.Thread(target=register_more)
+    writer.start()
+    try:
+        for _ in range(200):
+            clear_secrets()
+    except RuntimeError as exc:
+        failures.append(exc)
+    finally:
+        stop.set()
+        writer.join(timeout=10)
+        sys.setswitchinterval(previous_interval)
+
+    assert not writer.is_alive()
+    assert not failures
