@@ -7,8 +7,10 @@ mock so only the entry point's own logic is under test.
 import argparse
 import io
 import logging
+import os
 import stat
 import sys
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -21,6 +23,11 @@ from utils.redaction import clear_secrets
 _SECRET = "sup3r-s3cret-pw"
 _URL_SECRET = "Url-P@ssw0rd"
 _SECRET_URL = f"bolt://neo4j:{_URL_SECRET}@dc01:7687"
+# urlsplit reads "neo4j:2024" as host:port, so the RFC parse finds no userinfo;
+# cli._bolt_url accepts the URL because 2024 is a valid port. This is an
+# ordinary AD password, and round 3 emitted it in all five report formats.
+_SLASH_SECRET = "2024/Summer!"
+_SLASH_URL = f"bolt://neo4j:{_SLASH_SECRET}@dc01.corp.local:7687"
 
 
 @pytest.fixture(autouse=True)
@@ -475,7 +482,21 @@ def test_main_list_domains_short_circuits(monkeypatch, stub_analyzer):
     stub_analyzer.run_analysis.assert_not_called()
 
 
-def test_main_writes_no_credential_into_any_report_file(monkeypatch, tmp_path, stub_analyzer):
+@pytest.mark.parametrize(
+    ("bolt_url", "url_secret", "cli_secret"),
+    [
+        (_SECRET_URL, _URL_SECRET, _SECRET),
+        # The "/"-in-password class, unexercised end-to-end until now: the URL
+        # secret is invisible to every RFC parse and the CLI secret differs
+        # from it, so neither can mask the other by accident.
+        (_SLASH_URL, _SLASH_SECRET, "cliPassword"),
+        ("bolt://neo4j:1/2@dc01:7687", "1/2", "cliPassword"),
+        ("neo4j+s://neo4j:99/x/y@dc01:7687", "99/x/y", "cliPassword"),
+    ],
+)
+def test_main_writes_no_credential_into_any_report_file(
+    monkeypatch, tmp_path, stub_analyzer, bolt_url, url_secret, cli_secret
+):
     """End-to-end: the run record reaches every format, so grep all of them."""
     stub_analyzer.summary_data.side_effect = lambda meta: ReportSummary(
         critical_total=0,
@@ -488,17 +509,17 @@ def test_main_writes_no_credential_into_any_report_file(monkeypatch, tmp_path, s
     monkeypatch.setattr(
         sys,
         "argv",
-        ["bhqc", f"-b={_SECRET_URL}", f"-p={_SECRET}", "--report", "all", "-o", str(out_dir)],
+        ["bhqc", f"-b={bolt_url}", f"-p={cli_secret}", "--report", "all", "-o", str(out_dir)],
     )
 
     assert main.main() == 0
 
-    written = sorted(out_dir.iterdir())
+    written = sorted(p for p in out_dir.rglob("*") if p.is_file())
     assert [p.suffix for p in written].count(".json") >= 1
     for path in written:
         contents = path.read_text(encoding="utf-8", errors="replace")
-        assert _SECRET not in contents, path.name
-        assert _URL_SECRET not in contents, path.name
+        assert cli_secret not in contents, path.name
+        assert url_secret not in contents, path.name
 
 
 def test_main_connection_error_returns_one(monkeypatch, capsys):
@@ -773,3 +794,215 @@ def test_run_meta_roundtrips_through_report_summary():
     report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=meta)
     assert report.meta is not None
     assert report.meta.bolt_url == "bolt://host:7687"
+
+
+# ---------------------------------------------------------------------------
+# Round-3 regressions — central redaction of the whole RunMeta
+# ---------------------------------------------------------------------------
+
+
+def test_build_run_meta_never_leaks_a_secret_through_bolt_url(monkeypatch):
+    """CRITICAL 1: the by-value layer masked argv and skipped the sibling field.
+
+    The redactor already knows this exact value — it comes straight off
+    ``args.password`` — and still wrote it into ``meta.bolt_url``.
+    """
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-b", _SLASH_URL, "-p", _SLASH_SECRET])
+    meta = main._build_run_meta(_args(bolt=_SLASH_URL, password=_SLASH_SECRET), 0.0)
+    assert _SLASH_SECRET not in meta.bolt_url
+    assert _SLASH_SECRET not in repr(meta.as_dict())
+
+
+def test_run_meta_redaction_covers_every_string_field():
+    """A field added later must be protected without anyone remembering to."""
+    import dataclasses
+
+    meta = RunMeta(
+        tool_version="v1",
+        started_at="s",
+        finished_at="f",
+        bolt_url=f"bolt://neo4j:{_SECRET}@dc01:7687",
+        domain_filter=_SECRET,
+        host=_SECRET,
+        argv=("bhqc", _SECRET),
+    )
+    scrubbed = main._redact_meta(meta, [_SECRET])
+    for field in dataclasses.fields(scrubbed):
+        value = getattr(scrubbed, field.name)
+        assert _SECRET not in str(value), field.name
+
+
+# Every credential-bearing shape cli._bolt_url accepts, paired with the password
+# actually embedded in it. Naming the embedded value is what stops this matrix
+# from passing vacuously: a URL secret the resolver never finds is a URL secret
+# nothing downstream can mask.
+_CREDENTIAL_URLS = [
+    (_SECRET_URL, _URL_SECRET),
+    (f"bolt://neo4j:{_SECRET}@dc01.corp.local:7687", _SECRET),
+    ("bolt://neo4j:pa@ss@dc01:7687", "pa@ss"),
+    (_SLASH_URL, _SLASH_SECRET),
+    ("bolt://neo4j:1/2@dc01:7687", "1/2"),
+    ("neo4j+ssc://neo4j:99/x/y@dc01:7687", "99/x/y"),
+    ("bolt+s://neo4j:2024/Summer!@[::1]:7687", "2024/Summer!"),
+    ("bolt://neo4j:2024/Summer!@dc01", "2024/Summer!"),
+    ("BOLT://neo4j:2024/Summer!@dc01:7687", "2024/Summer!"),
+]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # A non-numeric first segment makes urlsplit raise on .port, so the CLI
+        # refuses the URL before any report can be written. Only a *numeric*
+        # segment — "2024/Summer!" — survives validation, which is exactly the
+        # shape that reached all five formats.
+        "bolt://neo4j:pa/ss@dc01:7687",
+        "bolt://neo4j:pw/x@dc01:7687",
+    ],
+)
+def test_cli_rejects_a_slash_password_whose_first_segment_is_not_a_port(url):
+    """The validator is the first gate; pin which shapes it stops."""
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli._bolt_url(url)
+
+
+@pytest.mark.parametrize(("url", "embedded"), _CREDENTIAL_URLS)
+def test_no_run_meta_field_holds_a_resolved_secret(monkeypatch, _no_credential_env, url, embedded):
+    """The invariant that matters, rather than four hand-picked URLs: for every
+    -b value the CLI accepts, the embedded credential is resolved, and no
+    RunMeta field contains any value ``_resolved_secrets`` resolved.
+    """
+    assert cli._bolt_url(url) == url
+    argv = ["-b", url, "-p", _SECRET]
+    monkeypatch.setattr(sys, "argv", ["bhqc", *argv])
+    args = cli.parse_args(argv)
+
+    secrets = main._resolved_secrets(args)
+    assert embedded in secrets, f"the credential embedded in {url!r} was never resolved"
+    meta = main._build_run_meta(args, 0.0)
+    haystack = " ".join(meta.argv) + repr(meta.as_dict())
+    for secret in secrets:
+        assert secret not in haystack
+
+
+def test_redacted_argv_marks_a_bolt_url_it_cannot_render(monkeypatch):
+    """LOW: an unparseable URL emitted ['-b', ''], which reads as a user-supplied
+    empty argument rather than as something that was withheld.
+    """
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-b", "bolt://[::1"])
+    meta = main._build_run_meta(_args(), 0.0)
+    assert list(meta.argv) == ["bhqc", "-b", main.MASK]
+
+
+def test_tee_isatty_follows_the_primary_stream():
+    """LOW: covered by a pragma AGENTS.md discourages, though trivially testable."""
+    tty = MagicMock()
+    tty.isatty.return_value = True
+    assert main._TeeStdout(tty, io.StringIO()).isatty() is True
+    assert main._TeeStdout(io.StringIO(), io.StringIO()).isatty() is False
+    assert main._TeeStdout(None, io.StringIO()).isatty() is False
+
+
+# ---------------------------------------------------------------------------
+# --log-file — hostile paths
+# ---------------------------------------------------------------------------
+
+
+def _attach_off_thread(path: str, timeout: float = 5.0) -> tuple[bool, BaseException | None]:
+    """Call ``_attach_log_file`` off the main thread.
+
+    A regression in the FIFO guard blocks in ``os.open`` forever; running it on
+    a daemon thread with a join timeout turns that hang into a test failure
+    instead of a wedged suite.
+    """
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            main._attach_log_file(path)
+        except BaseException as exc:  # noqa: BLE001 - re-asserted by the caller
+            raised.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return (not thread.is_alive()), (raised[0] if raised else None)
+
+
+def test_attach_log_file_refuses_a_fifo_without_blocking(tmp_path):
+    """HIGH 3: O_WRONLY on a FIFO blocks until a reader appears. A FIFO planted
+    at a predictable log path is an unauthenticated local denial of service.
+    """
+    fifo = tmp_path / "run.log"
+    os.mkfifo(fifo)
+    finished, error = _attach_off_thread(str(fifo))
+    assert finished, "opening the FIFO blocked — --log-file at a FIFO hangs the process"
+    assert isinstance(error, SystemExit)
+
+
+def test_attach_log_file_refuses_a_device_node():
+    """HIGH 3: only a regular file is a valid log target."""
+    finished, error = _attach_off_thread("/dev/null")
+    assert finished
+    assert isinstance(error, SystemExit)
+
+
+def test_attach_log_file_refuses_a_hardlink_to_another_file(tmp_path):
+    """HIGH 4: O_NOFOLLOW does not stop a hardlink. The old code appended log
+    records to the victim's content and changed its mode 644 -> 600.
+    """
+    victim = tmp_path / "victim"
+    victim.write_text("original\n", encoding="utf-8")
+    victim.chmod(0o644)
+    link = tmp_path / "run.log"
+    os.link(victim, link)
+
+    with pytest.raises(SystemExit):
+        main._attach_log_file(str(link))
+
+    logging.getLogger("utils.test").error("must not be recorded")
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    assert victim.read_text(encoding="utf-8") == "original\n"
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o644
+
+
+def test_attach_log_file_refuses_a_symlinked_parent_directory(tmp_path):
+    """HIGH 5: resolving only the parent silently follows a symlink planted at
+    the directory — the more common plant — and creates the tree inside it.
+    """
+    victim_home = tmp_path / "victim_home"
+    victim_home.mkdir()
+    shared = tmp_path / "shared"
+    shared.symlink_to(victim_home, target_is_directory=True)
+
+    with pytest.raises(SystemExit):
+        main._attach_log_file(str(shared / "sub" / "app.log"))
+    assert not (victim_home / "sub").exists()
+
+
+def test_attach_log_file_maps_a_mkdir_failure_to_system_exit(tmp_path):
+    """MEDIUM 6: mkdir sat outside the try, so this escaped as FileExistsError
+    into the generic handler, logging a traceback and returning exit 1.
+    """
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        main._attach_log_file(str(blocker / "app.log"))
+
+
+def test_attach_log_file_maps_an_unknown_user_to_system_exit():
+    """MEDIUM 6: expanduser raises RuntimeError, which is not an OSError at all."""
+    with pytest.raises(SystemExit):
+        main._attach_log_file("~nosuchuser-bhqc/app.log")
+
+
+def test_attach_log_file_still_writes_through_a_deep_new_directory(tmp_path):
+    """The hardening must not stop the ordinary case from working."""
+    log_file = tmp_path / "a" / "b" / "c" / "run.log"
+    main._attach_log_file(str(log_file))
+    logging.getLogger("utils.test").error("deep message")
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    assert "deep message" in log_file.read_text(encoding="utf-8")
+    assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
