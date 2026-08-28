@@ -10,6 +10,8 @@ from utils.redaction import (
     MASK,
     RedactingFormatter,
     clear_secrets,
+    has_ambiguous_userinfo,
+    maskable,
     redact,
     register_secret,
     sanitize_url,
@@ -100,16 +102,21 @@ def test_sanitize_url_does_not_echo_a_url_it_cannot_parse():
         (f"bolt://neo4j:{_SECRET}@dc01:7687", _SECRET),
         # The userinfo ends at the *last* "@" of the netloc, as CPython splits it.
         ("bolt://neo4j:pa@ss@dc01:7687", "pa@ss"),
-        # A "/" ends the netloc, so this shape needs the bolt-specific sweep.
-        ("bolt://neo4j:pa/ss@dc01:7687", "pa/ss"),
+        # MEDIUM 6: a "/" ends the authority, so "user:pa/ss@host" and the
+        # credential-free "host:port/path@x" are one string. Resolving greedily
+        # registered "7687/path" as a process-global secret for the second and
+        # masked that legitimate structure out of every later log line. Neither
+        # is resolved here; cli._bolt_url refuses the shape outright.
+        ("bolt://neo4j:pa/ss@dc01:7687", ""),
+        ("bolt://dc01:7687/path@x", ""),
         ("neo4j+ssc://neo4j:pw@dc01:7687", "pw"),
+        # MEDIUM 4: urlsplit reads a space inside the netloc fine, but the old
+        # "\\S*" scan stopped at it, so cli._bolt_url accepted this URL while
+        # nothing was ever resolved or registered from it.
+        ("bolt://neo4j:pa ss@dc01:7687", "pa ss"),
+        ("bolt://neo4j:2024%2FSummer!@dc01:7687", "2024%2FSummer!"),
         ("bolt://neo4j@dc01:7687", ""),
         ("bolt://dc01:7687", ""),
-        # host:port/path@x and user:pass/word@host are the same string shape.
-        # The caller hands this function a value already known to carry a
-        # credential, so it resolves greedily; over-masking its own --bolt is
-        # the safe half of an ambiguity that cannot be settled by parsing.
-        ("bolt://dc01:7687/path@x", "7687/path"),
         ("", ""),
     ],
 )
@@ -124,7 +131,28 @@ def test_userinfo_password_resolves_the_embedded_credential(url, expected):
 
 def test_redact_masks_url_userinfo():
     text = f"cannot reach bolt://neo4j:{_SECRET}@dc01.corp.local:7687"
-    assert redact(text) == "cannot reach bolt://dc01.corp.local:7687"
+    assert redact(text) == f"cannot reach bolt://neo4j:{MASK}@dc01.corp.local:7687"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # MEDIUM 7: the sweep deleted the whole userinfo unconditionally, so an
+        # LDAP or HTTP URL lost the service-account name — the datum an operator
+        # is reading the log for — even though it carries no password at all.
+        "ldap://svc_sql@dc01.corp.local",
+        "see https://wiki@corp/runbook",
+        "bind as ldaps://MSOL_a1b2c3@corp.local:636 succeeded",
+    ],
+)
+def test_redact_keeps_a_userinfo_that_carries_no_password(text):
+    assert redact(text) == text
+
+
+def test_redact_keeps_the_account_name_it_masks_a_password_for():
+    """Which account authenticated is triage data; only the password is secret."""
+    masked = redact(f"ldap://svc_sql:{_SECRET}@dc01.corp.local:636")
+    assert masked == f"ldap://svc_sql:{MASK}@dc01.corp.local:636"
 
 
 @pytest.mark.parametrize(
@@ -133,10 +161,10 @@ def test_redact_masks_url_userinfo():
         # "@" in the password: a pattern that stops at the first "@" leaves the
         # rest of the credential behind. The RFC parse still sees this one, so
         # the sweep resolves it with nothing registered.
-        ("bolt://neo4j:pa@ss@dc01:7687", "bolt://dc01:7687", None),
+        ("bolt://neo4j:pa@ss@dc01:7687", f"bolt://neo4j:{MASK}@dc01:7687", None),
         (
             "connect to bolt://neo4j:p@ss@dc01:7687 failed",
-            "connect to bolt://dc01:7687 failed",
+            f"connect to bolt://neo4j:{MASK}@dc01:7687 failed",
             None,
         ),
         # "/" in the password ends the authority, so no RFC parse can see it.
@@ -190,13 +218,24 @@ def test_clear_secrets_forgets_registrations():
 
 
 @pytest.mark.parametrize("value", ["a", "ab"])
-def test_register_secret_masks_a_short_secret(value):
-    """MEDIUM 9: the argv strip had no minimum length, so a 1-2 character
-    password was scrubbed from the run record yet left intact in every log line
-    and traceback. Noisy logs beat a leaked credential, however weak.
+def test_register_secret_refuses_a_secret_too_short_to_replace_safely(value):
+    """MEDIUM 5: with the floor deleted, a one-character password shredded every
+    log line that happened to contain that letter. Blind substring replacement
+    needs a bound; ``maskable`` is that bound and both by-value layers share it.
     """
     register_secret(value)
-    assert value not in redact(f"auth failed for {value}")
+    line = "2026-08-28 - utils.neo4j - INFO - connected to dc01.corp.local:7687"
+    assert redact(line) == line
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(None, False), ("", False), ("ab", False), ("abc", True)]
+)
+def test_maskable_is_the_single_floor_both_by_value_layers_share(value, expected):
+    """Round 3 floored the registry alone, so a 2-character password was stripped
+    from the run record and left intact in every log line. One predicate now.
+    """
+    assert maskable(value) is expected
 
 
 def test_redact_masks_an_overlapping_secret_whole():
@@ -291,33 +330,117 @@ _SLASH_SECRET = "2024/Summer!"
 _SLASH_URL = f"bolt://neo4j:{_SLASH_SECRET}@dc01.corp.local:7687"
 
 
-@pytest.mark.parametrize(
-    ("url", "expected"),
-    [
-        (_SLASH_URL, _SLASH_SECRET),
-        # The lookahead that used to guard the sweep keyed on "digits then /".
-        ("bolt://neo4j:1/2@dc01:7687", "1/2"),
-        ("neo4j+s://neo4j:99/x/y@dc01:7687", "99/x/y"),
-    ],
-)
-def test_userinfo_password_resolves_a_digit_slash_password(url, expected):
-    """CRITICAL 2: a password whose first segment is digits followed by "/"."""
-    assert userinfo_password(url) == expected
+# Every shape a password can take that a URL parse either cannot see or reads as
+# something else. The first five end the RFC authority early ("/", "?", "#"),
+# which is what made urlsplit report host "neo4j" port "2024" for _SLASH_URL.
+_HOSTILE_PASSWORDS = [
+    "2024/Summer!",
+    "pa/s/s",
+    "1/2",
+    "#frag",
+    "?q",
+    "7687",
+    "neo4j",
+    "bolt",
+    "pa@ss",
+    "p ss",
+    "p%40ss",
+    "pä§ß",
+    ":",
+    _SECRET,
+]
+
+_URL_SHAPES = [
+    ("bolt", "neo4j", "dc01.corp.local", "7687", "neo4j"),
+    ("neo4j+s", "svc_bh", "[2001:db8::1]", "7687", "graph.db"),
+]
 
 
-def test_userinfo_password_resolves_after_a_leading_prefix():
-    """Anchored matching let any leading text defeat resolution entirely."""
-    assert userinfo_password(f"connecting to {_SLASH_URL}") == _SLASH_SECRET
+@pytest.mark.parametrize(("scheme", "user", "host", "port", "db"), _URL_SHAPES)
+@pytest.mark.parametrize("password", _HOSTILE_PASSWORDS)
+def test_sanitize_url_round_trips_to_scheme_host_port_and_path(
+    scheme, user, host, port, db, password
+):
+    """HIGH 1 + MEDIUM 9 + MEDIUM 4 in one assertion.
+
+    Round 4 rebuilt the netloc as ``f"{host}:{port}"`` from ``urlsplit``. For a
+    password containing "/" that parse reports the *password's* first segment as
+    the port, so the rebuild published "bolt://neo4j:2024" into six artefacts
+    and destroyed the real host and port in the same expression. It also dropped
+    the path, losing which database was queried. Nothing here is rebuilt: the
+    userinfo span is located by value and the rest is sliced out untouched.
+    """
+    url = f"{scheme}://{user}:{password}@{host}:{port}/{db}"
+    assert sanitize_url(url, [password]) == f"{scheme}://{host}:{port}/{db}"
 
 
-def test_sanitize_url_drops_a_path_that_can_carry_a_credential():
+@pytest.mark.parametrize(("scheme", "user", "host", "port", "db"), _URL_SHAPES)
+@pytest.mark.parametrize("password", _HOSTILE_PASSWORDS)
+def test_sanitize_url_never_emits_userinfo_even_without_the_secret(
+    scheme, user, host, port, db, password
+):
+    """Defence in depth: with no secret to locate the span by, the only two legal
+    answers are the clean URL or nothing. A URL whose credential cannot be found
+    is withheld, never guessed at and never echoed.
+    """
+    url = f"{scheme}://{user}:{password}@{host}:{port}/{db}"
+    sanitized = sanitize_url(url)
+    assert "@" not in sanitized
+    assert sanitized in ("", f"{scheme}://{host}:{port}/{db}")
+
+
+def test_sanitize_url_withholds_a_url_whose_credential_it_cannot_locate():
     """CRITICAL 2: urlsplit puts "2024/Summer!@dc01…" in .path, which was echoed."""
+    assert sanitize_url(_SLASH_URL) == ""
     assert _SLASH_SECRET not in sanitize_url(_SLASH_URL)
 
 
-def test_sanitize_url_emits_only_scheme_host_and_port():
-    """RunMeta.bolt_url is documented "host only"; a path may smuggle userinfo."""
-    assert sanitize_url("bolt://host:7687/neo4j") == "bolt://host:7687"
+def test_sanitize_url_ignores_an_empty_entry_in_the_secret_list():
+    """An empty string matches ":@" everywhere; it must never pin a boundary."""
+    url = f"bolt://neo4j:{_SECRET}@dc01:7687/neo4j"
+    assert sanitize_url(url, ["", _SECRET]) == "bolt://dc01:7687/neo4j"
+
+
+def test_sanitize_url_keeps_the_database_path():
+    """MEDIUM 9: dropping the path lost which database the run actually queried."""
+    assert sanitize_url("bolt://host:7687/neo4j") == "bolt://host:7687/neo4j"
+
+
+@pytest.mark.parametrize(
+    ("password", "url"),
+    [
+        ("7687", "bolt://dc01.corp.local:7687/neo4j"),
+        ("neo4j", "bolt://dc01.corp.local:7687/neo4j"),
+        ("bolt", "bolt://dc01.corp.local:7687/neo4j"),
+        ("dc01.corp.local", "bolt://dc01.corp.local:7687/neo4j"),
+    ],
+)
+def test_sanitize_url_does_not_blank_structure_that_collides_with_the_password(password, url):
+    """HIGH 3, at the URL layer: a password equal to the port, the scheme, the
+    database or the hostname is the operator's own structure. Blanking it
+    protects nothing — the value is in the URL they typed — and leaves a record
+    of a connection that was never made.
+    """
+    assert sanitize_url(url, [password]) == url
+
+
+@pytest.mark.parametrize(
+    ("url", "ambiguous"),
+    [
+        (_SLASH_URL, True),
+        ("bolt://neo4j:1/2@dc01:7687", True),
+        ("bolt://dc01:7687/path@x", True),
+        ("bolt://dc01:7687/db?owner=a@b", True),
+        ("bolt://neo4j:pw@dc01:7687", False),
+        ("bolt://neo4j:pa ss@dc01:7687", False),
+        ("bolt://dc01:7687/neo4j", False),
+        ("bolt://neo4j:2024%2FSummer!@dc01:7687", False),
+        ("not a url", False),
+    ],
+)
+def test_has_ambiguous_userinfo_flags_an_at_sign_outside_the_authority(url, ambiguous):
+    """The shape no parse can settle, reported rather than guessed at."""
+    assert has_ambiguous_userinfo(url) is ambiguous
 
 
 @pytest.mark.parametrize(

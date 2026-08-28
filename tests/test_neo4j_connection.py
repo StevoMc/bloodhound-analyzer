@@ -43,15 +43,28 @@ def _connect(monkeypatch, exc, *, url=_URL, max_retries=1):
 def test_generic_failure_message_has_no_credentials(monkeypatch):
     message = _connect(monkeypatch, OSError(f"cannot open connection to {_URL}"))
     assert _SECRET not in message
-    assert "neo4j:" not in message
+    assert f"neo4j:{_SECRET}" not in message
     assert "dc01.corp.local" in message
 
 
 def test_service_unavailable_message_has_no_credentials(monkeypatch):
     message = _connect(monkeypatch, ServiceUnavailable(f"refused by {_URL}"))
     assert _SECRET not in message
-    assert "neo4j:" not in message
+    assert f"neo4j:{_SECRET}" not in message
     assert "dc01.corp.local" in message
+
+
+def test_slash_password_url_is_still_reduced_to_host_port_and_database(monkeypatch, caplog):
+    """HIGH 1 at this call site: sanitize_url is handed the password, because a
+    "/" inside it makes urlsplit report host "neo4j" and port "2024".
+    """
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+    password = "2024/Summer!"
+    with caplog.at_level(logging.INFO, logger="utils.neo4j"):
+        Neo4jConnection(f"bolt://neo4j:{password}@dc01.corp.local:7687/graph", "neo4j", password)
+    assert "Successfully connected to Neo4j at bolt://dc01.corp.local:7687/graph" in caplog.text
+    assert password not in caplog.text
+    assert "bolt://neo4j:2024" not in caplog.text
 
 
 def test_connection_failure_is_not_logged_with_credentials(monkeypatch, caplog):

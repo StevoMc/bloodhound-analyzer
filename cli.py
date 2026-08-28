@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import TextIO
 from urllib.parse import urlsplit
 
+from utils.redaction import has_ambiguous_userinfo
+
 __all__ = ["CliError", "parse_args", "resolve_password"]
 
 __version__ = "1.0.0"
@@ -86,6 +88,16 @@ def _bolt_url(value: str) -> str:
         raise argparse.ArgumentTypeError(
             "port must be an integer between 0 and 65535",
         ) from e
+    if has_ambiguous_userinfo(value):
+        # "bolt://neo4j:2024/Summer!@dc01:7687" and "bolt://dc01:7687/path@x"
+        # are one string shape: an embedded password containing "/" and a
+        # credential-free path containing "@". Reading it either way has to
+        # guess, and every guess so far either published the password or
+        # destroyed the host and port. The message names no part of the value.
+        raise argparse.ArgumentTypeError(
+            "'@' after the host is ambiguous; percent-encode an embedded "
+            "password (use %2F for '/') or pass it with -p/--password-stdin",
+        )
     return value
 
 
@@ -132,6 +144,10 @@ Examples:
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
   BLOODHOUND_PASSWORD_FILE
+
+A password embedded in --bolt must be percent-encoded (%2F for '/', %40 for
+'@'); an unencoded '@' after the host cannot be told from a path and is
+rejected. Prefer --password-stdin, which keeps the credential out of the URL.
 """
 
 
