@@ -25,21 +25,15 @@ class TestBaseQuery:
     def test_initialization(self, mock_neo4j_connection):
         """Test BaseQuery initialization with valid parameters."""
         query = ConcreteQuery(
-            connection=mock_neo4j_connection,
-            domain_filter="TESTDOMAIN",
-            debug=True
+            connection=mock_neo4j_connection, domain_filter="TESTDOMAIN", debug=True
         )
         assert query.connection == mock_neo4j_connection
-        assert 'TESTDOMAIN' in query.domain_filter
+        assert "TESTDOMAIN" in query.domain_filter
         assert query.debug is True
 
     def test_initialization_without_domain_filter(self, mock_neo4j_connection):
         """Test BaseQuery initialization without domain filter."""
-        query = ConcreteQuery(
-            connection=mock_neo4j_connection,
-            domain_filter="",
-            debug=False
-        )
+        query = ConcreteQuery(connection=mock_neo4j_connection, domain_filter="", debug=False)
         assert query.connection == mock_neo4j_connection
         assert query.domain_filter == ""
         assert query.debug is False
@@ -93,11 +87,12 @@ class TestBaseQuery:
     def test_title_attribute(self, mock_neo4j_connection):
         """Test that title attribute is set correctly."""
         query = ConcreteQuery(connection=mock_neo4j_connection)
-        assert hasattr(query, 'title')
+        assert hasattr(query, "title")
         assert query.title == "Base Query"
 
     def test_execute_is_abstract(self, mock_neo4j_connection):
         """Subclasses must implement execute(); BaseQuery is abc.ABC."""
+
         class IncompleteQuery(BaseQuery):  # missing execute()
             pass
 
@@ -126,6 +121,6 @@ class TestBaseQuery:
         """Valid domain string is wrapped in the expected Cypher property selector."""
         query = ConcreteQuery(
             connection=mock_neo4j_connection,
-            domain_filter='CORP.LOCAL',
+            domain_filter="CORP.LOCAL",
         )
         assert query.domain_filter == ' {domain: "CORP.LOCAL"}'

@@ -87,9 +87,7 @@ def _attach_log_file(path: str) -> None:
     log_path = Path(path).expanduser().resolve()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     handler = logging.FileHandler(log_path, encoding="utf-8")
-    handler.setFormatter(logging.Formatter(
-        "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-    ))
+    handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
     logging.getLogger().addHandler(handler)
 
 
@@ -171,7 +169,10 @@ def _write_reports(
     except OutputDirError as e:
         raise SystemExit(str(e)) from e
     written = ReportWriter(formats).write_all(
-        report, out_dir, transcript=transcript, basename=basename,
+        report,
+        out_dir,
+        transcript=transcript,
+        basename=basename,
     )
     logger.info("Wrote %d report file(s) to %s", len(written), out_dir)
     for p in written:
@@ -237,8 +238,7 @@ def main():
     except Neo4jConnectionError as e:
         logger.error(f"Connection Error: {e}")
         print(
-            "\n\033[91m[!] Failed to connect to Neo4j. "
-            "Run with --debug for details.\033[0m",
+            "\n\033[91m[!] Failed to connect to Neo4j. Run with --debug for details.\033[0m",
             file=sys.stderr,
         )
         return 1
@@ -250,8 +250,7 @@ def main():
     except Exception:
         logger.exception("Unexpected error")
         print(
-            "\n\033[91m[!] An unexpected error occurred. "
-            "Run with --debug for details.\033[0m",
+            "\n\033[91m[!] An unexpected error occurred. Run with --debug for details.\033[0m",
             file=sys.stderr,
         )
         return 1

@@ -102,9 +102,7 @@ class TxtReporter(Reporter):
         if not report.queries:
             lines.append("  (no findings recorded)")
         else:
-            lines.append(
-                f"  {'Severity':<10} {'Query':<28} {'Crit':>5} {'Info':>5} {'Total':>6}"
-            )
+            lines.append(f"  {'Severity':<10} {'Query':<28} {'Crit':>5} {'Info':>5} {'Total':>6}")
             for row in report.queries:
                 lines.append(
                     f"  {row.severity:<10} {row.query:<28} "
@@ -115,8 +113,6 @@ class TxtReporter(Reporter):
             lines.append("Findings")
             lines.append("-" * 60)
             for query, items in group_by_query(report.findings).items():
-                lines.append(
-                    f"\n[{items[0].severity}] {query} ({len(items)} finding(s))"
-                )
+                lines.append(f"\n[{items[0].severity}] {query} ({len(items)} finding(s))")
                 lines.extend(_format_finding_line(f) for f in items)
         return "\n".join(lines) + "\n"

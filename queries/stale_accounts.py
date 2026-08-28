@@ -21,9 +21,7 @@ class StaleAccountsQuery(BaseQuery):
     def execute(self) -> None:
         # BloodHound stores ``lastlogontimestamp`` as Unix **seconds** (not
         # milliseconds), so the cutoff and renderer math both work in seconds.
-        cutoff = int(
-            (datetime.now() - timedelta(days=self.STALE_DAYS)).timestamp()
-        )
+        cutoff = int((datetime.now() - timedelta(days=self.STALE_DAYS)).timestamp())
 
         print(f"\n[*] Stale Domain Admins (last logon > {self.STALE_DAYS} days ago)")
         # NOTE: BloodHound stores "never logged in" as -1 (sometimes 0/NULL).
@@ -86,17 +84,11 @@ class StaleAccountsQuery(BaseQuery):
                 return
             # BloodHound uses NULL, 0, -1 OR a sentinel near epoch (e.g. 1)
             # to mean "never logged in". Anything before 2000-01-01 is bogus.
-            if (
-                lastlogon is None
-                or lastlogon <= 0
-                or int(lastlogon) < MIN_VALID_LASTLOGON_TS
-            ):
+            if lastlogon is None or lastlogon <= 0 or int(lastlogon) < MIN_VALID_LASTLOGON_TS:
                 detail = "never logged in"
                 days: int | None = None
             else:
-                days = int(
-                    (datetime.now().timestamp() - lastlogon) / 86400
-                )
+                days = int((datetime.now().timestamp() - lastlogon) / 86400)
                 detail = f"last logon {days} days ago"
             extra: dict[str, object] = {"account_kind": obj_type}
             if days is not None:

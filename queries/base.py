@@ -87,8 +87,7 @@ class BaseQuery(ABC):
             return ""
         if not _DOMAIN_FILTER_RE.match(value):
             raise ValueError(
-                "Invalid domain filter: only letters, digits, '.', '_' and "
-                "'-' are allowed."
+                "Invalid domain filter: only letters, digits, '.', '_' and '-' are allowed."
             )
         return f' {{domain: "{value}"}}'
 
@@ -213,7 +212,4 @@ class BaseQuery(ABC):
             context=context or f"{self.__class__.__name__} row",
         )
         if truncated:
-            print(
-                f"[…] output truncated at {self.limit} rows; rerun with "
-                "--no-limit to see all."
-            )
+            print(f"[…] output truncated at {self.limit} rows; rerun with --no-limit to see all.")

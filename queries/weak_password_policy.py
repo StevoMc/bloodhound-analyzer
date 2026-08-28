@@ -54,9 +54,7 @@ class WeakPasswordPolicyQuery(BaseQuery):
 
     def _render_weak(self, obj_type: str, results: list) -> None:
         if not results:
-            print_no_findings(
-                f"No {obj_type.lower()} accounts with weak password policy found"
-            )
+            print_no_findings(f"No {obj_type.lower()} accounts with weak password policy found")
             return
 
         def handler(row) -> None:

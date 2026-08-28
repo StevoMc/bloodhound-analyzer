@@ -14,23 +14,13 @@ from queries.constants import (
 from utils.colors import C
 from utils.formatting import print_relationship_row
 
-_PRIV_GROUP_CLAUSE = " OR ".join(
-    f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE
-)
+_PRIV_GROUP_CLAUSE = " OR ".join(f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE)
 _GROUP_EXCLUDE_NAMES = (
-    PRIVILEGED_GROUP_NAMES_RE
-    + ("EXCHANGE TRUSTED SUBSYSTEM@.*",)
-    + BUILTIN_NOISE_NAMES_RE
+    PRIVILEGED_GROUP_NAMES_RE + ("EXCHANGE TRUSTED SUBSYSTEM@.*",) + BUILTIN_NOISE_NAMES_RE
 )
-_GROUP_EXCLUDE_CLAUSE = " OR ".join(
-    f'dagroup.name =~ "{n}"' for n in _GROUP_EXCLUDE_NAMES
-)
-_TARGET_EXCLUDE_CLAUSE = " AND ".join(
-    f'NOT u.name =~ "{n}"' for n in BUILTIN_NOISE_NAMES_RE
-)
-_GROUP_RIDS_RE = (
-    r'(?i).*S-1-5-.*-(4|9|15|498|512|516|517|518|519|520|521|526|527|544|548)'
-)
+_GROUP_EXCLUDE_CLAUSE = " OR ".join(f'dagroup.name =~ "{n}"' for n in _GROUP_EXCLUDE_NAMES)
+_TARGET_EXCLUDE_CLAUSE = " AND ".join(f'NOT u.name =~ "{n}"' for n in BUILTIN_NOISE_NAMES_RE)
+_GROUP_RIDS_RE = r"(?i).*S-1-5-.*-(4|9|15|498|512|516|517|518|519|520|521|526|527|544|548)"
 
 
 def _is_critical_edge(rel_type: str, target_name: str) -> bool:
@@ -38,11 +28,7 @@ def _is_critical_edge(rel_type: str, target_name: str) -> bool:
     AddMember → critical when targeting Domain Admins."""
     if rel_type in CRITICAL_ACL_EDGES:
         return True
-    return bool(
-        rel_type == "AddMember"
-        and target_name
-        and "DOMAIN ADMINS@" in target_name.upper()
-    )
+    return bool(rel_type == "AddMember" and target_name and "DOMAIN ADMINS@" in target_name.upper())
 
 
 def _render_acl_edge(
@@ -113,8 +99,12 @@ class ACLAnalysisQuery(BaseQuery):
         self.process_rows(
             self.run_query(query),
             lambda row: _render_acl_edge(
-                row[0], row[1], row[2],
-                admincount=row[3], source_owned=row[5], target_owned=row[6],
+                row[0],
+                row[1],
+                row[2],
+                admincount=row[3],
+                source_owned=row[5],
+                target_owned=row[6],
                 domain=row[4],
             ),
             min_columns=7,
@@ -122,9 +112,7 @@ class ACLAnalysisQuery(BaseQuery):
         )
 
         # User ACL paths
-        print(
-            "\n[*] relationships - testing which (non admins) users can do what to others (all)"
-        )
+        print("\n[*] relationships - testing which (non admins) users can do what to others (all)")
         query = f"""
         MATCH (admins{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
             WHERE g1.objectid =~ "{PRIVILEGED_RIDS_RE}"
@@ -135,7 +123,7 @@ class ACLAnalysisQuery(BaseQuery):
                 WHERE NOT u1.name = u2.name AND NOT u1 IN exclude
             MATCH p=allShortestPaths((u1)-[r]->(u2))
                 WHERE NONE(rel in r WHERE type(rel)="MemberOf")
-                AND {_TARGET_EXCLUDE_CLAUSE.replace('u.name', 'u2.name')}
+                AND {_TARGET_EXCLUDE_CLAUSE.replace("u.name", "u2.name")}
             UNWIND r as rr
             RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,u1.owned,u2.owned,u1.domain
             ORDER BY u1.domain,u1.name
@@ -143,8 +131,12 @@ class ACLAnalysisQuery(BaseQuery):
         self.process_rows(
             self.run_query(query),
             lambda row: _render_acl_edge(
-                row[0], row[1], row[2],
-                admincount=row[3], source_owned=row[4], target_owned=row[5],
+                row[0],
+                row[1],
+                row[2],
+                admincount=row[3],
+                source_owned=row[4],
+                target_owned=row[5],
                 domain=row[6],
             ),
             min_columns=7,

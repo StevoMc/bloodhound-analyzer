@@ -25,9 +25,7 @@ class MissingLAPSQuery(BaseQuery):
     ACTIVE_DAYS = 90
 
     def execute(self) -> None:
-        cutoff = int(
-            (datetime.now() - timedelta(days=self.ACTIVE_DAYS)).timestamp()
-        )
+        cutoff = int((datetime.now() - timedelta(days=self.ACTIVE_DAYS)).timestamp())
 
         # Skip uningested partial records (no FQDN) and tombstoned/sentinel
         # lastlogontimestamps to keep noise out of multi-domain datasets.

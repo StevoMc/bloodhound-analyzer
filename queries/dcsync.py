@@ -8,9 +8,7 @@ from queries.constants import PRIVILEGED_GROUP_NAMES_RE, PRIVILEGED_RIDS_RE
 from utils.colors import C
 from utils.formatting import print_status_row
 
-_PRIV_GROUP_CLAUSE = " OR ".join(
-    f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE
-)
+_PRIV_GROUP_CLAUSE = " OR ".join(f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE)
 
 
 @register_query("dcsync")
@@ -41,9 +39,5 @@ class DCSyncQuery(BaseQuery):
         if name is None or enabled is None:
             return
         flags = ["OWNED"] if owned is True else None
-        suffix = (
-            f" --> {C.PURPLE}{domain}{C.RESET}"
-            if domain and domain != "null"
-            else ""
-        )
+        suffix = f" --> {C.PURPLE}{domain}{C.RESET}" if domain and domain != "null" else ""
         print_status_row("DCSYNC", name, enabled=enabled, flags=flags, suffix=suffix)

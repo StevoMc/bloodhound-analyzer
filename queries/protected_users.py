@@ -67,7 +67,4 @@ class ProtectedUsersQuery(BaseQuery):
             context="Protected Users row",
         )
 
-        print(
-            f"[*] Tier Zero users in Protected Users: {in_count} | "
-            f"missing: {out_count}"
-        )
+        print(f"[*] Tier Zero users in Protected Users: {in_count} | missing: {out_count}")
