@@ -153,3 +153,22 @@ def test_atomic_write_overwrites_existing(tmp_path: Path, empty_summary):
     JsonReporter().write(empty_summary, _ctx(tmp_path))
     payload = json.loads((tmp_path / "report.json").read_text())
     assert payload["schema_version"] == SCHEMA_VERSION
+
+
+def test_txt_meta_block_strips_ansi_from_run_metadata():
+    """The bar names ANSI injection explicitly, and _meta_block wrote bolt_url
+    and host raw even though strip_ansi lives in the same module.
+    """
+    from utils.findings import RunMeta
+    from utils.reporters.txt_reporter import TxtReporter
+
+    meta = RunMeta(
+        tool_version="1.0.0",
+        bolt_url="bolt://\x1b[31mdc01\x1b[0m:7687",
+        host="\x1b[2Jhostname",
+        domain_filter="corp.local",
+    )
+    report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=meta)
+    rendered = TxtReporter._render_synthetic(report)
+    assert "\x1b" not in rendered
+    assert "dc01" in rendered

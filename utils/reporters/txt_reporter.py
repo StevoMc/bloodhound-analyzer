@@ -54,7 +54,7 @@ def _meta_block(report: ReportSummary) -> list[str]:
     for label, value in rows:
         if value in ("", None):
             continue
-        out.append(f"  {label:<14} {value}")
+        out.append(f"  {label:<14} {strip_ansi(str(value))}")
     out.append("")
     return out
 
