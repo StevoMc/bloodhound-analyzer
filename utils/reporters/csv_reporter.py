@@ -90,8 +90,7 @@ class CsvReporter(Reporter):
         written: list[Path] = []
 
         summary_rows = [
-            [_safe(r.severity), _safe(r.query), _safe(r.count),
-             _safe(r.critical), _safe(r.info)]
+            [_safe(r.severity), _safe(r.query), _safe(r.count), _safe(r.critical), _safe(r.info)]
             for r in report.queries
         ]
         if ctx.basename:
@@ -109,9 +108,7 @@ class CsvReporter(Reporter):
                 rollup_path = ctx.out_dir / f"{ctx.basename}-findings.csv"
             else:
                 rollup_path = ctx.out_dir / "findings.csv"
-            atomic_write_text(
-                rollup_path, _render_csv(_FINDING_HEADER, all_rows)
-            )
+            atomic_write_text(rollup_path, _render_csv(_FINDING_HEADER, all_rows))
             written.append(rollup_path)
 
             for query, items in group_by_query(report.findings).items():

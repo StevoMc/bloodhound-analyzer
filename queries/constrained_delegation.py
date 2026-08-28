@@ -63,6 +63,4 @@ class ConstrainedDelegationQuery(BaseQuery):
             else:
                 target = str(allowedtodelegate)
             suffix = f" -> {C.PURPLE}{target}{C.RESET}"
-        print_status_row(
-            f"Constrained {kind}", name, enabled=enabled, flags=flags, suffix=suffix
-        )
+        print_status_row(f"Constrained {kind}", name, enabled=enabled, flags=flags, suffix=suffix)

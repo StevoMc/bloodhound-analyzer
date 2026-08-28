@@ -14,9 +14,7 @@ from utils.formatting import print_critical, print_no_findings
 # ``operatingsystem`` field. ``ME``/``XP``/``7`` are word-bounded in the
 # Cypher regex below to avoid matching e.g. "Windows Server 2019"
 # (which contains "201" but is supported).
-_UNSUPPORTED_OS_REGEX = (
-    r"(?i).*(windows\\s*(2000|2003|2008|xp|vista|me|7|8(?!\\.1)|nt))"
-)
+_UNSUPPORTED_OS_REGEX = r"(?i).*(windows\\s*(2000|2003|2008|xp|vista|me|7|8(?!\\.1)|nt))"
 
 
 @register_query("unsupported_os", critical=True)
@@ -28,9 +26,7 @@ class UnsupportedOSQuery(BaseQuery):
     ACTIVE_DAYS = 90
 
     def execute(self) -> None:
-        cutoff = int(
-            (datetime.now() - timedelta(days=self.ACTIVE_DAYS)).timestamp()
-        )
+        cutoff = int((datetime.now() - timedelta(days=self.ACTIVE_DAYS)).timestamp())
 
         query = f"""
         MATCH (c:Computer{self.domain_filter})

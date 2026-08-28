@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from prettytable import PrettyTable  # type: ignore
+from prettytable import PrettyTable
 
 from queries._registry import register_query
 from queries.base import BaseQuery
@@ -49,10 +49,7 @@ _STAT_SPECS: tuple = (
     _StatRow("Users with 'domain admins' rights", "users_da", "users_enabled"),
     _StatRow("Not logged (all) since 6 months", "stale_all", "users_all"),
     _StatRow("Not logged (enabled) since 6 months", "stale_enabled", "users_enabled"),
-    *(
-        _StatRow(_pwd_label(y), _pwd_key(y), "users_enabled")
-        for y in _PWD_AGE_BUCKET_YEARS
-    ),
+    *(_StatRow(_pwd_label(y), _pwd_key(y), "users_enabled") for y in _PWD_AGE_BUCKET_YEARS),
     _StatRow("Users with SPN", "users_spn", "users_enabled"),
     _StatRow("Users with AS REP ROAST", "users_asrep", "users_enabled"),
     _StatRow("All Computers", "computers_all"),
@@ -81,9 +78,9 @@ class StatsQuery(BaseQuery):
         counts.update(self._gather_user_counts())
         counts.update(self._gather_computer_counts())
         counts["users_da"] = self._scalar(
-            f'MATCH (n:Group)<-[:MemberOf*1..]-(m:User) '
+            f"MATCH (n:Group)<-[:MemberOf*1..]-(m:User) "
             f'WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}" '
-            f'RETURN count(DISTINCT m)'
+            f"RETURN count(DISTINCT m)"
         )
         return counts
 
@@ -97,8 +94,13 @@ class StatsQuery(BaseQuery):
             for y in _PWD_AGE_BUCKET_YEARS
         )
         keys: list[str] = [
-            "users_all", "users_enabled", "users_disabled",
-            "stale_all", "stale_enabled", "users_spn", "users_asrep",
+            "users_all",
+            "users_enabled",
+            "users_disabled",
+            "stale_all",
+            "stale_enabled",
+            "users_spn",
+            "users_asrep",
             *(_pwd_key(y) for y in _PWD_AGE_BUCKET_YEARS),
         ]
         query = f"""
@@ -137,7 +139,8 @@ class StatsQuery(BaseQuery):
         for spec in _STAT_SPECS:
             value = counts.get(spec.count_key, 0)
             pct: float | str = (
-                "N/A" if spec.denom_key is None
+                "N/A"
+                if spec.denom_key is None
                 else _format_pct(value, counts.get(spec.denom_key, 0))
             )
             table.add_row([spec.label, pct, value])
@@ -162,9 +165,7 @@ class StatsQuery(BaseQuery):
         except (TypeError, ValueError):
             return 0
 
-    def _first_row_as_dict(
-        self, query: str, keys: Iterable[str]
-    ) -> dict[str, int]:
+    def _first_row_as_dict(self, query: str, keys: Iterable[str]) -> dict[str, int]:
         key_list = list(keys)
         rows = self.run_query(query)
         if not rows:
@@ -172,7 +173,4 @@ class StatsQuery(BaseQuery):
         first = rows[0]
         if isinstance(first, dict):
             return {k: int(first.get(k, 0) or 0) for k in key_list}
-        return {
-            k: int(first[i] or 0) if i < len(first) else 0
-            for i, k in enumerate(key_list)
-        }
+        return {k: int(first[i] or 0) if i < len(first) else 0 for i, k in enumerate(key_list)}

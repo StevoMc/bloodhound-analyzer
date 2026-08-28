@@ -35,13 +35,12 @@ def _clean_label(text: str) -> str:
         return ""
     return _CHROME_PREFIX_RE.sub("", text).strip()
 
+
 # ---------------------------------------------------------------------------
 # Auto-capture plumbing
 # ---------------------------------------------------------------------------
 
-_active_query: ContextVar[object | None] = ContextVar(
-    "_active_query", default=None
-)
+_active_query: ContextVar[object | None] = ContextVar("_active_query", default=None)
 
 
 def set_active_query(query: object) -> object:
@@ -272,9 +271,7 @@ def print_finding(
 
     name_color = C.GRAY if status == "disabled" else C.GREEN
     prefix = f"[+] {obj_type} ({status})" if status else f"[+] {obj_type}"
-    print(
-        f"{prefix} \t: {name_color}{name}{C.RESET}{format_flags(flags)}"
-    )
+    print(f"{prefix} \t: {name_color}{name}{C.RESET}{format_flags(flags)}")
 
 
 # ---------------------------------------------------------------------------
@@ -313,10 +310,7 @@ def print_status_row(
         domain=domain,
         extra=cap_extra,
     )
-    print(
-        f"[+] {kind} ({label}) \t: {name_color}{name}{C.RESET}"
-        f"{format_flags(flags)}{suffix}"
-    )
+    print(f"[+] {kind} ({label}) \t: {name_color}{name}{C.RESET}{format_flags(flags)}{suffix}")
 
 
 def print_relationship_row(

@@ -16,12 +16,7 @@ def _esc(cell: object) -> str:
     # and newline must not break the table; angle brackets are left as-is
     # because GitHub-flavoured Markdown renders them literally inside
     # tables.
-    return (
-        text.replace("\\", "\\\\")
-        .replace("|", "\\|")
-        .replace("\n", " ")
-        .replace("\r", " ")
-    )
+    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ").replace("\r", " ")
 
 
 def _meta_section(report: ReportSummary) -> list[str]:
@@ -58,12 +53,14 @@ def _summary_section(report: ReportSummary) -> list[str]:
         "",
     ]
     lines.extend(_meta_section(report))
-    lines.extend([
-        "## Summary",
-        "",
-        "| Severity | Query | Critical | Info | Total |",
-        "|---|---|---:|---:|---:|",
-    ])
+    lines.extend(
+        [
+            "## Summary",
+            "",
+            "| Severity | Query | Critical | Info | Total |",
+            "|---|---|---:|---:|---:|",
+        ]
+    )
     for row in report.queries:
         lines.append(
             f"| {_esc(row.severity)} | {_esc(row.query)} "
@@ -99,13 +96,9 @@ def _findings_section(findings: tuple[Finding, ...]) -> list[str]:
     lines = ["## Findings", ""]
     for query, items in group_by_query(findings).items():
         severity = items[0].severity
-        lines.append(
-            f"### `{_esc(query)}` ({_esc(severity)}) — {len(items)} finding(s)"
-        )
+        lines.append(f"### `{_esc(query)}` ({_esc(severity)}) — {len(items)} finding(s)")
         lines.append("")
-        lines.append(
-            "| Severity | Title | Source | Target | Domain | Flags | Detail | Extra |"
-        )
+        lines.append("| Severity | Title | Source | Target | Domain | Flags | Detail | Extra |")
         lines.append("|---|---|---|---|---|---|---|---|")
         for f in items:
             lines.append(
@@ -123,9 +116,7 @@ class MarkdownReporter(Reporter):
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
         lines = (
-            _summary_section(report)
-            + _toc(report.findings)
-            + _findings_section(report.findings)
+            _summary_section(report) + _toc(report.findings) + _findings_section(report.findings)
         )
         target = ctx.out_dir / f"{ctx.basename or 'report'}.md"
         atomic_write_text(target, "\n".join(lines) + "\n")
