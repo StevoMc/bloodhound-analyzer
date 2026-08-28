@@ -41,4 +41,19 @@ tracks; it does not build and it does not judge.
 
 | Wave | Workstream | Round | Verdict | Note |
 | --- | --- | --- | --- | --- |
-| — | scaffolding | — | — | awaiting human go-ahead |
+| 0 | gate+CI | 1 | CHANGES REQUIRED | 3 HIGH credential leaks; one test certified a leak as safe |
+| 0 | gate+CI | 2 | CHANGES REQUIRED | 2 HIGH: `-b=URL` leak; the new port validator itself echoed `user:pw@` |
+| 0 | gate+CI | 3 | CHANGES REQUIRED | 2 CRITICAL: `RunMeta.bolt_url` bypasses redaction; `2024/Summer!` leaks to all 5 report formats |
+
+**HALTED at user request after round 3.** Branch `chore/gauntlet-wave0-gate`,
+21 commits, tree clean, all gates GREEN (331 tests, 72.27%, floor 72), but NOT
+merged — `master` untouched at `1f2e168`. Resume with a round-4 builder against
+`.gauntlet/rounds/wave0-round3-critic.md`. Two of five rounds remain.
+
+## Key lesson from wave 0
+
+Three consecutive rounds each shipped an apparently-complete credential redactor
+that a fresh critic then broke. The failure was always the same shape: **redaction
+scoped to one sink or one input spelling instead of applied centrally.** Round 4
+should redact once at `RunMeta` construction so no field can be added unprotected,
+and resolve secrets from the parsed args rather than by re-parsing the URL.
