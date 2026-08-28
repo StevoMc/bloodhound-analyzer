@@ -110,7 +110,7 @@ SCHEMA_VERSION = 2
 _SEVERITY_RANK: dict[str, int] = {"critical": 0, "info": 1}
 
 
-def _finding_sort_key(f: "Finding") -> tuple[int, str, str, str, str]:
+def _finding_sort_key(f: Finding) -> tuple[int, str, str, str, str]:
     """Stable ordering: severity → query → title → source → target."""
     return (
         _SEVERITY_RANK.get(f.severity, 99),
