@@ -16,12 +16,15 @@ jobs:
   check:
     name: Lint, types and tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
+      # Third-party actions run on fork pull requests, so pin them to an
+      # immutable commit SHA rather than a tag an upstream owner can move.
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -29,14 +32,7 @@ jobs:
       - name: Install dependencies
         run: uv sync
 
-      - name: Lint
-        run: uv run ruff check .
-
-      - name: Format
-        run: uv run ruff format --check .
-
-      - name: Types
-        run: uv run mypy .
-
-      - name: Tests and coverage
-        run: uv run pytest --cov
+      # `make check` is the gate of record (AGENTS.md); invoke it rather than
+      # re-listing its steps here, so CI and local runs cannot diverge.
+      - name: Quality gate
+        run: make check
