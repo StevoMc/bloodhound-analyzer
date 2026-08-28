@@ -4,18 +4,22 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime as _dt
+import errno
 import io
 import json
 import logging
 import os
 import re
 import socket
+import stat
 import sys
 import time
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
+from typing import Any
 
 from cli import __version__ as _CLI_VERSION
 from cli import parse_args
@@ -23,7 +27,7 @@ from core import BloodHoundAnalyzer
 from utils.findings import ReportSummary, RunMeta
 from utils.formatting import print_banner
 from utils.neo4j import Neo4jConnectionError
-from utils.redaction import MASK, RedactingFormatter, clear_secrets, redact, register_secret
+from utils.redaction import MASK, RedactingFormatter, redact, register_secret, unregister_secret
 from utils.redaction import sanitize_url as _sanitize_bolt_url
 from utils.redaction import userinfo_password as _bolt_userinfo_password
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
@@ -61,7 +65,7 @@ class _TeeStdout(io.TextIOBase):
                 with contextlib.suppress(Exception):
                     s.flush()
 
-    def isatty(self):  # pragma: no cover - trivial
+    def isatty(self):
         return bool(self._primary and getattr(self._primary, "isatty", lambda: False)())
 
 
@@ -91,42 +95,93 @@ def _exit_code_for(args, report: ReportSummary) -> int:
     return 0
 
 
+def _open_log_dir(directory: Path) -> int:
+    """Open ``directory`` one component at a time, refusing any symlink.
+
+    ``Path.resolve()`` on the parent follows a symlink planted at a *directory*,
+    which is a more common plant than one at the log name itself. The returned
+    descriptor also pins the directory, so it cannot be swapped between this
+    check and the open that follows it.
+    """
+    parts = directory.parts
+    absolute = directory.is_absolute()
+    fd = os.open(parts[0] if absolute else ".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[1:] if absolute else parts:
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=fd)
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_private_log(name: str, dir_fd: int) -> int:
+    """Open ``name`` inside ``dir_fd`` as a private, single-linked regular file."""
+    flags = os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+    except FileExistsError:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        # O_WRONLY on a FIFO blocks until a reader appears; O_NONBLOCK above
+        # turns that into ENXIO, and this refuses any non-regular target.
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        # O_NOFOLLOW stops a symlink but not a hardlink to somebody else's file,
+        # which the append and the mode change below would silently rewrite.
+        if info.st_nlink != 1:
+            raise OSError(errno.EMLINK, "has more than one hard link")
+        if info.st_uid != os.getuid():
+            raise OSError(errno.EPERM, "is owned by another user")
+        os.fchmod(fd, 0o600)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
 class _PrivateFileHandler(logging.FileHandler):
     """``FileHandler`` for a log that may quote directory contents.
 
-    Opens with ``O_NOFOLLOW`` so a symlink planted at the path is refused rather
-    than written through, and re-applies ``0600`` on every open because the mode
-    argument of ``os.open`` only takes effect when the file is created.
+    Every open re-validates the whole path rather than trusting an earlier
+    check, and re-applies ``0600`` because the mode argument of ``os.open``
+    only takes effect when the file is created.
     """
 
-    def __init__(self, filename: Path) -> None:
-        super().__init__(filename, mode="a", encoding="utf-8")
+    def __init__(self, directory: Path, name: str) -> None:
+        self._directory = directory
+        self._name = name
+        super().__init__(directory / name, mode="a", encoding="utf-8")
 
     def _open(self) -> io.TextIOWrapper:
-        fd = os.open(
-            self.baseFilename,
-            os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW,
-            0o600,
-        )
+        dir_fd = _open_log_dir(self._directory)
         try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            os.close(fd)
-            raise
+            fd = _open_private_log(self._name, dir_fd)
+        finally:
+            os.close(dir_fd)
         return os.fdopen(fd, "a", encoding=self.encoding)
 
 
 def _attach_log_file(path: str) -> None:
     """Add a FileHandler so stderr logs are mirrored to ``path``."""
-    expanded = Path(path).expanduser()
-    # Resolve the parent only: resolving the whole path would silently follow a
-    # symlink planted at the log name and defeat the O_NOFOLLOW check below.
-    log_path = expanded.parent.resolve() / expanded.name
-    log_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        handler: logging.Handler = _PrivateFileHandler(log_path)
-    except OSError as e:
-        raise SystemExit(f"--log-file {log_path} cannot be opened: {e.strerror}") from e
+        expanded = Path(path).expanduser()
+        if not expanded.name:
+            raise OSError(errno.EISDIR, "is a directory, not a file")
+        handler: logging.Handler = _PrivateFileHandler(expanded.parent, expanded.name)
+    except (OSError, RuntimeError, ValueError) as e:
+        # expanduser raises RuntimeError for an unknown user and mkdir raises
+        # FileExistsError; both must leave by the clean SystemExit path rather
+        # than as a traceback through the generic handler in main().
+        detail = e.strerror if isinstance(e, OSError) and e.strerror else str(e)
+        raise SystemExit(f"--log-file {path} cannot be opened: {detail}") from e
     handler.setFormatter(RedactingFormatter(_LOG_FORMAT))
     logging.getLogger().addHandler(handler)
 
@@ -160,7 +215,11 @@ def _is_option_like(token: str) -> bool:
 
 
 def _mask_value(value: str, kind: str) -> str:
-    return _sanitize_bolt_url(value) if kind == "url" else MASK
+    if kind != "url":
+        return MASK
+    # A URL too malformed to rebuild is withheld rather than rendered as an
+    # empty string, which reads as a user-supplied empty argument.
+    return _sanitize_bolt_url(value) or MASK
 
 
 def _long_opt_kind(name: str) -> str | None:
@@ -234,6 +293,26 @@ def _redact_argv(argv: Sequence[str], secrets: Sequence[str] = ()) -> list[str]:
     return [_strip_secrets(token, secrets) for token in redacted]
 
 
+def _redact_meta(meta: RunMeta, secrets: Sequence[str]) -> RunMeta:
+    """Strip every resolved secret from every string field of ``meta``.
+
+    Applied once, over ``dataclasses.fields``, so a field added to ``RunMeta``
+    later is protected without anyone remembering to patch a second call site.
+    Round 3 masked ``argv`` and left ``bolt_url`` — its sibling on the very same
+    dataclass — holding a credential the redactor had already resolved.
+    """
+    scrubbed: dict[str, Any] = {}
+    for field in dataclasses.fields(meta):
+        value = getattr(meta, field.name)
+        if isinstance(value, str):
+            scrubbed[field.name] = _strip_secrets(value, secrets)
+        elif isinstance(value, tuple):
+            scrubbed[field.name] = tuple(
+                _strip_secrets(item, secrets) if isinstance(item, str) else item for item in value
+            )
+    return dataclasses.replace(meta, **scrubbed)
+
+
 def _build_run_meta(args, started_at: float) -> RunMeta:
     """Construct a :class:`RunMeta` for the current run."""
     started = _dt.datetime.fromtimestamp(started_at, tz=_dt.UTC)
@@ -242,8 +321,8 @@ def _build_run_meta(args, started_at: float) -> RunMeta:
         host = socket.gethostname()
     except OSError:
         host = ""
-    redacted_argv = _redact_argv(sys.argv, _resolved_secrets(args))
-    return RunMeta(
+    secrets = _resolved_secrets(args)
+    meta = RunMeta(
         tool_version=_CLI_VERSION,
         started_at=started.isoformat(timespec="seconds"),
         finished_at=finished.isoformat(timespec="seconds"),
@@ -253,8 +332,9 @@ def _build_run_meta(args, started_at: float) -> RunMeta:
         heavy=bool(args.heavy),
         limit=None if args.no_limit else int(args.limit),
         host=host,
-        argv=tuple(redacted_argv),
+        argv=tuple(_redact_argv(sys.argv, secrets)),
     )
+    return _redact_meta(meta, secrets)
 
 
 def _write_reports(
@@ -288,13 +368,15 @@ def _write_reports(
 def main():
     """Main entry point for BloodHound analyzer."""
     started_at = time.time()
+    secrets: list[str] = []
     try:
         args = parse_args()
-        # Teach every log handler both resolved credentials — the one given on
-        # the command line and the one embedded in the bolt URL — before
-        # anything can log.
-        register_secret(args.password)
-        register_secret(_bolt_userinfo_password(args.bolt))
+        # Teach every log handler both resolved credentials — the one the CLI
+        # resolved and the one embedded in the bolt URL — before anything can
+        # log.
+        secrets = _resolved_secrets(args)
+        for value in secrets:
+            register_secret(value)
         # Backward compat: --format json implies --quiet and (if --report not
         # given) keeps emitting the legacy stdout JSON payload.
         legacy_json = args.format == "json"
@@ -367,9 +449,11 @@ def main():
         )
         return 1
     finally:
-        # Runs after every handler above has logged, so nothing is left in the
-        # process-global registry for a later run to accumulate on.
-        clear_secrets()
+        # Release only what this run registered. clear_secrets() wiped the
+        # process-global registry outright, so an overlapping run — main() is
+        # importable — lost its redaction the moment this one exited.
+        for value in secrets:
+            unregister_secret(value)
 
 
 if __name__ == "__main__":
