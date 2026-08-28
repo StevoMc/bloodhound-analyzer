@@ -104,12 +104,15 @@ class TestBaseQuery:
         with pytest.raises(TypeError, match="abstract method 'execute'"):
             IncompleteQuery(connection=mock_neo4j_connection)  # type: ignore[abstract]
 
-    def test_format_results_default_is_noop(self, mock_neo4j_connection):
+    def test_format_results_default_is_noop(self, mock_neo4j_connection, capsys):
         """format_results() is now a documented no-op (most subclasses format inline)."""
         query = ConcreteQuery(connection=mock_neo4j_connection)
         # Should neither raise nor produce output.
-        assert query.format_results([]) is None
-        assert query.format_results([{"x": 1}]) is None
+        query.format_results([])
+        query.format_results([{"x": 1}])
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
 
     def test_invalid_domain_filter_rejected(self, mock_neo4j_connection):
         """Defense in depth: BaseQuery rejects unsafe domain filters."""

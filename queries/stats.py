@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from prettytable import PrettyTable  # type: ignore
+from prettytable import PrettyTable
 
 from queries._registry import register_query
 from queries.base import BaseQuery

@@ -9,6 +9,14 @@ from queries._registry import (
     heavy_queries,
     register_query,
 )
+from queries.base import BaseQuery
+
+
+class StubQuery(BaseQuery):
+    """Minimal concrete BaseQuery: the registry stores classes, never instantiates."""
+
+    def execute(self) -> None:
+        pass
 
 
 @pytest.fixture
@@ -31,7 +39,7 @@ def clean_registry():
 
 def test_register_basic(clean_registry):
     @register_query("alpha")
-    class Alpha:
+    class Alpha(StubQuery):
         pass
 
     assert all_queries() == {"alpha": Alpha}
@@ -41,11 +49,11 @@ def test_register_basic(clean_registry):
 
 def test_register_critical_and_heavy(clean_registry):
     @register_query("crit", critical=True)
-    class Crit:
+    class Crit(StubQuery):
         pass
 
     @register_query("hvy", heavy=True)
-    class Hvy:
+    class Hvy(StubQuery):
         pass
 
     assert critical_queries() == ["crit"]
@@ -54,18 +62,18 @@ def test_register_critical_and_heavy(clean_registry):
 
 def test_duplicate_registration_rejected(clean_registry):
     @register_query("dup")
-    class A:
+    class A(StubQuery):
         pass
 
     with pytest.raises(ValueError, match="Duplicate query registration"):
         @register_query("dup")
-        class B:
+        class B(StubQuery):
             pass
 
 
 def test_all_queries_returns_copy(clean_registry):
     @register_query("x")
-    class X:
+    class X(StubQuery):
         pass
 
     snapshot = all_queries()
