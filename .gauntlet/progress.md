@@ -55,23 +55,28 @@ Nothing has been pushed. `origin/master` is still at `48d5d28`; local `master`
 and the Wave 0 branch exist only on the original machine, so the transfer has to
 carry git history, not just a working copy.
 
-**1. On the source machine — create a bundle** (single file, all refs, no remote
-or credentials needed):
+**1. On the source machine — create a bundle** (single file, all history, no
+remote or credentials needed):
 
 ```bash
-git bundle create /tmp/bhqc-gauntlet.bundle --all
+git bundle create /tmp/bhqc-gauntlet.bundle master chore/gauntlet-wave0-gate
 git bundle verify /tmp/bhqc-gauntlet.bundle
+git bundle list-heads /tmp/bhqc-gauntlet.bundle   # expect exactly 2 refs
 ```
 
-**2. Move `bhqc-gauntlet.bundle`** by any means (scp, USB, syncthing).
+Name the branches explicitly. **Do not use `--all`** — it also ships this
+machine's `refs/remotes/origin/*`, which collide on clone and leave you with no
+local `master`. Verified by restore test.
+
+**2. Move `bhqc-gauntlet.bundle`** by any means (scp, USB, syncthing). ~192 KB.
 
 **3. On the target machine — restore:**
 
 ```bash
-git clone /path/to/bhqc-gauntlet.bundle bloodhound-analyzer
+git clone --branch master /path/to/bhqc-gauntlet.bundle bloodhound-analyzer
 cd bloodhound-analyzer
+git checkout -b chore/gauntlet-wave0-gate origin/chore/gauntlet-wave0-gate
 git remote set-url origin https://github.com/StevoMc/bloodhound-analyzer.git
-git checkout chore/gauntlet-wave0-gate
 
 # repo-local identity is NOT carried by the bundle - re-set it
 git config user.name  "StevoMc"
@@ -85,11 +90,13 @@ make check          # must exit 0
 **Do not copy `.venv/`, `__pycache__/` or the tool caches.** They are
 platform-specific; `uv sync` reproduces the environment exactly from `uv.lock`.
 
-**4. Confirm you landed on the same state:**
+**4. Confirm you landed on the same state** (all values below were verified by an
+actual restore into a scratch clone):
 
 | Check | Expected |
 | --- | --- |
 | `git rev-parse --short master` | `1f2e168` |
+| `git rev-parse --short HEAD` | `f49eefa` |
 | `git rev-list --count master..HEAD` | `23` |
 | `git status --porcelain` | empty |
 | `make check` | exit 0 |
