@@ -17,6 +17,7 @@ except ImportError:
     class ServiceUnavailable(Exception):  # type: ignore[no-redef]
         pass
 
+
 logger = logging.getLogger(__name__)
 
 
@@ -29,7 +30,14 @@ class Neo4jConnectionError(Exception):
 class Neo4jConnection:
     """Manages connections to Neo4j database with retry logic and validation."""
 
-    def __init__(self, bolt_url: str, username: str, password: str, max_retries: int = 3, connect_timeout: float = 10.0):
+    def __init__(
+        self,
+        bolt_url: str,
+        username: str,
+        password: str,
+        max_retries: int = 3,
+        connect_timeout: float = 10.0,
+    ):
         """Initialize Neo4j connection with retry logic.
 
         Args:
@@ -52,6 +60,7 @@ class Neo4jConnection:
         # Apply socket-level default timeout so py2neo's blocking connect
         # cannot hang forever on an unreachable host.
         import socket
+
         socket.setdefaulttimeout(connect_timeout)
 
         for attempt in range(max_retries):
@@ -64,8 +73,10 @@ class Neo4jConnection:
                 return
             except ServiceUnavailable as e:
                 if attempt < max_retries - 1:
-                    wait_time = 2 ** attempt  # Exponential backoff
-                    logger.warning(f"Connection failed (attempt {attempt + 1}), retrying in {wait_time}s: {e}")
+                    wait_time = 2**attempt  # Exponential backoff
+                    logger.warning(
+                        f"Connection failed (attempt {attempt + 1}), retrying in {wait_time}s: {e}"
+                    )
                     sleep(wait_time)
                 else:
                     error_msg = f"Failed to connect to Neo4j at {bolt_url} after {max_retries} attempts: {str(e)}"

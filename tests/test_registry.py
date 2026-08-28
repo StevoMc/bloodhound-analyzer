@@ -66,6 +66,7 @@ def test_duplicate_registration_rejected(clean_registry):
         pass
 
     with pytest.raises(ValueError, match="Duplicate query registration"):
+
         @register_query("dup")
         class B(StubQuery):
             pass

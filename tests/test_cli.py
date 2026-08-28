@@ -17,6 +17,7 @@ def _set_argv(monkeypatch, argv):
 # Password resolution (parse_args integration)
 # ---------------------------------------------------------------------------
 
+
 def test_password_from_cli(monkeypatch):
     monkeypatch.delenv("BLOODHOUND_PASSWORD", raising=False)
     monkeypatch.delenv("BLOODHOUND_PASSWORD_FILE", raising=False)
@@ -56,6 +57,7 @@ def test_cli_overrides_env(monkeypatch):
 # ---------------------------------------------------------------------------
 # resolve_password (pure helper)
 # ---------------------------------------------------------------------------
+
 
 def _ns(**kw):
     kw.setdefault("password", None)
@@ -116,6 +118,7 @@ def test_password_stdin_via_parse_args(monkeypatch):
 # Domain validator
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize(
     "value",
     ["CORP.LOCAL", "corp", "ad-2019.contoso.com", "DOMAIN_1", "a.b-c.d_e"],
@@ -147,6 +150,7 @@ def test_domain_filter_rejects_invalid(value):
 # Bolt URL validator
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -176,6 +180,7 @@ def test_bolt_url_rejects_invalid(value):
 # Numeric validators
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize("v", ["0", "-1", "-0.5", "abc", ""])
 def test_positive_float_rejects(v):
     with pytest.raises(argparse.ArgumentTypeError):
@@ -198,6 +203,7 @@ def test_connect_timeout_rejected_via_argparse(monkeypatch):
 # Misc behaviour
 # ---------------------------------------------------------------------------
 
+
 def test_environment_defaults_used(monkeypatch):
     monkeypatch.setenv("BLOODHOUND_BOLT", "bolt://example:7687")
     monkeypatch.setenv("BLOODHOUND_USERNAME", "alice")
@@ -211,7 +217,7 @@ def test_environment_defaults_used(monkeypatch):
 
 def test_invalid_domain_via_argparse_exits(monkeypatch, capsys):
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
-    _set_argv(monkeypatch, ["-d", "EVIL\"}//"])
+    _set_argv(monkeypatch, ["-d", 'EVIL"}//'])
     with pytest.raises(SystemExit):
         cli.parse_args()
     err = capsys.readouterr().err
@@ -260,6 +266,7 @@ def test_version_flag(monkeypatch, capsys):
 # ---------------------------------------------------------------------------
 # nmap-style report selection: --report all and -oA/--output-all
 # ---------------------------------------------------------------------------
+
 
 def test_report_all_expands_to_every_format(monkeypatch):
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
@@ -325,6 +332,7 @@ def test_output_all_rejects_bare_directory(monkeypatch, capsys):
 # ---------------------------------------------------------------------------
 # End-to-end: writer + reporters honour the basename
 # ---------------------------------------------------------------------------
+
 
 def test_writer_uses_basename(tmp_path):
     from utils.findings import ReportSummary

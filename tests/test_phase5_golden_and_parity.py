@@ -239,9 +239,7 @@ def test_html_escapes_user_supplied_strings(tmp_path: Path) -> None:
     assert "\\u003cscript\\u003e" in text
 
 
-def test_html_is_responsive_and_interactive(
-    tmp_path: Path, fixed_summary: ReportSummary
-) -> None:
+def test_html_is_responsive_and_interactive(tmp_path: Path, fixed_summary: ReportSummary) -> None:
     """Verify the responsive viewport tag and the interactive scaffolding
     that the new HTML reporter relies on for progressive enhancement."""
     HtmlReporter().write(fixed_summary, _ctx(tmp_path))
@@ -284,9 +282,7 @@ def test_html_uses_basename(tmp_path: Path, fixed_summary: ReportSummary) -> Non
     assert written == [tmp_path / "scan.html"]
 
 
-def test_html_meta_card_is_grouped_and_typed(
-    tmp_path: Path, fixed_summary: ReportSummary
-) -> None:
+def test_html_meta_card_is_grouped_and_typed(tmp_path: Path, fixed_summary: ReportSummary) -> None:
     """The redesigned metadata card groups fields into Timing /
     Connection / Environment clusters, exposes timestamps as semantic
     <time> elements, renders the boolean ``heavy`` flag as a pill and
@@ -334,14 +330,10 @@ def test_writer_emits_meta_sidecar(tmp_path: Path, fixed_summary: ReportSummary)
     }
 
 
-def test_writer_meta_sidecar_uses_basename(
-    tmp_path: Path, fixed_summary: ReportSummary
-) -> None:
+def test_writer_meta_sidecar_uses_basename(tmp_path: Path, fixed_summary: ReportSummary) -> None:
     from utils.reporters.writer import ReportWriter
 
-    written = ReportWriter(["json"]).write_all(
-        fixed_summary, tmp_path, basename="scan"
-    )
+    written = ReportWriter(["json"]).write_all(fixed_summary, tmp_path, basename="scan")
     assert tmp_path / "scan-meta.json" in written
 
 
@@ -349,7 +341,11 @@ def test_writer_skips_meta_sidecar_when_no_meta(tmp_path: Path) -> None:
     from utils.reporters.writer import ReportWriter
 
     bare = ReportSummary(
-        critical_total=0, info_total=0, queries=(), findings=(), meta=None,
+        critical_total=0,
+        info_total=0,
+        queries=(),
+        findings=(),
+        meta=None,
     )
     written = ReportWriter(["json"]).write_all(bare, tmp_path)
     assert not any(p.name.endswith("meta.json") for p in written)
@@ -407,13 +403,9 @@ def test_count_parity_invariant() -> None:
     consistently call ``record(...)``, the property must hold.
     """
     findings = [
-        Finding(query="q1", severity="critical", title="t", source=str(i))
-        for i in range(5)
+        Finding(query="q1", severity="critical", title="t", source=str(i)) for i in range(5)
     ]
-    findings += [
-        Finding(query="q2", severity="info", title="t", source=str(i))
-        for i in range(3)
-    ]
+    findings += [Finding(query="q2", severity="info", title="t", source=str(i)) for i in range(3)]
     summary = ReportSummary.from_counts(
         rows=[("q1", "critical", 5), ("q2", "info", 3)],
         findings=findings,

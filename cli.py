@@ -38,7 +38,12 @@ _REPORT_FORMATS: tuple[str, ...] = ("txt", "csv", "md", "json", "html")
 _REPORT_CHOICES: tuple[str, ...] = (*_REPORT_FORMATS, "all")
 
 _BOLT_SCHEMES: tuple[str, ...] = (
-    "bolt", "bolt+s", "bolt+ssc", "neo4j", "neo4j+s", "neo4j+ssc",
+    "bolt",
+    "bolt+s",
+    "bolt+ssc",
+    "neo4j",
+    "neo4j+s",
+    "neo4j+ssc",
 )
 
 # Domain filter must be a plain AD/DNS-style identifier. The value is
@@ -46,7 +51,8 @@ _BOLT_SCHEMES: tuple[str, ...] = (
 # against injection (CWE-89) regardless of the downstream quoting.
 _DOMAIN_FILTER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _BOLT_SCHEME_RE = re.compile(
-    r"^(?:" + "|".join(re.escape(s) for s in _BOLT_SCHEMES) + r")://", re.IGNORECASE,
+    r"^(?:" + "|".join(re.escape(s) for s in _BOLT_SCHEMES) + r")://",
+    re.IGNORECASE,
 )
 
 
@@ -132,7 +138,8 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         add_help=True,
     )
     parser.add_argument(
-        "-V", "--version",
+        "-V",
+        "--version",
         action="version",
         version=f"%(prog)s {__version__}",
         help="show version and exit",
@@ -144,18 +151,27 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         "How to reach the Neo4j BloodHound database.",
     )
     conn.add_argument(
-        "-b", "--bolt",
-        type=_bolt_url, default=bolt_default, metavar="URL",
+        "-b",
+        "--bolt",
+        type=_bolt_url,
+        default=bolt_default,
+        metavar="URL",
         help="Neo4j bolt URL (env: BLOODHOUND_BOLT)",
     )
     conn.add_argument(
-        "-u", "--username",
-        type=str, default=user_default, metavar="USER",
+        "-u",
+        "--username",
+        type=str,
+        default=user_default,
+        metavar="USER",
         help="Neo4j username (env: BLOODHOUND_USERNAME)",
     )
     conn.add_argument(
-        "-p", "--password",
-        type=str, default=None, metavar="PW",
+        "-p",
+        "--password",
+        type=str,
+        default=None,
+        metavar="PW",
         help="Neo4j password (insecure: visible in `ps`; prefer --password-stdin)",
     )
     conn.add_argument(
@@ -165,7 +181,9 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
     )
     conn.add_argument(
         "--connect-timeout",
-        type=_positive_float, default=_DEFAULT_TIMEOUT, metavar="SECS",
+        type=_positive_float,
+        default=_DEFAULT_TIMEOUT,
+        metavar="SECS",
         help="connection timeout in seconds (>0)",
     )
 
@@ -175,12 +193,16 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         "Which queries run, against which slice of the graph.",
     )
     scope.add_argument(
-        "-d", "--domain",
-        type=_domain_filter, default="", metavar="FQDN",
+        "-d",
+        "--domain",
+        type=_domain_filter,
+        default="",
+        metavar="FQDN",
         help="restrict analysis to one AD domain (e.g. corp.local)",
     )
     scope.add_argument(
-        "-H", "--heavy",
+        "-H",
+        "--heavy",
         action="store_true",
         help="include expensive queries (ACL paths, relationships)",
     )
@@ -191,7 +213,8 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         "Mutually-exclusive top-level actions; default is full analysis.",
     )
     actions.add_argument(
-        "-l", "--list-domains",
+        "-l",
+        "--list-domains",
         action="store_true",
         help="list domains visible in the database and exit",
     )
@@ -202,21 +225,31 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         "On-disk reports. Use -oA for the all-in-one nmap-style layout.",
     )
     out.add_argument(
-        "-r", "--report",
-        action="append", choices=_REPORT_CHOICES, default=None, metavar="FMT",
+        "-r",
+        "--report",
+        action="append",
+        choices=_REPORT_CHOICES,
+        default=None,
+        metavar="FMT",
         help=(
             f"write a report file. Repeatable. choices: "
             f"{{{','.join(_REPORT_CHOICES)}}} ('all' = txt+csv+md+json)"
         ),
     )
     out.add_argument(
-        "-o", "--output-dir",
-        type=str, default=None, metavar="DIR",
+        "-o",
+        "--output-dir",
+        type=str,
+        default=None,
+        metavar="DIR",
         help="directory for reports (default: ./bh-report-<UTC-timestamp>)",
     )
     out.add_argument(
-        "-oA", "--output-all",
-        type=str, default=None, metavar="BASENAME",
+        "-oA",
+        "--output-all",
+        type=str,
+        default=None,
+        metavar="BASENAME",
         help=(
             "nmap-style: write all formats as <BASENAME>.{txt,md,json} and "
             "<BASENAME>-*.csv. BASENAME may be a path. Mutually exclusive "
@@ -224,7 +257,8 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         ),
     )
     out.add_argument(
-        "-f", "--force",
+        "-f",
+        "--force",
         action="store_true",
         help="allow --output-dir to point at a non-empty directory",
     )
@@ -236,8 +270,11 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
     )
     limit = behav.add_mutually_exclusive_group()
     limit.add_argument(
-        "-n", "--limit",
-        type=_positive_int, default=_DEFAULT_LIMIT, metavar="N",
+        "-n",
+        "--limit",
+        type=_positive_int,
+        default=_DEFAULT_LIMIT,
+        metavar="N",
         help=f"max rows printed per section (>0, default: {_DEFAULT_LIMIT})",
     )
     limit.add_argument(
@@ -246,29 +283,36 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         help="disable the per-section row limit",
     )
     behav.add_argument(
-        "-q", "--quiet",
+        "-q",
+        "--quiet",
         action="store_true",
         help="suppress stdout (logging still goes to stderr)",
     )
     behav.add_argument(
-        "-v", "--debug",
+        "-v",
+        "--debug",
         action="store_true",
         help="verbose diagnostics on stderr (DEBUG log level)",
     )
     behav.add_argument(
         "--log-file",
-        type=str, default=None, metavar="PATH",
+        type=str,
+        default=None,
+        metavar="PATH",
         help="also mirror stderr logs to PATH",
     )
     behav.add_argument(
         "--fail-on",
-        choices=("never", "critical", "any"), default="never", metavar="LEVEL",
+        choices=("never", "critical", "any"),
+        default="never",
+        metavar="LEVEL",
         help="exit-code policy: never | critical | any (default: never)",
     )
     # Hidden legacy flag — kept for backward compatibility, deprecated.
     behav.add_argument(
         "--format",
-        choices=("plain", "json"), default="plain",
+        choices=("plain", "json"),
+        default="plain",
         help=argparse.SUPPRESS,
     )
 

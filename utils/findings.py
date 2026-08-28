@@ -153,10 +153,10 @@ class RunMeta:
 
     schema_version: int = SCHEMA_VERSION
     tool_version: str = ""
-    started_at: str = ""           # ISO-8601 UTC
-    finished_at: str = ""          # ISO-8601 UTC
+    started_at: str = ""  # ISO-8601 UTC
+    finished_at: str = ""  # ISO-8601 UTC
     duration_seconds: float = 0.0
-    bolt_url: str = ""             # host only (no creds)
+    bolt_url: str = ""  # host only (no creds)
     domain_filter: str = ""
     heavy: bool = False
     limit: int | None = None

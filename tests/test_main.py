@@ -103,12 +103,8 @@ def test_build_run_meta_redacts_password_from_argv(monkeypatch, argv, expected):
 
 def test_build_run_meta_never_leaks_the_password(monkeypatch):
     """The whole serialised payload must be free of the secret."""
-    monkeypatch.setattr(
-        sys, "argv", ["bhqc", "-p", _SECRET, f"--password={_SECRET}"]
-    )
-    meta = main._build_run_meta(
-        _args(bolt=f"bolt://neo4j:{_SECRET}@dc01.corp.local:7687"), 0.0
-    )
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, f"--password={_SECRET}"])
+    meta = main._build_run_meta(_args(bolt=f"bolt://neo4j:{_SECRET}@dc01.corp.local:7687"), 0.0)
     assert _SECRET not in repr(meta.as_dict())
 
 
@@ -202,9 +198,7 @@ def test_main_returns_zero_on_clean_run(monkeypatch, stub_analyzer):
 
 def test_main_maps_critical_findings_to_exit_two(monkeypatch, stub_analyzer):
     stub_analyzer.summary_data.return_value = _report(critical=1)
-    monkeypatch.setattr(
-        sys, "argv", ["bhqc", "-p", _SECRET, "--fail-on", "critical"]
-    )
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--fail-on", "critical"])
     assert main.main() == 2
 
 
@@ -242,9 +236,7 @@ def test_main_unexpected_error_does_not_leak_details(monkeypatch, capsys):
 
 
 def test_main_keyboard_interrupt_is_clean(monkeypatch, capsys):
-    monkeypatch.setattr(
-        main, "BloodHoundAnalyzer", MagicMock(side_effect=KeyboardInterrupt)
-    )
+    monkeypatch.setattr(main, "BloodHoundAnalyzer", MagicMock(side_effect=KeyboardInterrupt))
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
     assert main.main() == 0
     assert "Interrupted by user" in capsys.readouterr().err
@@ -258,8 +250,6 @@ def test_emit_legacy_json_writes_to_stdout(capsys):
 
 def test_run_meta_roundtrips_through_report_summary():
     meta = RunMeta(tool_version="1.0.0", bolt_url="bolt://host:7687")
-    report = ReportSummary(
-        critical_total=0, info_total=0, queries=(), findings=(), meta=meta
-    )
+    report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=meta)
     assert report.meta is not None
     assert report.meta.bolt_url == "bolt://host:7687"

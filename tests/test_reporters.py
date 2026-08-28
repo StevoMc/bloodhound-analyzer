@@ -110,8 +110,7 @@ def test_csv_reporter_guards_against_injection(tmp_path: Path, sample_summary):
     # Find the row whose source originally started with "="
     bait_rows = [r for r in rows if "cmd" in r[3]]
     assert bait_rows, "expected the injection-bait row to be present"
-    assert bait_rows[0][3].startswith("'="), \
-        f"CSV injection guard missing; got {bait_rows[0][3]!r}"
+    assert bait_rows[0][3].startswith("'="), f"CSV injection guard missing; got {bait_rows[0][3]!r}"
 
 
 def test_markdown_reporter_escapes_pipes(tmp_path: Path):

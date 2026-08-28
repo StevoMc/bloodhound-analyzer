@@ -11,6 +11,7 @@ def _reload_colors(monkeypatch, no_color: bool):
     else:
         monkeypatch.delenv("NO_COLOR", raising=False)
     import utils.colors as colors_module
+
     return importlib.reload(colors_module)
 
 
@@ -34,4 +35,5 @@ def _restore_colors(monkeypatch):
     yield
     monkeypatch.delenv("NO_COLOR", raising=False)
     import utils.colors as colors_module
+
     importlib.reload(colors_module)

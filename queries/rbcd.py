@@ -13,12 +13,8 @@ from queries.constants import (
 from utils.colors import C
 from utils.formatting import format_flags
 
-_PRIV_GROUP_CLAUSE = " OR ".join(
-    f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE
-)
-_NOISE_EXCLUDE_CLAUSE = " AND ".join(
-    f'NOT m.name =~ "{n}"' for n in BUILTIN_NOISE_NAMES_RE
-)
+_PRIV_GROUP_CLAUSE = " OR ".join(f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE)
+_NOISE_EXCLUDE_CLAUSE = " AND ".join(f'NOT m.name =~ "{n}"' for n in BUILTIN_NOISE_NAMES_RE)
 
 
 @register_query("rbcd")
@@ -66,7 +62,9 @@ class RBCDQuery(BaseQuery):
         m_name, n_name, m_owned, n_owned = row[:4]
         if m_name is None or n_name is None:
             return
-        flags = [f for f in (("OWNED" if m_owned else None), ("OWNED:target" if n_owned else None)) if f]
+        flags = [
+            f for f in (("OWNED" if m_owned else None), ("OWNED:target" if n_owned else None)) if f
+        ]
         src_flags = format_flags(["OWNED"] if m_owned else None)
         tgt_flags = format_flags(["OWNED"] if n_owned else None)
         print(
@@ -86,7 +84,9 @@ class RBCDQuery(BaseQuery):
         m_name, n_name, m_owned, n_owned, rel_type = row[:5]
         if m_name is None or n_name is None:
             return
-        flags = [f for f in (("OWNED" if m_owned else None), ("OWNED:target" if n_owned else None)) if f]
+        flags = [
+            f for f in (("OWNED" if m_owned else None), ("OWNED:target" if n_owned else None)) if f
+        ]
         src_flags = format_flags(["OWNED"] if m_owned else None)
         tgt_flags = format_flags(["OWNED"] if n_owned else None)
         print(

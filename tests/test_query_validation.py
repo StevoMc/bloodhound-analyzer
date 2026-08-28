@@ -48,7 +48,7 @@ class TestQueryResultValidation:
             ],
             [  # Computer results
                 ["DC1", True, False, "Windows 2019", False],
-            ]
+            ],
         ]
 
         query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection)
@@ -66,7 +66,7 @@ class TestQueryResultValidation:
                 ["USER1", None, False, True],  # null enabled
                 ["USER2", True, False, False],  # valid
             ],
-            []  # no computer results
+            [],  # no computer results
         ]
 
         query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection)
@@ -84,7 +84,7 @@ class TestQueryResultValidation:
                 ["USER1", True, True, "SERVICE1", False],
                 ["USER2", False, False, "SERVICE2", True],
             ],
-            []
+            [],
         ]
 
         query = ConstrainedDelegationQuery(connection=mock_neo4j_connection)
@@ -102,7 +102,7 @@ class TestQueryResultValidation:
                 ["USER2", True, False, "SVC"],  # Only 4 columns, needs 5
                 ["USER3", True, False, "SVC", False],  # Valid
             ],
-            []
+            [],
         ]
 
         query = ConstrainedDelegationQuery(connection=mock_neo4j_connection)
@@ -120,7 +120,7 @@ class TestQueryResultValidation:
                 ["MACHINE1", "MACHINE2", False, True],
                 ["USER1", "ADMIN_GROUP", True, False],
             ],
-            []  # Can configure results
+            [],  # Can configure results
         ]
 
         query = RBCDQuery(connection=mock_neo4j_connection)
@@ -138,7 +138,7 @@ class TestQueryResultValidation:
                 ["M1", "M2", False],  # Only 3 elements, needs 4
                 ["M3", "M4", False, True],  # Valid
             ],
-            []
+            [],
         ]
 
         query = RBCDQuery(connection=mock_neo4j_connection)
@@ -156,7 +156,7 @@ class TestQueryResultValidation:
             [
                 ["ADMIN_USER", "TARGET_COMP", False, True, "GenericAll"],
                 ["SERVICE_ACCT", "CRITICAL_SYS", True, False, "WriteDacl"],
-            ]
+            ],
         ]
 
         query = RBCDQuery(connection=mock_neo4j_connection)
