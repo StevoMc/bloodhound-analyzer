@@ -45,16 +45,13 @@ tracks; it does not build and it does not judge.
 | 0 | gate+CI | 2 | CHANGES REQUIRED | 2 HIGH: `-b=URL` leak; the new port validator itself echoed `user:pw@` |
 | 0 | gate+CI | 3 | CHANGES REQUIRED | 2 CRITICAL: `RunMeta.bolt_url` bypasses redaction; `2024/Summer!` leaks to all 5 report formats |
 | 0 | gate+CI | 4 | CHANGES REQUIRED | 3 HIGH: password prefix republished as a *port*; mutation testing showed the CRITICAL 1/2 fixes have no biting test; blanket field redaction corrupts timestamps/scheme/port/host |
+| 0 | gate+CI | 5 | **PASS** | 0 Critical/High. 49 critic mutations, 43 caught. 2 MEDIUM + 5 LOW, all `main.py`, carried to Wave 3 |
 
-**Round 4 rejected.** Branch `chore/gauntlet-wave0-gate`, 29 commits, tree clean,
-all gates GREEN (372 tests, 73.17%, floor 73), but NOT merged — `master`
-untouched at `1f2e168`. Round 5 is the **last** of the five-round ceiling; if it
-does not earn `VERDICT: PASS`, report `BLOCKED` with the specific gap.
-
-Round 4 did close 13 of 15 round-3 findings for real, all verified by execution:
-every `--log-file` filesystem attack (FIFO, hardlink, symlinked parent, TOCTOU,
-`~unknownuser`, unwritable dir), the secret-registry lifetime bug, the CI branch
-filter, and all four LOWs. The residue is confined to URL credential handling.
+**Wave 0 PASSED on round 5 of 5 and was merged to `master` with `--no-ff`.**
+Final state: 499 tests, 74.27%, floor 74, all gates green, CI on every branch.
+Nothing pushed. Wave 0 smoothing pass deliberately skipped: a single builder
+lineage on one branch has no separately-improved pieces to reconcile; the Wave 1
+smoothing agent covers the combined suite instead.
 
 ## Key lesson from wave 0
 
@@ -85,3 +82,23 @@ for round 5:
 The general form: **each round's fix has become the next round's defect.** Judge a
 fix by what breaks when it is removed, and by what it damages when it fires, not
 by whether the happy path looks clean.
+
+## What finally worked in round 5 — reuse these in every later workstream
+
+- **Builder-side mutation testing as a mandatory deliverable.** The brief
+  required: write the test, revert the fix, watch the test fail, restore, report
+  the mutation. Round 5's builder reported 20+ mutations with the failing test
+  named for each. The round-5 critic then ran 49 of its own; the two that had
+  survived in round 4 were caught. Put this in every builder brief from now on.
+- **Un-fakeable invariants instead of "secret is absent".** Round-trip
+  (`sanitize_url(f"{s}://{u}:{pw}@{h}:{p}/{db}") == f"{s}://{h}:{p}/{db}"`
+  parametrised over hostile `pw`) and no-collateral (run with `pw` equal to the
+  port/scheme/host/year, assert program-generated fields byte-identical to a
+  benign run). Neither can pass vacuously.
+- **Let the builder narrow the input space when the grammar is ambiguous.**
+  `bolt://a:b/c@d` cannot be both a credential and a path. Round 5 refused it at
+  the CLI with two tested escape hatches (`%2F`, `-p`). The critic judged that
+  justified hardening, not a regression. Tell builders they may do this, and must
+  document and test the hatch.
+- **Ask the critic to judge removed capability explicitly.** Otherwise a builder
+  can "fix" a leak by refusing the input and nobody weighs the cost.
