@@ -6,6 +6,8 @@ mock so only the entry point's own logic is under test.
 
 import argparse
 import io
+import logging
+import stat
 import sys
 from unittest.mock import MagicMock
 
@@ -13,8 +15,40 @@ import pytest
 
 import main
 from utils.findings import ReportSummary, RunMeta
+from utils.redaction import clear_secrets
 
 _SECRET = "sup3r-s3cret-pw"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_logging():
+    """main() registers secrets and may attach handlers; undo both per test."""
+    root = logging.getLogger()
+    before = list(root.handlers)
+    clear_secrets()
+    yield
+    clear_secrets()
+    for handler in list(root.handlers):
+        if handler not in before:
+            root.removeHandler(handler)
+            handler.close()
+
+
+@pytest.fixture
+def stderr_log():
+    """Observe what main's real console handler + formatter actually emit.
+
+    ``caplog`` sees the unformatted record, so it cannot witness redaction that
+    lives in the formatter; ``capsys`` misses the handler entirely because the
+    stream was bound at import time.
+    """
+    buffer = io.StringIO()
+    previous = main._console_handler.setStream(buffer)
+    try:
+        yield buffer
+    finally:
+        if previous is not None:
+            main._console_handler.setStream(previous)
 
 
 def _report(*, critical: int = 0, info: int = 0) -> ReportSummary:
@@ -84,9 +118,34 @@ def test_exit_code_default_policy_is_never():
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
+        # Every spelling argparse accepts for -p/--password.
         (["bhqc", "-p", _SECRET], ["bhqc", "-p", "***"]),
+        (["bhqc", f"-p{_SECRET}"], ["bhqc", "-p***"]),
         (["bhqc", "--password", _SECRET], ["bhqc", "--password", "***"]),
         ([f"--password={_SECRET}"], ["--password=***"]),
+        # argparse accepts unambiguous long-option abbreviations.
+        (["bhqc", "--passw", _SECRET], ["bhqc", "--passw", "***"]),
+        (["bhqc", f"--passw={_SECRET}"], ["bhqc", "--passw=***"]),
+        # Bundled short flags: -q and -v take no value, so -p still owns the rest.
+        (["bhqc", f"-qvp{_SECRET}"], ["bhqc", "-qvp***"]),
+        (["bhqc", "-qvp", _SECRET], ["bhqc", "-qvp", "***"]),
+        # --bolt may carry the password as userinfo, in all four spellings.
+        (
+            ["bhqc", "-b", f"bolt://neo4j:{_SECRET}@dc01:7687"],
+            ["bhqc", "-b", "bolt://dc01:7687"],
+        ),
+        (
+            ["bhqc", f"-bbolt://neo4j:{_SECRET}@dc01:7687"],
+            ["bhqc", "-bbolt://dc01:7687"],
+        ),
+        (
+            ["bhqc", "--bolt", f"bolt://neo4j:{_SECRET}@dc01:7687"],
+            ["bhqc", "--bolt", "bolt://dc01:7687"],
+        ),
+        (
+            ["bhqc", f"--bolt=bolt://neo4j:{_SECRET}@dc01:7687"],
+            ["bhqc", "--bolt=bolt://dc01:7687"],
+        ),
         (
             ["bhqc", "-u", "neo4j", "-p", _SECRET, "--heavy"],
             ["bhqc", "-u", "neo4j", "-p", "***", "--heavy"],
@@ -96,6 +155,52 @@ def test_exit_code_default_policy_is_never():
     ],
 )
 def test_build_run_meta_redacts_password_from_argv(monkeypatch, argv, expected):
+    monkeypatch.setattr(sys, "argv", argv)
+    meta = main._build_run_meta(_args(), 0.0)
+    assert list(meta.argv) == expected
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["bhqc", f"-p{_SECRET}"],
+        ["bhqc", "-p", _SECRET],
+        ["bhqc", f"--password={_SECRET}"],
+        ["bhqc", "--password", _SECRET],
+        ["bhqc", f"-qvp{_SECRET}"],
+        ["bhqc", f"--passw={_SECRET}"],
+        ["bhqc", f"-bbolt://neo4j:{_SECRET}@dc01:7687"],
+        ["bhqc", "--bolt", f"bolt://neo4j:{_SECRET}@dc01:7687"],
+    ],
+)
+def test_redacted_argv_never_contains_the_secret(monkeypatch, argv):
+    """Any spelling that reaches a report file must be free of the credential."""
+    monkeypatch.setattr(sys, "argv", argv)
+    meta = main._build_run_meta(_args(), 0.0)
+    assert _SECRET not in " ".join(meta.argv)
+    assert _SECRET not in repr(meta.as_dict())
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        # A dangling -p must not consume the next real flag.
+        (
+            ["bhqc", "-p", "--heavy", "--report", "json"],
+            ["bhqc", "-p", "--heavy", "--report", "json"],
+        ),
+        (["bhqc", "--password", "--quiet"], ["bhqc", "--password", "--quiet"]),
+        # A lone "-" and a negative number are values, not options.
+        (["bhqc", "-p", "-"], ["bhqc", "-p", "***"]),
+        (["bhqc", "-p", "-1"], ["bhqc", "-p", "***"]),
+        # -oA is a value-taking short option, so its argument is not a secret.
+        (["bhqc", "-oA", "scan-1"], ["bhqc", "-oA", "scan-1"]),
+        # -H/-l/-f/-q/-v take no value and must survive untouched.
+        (["bhqc", "-H", "-l", "-f", "-q", "-v"], ["bhqc", "-H", "-l", "-f", "-q", "-v"]),
+    ],
+)
+def test_redactor_preserves_non_secret_arguments(monkeypatch, argv, expected):
+    """A run record is evidence; masking innocent tokens destroys it."""
     monkeypatch.setattr(sys, "argv", argv)
     meta = main._build_run_meta(_args(), 0.0)
     assert list(meta.argv) == expected
@@ -156,7 +261,16 @@ def test_make_stdout_redirect_quiet_captures_everything(capsys):
     assert capsys.readouterr().out == ""
 
 
-def test_make_stdout_redirect_capture_tees_to_both():
+def test_make_stdout_redirect_capture_tees_to_both(capsys):
+    """--report txt takes this branch: terminal keeps its output *and* we buffer it."""
+    ctx, sink = main._make_stdout_redirect(quiet=False, capture=True)
+    assert sink is not None
+    with ctx:
+        print("teed")
+    assert "teed" in sink.getvalue()
+
+
+def test_tee_writes_to_both_streams():
     primary = io.StringIO()
     tee = main._TeeStdout(primary, io.StringIO())
     assert tee.write("hello") == 5
@@ -222,7 +336,7 @@ def test_main_connection_error_returns_one(monkeypatch, capsys):
     assert "Failed to connect" in capsys.readouterr().err
 
 
-def test_main_unexpected_error_does_not_leak_details(monkeypatch, capsys):
+def test_main_unexpected_error_does_not_leak_details(monkeypatch, capsys, stderr_log):
     monkeypatch.setattr(
         main,
         "BloodHoundAnalyzer",
@@ -230,9 +344,188 @@ def test_main_unexpected_error_does_not_leak_details(monkeypatch, capsys):
     )
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
     assert main.main() == 1
-    err = capsys.readouterr().err
-    assert "unexpected error occurred" in err
-    assert _SECRET not in err
+    assert "unexpected error occurred" in capsys.readouterr().err
+    logged = stderr_log.getvalue()
+    assert "Unexpected error" in logged
+    assert "RuntimeError" in logged
+    assert _SECRET not in logged
+
+
+def test_main_connection_error_is_not_logged_with_credentials(monkeypatch, stderr_log):
+    """The connection error carries the bolt URL; stderr must not carry the password."""
+    from utils.neo4j import Neo4jConnectionError
+
+    url = f"bolt://neo4j:{_SECRET}@dc01.corp.local:7687"
+    monkeypatch.setattr(
+        main,
+        "BloodHoundAnalyzer",
+        MagicMock(side_effect=Neo4jConnectionError(f"cannot reach {url}")),
+    )
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-b", url, "-p", _SECRET])
+    assert main.main() == 1
+    logged = stderr_log.getvalue()
+    assert "Connection Error" in logged
+    assert _SECRET not in logged
+
+
+def test_main_connection_error_is_not_written_to_the_log_file(monkeypatch, tmp_path):
+    """End-to-end: nothing written by --log-file may contain the credential."""
+    from utils.neo4j import Neo4jConnectionError
+
+    url = f"bolt://neo4j:{_SECRET}@dc01.corp.local:7687"
+    log_file = tmp_path / "run.log"
+    monkeypatch.setattr(
+        main,
+        "BloodHoundAnalyzer",
+        MagicMock(side_effect=Neo4jConnectionError(f"cannot reach {url}")),
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["bhqc", "-b", url, "-p", _SECRET, "--log-file", str(log_file)]
+    )
+    assert main.main() == 1
+    contents = log_file.read_text(encoding="utf-8")
+    assert "Connection Error" in contents
+    assert _SECRET not in contents
+
+
+def test_main_unexpected_error_is_not_written_to_the_log_file(monkeypatch, tmp_path):
+    log_file = tmp_path / "run.log"
+    monkeypatch.setattr(
+        main,
+        "BloodHoundAnalyzer",
+        MagicMock(side_effect=RuntimeError(f"boom {_SECRET}")),
+    )
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--log-file", str(log_file)])
+    assert main.main() == 1
+    contents = log_file.read_text(encoding="utf-8")
+    assert "Traceback" in contents
+    assert _SECRET not in contents
+
+
+# ---------------------------------------------------------------------------
+# --log-file handling
+# ---------------------------------------------------------------------------
+
+
+def test_attach_log_file_creates_a_private_file(tmp_path):
+    """The log can carry directory contents; nobody else on the box may read it."""
+    log_file = tmp_path / "nested" / "run.log"
+    main._attach_log_file(str(log_file))
+    assert log_file.exists()
+    assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+
+
+def test_attach_log_file_keeps_mode_on_an_existing_file(tmp_path):
+    log_file = tmp_path / "run.log"
+    main._attach_log_file(str(log_file))
+    logging.getLogger("utils.test").error("first")
+    main._attach_log_file(str(log_file))
+    assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+
+
+def test_attach_log_file_mirrors_records(tmp_path):
+    log_file = tmp_path / "run.log"
+    main._attach_log_file(str(log_file))
+    logging.getLogger("utils.test").error("mirrored message")
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    assert "mirrored message" in log_file.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Report writing
+# ---------------------------------------------------------------------------
+
+
+def _report_args(tmp_path, **overrides) -> argparse.Namespace:
+    base = {
+        "output_dir": str(tmp_path / "out"),
+        "force": False,
+        "output_basename": None,
+    }
+    base.update(overrides)
+    return argparse.Namespace(**base)
+
+
+def test_write_reports_writes_every_requested_format(tmp_path, caplog):
+    args = _report_args(tmp_path)
+    with caplog.at_level(logging.INFO, logger="main"):
+        main._write_reports(["json", "md"], _report(critical=1), None, args)
+    written = sorted(p.name for p in (tmp_path / "out").iterdir())
+    assert any(name.endswith(".json") for name in written)
+    assert any(name.endswith(".md") for name in written)
+    assert "report file(s)" in caplog.text
+
+
+def test_write_reports_honours_output_basename(tmp_path):
+    args = _report_args(tmp_path, output_basename="scan-1")
+    main._write_reports(["json"], _report(), None, args)
+    assert (tmp_path / "out" / "scan-1.json").exists()
+
+
+def test_write_reports_escapes_hostile_object_names(tmp_path):
+    """AD object names are attacker-controlled and reach the report verbatim."""
+    from utils.findings import Finding
+
+    hostile = '=cmd|" /C calc"!A1 <script>alert(1)</script>'
+    report = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(),
+        findings=(Finding(query="q", severity="critical", title="t", target=hostile),),
+        meta=None,
+    )
+    main._write_reports(["html", "csv"], report, None, _report_args(tmp_path))
+    html = (tmp_path / "out" / "report.html").read_text(encoding="utf-8")
+    assert "<script>alert(1)</script>" not in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    for csv_path in (tmp_path / "out").rglob("*.csv"):
+        csv_text = csv_path.read_text(encoding="utf-8")
+        for line in csv_text.splitlines():
+            assert not line.startswith("="), csv_path
+
+
+def test_write_reports_maps_output_dir_error_to_system_exit(tmp_path):
+    """A non-empty target without --force must abort with a message, not a traceback."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "existing.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(SystemExit) as excinfo:
+        main._write_reports(["json"], _report(), None, _report_args(tmp_path))
+    assert "not empty" in str(excinfo.value)
+
+
+def test_write_reports_force_overwrites_a_non_empty_dir(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "existing.txt").write_text("x", encoding="utf-8")
+    main._write_reports(["json"], _report(), None, _report_args(tmp_path, force=True))
+    assert list(out.glob("*.json"))
+
+
+def test_main_end_to_end_writes_reports_without_the_secret(monkeypatch, tmp_path, stub_analyzer):
+    """--report txt exercises the tee branch and the on-disk transcript."""
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bhqc",
+            f"-p{_SECRET}",
+            "-b",
+            f"bolt://neo4j:{_SECRET}@dc01:7687",
+            "--report",
+            "txt",
+            "--report",
+            "json",
+            "-o",
+            str(tmp_path / "out"),
+        ],
+    )
+    assert main.main() == 0
+    files = list((tmp_path / "out").iterdir())
+    assert files
+    for path in files:
+        assert _SECRET not in path.read_text(encoding="utf-8"), path
 
 
 def test_main_keyboard_interrupt_is_clean(monkeypatch, capsys):
