@@ -23,8 +23,9 @@ from core import BloodHoundAnalyzer
 from utils.findings import ReportSummary, RunMeta
 from utils.formatting import print_banner
 from utils.neo4j import Neo4jConnectionError
-from utils.redaction import MASK, RedactingFormatter, redact, register_secret
+from utils.redaction import MASK, RedactingFormatter, clear_secrets, redact, register_secret
 from utils.redaction import sanitize_url as _sanitize_bolt_url
+from utils.redaction import userinfo_password as _bolt_userinfo_password
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 
 _LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -185,18 +186,41 @@ def _redact_token(token: str) -> tuple[str, str | None]:
                 attached = token[index + 1 :]
                 if not attached:
                     return token, kind
-                return f"{token[: index + 1]}{_mask_value(attached, kind)}", None
+                # argparse also accepts "-b=URL" and splits on the "=", so the
+                # separator must not be handed to the masker as part of a value.
+                sep, value = ("=", attached[1:]) if attached.startswith("=") else ("", attached)
+                return f"{token[: index + 1]}{sep}{_mask_value(value, kind)}", None
             if char in _VALUE_SHORT_OPTS:
                 break
     return token, None
 
 
-def _redact_argv(argv: Sequence[str]) -> list[str]:
+def _strip_secrets(token: str, secrets: Sequence[str]) -> str:
+    """Mask every known secret *value* found anywhere inside ``token``."""
+    for secret in secrets:
+        token = token.replace(secret, MASK)
+    return token
+
+
+def _resolved_secrets(args) -> list[str]:
+    """Every credential this run actually resolved, longest first.
+
+    Longest first so that a secret containing another is masked whole.
+    """
+    values = {args.password or "", _bolt_userinfo_password(args.bolt or "")}
+    return sorted((v for v in values if v), key=len, reverse=True)
+
+
+def _redact_argv(argv: Sequence[str], secrets: Sequence[str] = ()) -> list[str]:
     """Copy ``argv`` with every credential-bearing value masked.
 
-    Covers all four spellings argparse accepts — ``-p PW``, ``-pPW``,
-    ``--password PW`` and ``--password=PW`` — plus the same forms of ``--bolt``,
-    whose URL may embed the password as userinfo.
+    Two independent layers, because enumerating how argparse can spell an option
+    is not a defence:
+
+    1. A positional pass masks the argument of ``-p``/``--password`` and of
+       ``--bolt``, whose URL may carry the password as userinfo.
+    2. Every value in ``secrets`` — the credentials argparse actually resolved —
+       is then stripped from every token, whatever the spelling that carried it.
     """
     redacted: list[str] = []
     owed: str | None = None
@@ -207,7 +231,7 @@ def _redact_argv(argv: Sequence[str]) -> list[str]:
             continue
         rendered, owed = _redact_token(token)
         redacted.append(rendered)
-    return redacted
+    return [_strip_secrets(token, secrets) for token in redacted]
 
 
 def _build_run_meta(args, started_at: float) -> RunMeta:
@@ -218,7 +242,7 @@ def _build_run_meta(args, started_at: float) -> RunMeta:
         host = socket.gethostname()
     except OSError:
         host = ""
-    redacted_argv = _redact_argv(sys.argv)
+    redacted_argv = _redact_argv(sys.argv, _resolved_secrets(args))
     return RunMeta(
         tool_version=_CLI_VERSION,
         started_at=started.isoformat(timespec="seconds"),
@@ -266,8 +290,11 @@ def main():
     started_at = time.time()
     try:
         args = parse_args()
-        # Teach every log handler the resolved password before anything can log.
+        # Teach every log handler both resolved credentials — the one given on
+        # the command line and the one embedded in the bolt URL — before
+        # anything can log.
         register_secret(args.password)
+        register_secret(_bolt_userinfo_password(args.bolt))
         # Backward compat: --format json implies --quiet and (if --report not
         # given) keeps emitting the legacy stdout JSON payload.
         legacy_json = args.format == "json"
@@ -339,6 +366,10 @@ def main():
             file=sys.stderr,
         )
         return 1
+    finally:
+        # Runs after every handler above has logged, so nothing is left in the
+        # process-global registry for a later run to accumulate on.
+        clear_secrets()
 
 
 if __name__ == "__main__":
