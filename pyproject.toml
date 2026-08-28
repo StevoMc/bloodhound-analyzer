@@ -72,6 +72,8 @@ dev = [
     "pytest-cov>=5.0",
     "ruff>=0.6.0",
     "mypy>=1.0",
+    "pyyaml>=6.0.3",
+    "types-pyyaml>=6.0.12.20260815",
 ]
 
 [tool.uv]
@@ -139,7 +141,7 @@ show_missing = true
 skip_covered = true
 # Ratchet: may only ever increase. Honoured by `pytest --cov`; override on the
 # command line with --cov-fail-under only to raise it.
-fail_under = 73
+fail_under = 74
 exclude_lines = [
     "pragma: no cover",
     "raise NotImplementedError",
