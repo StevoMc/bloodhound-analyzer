@@ -53,7 +53,9 @@ credentials.json
 *.log
 bh-report-*/
 
-# Gauntlet Loop per-round artefacts (transient; plan/bar/memory stay tracked)
+# Gauntlet Loop per-round artefacts. Scratch is transient, but critic verdicts
+# are the durable record of what still needs fixing - keep those tracked.
 .gauntlet/rounds/*
 !.gauntlet/rounds/README.md
+!.gauntlet/rounds/*-critic.md
 .gauntlet/tmp/
