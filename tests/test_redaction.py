@@ -331,6 +331,30 @@ def test_formatter_leaves_the_generated_frame_of_a_record_alone():
     assert rendered == f"2026-08-28 12:00:00,000 - utils.neo4j - INFO - connected as {MASK}"
 
 
+def test_formatter_scrubs_a_stack_dump():
+    """logger.error(..., stack_info=True) renders frames no call site sees."""
+    register_secret(_SECRET)
+    record = logging.LogRecord(
+        name="t", level=logging.ERROR, pathname=__file__, lineno=1, msg="x", args=(), exc_info=None
+    )
+    record.stack_info = f"Stack (most recent call last):\n  password={_SECRET}"
+    rendered = RedactingFormatter("%(message)s").format(record)
+    assert "Stack (most recent call last)" in rendered
+    assert _SECRET not in rendered
+
+
+def test_formatter_scrubs_a_preformatted_exception_text():
+    """A handler upstream may already have rendered exc_text onto the record."""
+    register_secret(_SECRET)
+    record = logging.LogRecord(
+        name="t", level=logging.ERROR, pathname=__file__, lineno=1, msg="x", args=(), exc_info=None
+    )
+    record.exc_text = f"Traceback: RuntimeError: boom {_SECRET}"
+    rendered = RedactingFormatter("%(message)s").format(record)
+    assert "RuntimeError" in rendered
+    assert _SECRET not in rendered
+
+
 def test_formatter_scrubs_an_exception_traceback():
     """No call site can pre-sanitise a traceback, so the formatter must."""
     register_secret(_SECRET)
@@ -430,8 +454,11 @@ def test_sanitize_url_withholds_a_url_whose_credential_it_cannot_locate():
 
 
 def test_sanitize_url_ignores_an_empty_entry_in_the_secret_list():
-    """An empty string matches ":@" everywhere; it must never pin a boundary."""
+    """An empty string makes the marker ":@"; it must never pin a boundary."""
     url = f"bolt://neo4j:{_SECRET}@dc01:7687/neo4j"
+    # The empty entry is skipped and the RFC split does the work; a leading ""
+    # that pinned a boundary would truncate the URL at the first ":@" instead.
+    assert sanitize_url(url, [""]) == "bolt://dc01:7687/neo4j"
     assert sanitize_url(url, ["", _SECRET]) == "bolt://dc01:7687/neo4j"
 
 
