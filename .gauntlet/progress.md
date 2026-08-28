@@ -48,3 +48,58 @@ Full findings, with line references and reproduction commands, are in
 Round 4 builder on `chore/gauntlet-wave0-gate`, against
 `.gauntlet/rounds/wave0-round3-critic.md`. Two rounds remain of the 5-round
 ceiling. Do **not** merge Wave 0 until a critic returns `VERDICT: PASS`.
+
+## Resuming on another machine
+
+Nothing has been pushed. `origin/master` is still at `48d5d28`; local `master`
+and the Wave 0 branch exist only on the original machine, so the transfer has to
+carry git history, not just a working copy.
+
+**1. On the source machine — create a bundle** (single file, all refs, no remote
+or credentials needed):
+
+```bash
+git bundle create /tmp/bhqc-gauntlet.bundle --all
+git bundle verify /tmp/bhqc-gauntlet.bundle
+```
+
+**2. Move `bhqc-gauntlet.bundle`** by any means (scp, USB, syncthing).
+
+**3. On the target machine — restore:**
+
+```bash
+git clone /path/to/bhqc-gauntlet.bundle bloodhound-analyzer
+cd bloodhound-analyzer
+git remote set-url origin https://github.com/StevoMc/bloodhound-analyzer.git
+git checkout chore/gauntlet-wave0-gate
+
+# repo-local identity is NOT carried by the bundle - re-set it
+git config user.name  "StevoMc"
+git config user.email "stevenmc59@gmail.com"
+
+# .venv is deliberately not transferred; rebuild from the lockfile
+uv sync
+make check          # must exit 0
+```
+
+**Do not copy `.venv/`, `__pycache__/` or the tool caches.** They are
+platform-specific; `uv sync` reproduces the environment exactly from `uv.lock`.
+
+**4. Confirm you landed on the same state:**
+
+| Check | Expected |
+| --- | --- |
+| `git rev-parse --short master` | `1f2e168` |
+| `git rev-list --count master..HEAD` | `23` |
+| `git status --porcelain` | empty |
+| `make check` | exit 0 |
+| `uv run pytest -q` | 331 passed |
+| `uv run pytest --cov -q` | 72.27%, floor 72 |
+
+**5. Re-brief the agent.** Conversation history and VS Code's memory store do not
+travel — they live under a workspace-hash path in `.vscode-server`. Everything
+needed to resume is in the repo instead. Point the new session at, in order:
+`.gauntlet/PLAN.md`, `.gauntlet/BAR.md`, `.gauntlet/memory/orchestrator.md`,
+this file, then `.gauntlet/rounds/wave0-round3-critic.md` as the task list, and
+`.gauntlet/templates/` for the builder/critic/QA briefs.
+
