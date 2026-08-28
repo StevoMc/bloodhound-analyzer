@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from cli import __version__ as _CLI_VERSION
 from cli import parse_args
@@ -27,7 +28,14 @@ from core import BloodHoundAnalyzer
 from utils.findings import ReportSummary, RunMeta
 from utils.formatting import print_banner
 from utils.neo4j import Neo4jConnectionError
-from utils.redaction import MASK, RedactingFormatter, redact, register_secret, unregister_secret
+from utils.redaction import (
+    MASK,
+    RedactingFormatter,
+    maskable,
+    redact,
+    register_secret,
+    unregister_secret,
+)
 from utils.redaction import sanitize_url as _sanitize_bolt_url
 from utils.redaction import userinfo_password as _bolt_userinfo_password
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
@@ -169,21 +177,32 @@ class _PrivateFileHandler(logging.FileHandler):
         return os.fdopen(fd, "a", encoding=self.encoding)
 
 
-def _attach_log_file(path: str) -> None:
-    """Add a FileHandler so stderr logs are mirrored to ``path``."""
+def _attach_log_file(path: str) -> logging.Handler:
+    """Add a handler mirroring stderr logs to ``path``; return it for detaching."""
     try:
         expanded = Path(path).expanduser()
         if not expanded.name:
             raise OSError(errno.EISDIR, "is a directory, not a file")
-        handler: logging.Handler = _PrivateFileHandler(expanded.parent, expanded.name)
+        if path == os.devnull:
+            # "--log-file /dev/null" is the ordinary idiom for "discard these".
+            # The S_ISREG guard exists to refuse a *planted* non-regular target,
+            # not to refuse the sink the operator explicitly asked for; a
+            # NullHandler grants it without opening a descriptor at all.
+            handler: logging.Handler = logging.NullHandler()
+        else:
+            handler = _PrivateFileHandler(expanded.parent, expanded.name)
     except (OSError, RuntimeError, ValueError) as e:
         # expanduser raises RuntimeError for an unknown user and mkdir raises
         # FileExistsError; both must leave by the clean SystemExit path rather
         # than as a traceback through the generic handler in main().
         detail = e.strerror if isinstance(e, OSError) and e.strerror else str(e)
-        raise SystemExit(f"--log-file {path} cannot be opened: {detail}") from e
+        # The path is user input and may itself embed the credential
+        # ("--log-file /tmp/bhqc-Summer2026!.log"); SystemExit's message goes to
+        # stderr unformatted, so no handler's formatter can scrub it later.
+        raise SystemExit(redact(f"--log-file {path} cannot be opened: {detail}")) from e
     handler.setFormatter(RedactingFormatter(_LOG_FORMAT))
     logging.getLogger().addHandler(handler)
+    return handler
 
 
 def _emit_legacy_json(report: ReportSummary) -> None:
@@ -214,12 +233,13 @@ def _is_option_like(token: str) -> bool:
     return not _NEGATIVE_NUMBER_RE.match(token)
 
 
-def _mask_value(value: str, kind: str) -> str:
+def _mask_value(value: str, kind: str, secrets: Sequence[str] = ()) -> str:
     if kind != "url":
         return MASK
-    # A URL too malformed to rebuild is withheld rather than rendered as an
-    # empty string, which reads as a user-supplied empty argument.
-    return _sanitize_bolt_url(value) or MASK
+    # A URL too malformed to rebuild — or one whose userinfo could not be
+    # located — is withheld rather than rendered as an empty string, which reads
+    # as a user-supplied empty argument.
+    return _sanitize_bolt_url(value, secrets) or MASK
 
 
 def _long_opt_kind(name: str) -> str | None:
@@ -228,7 +248,7 @@ def _long_opt_kind(name: str) -> str | None:
     return kinds.pop() if len(kinds) == 1 else None
 
 
-def _redact_token(token: str) -> tuple[str, str | None]:
+def _redact_token(token: str, secrets: Sequence[str] = ()) -> tuple[str, str | None]:
     """Redact one token; also report the kind owed by the *following* token."""
     if token.startswith("--"):
         name, sep, value = token.partition("=")
@@ -236,7 +256,7 @@ def _redact_token(token: str) -> tuple[str, str | None]:
         if kind is None:
             return token, None
         if sep:
-            return f"{name}={_mask_value(value, kind)}", None
+            return f"{name}={_mask_value(value, kind, secrets)}", None
         return token, kind
     if token.startswith("-") and len(token) > 1:
         for index, char in enumerate(token[1:], start=1):
@@ -248,16 +268,23 @@ def _redact_token(token: str) -> tuple[str, str | None]:
                 # argparse also accepts "-b=URL" and splits on the "=", so the
                 # separator must not be handed to the masker as part of a value.
                 sep, value = ("=", attached[1:]) if attached.startswith("=") else ("", attached)
-                return f"{token[: index + 1]}{sep}{_mask_value(value, kind)}", None
+                return f"{token[: index + 1]}{sep}{_mask_value(value, kind, secrets)}", None
             if char in _VALUE_SHORT_OPTS:
                 break
     return token, None
 
 
 def _strip_secrets(token: str, secrets: Sequence[str]) -> str:
-    """Mask every known secret *value* found anywhere inside ``token``."""
+    """Mask every known secret *value* found anywhere inside ``token``.
+
+    Shares ``maskable`` with the log-record registry, so the minimum length is
+    enforced on both by-value layers or on neither. Round 3 floored the registry
+    alone, which left a 2-character password stripped from the run record and
+    intact in every log line.
+    """
     for secret in secrets:
-        token = token.replace(secret, MASK)
+        if maskable(secret):
+            token = token.replace(secret, MASK)
     return token
 
 
@@ -266,7 +293,11 @@ def _resolved_secrets(args) -> list[str]:
 
     Longest first so that a secret containing another is masked whole.
     """
-    values = {args.password or "", _bolt_userinfo_password(args.bolt or "")}
+    embedded = _bolt_userinfo_password(args.bolt or "")
+    # Percent-encoding is the documented way to put "/" or "@" in a --bolt
+    # password, so the decoded form is what the driver authenticates with and
+    # what a driver-side error message can quote back at us. Register both.
+    values = {args.password or "", embedded, unquote(embedded) if embedded else ""}
     return sorted((v for v in values if v), key=len, reverse=True)
 
 
@@ -285,29 +316,48 @@ def _redact_argv(argv: Sequence[str], secrets: Sequence[str] = ()) -> list[str]:
     owed: str | None = None
     for token in argv:
         if owed is not None and not _is_option_like(token):
-            redacted.append(_mask_value(token, owed))
+            redacted.append(_mask_value(token, owed, secrets))
             owed = None
             continue
-        rendered, owed = _redact_token(token)
+        rendered, owed = _redact_token(token, secrets)
         redacted.append(rendered)
     return [_strip_secrets(token, secrets) for token in redacted]
 
 
-def _redact_meta(meta: RunMeta, secrets: Sequence[str]) -> RunMeta:
-    """Strip every resolved secret from every string field of ``meta``.
+# Every field of RunMeta, classified by where its content comes from. The three
+# sets must together cover the dataclass exactly; tests/test_main.py fails if a
+# new field belongs to none of them, so "no field can be added unprotected"
+# holds without anyone remembering to patch a second call site.
+#
+# Round 3 asked for that guarantee and round 4 delivered it as a blanket
+# substring replace over *all* string fields, which is why a password of "2026"
+# rewrote every timestamp to "***-08-28…", "neo4j" ate the scheme and every
+# logger name, "7687" ate the port, and the hostname ate ``host`` and every path
+# in the log — the exact fields an operator reads during triage.
+#
+# Free-form user input, blind-replaced by value.
+_USER_INPUT_META_FIELDS = frozenset({"domain_filter", "heavy", "limit", "argv"})
+# User input whose credential is removed *structurally* at construction by
+# sanitize_url, which keeps the scheme, host, port and path byte-exact. Blind
+# replacement on top would protect nothing (the credential is already gone) and
+# would blank whichever of those the password happened to equal.
+_SANITIZED_META_FIELDS = frozenset({"bolt_url"})
+# Produced by this process, never by an argument. Nothing here can carry a
+# credential, so nothing here may be rewritten because one looks like it.
+_GENERATED_META_FIELDS = frozenset(
+    {"schema_version", "tool_version", "started_at", "finished_at", "duration_seconds", "host"}
+)
 
-    Applied once, over ``dataclasses.fields``, so a field added to ``RunMeta``
-    later is protected without anyone remembering to patch a second call site.
-    Round 3 masked ``argv`` and left ``bolt_url`` — its sibling on the very same
-    dataclass — holding a credential the redactor had already resolved.
-    """
+
+def _redact_meta(meta: RunMeta, secrets: Sequence[str]) -> RunMeta:
+    """Strip every resolved secret from the user-input fields of ``meta``."""
     scrubbed: dict[str, Any] = {}
-    for field in dataclasses.fields(meta):
-        value = getattr(meta, field.name)
+    for name in _USER_INPUT_META_FIELDS:
+        value = getattr(meta, name)
         if isinstance(value, str):
-            scrubbed[field.name] = _strip_secrets(value, secrets)
+            scrubbed[name] = _strip_secrets(value, secrets)
         elif isinstance(value, tuple):
-            scrubbed[field.name] = tuple(
+            scrubbed[name] = tuple(
                 _strip_secrets(item, secrets) if isinstance(item, str) else item for item in value
             )
     return dataclasses.replace(meta, **scrubbed)
@@ -327,7 +377,7 @@ def _build_run_meta(args, started_at: float) -> RunMeta:
         started_at=started.isoformat(timespec="seconds"),
         finished_at=finished.isoformat(timespec="seconds"),
         duration_seconds=(finished - started).total_seconds(),
-        bolt_url=_sanitize_bolt_url(args.bolt),
+        bolt_url=_sanitize_bolt_url(args.bolt, secrets),
         domain_filter=args.domain or "",
         heavy=bool(args.heavy),
         limit=None if args.no_limit else int(args.limit),
@@ -369,6 +419,7 @@ def main():
     """Main entry point for BloodHound analyzer."""
     started_at = time.time()
     secrets: list[str] = []
+    log_handler: logging.Handler | None = None
     try:
         args = parse_args()
         # Teach every log handler both resolved credentials — the one the CLI
@@ -384,7 +435,7 @@ def main():
         want_reports = bool(args.report)
 
         if args.log_file:
-            _attach_log_file(args.log_file)
+            log_handler = _attach_log_file(args.log_file)
 
         # Capture stdout when quiet OR when txt-report is requested (so the
         # txt reporter can write the ANSI-stripped transcript).
@@ -449,6 +500,12 @@ def main():
         )
         return 1
     finally:
+        # main() is importable and may run more than once per process. A handler
+        # left on the root logger duplicates every record of the next run into
+        # this run's file and leaks its descriptor.
+        if log_handler is not None:
+            logging.getLogger().removeHandler(log_handler)
+            log_handler.close()
         # Release only what this run registered. clear_secrets() wiped the
         # process-global registry outright, so an overlapping run — main() is
         # importable — lost its redaction the moment this one exited.

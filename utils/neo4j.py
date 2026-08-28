@@ -4,7 +4,7 @@ from typing import Any
 
 from py2neo import Graph
 
-from utils.redaction import redact, sanitize_url
+from utils.redaction import MASK, redact, sanitize_url, userinfo_password
 
 try:
     # py2neo version compatibility: some versions expose errors differently
@@ -59,8 +59,11 @@ class Neo4jConnection:
         self.max_retries = max_retries
         self.connect_timeout = connect_timeout
         # Every message built below uses this form; the raw URL may embed the
-        # password as userinfo and must never reach a log or an exception.
-        safe_url = sanitize_url(bolt_url)
+        # password as userinfo and must never reach a log or an exception. Both
+        # credentials this connection knows are handed over, because locating a
+        # userinfo span by value is the only way to find one whose password
+        # contains "/" — no parse of the URL can see it.
+        safe_url = sanitize_url(bolt_url, (password, userinfo_password(bolt_url))) or MASK
 
         # Apply socket-level default timeout so py2neo's blocking connect
         # cannot hang forever on an unreachable host.
