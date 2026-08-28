@@ -20,6 +20,7 @@ import warnings
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TextIO
+from urllib.parse import urlsplit
 
 __all__ = ["CliError", "parse_args", "resolve_password"]
 
@@ -75,6 +76,13 @@ def _bolt_url(value: str) -> str:
         raise argparse.ArgumentTypeError(
             f"scheme must be one of: {', '.join(_BOLT_SCHEMES)}",
         )
+    try:
+        # SplitResult.port raises on a non-numeric or out-of-range port. Fail here,
+        # at parse time, rather than after a full analysis run has been completed.
+        _ = urlsplit(value).port
+    except ValueError as e:
+        # CPython quotes only the port substring, so no userinfo can leak.
+        raise argparse.ArgumentTypeError(f"invalid port: {e}") from e
     return value
 
 

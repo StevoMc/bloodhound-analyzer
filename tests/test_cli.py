@@ -176,6 +176,35 @@ def test_bolt_url_rejects_invalid(value):
         cli._bolt_url(value)
 
 
+@pytest.mark.parametrize(
+    "value",
+    ["bolt://host:99999", "bolt://host:notaport", "bolt://host:-1", "bolt://host:7687x"],
+)
+def test_bolt_url_rejects_unparseable_port(value):
+    """A bad port must fail at parse time, not mid-run after a completed analysis."""
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli._bolt_url(value)
+
+
+def test_bolt_url_port_error_does_not_echo_credentials():
+    with pytest.raises(argparse.ArgumentTypeError) as excinfo:
+        cli._bolt_url("bolt://neo4j:sup3r-s3cret-pw@dc01.corp.local:99999")
+    assert "sup3r-s3cret-pw" not in str(excinfo.value)
+
+
+def test_bolt_url_accepts_ipv6_literal():
+    assert cli._bolt_url("bolt://[::1]:7687") == "bolt://[::1]:7687"
+
+
+def test_invalid_bolt_port_via_argparse_exits(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-b", "bolt://host:99999", "-p", "pw"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "--bolt" in err and "port" in err
+
+
 # ---------------------------------------------------------------------------
 # Numeric validators
 # ---------------------------------------------------------------------------
