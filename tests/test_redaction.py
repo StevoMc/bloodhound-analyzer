@@ -1,6 +1,7 @@
 """Tests for utils.redaction — the single choke point for credential masking."""
 
 import logging
+import threading
 
 import pytest
 
@@ -11,6 +12,7 @@ from utils.redaction import (
     redact,
     register_secret,
     sanitize_url,
+    userinfo_password,
 )
 
 _SECRET = "sup3r-s3cret-pw"
@@ -69,6 +71,46 @@ def test_sanitize_url_on_unterminated_ipv6_literal():
     assert sanitize_url("bolt://[::1") == ""
 
 
+def test_sanitize_url_keeps_port_zero():
+    """0 is a real port; a falsy check would silently drop it from the record."""
+    assert sanitize_url("bolt://host:0") == "bolt://host:0"
+
+
+def test_sanitize_url_without_an_authority_stays_a_url():
+    assert sanitize_url("bolt://") == "bolt://"
+
+
+def test_sanitize_url_does_not_echo_a_url_it_cannot_parse():
+    """argparse accepts "-b=URL"; a leading "=" makes urlsplit see a bare path,
+    and echoing that path back would hand the credential straight to a report.
+    """
+    assert sanitize_url(f"=bolt://neo4j:{_SECRET}@dc01:7687") == ""
+
+
+# ---------------------------------------------------------------------------
+# userinfo_password
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (f"bolt://neo4j:{_SECRET}@dc01:7687", _SECRET),
+        # The userinfo ends at the *last* "@" of the netloc, as CPython splits it.
+        ("bolt://neo4j:pa@ss@dc01:7687", "pa@ss"),
+        # A "/" ends the netloc, so this shape needs the bolt-specific sweep.
+        ("bolt://neo4j:pa/ss@dc01:7687", "pa/ss"),
+        ("neo4j+ssc://neo4j:pw@dc01:7687", "pw"),
+        ("bolt://neo4j@dc01:7687", ""),
+        ("bolt://dc01:7687", ""),
+        ("bolt://dc01:7687/path@x", ""),
+        ("", ""),
+    ],
+)
+def test_userinfo_password_resolves_the_embedded_credential(url, expected):
+    assert userinfo_password(url) == expected
+
+
 # ---------------------------------------------------------------------------
 # redact / register_secret
 # ---------------------------------------------------------------------------
@@ -77,6 +119,37 @@ def test_sanitize_url_on_unterminated_ipv6_literal():
 def test_redact_masks_url_userinfo():
     text = f"cannot reach bolt://neo4j:{_SECRET}@dc01.corp.local:7687"
     assert redact(text) == "cannot reach bolt://dc01.corp.local:7687"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # "@" in the password: a pattern that stops at the first "@" leaves the
+        # rest of the credential behind.
+        ("bolt://neo4j:pa@ss@dc01:7687", "bolt://dc01:7687"),
+        # "/" in the password ends the netloc, hiding it from that pattern too.
+        ("bolt://neo4j:pa/ss@dc01:7687", "bolt://dc01:7687"),
+        ("neo4j+s://neo4j:pa/s/s@dc01:7687", "neo4j+s://dc01:7687"),
+        ("connect to bolt://neo4j:p@ss@dc01:7687 failed", "connect to bolt://dc01:7687 failed"),
+    ],
+)
+def test_redact_masks_awkward_userinfo_passwords(text, expected):
+    assert redact(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # An "@" in a path is not a credential; masking it destroys evidence.
+        "https://example.com:8080/mail@corp.local",
+        "see https://corp.example/reports/user@corp.local for detail",
+        "sAMAccountName svc@corp.local",
+        # host:port/path@x has the same shape as user:pass/word@host.
+        "bolt://dc01:7687/path@x",
+    ],
+)
+def test_redact_leaves_an_at_sign_outside_userinfo_alone(text):
+    assert redact(text) == text
 
 
 def test_redact_masks_a_registered_secret():
@@ -98,6 +171,53 @@ def test_clear_secrets_forgets_registrations():
     register_secret(_SECRET)
     clear_secrets()
     assert _SECRET in redact(_SECRET)
+
+
+@pytest.mark.parametrize("value", ["a", "ab"])
+def test_register_secret_ignores_a_value_too_short_to_mask_safely(value):
+    """Blind replacement of a 1-2 character secret rewrites every log line."""
+    register_secret(value)
+    assert redact("a stable diagnostic about a batch") == "a stable diagnostic about a batch"
+
+
+def test_redact_masks_an_overlapping_secret_whole():
+    """Longest first, so a secret that contains another cannot leave a tail."""
+    register_secret("s3cret")
+    register_secret("s3cret-and-more")
+    assert redact("s3cret-and-more") == MASK
+
+
+def test_registering_while_redacting_does_not_raise():
+    """redact() iterates the registry; an unguarded set raises mid-iteration."""
+    for i in range(500):
+        register_secret(f"preloaded-secret-{i}")
+
+    stop = threading.Event()
+    failures: list[BaseException] = []
+
+    def register_more() -> None:
+        for i in range(2000):
+            if stop.is_set():
+                return
+            try:
+                register_secret(f"late-secret-{i}")
+            except BaseException as exc:
+                failures.append(exc)
+                return
+
+    writer = threading.Thread(target=register_more)
+    writer.start()
+    try:
+        for _ in range(50):
+            redact("a log line that mentions nothing sensitive")
+    except RuntimeError as exc:
+        failures.append(exc)
+    finally:
+        stop.set()
+        writer.join(timeout=10)
+
+    assert not writer.is_alive()
+    assert not failures
 
 
 # ---------------------------------------------------------------------------
