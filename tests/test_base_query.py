@@ -1,5 +1,6 @@
 """Tests for BaseQuery class."""
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -102,9 +103,12 @@ class TestBaseQuery:
     def test_format_results_default_is_noop(self, mock_neo4j_connection, capsys):
         """format_results() is now a documented no-op (most subclasses format inline)."""
         query = ConcreteQuery(connection=mock_neo4j_connection)
-        # Should neither raise nor produce output.
-        query.format_results([])
-        query.format_results([{"x": 1}])
+        # Bound through an object-returning alias: mypy rejects asserting on the
+        # value of a call annotated -> None, but the no-op contract is the point.
+        format_results: Callable[[list[dict[str, Any]]], object] = query.format_results
+        # Should neither raise, return anything, nor produce output.
+        assert format_results([]) is None
+        assert format_results([{"x": 1}]) is None
         captured = capsys.readouterr()
         assert captured.out == ""
         assert captured.err == ""
