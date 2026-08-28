@@ -1,6 +1,7 @@
 """Tests for utils.redaction — the single choke point for credential masking."""
 
 import logging
+import sys
 import threading
 
 import pytest
@@ -189,14 +190,14 @@ def test_redact_masks_an_overlapping_secret_whole():
 
 def test_registering_while_redacting_does_not_raise():
     """redact() iterates the registry; an unguarded set raises mid-iteration."""
-    for i in range(500):
+    for i in range(2000):
         register_secret(f"preloaded-secret-{i}")
 
     stop = threading.Event()
     failures: list[BaseException] = []
 
     def register_more() -> None:
-        for i in range(2000):
+        for i in range(200_000):
             if stop.is_set():
                 return
             try:
@@ -205,16 +206,21 @@ def test_registering_while_redacting_does_not_raise():
                 failures.append(exc)
                 return
 
+    # Force the interpreter to switch threads constantly, so the writer really
+    # does land inside the reader's pass over the registry.
+    previous_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
     writer = threading.Thread(target=register_more)
     writer.start()
     try:
-        for _ in range(50):
+        for _ in range(20):
             redact("a log line that mentions nothing sensitive")
     except RuntimeError as exc:
         failures.append(exc)
     finally:
         stop.set()
         writer.join(timeout=10)
+        sys.setswitchinterval(previous_interval)
 
     assert not writer.is_alive()
     assert not failures
