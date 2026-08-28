@@ -9,6 +9,7 @@ import pytest
 from utils.findings import SCHEMA_VERSION, Finding, QuerySummaryRow, ReportContext, ReportSummary
 from utils.reporters import CsvReporter, JsonReporter, MarkdownReporter, TxtReporter
 from utils.reporters.base import safe_filename
+from utils.reporters.txt_reporter import _format_finding_line, strip_ansi
 
 
 def _ctx(tmp_path: Path, *, transcript: str | None = None) -> ReportContext:
@@ -172,3 +173,53 @@ def test_txt_meta_block_strips_ansi_from_run_metadata():
     rendered = TxtReporter._render_synthetic(report)
     assert "\x1b" not in rendered
     assert "dc01" in rendered
+
+
+# ---------------------------------------------------------------------------
+# ANSI injection — every field below is attacker-controlled AD data
+# ---------------------------------------------------------------------------
+
+# "\x1b[2J\x1b[H" clears the operator's terminal and homes the cursor; the OSC
+# form rewrites the window title; "\x1b[31m" recolours whatever follows. All
+# three fire when a report is read with `cat`.
+_WIPE = "\x1b[2J\x1b[HWIPED"
+_TITLE_SET = "\x1b]0;pwned\x07host"
+_COLOUR = "\x1b[31mRED\x1b[0m"
+
+
+@pytest.mark.parametrize("payload", [_WIPE, _TITLE_SET, _COLOUR, "\x1bc", "\x1b]0;unterminated"])
+def test_strip_ansi_removes_csi_osc_and_bare_escapes(payload):
+    assert "\x1b" not in strip_ansi(payload)
+
+
+def test_txt_finding_line_strips_ansi_from_every_attacker_controlled_field():
+    """MEDIUM 8: the ANSI fix landed on the meta block and skipped the sink that
+    renders the findings themselves — the only part of the file built from
+    directory data an attacker writes.
+    """
+    hostile = Finding(
+        query="q",
+        severity="critical",
+        title=_WIPE,
+        source=_TITLE_SET,
+        target=_COLOUR,
+        domain=_WIPE,
+        flags=(_COLOUR, _WIPE),
+        detail=_TITLE_SET,
+        extra={_COLOUR: _WIPE},
+    )
+    line = _format_finding_line(hostile)
+    assert "\x1b" not in line
+    assert "\x07" not in line
+    # The text itself survives; only the escapes are removed.
+    assert "WIPED" in line and "host" in line and "RED" in line
+
+
+def test_txt_report_file_contains_no_escape_sequences(tmp_path):
+    """End to end: what an operator actually cats."""
+    hostile = Finding(query="q", severity="critical", title=_WIPE, target=_TITLE_SET)
+    report = ReportSummary(
+        critical_total=1, info_total=0, queries=(), findings=(hostile,), meta=None
+    )
+    TxtReporter().write(report, _ctx(tmp_path))
+    assert "\x1b" not in (tmp_path / "report.txt").read_text(encoding="utf-8")
