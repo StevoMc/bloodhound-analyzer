@@ -3,6 +3,7 @@
 import logging
 import sys
 import threading
+import time
 
 import pytest
 
@@ -295,6 +296,30 @@ def test_formatter_scrubs_the_rendered_message():
     )
     record.msg = f"login as neo4j/{_SECRET} failed"
     assert _SECRET not in RedactingFormatter("%(message)s").format(record)
+
+
+def test_formatter_leaves_the_generated_frame_of_a_record_alone():
+    """HIGH 3, at the logging layer: blind-replacing the secret across the
+    *rendered* line meant a password of "2026" rewrote every timestamp to
+    "***-08-28 …" and "neo4j" turned every logger name into "utils.***".
+    """
+    for value in ("2026", "neo4j", "INFO"):
+        register_secret(value)
+    record = logging.LogRecord(
+        name="utils.neo4j",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="connected as %s",
+        args=("neo4j",),
+        exc_info=None,
+    )
+    record.created = time.mktime((2026, 8, 28, 12, 0, 0, 0, 0, -1))
+    record.msecs = 0.0
+    rendered = RedactingFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s").format(
+        record
+    )
+    assert rendered == f"2026-08-28 12:00:00,000 - utils.neo4j - INFO - connected as {MASK}"
 
 
 def test_formatter_scrubs_an_exception_traceback():
