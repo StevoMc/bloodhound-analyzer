@@ -8,12 +8,14 @@ import datetime as _dt
 import io
 import json
 import logging
+import os
+import re
 import socket
 import sys
 import time
+from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
 from cli import __version__ as _CLI_VERSION
 from cli import parse_args
@@ -21,12 +23,18 @@ from core import BloodHoundAnalyzer
 from utils.findings import ReportSummary, RunMeta
 from utils.formatting import print_banner
 from utils.neo4j import Neo4jConnectionError
+from utils.redaction import MASK, RedactingFormatter, redact, register_secret
+from utils.redaction import sanitize_url as _sanitize_bolt_url
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
+_LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+
+# Redaction lives in the formatter rather than the call sites so that exception
+# tracebacks — which no call site can pre-sanitise — are scrubbed as well.
+_console_handler = logging.StreamHandler()
+_console_handler.setFormatter(RedactingFormatter(_LOG_FORMAT))
+logging.getLogger().addHandler(_console_handler)
+logging.getLogger().setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
 
 
@@ -86,8 +94,10 @@ def _attach_log_file(path: str) -> None:
     """Add a FileHandler so stderr logs are mirrored to ``path``."""
     log_path = Path(path).expanduser().resolve()
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    # The log can carry directory contents, so create it private to the user.
+    os.close(os.open(log_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600))
     handler = logging.FileHandler(log_path, encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    handler.setFormatter(RedactingFormatter(_LOG_FORMAT))
     logging.getLogger().addHandler(handler)
 
 
@@ -101,16 +111,74 @@ def _emit_legacy_json(report: ReportSummary) -> None:
     sys.stdout.write("\n")
 
 
-def _sanitize_bolt_url(url: str) -> str:
-    """Return ``url`` with any embedded credentials stripped."""
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return ""
-    netloc = parts.hostname or ""
-    if parts.port:
-        netloc = f"{netloc}:{parts.port}"
-    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+# Long options carrying a credential, and how their value must be rendered.
+_LONG_OPT_KIND = {"--password": "secret", "--bolt": "url"}
+_SHORT_OPT_KIND = {"p": "secret", "b": "url"}
+# Every short option that consumes a value. Scanning a bundled cluster ("-vp")
+# has to stop at the first of these because the rest is that option's argument.
+_VALUE_SHORT_OPTS = frozenset("bdnopru")
+# argparse treats a lone "-", a negative number and anything containing a space
+# as a value rather than as an option.
+_NEGATIVE_NUMBER_RE = re.compile(r"^-\d+$|^-\d*\.\d+$")
+
+
+def _is_option_like(token: str) -> bool:
+    """True when argparse would read ``token`` as an option, not as a value."""
+    if not token.startswith("-") or token == "-" or " " in token:
+        return False
+    return not _NEGATIVE_NUMBER_RE.match(token)
+
+
+def _mask_value(value: str, kind: str) -> str:
+    return _sanitize_bolt_url(value) if kind == "url" else MASK
+
+
+def _long_opt_kind(name: str) -> str | None:
+    """Resolve a long option, honouring argparse's unambiguous abbreviations."""
+    kinds = {kind for opt, kind in _LONG_OPT_KIND.items() if opt.startswith(name)}
+    return kinds.pop() if len(kinds) == 1 else None
+
+
+def _redact_token(token: str) -> tuple[str, str | None]:
+    """Redact one token; also report the kind owed by the *following* token."""
+    if token.startswith("--"):
+        name, sep, value = token.partition("=")
+        kind = _long_opt_kind(name)
+        if kind is None:
+            return token, None
+        if sep:
+            return f"{name}={_mask_value(value, kind)}", None
+        return token, kind
+    if token.startswith("-") and len(token) > 1:
+        for index, char in enumerate(token[1:], start=1):
+            kind = _SHORT_OPT_KIND.get(char)
+            if kind is not None:
+                attached = token[index + 1 :]
+                if not attached:
+                    return token, kind
+                return f"{token[: index + 1]}{_mask_value(attached, kind)}", None
+            if char in _VALUE_SHORT_OPTS:
+                break
+    return token, None
+
+
+def _redact_argv(argv: Sequence[str]) -> list[str]:
+    """Copy ``argv`` with every credential-bearing value masked.
+
+    Covers all four spellings argparse accepts — ``-p PW``, ``-pPW``,
+    ``--password PW`` and ``--password=PW`` — plus the same forms of ``--bolt``,
+    whose URL may embed the password as userinfo.
+    """
+    redacted: list[str] = []
+    owed: str | None = None
+    for token in argv:
+        if owed is not None and not _is_option_like(token):
+            redacted.append(_mask_value(token, owed))
+            owed = None
+            continue
+        rendered, owed = _redact_token(token)
+        redacted.append(rendered)
+    return redacted
 
 
 def _build_run_meta(args, started_at: float) -> RunMeta:
@@ -121,22 +189,7 @@ def _build_run_meta(args, started_at: float) -> RunMeta:
         host = socket.gethostname()
     except OSError:
         host = ""
-    # Strip the password from argv before recording.
-    redacted_argv: list[str] = []
-    skip_next = False
-    for token in sys.argv:
-        if skip_next:
-            redacted_argv.append("***")
-            skip_next = False
-            continue
-        if token in ("-p", "--password"):
-            redacted_argv.append(token)
-            skip_next = True
-            continue
-        if token.startswith("--password="):
-            redacted_argv.append("--password=***")
-            continue
-        redacted_argv.append(token)
+    redacted_argv = _redact_argv(sys.argv)
     return RunMeta(
         tool_version=_CLI_VERSION,
         started_at=started.isoformat(timespec="seconds"),
@@ -184,6 +237,8 @@ def main():
     started_at = time.time()
     try:
         args = parse_args()
+        # Teach every log handler the resolved password before anything can log.
+        register_secret(args.password)
         # Backward compat: --format json implies --quiet and (if --report not
         # given) keeps emitting the legacy stdout JSON payload.
         legacy_json = args.format == "json"
@@ -236,7 +291,8 @@ def main():
         return _exit_code_for(args, report)
 
     except Neo4jConnectionError as e:
-        logger.error(f"Connection Error: {e}")
+        # utils.neo4j already sanitises; redact again so a future raiser cannot regress this.
+        logger.error(f"Connection Error: {redact(str(e))}")
         print(
             "\n\033[91m[!] Failed to connect to Neo4j. Run with --debug for details.\033[0m",
             file=sys.stderr,
