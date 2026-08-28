@@ -8,29 +8,38 @@ from pathlib import Path
 from utils.findings import Finding, ReportContext, ReportSummary
 from utils.reporters.base import Reporter, atomic_write_text, group_by_query
 
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# CSI (colour, cursor moves, "\x1b[2J" screen clear), OSC (window-title
+# rewrites, terminated by BEL or ST) and any remaining two-character escape.
+# All three reach the terminal when an operator runs `cat report.txt`.
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[@-Z\\-_]"
+    r"|\x1b."
+)
 
 
 def strip_ansi(text: str) -> str:
-    """Remove ANSI SGR escape sequences from ``text``."""
+    """Remove ANSI escape sequences from ``text``."""
     return _ANSI_RE.sub("", text)
 
 
 def _format_finding_line(f: Finding) -> str:
-    parts = [f.title]
+    """Render one finding. Every field here is attacker-controlled AD data."""
+    parts = [strip_ansi(f.title)]
     if f.source:
-        parts.append(f"source={f.source}")
+        parts.append(f"source={strip_ansi(f.source)}")
     if f.target:
-        parts.append(f"target={f.target}")
+        parts.append(f"target={strip_ansi(f.target)}")
     if f.domain:
-        parts.append(f"domain={f.domain}")
+        parts.append(f"domain={strip_ansi(f.domain)}")
     if f.flags:
-        parts.append(f"flags=[{', '.join(f.flags)}]")
+        parts.append(f"flags=[{', '.join(strip_ansi(flag) for flag in f.flags)}]")
     if f.detail:
-        parts.append(f.detail)
+        parts.append(strip_ansi(f.detail))
     if f.extra:
         # Compact key=value listing — extra is a dict of scalars.
-        kv = ", ".join(f"{k}={v}" for k, v in f.extra.items())
+        kv = ", ".join(f"{strip_ansi(str(k))}={strip_ansi(str(v))}" for k, v in f.extra.items())
         parts.append(f"extra={{{kv}}}")
     return "  - " + " | ".join(parts)
 
