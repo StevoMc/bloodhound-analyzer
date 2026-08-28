@@ -101,7 +101,9 @@ class HighPrivilegeChainQuery(BaseQuery):
                 },
             )
 
-        self.process_rows(results, handler, min_columns=3, on_empty=None, context="attack chain row")
+        self.process_rows(
+            results, handler, min_columns=3, on_empty=None, context="attack chain row"
+        )
 
     def _render_admin_to(self, results: list) -> None:
         if not results:
@@ -156,4 +158,6 @@ class HighPrivilegeChainQuery(BaseQuery):
                 extra={"nested_depth": int(depth) if depth is not None else None},
             )
 
-        self.process_rows(results, handler, min_columns=3, on_empty=None, context="nested-group row")
+        self.process_rows(
+            results, handler, min_columns=3, on_empty=None, context="nested-group row"
+        )

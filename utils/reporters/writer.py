@@ -41,9 +41,7 @@ def resolve_output_dir(
 
     if target.exists():
         if not target.is_dir():
-            raise OutputDirError(
-                f"--output-dir target exists and is not a directory: {target}"
-            )
+            raise OutputDirError(f"--output-dir target exists and is not a directory: {target}")
         if target.is_symlink():
             raise OutputDirError(f"--output-dir must not be a symlink: {target}")
         if require_empty and any(target.iterdir()) and not force:

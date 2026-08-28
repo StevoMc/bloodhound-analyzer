@@ -4,7 +4,7 @@
 UV ?= uv
 
 .DEFAULT_GOAL := help
-.PHONY: help install sync lock upgrade run test cov lint fmt typecheck check build clean distclean
+.PHONY: help install sync lock upgrade run test cov lint fmt fmt-check typecheck check build clean distclean
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*##"; printf "Targets:\n"} /^[a-zA-Z_-]+:.*##/ { printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -27,7 +27,7 @@ run: ## Run the CLI (pass args via ARGS="...")
 test: ## Run the test suite
 	$(UV) run pytest
 
-cov: ## Run tests with coverage
+cov: ## Run tests with coverage (fails under the floor in pyproject.toml)
 	$(UV) run pytest --cov
 
 lint: ## Lint with ruff
@@ -37,10 +37,13 @@ fmt: ## Format with ruff
 	$(UV) run ruff format .
 	$(UV) run ruff check --fix .
 
+fmt-check: ## Verify formatting without rewriting files
+	$(UV) run ruff format --check .
+
 typecheck: ## Static type-check with mypy
 	$(UV) run mypy .
 
-check: lint typecheck test ## Run lint, typecheck and tests
+check: lint fmt-check typecheck cov ## Run every quality gate
 
 build: ## Build wheel + sdist into dist/
 	$(UV) build

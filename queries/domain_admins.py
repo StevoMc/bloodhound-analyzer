@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 
 from queries._registry import register_query
@@ -57,10 +58,8 @@ class DomainAdminsQuery(BaseQuery):
             try:
                 age_str = format_lastlogon_age(lastlogon)
                 extra["last_logon"] = age_str
-                try:
+                with contextlib.suppress(TypeError, ValueError):
                     extra["lastlogon_ts"] = int(lastlogon)
-                except (TypeError, ValueError):
-                    pass
                 suffix = f" (lastlog {age_str})"
             except (ValueError, TypeError, OSError, OverflowError) as exc:
                 logger.debug("Error formatting timestamp: %s", exc)

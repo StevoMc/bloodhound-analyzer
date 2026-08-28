@@ -646,8 +646,7 @@ def _safe_json(payload: Any) -> str:
     """
     raw = json.dumps(payload, default=str, ensure_ascii=False, separators=(",", ":"))
     return (
-        raw
-        .replace("<", "\\u003c")
+        raw.replace("<", "\\u003c")
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")
         .replace("\u2028", "\\u2028")
@@ -676,7 +675,13 @@ def _extra_cell(extra: object) -> str:
 def _search_blob(f: Finding) -> str:
     """Lower-cased haystack used by the JS free-text filter."""
     parts = [
-        f.query, f.severity, f.title, f.source, f.target, f.domain, f.detail,
+        f.query,
+        f.severity,
+        f.title,
+        f.source,
+        f.target,
+        f.domain,
+        f.detail,
         " ".join(f.flags),
         json.dumps(f.extra, default=str, sort_keys=True) if f.extra else "",
     ]
@@ -690,14 +695,16 @@ def _search_blob(f: Finding) -> str:
 
 def _toolbar(report: ReportSummary) -> str:
     queries = [r.query for r in report.queries]
-    options = "".join(
-        f"<option value='{_esc(q)}'>{_esc(q)}</option>" for q in queries
-    )
+    options = "".join(f"<option value='{_esc(q)}'>{_esc(q)}</option>" for q in queries)
     select = (
-        "<select id='query-filter' class='btn' aria-label='Filter by query'>"
-        "<option value='all'>All queries</option>"
-        f"{options}</select>"
-    ) if queries else ""
+        (
+            "<select id='query-filter' class='btn' aria-label='Filter by query'>"
+            "<option value='all'>All queries</option>"
+            f"{options}</select>"
+        )
+        if queries
+        else ""
+    )
     return (
         "<header class='top'><div class='inner'>"
         "<div class='brand'>BloodHound Analyzer "
@@ -773,8 +780,9 @@ def _meta_section(report: ReportSummary) -> str:
         return ""
     m = report.meta
 
-    def _row(label: str, value: str, *, mono: bool = False,
-             null: bool = False, raw: bool = False) -> str:
+    def _row(
+        label: str, value: str, *, mono: bool = False, null: bool = False, raw: bool = False
+    ) -> str:
         cls = []
         if mono:
             cls.append("mono")
@@ -785,8 +793,7 @@ def _meta_section(report: ReportSummary) -> str:
         return f"<dt>{_esc(label)}</dt><dd{cls_attr}>{body}</dd>"
 
     heavy_pill = (
-        "<span class='pill yes'>Yes</span>" if m.heavy
-        else "<span class='pill no'>No</span>"
+        "<span class='pill yes'>Yes</span>" if m.heavy else "<span class='pill no'>No</span>"
     )
     schema_pill = f"<span class='pill schema'>v{_esc(m.schema_version)}</span>"
     domain_value = (
@@ -904,14 +911,10 @@ def _findings_section(findings: tuple[Finding, ...]) -> str:
         rows: list[str] = []
         for f in items:
             blob = _esc(_search_blob(f))
-            target_cell = (
-                f"<code>{_esc(f.target)}</code>" if f.target else ""
-            )
+            target_cell = f"<code>{_esc(f.target)}</code>" if f.target else ""
             # Composite key used by the "Copy JSON" button to map visible
             # rows back to entries in the embedded JSON payload.
-            fkey = _esc(
-                "\x1f".join((f.query, f.severity, f.title, f.source, f.target))
-            )
+            fkey = _esc("\x1f".join((f.query, f.severity, f.title, f.source, f.target)))
             rows.append(
                 f"<tr data-sev='{f.severity}' data-search='{blob}' "
                 f"data-finding-key='{fkey}'>"

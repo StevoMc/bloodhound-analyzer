@@ -43,7 +43,9 @@ class BloodHoundAnalyzer:
             ValueError: If ``domain_filter`` is malformed.
         """
         self.connection = Neo4jConnection(
-            bolt_url=bolt_url, username=username, password=password,
+            bolt_url=bolt_url,
+            username=username,
+            password=password,
             connect_timeout=connect_timeout,
         )
         self.domain_filter = domain_filter
@@ -82,11 +84,7 @@ class BloodHoundAnalyzer:
 
         for row in results:
             try:
-                domain_name = (
-                    row[0]
-                    if isinstance(row, (list, tuple))
-                    else row.get("d.name", row)
-                )
+                domain_name = row[0] if isinstance(row, (list, tuple)) else row.get("d.name", row)
                 if domain_name:
                     print(f"[+] Domain name: \033[92m{domain_name}\033[0m")
             except (IndexError, TypeError, AttributeError) as exc:

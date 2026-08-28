@@ -58,9 +58,7 @@ class KrbtgtPasswordQuery(BaseQuery):
                 return
 
             last_set = datetime.fromtimestamp(ts, tz=UTC)
-            age_days = (
-                datetime.now(tz=UTC) - last_set
-            ).days
+            age_days = (datetime.now(tz=UTC) - last_set).days
             stamp = last_set.strftime("%Y-%m-%d")
 
             if age_days > self.WARN_DAYS:

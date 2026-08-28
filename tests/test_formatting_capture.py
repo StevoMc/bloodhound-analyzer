@@ -19,22 +19,36 @@ class _StubQuery:
         self.severity = "critical"
         self.finding_count = 0
 
-    def record(self, title, *, source="", target="", domain="", flags=None,
-               detail="", severity=None, extra=None, increment=True):
+    def record(
+        self,
+        title,
+        *,
+        source="",
+        target="",
+        domain="",
+        flags=None,
+        detail="",
+        severity=None,
+        extra=None,
+        increment=True,
+    ):
         if increment:
             self.finding_count += 1
         from utils.findings import Finding
-        self.sink.record(Finding(
-            query=self.query_name,
-            severity=severity or self.severity,
-            title=title,
-            source=source,
-            target=target,
-            domain=domain,
-            flags=tuple(flags) if flags else (),
-            detail=detail,
-            extra=dict(extra) if extra else {},
-        ))
+
+        self.sink.record(
+            Finding(
+                query=self.query_name,
+                severity=severity or self.severity,
+                title=title,
+                source=source,
+                target=target,
+                domain=domain,
+                flags=tuple(flags) if flags else (),
+                detail=detail,
+                extra=dict(extra) if extra else {},
+            )
+        )
 
 
 def test_print_critical_captures_to_sink():

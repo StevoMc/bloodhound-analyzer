@@ -4,16 +4,23 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime as _dt
+import errno
 import io
 import json
 import logging
+import os
+import re
 import socket
+import stat
 import sys
 import time
+from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from typing import Any
+from urllib.parse import unquote
 
 from cli import __version__ as _CLI_VERSION
 from cli import parse_args
@@ -21,12 +28,26 @@ from core import BloodHoundAnalyzer
 from utils.findings import ReportSummary, RunMeta
 from utils.formatting import print_banner
 from utils.neo4j import Neo4jConnectionError
+from utils.redaction import (
+    MASK,
+    RedactingFormatter,
+    maskable,
+    redact,
+    register_secret,
+    unregister_secret,
+)
+from utils.redaction import sanitize_url as _sanitize_bolt_url
+from utils.redaction import userinfo_password as _bolt_userinfo_password
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
+_LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+
+# Redaction lives in the formatter rather than the call sites so that exception
+# tracebacks — which no call site can pre-sanitise — are scrubbed as well.
+_console_handler = logging.StreamHandler()
+_console_handler.setFormatter(RedactingFormatter(_LOG_FORMAT))
+logging.getLogger().addHandler(_console_handler)
+logging.getLogger().setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
 
 
@@ -52,7 +73,7 @@ class _TeeStdout(io.TextIOBase):
                 with contextlib.suppress(Exception):
                     s.flush()
 
-    def isatty(self):  # pragma: no cover - trivial
+    def isatty(self):
         return bool(self._primary and getattr(self._primary, "isatty", lambda: False)())
 
 
@@ -82,15 +103,106 @@ def _exit_code_for(args, report: ReportSummary) -> int:
     return 0
 
 
-def _attach_log_file(path: str) -> None:
-    """Add a FileHandler so stderr logs are mirrored to ``path``."""
-    log_path = Path(path).expanduser().resolve()
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(log_path, encoding="utf-8")
-    handler.setFormatter(logging.Formatter(
-        "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-    ))
+def _open_log_dir(directory: Path) -> int:
+    """Open ``directory`` one component at a time, refusing any symlink.
+
+    ``Path.resolve()`` on the parent follows a symlink planted at a *directory*,
+    which is a more common plant than one at the log name itself. The returned
+    descriptor also pins the directory, so it cannot be swapped between this
+    check and the open that follows it.
+    """
+    parts = directory.parts
+    absolute = directory.is_absolute()
+    fd = os.open(parts[0] if absolute else ".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[1:] if absolute else parts:
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=fd)
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_private_log(name: str, dir_fd: int) -> int:
+    """Open ``name`` inside ``dir_fd`` as a private, single-linked regular file."""
+    flags = os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+    except FileExistsError:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        # O_WRONLY on a FIFO blocks until a reader appears; O_NONBLOCK above
+        # turns that into ENXIO, and this refuses any non-regular target.
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        # O_NOFOLLOW stops a symlink but not a hardlink to somebody else's file,
+        # which the append and the mode change below would silently rewrite.
+        if info.st_nlink != 1:
+            raise OSError(errno.EMLINK, "has more than one hard link")
+        if info.st_uid != os.getuid():
+            raise OSError(errno.EPERM, "is owned by another user")
+        os.fchmod(fd, 0o600)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+class _PrivateFileHandler(logging.FileHandler):
+    """``FileHandler`` for a log that may quote directory contents.
+
+    Every open re-validates the whole path rather than trusting an earlier
+    check, and re-applies ``0600`` because the mode argument of ``os.open``
+    only takes effect when the file is created.
+    """
+
+    def __init__(self, directory: Path, name: str) -> None:
+        self._directory = directory
+        self._name = name
+        super().__init__(directory / name, mode="a", encoding="utf-8")
+
+    def _open(self) -> io.TextIOWrapper:
+        dir_fd = _open_log_dir(self._directory)
+        try:
+            fd = _open_private_log(self._name, dir_fd)
+        finally:
+            os.close(dir_fd)
+        return os.fdopen(fd, "a", encoding=self.encoding)
+
+
+def _attach_log_file(path: str) -> logging.Handler:
+    """Add a handler mirroring stderr logs to ``path``; return it for detaching."""
+    try:
+        expanded = Path(path).expanduser()
+        if not expanded.name:
+            raise OSError(errno.EISDIR, "is a directory, not a file")
+        if path == os.devnull:
+            # "--log-file /dev/null" is the ordinary idiom for "discard these".
+            # The S_ISREG guard exists to refuse a *planted* non-regular target,
+            # not to refuse the sink the operator explicitly asked for; a
+            # NullHandler grants it without opening a descriptor at all.
+            handler: logging.Handler = logging.NullHandler()
+        else:
+            handler = _PrivateFileHandler(expanded.parent, expanded.name)
+    except (OSError, RuntimeError, ValueError) as e:
+        # expanduser raises RuntimeError for an unknown user and mkdir raises
+        # FileExistsError; both must leave by the clean SystemExit path rather
+        # than as a traceback through the generic handler in main().
+        detail = e.strerror if isinstance(e, OSError) and e.strerror else str(e)
+        # The path is user input and may itself embed the credential
+        # ("--log-file /tmp/bhqc-Summer2026!.log"); SystemExit's message goes to
+        # stderr unformatted, so no handler's formatter can scrub it later.
+        raise SystemExit(redact(f"--log-file {path} cannot be opened: {detail}")) from e
+    handler.setFormatter(RedactingFormatter(_LOG_FORMAT))
     logging.getLogger().addHandler(handler)
+    return handler
 
 
 def _emit_legacy_json(report: ReportSummary) -> None:
@@ -103,16 +215,152 @@ def _emit_legacy_json(report: ReportSummary) -> None:
     sys.stdout.write("\n")
 
 
-def _sanitize_bolt_url(url: str) -> str:
-    """Return ``url`` with any embedded credentials stripped."""
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return ""
-    netloc = parts.hostname or ""
-    if parts.port:
-        netloc = f"{netloc}:{parts.port}"
-    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+# Long options carrying a credential, and how their value must be rendered.
+_LONG_OPT_KIND = {"--password": "secret", "--bolt": "url"}
+_SHORT_OPT_KIND = {"p": "secret", "b": "url"}
+# Every short option that consumes a value. Scanning a bundled cluster ("-vp")
+# has to stop at the first of these because the rest is that option's argument.
+_VALUE_SHORT_OPTS = frozenset("bdnopru")
+# argparse treats a lone "-", a negative number and anything containing a space
+# as a value rather than as an option.
+_NEGATIVE_NUMBER_RE = re.compile(r"^-\d+$|^-\d*\.\d+$")
+
+
+def _is_option_like(token: str) -> bool:
+    """True when argparse would read ``token`` as an option, not as a value."""
+    if not token.startswith("-") or token == "-" or " " in token:
+        return False
+    return not _NEGATIVE_NUMBER_RE.match(token)
+
+
+def _mask_value(value: str, kind: str, secrets: Sequence[str] = ()) -> str:
+    if kind != "url":
+        return MASK
+    # A URL too malformed to rebuild — or one whose userinfo could not be
+    # located — is withheld rather than rendered as an empty string, which reads
+    # as a user-supplied empty argument.
+    return _sanitize_bolt_url(value, secrets) or MASK
+
+
+def _long_opt_kind(name: str) -> str | None:
+    """Resolve a long option, honouring argparse's unambiguous abbreviations."""
+    kinds = {kind for opt, kind in _LONG_OPT_KIND.items() if opt.startswith(name)}
+    return kinds.pop() if len(kinds) == 1 else None
+
+
+def _redact_token(token: str, secrets: Sequence[str] = ()) -> tuple[str, str | None]:
+    """Redact one token; also report the kind owed by the *following* token."""
+    if token.startswith("--"):
+        name, sep, value = token.partition("=")
+        kind = _long_opt_kind(name)
+        if kind is None:
+            return token, None
+        if sep:
+            return f"{name}={_mask_value(value, kind, secrets)}", None
+        return token, kind
+    if token.startswith("-") and len(token) > 1:
+        for index, char in enumerate(token[1:], start=1):
+            kind = _SHORT_OPT_KIND.get(char)
+            if kind is not None:
+                attached = token[index + 1 :]
+                if not attached:
+                    return token, kind
+                # argparse also accepts "-b=URL" and splits on the "=", so the
+                # separator must not be handed to the masker as part of a value.
+                sep, value = ("=", attached[1:]) if attached.startswith("=") else ("", attached)
+                return f"{token[: index + 1]}{sep}{_mask_value(value, kind, secrets)}", None
+            if char in _VALUE_SHORT_OPTS:
+                break
+    return token, None
+
+
+def _strip_secrets(token: str, secrets: Sequence[str]) -> str:
+    """Mask every known secret *value* found anywhere inside ``token``.
+
+    Shares ``maskable`` with the log-record registry, so the minimum length is
+    enforced on both by-value layers or on neither. Round 3 floored the registry
+    alone, which left a 2-character password stripped from the run record and
+    intact in every log line.
+    """
+    for secret in secrets:
+        if maskable(secret):
+            token = token.replace(secret, MASK)
+    return token
+
+
+def _resolved_secrets(args) -> list[str]:
+    """Every credential this run actually resolved, longest first.
+
+    Longest first so that a secret containing another is masked whole.
+    """
+    embedded = _bolt_userinfo_password(args.bolt or "")
+    # Percent-encoding is the documented way to put "/" or "@" in a --bolt
+    # password, so the decoded form is what the driver authenticates with and
+    # what a driver-side error message can quote back at us. Register both.
+    values = {args.password or "", embedded, unquote(embedded) if embedded else ""}
+    return sorted((v for v in values if v), key=len, reverse=True)
+
+
+def _redact_argv(argv: Sequence[str], secrets: Sequence[str] = ()) -> list[str]:
+    """Copy ``argv`` with every credential-bearing value masked.
+
+    Two independent layers, because enumerating how argparse can spell an option
+    is not a defence:
+
+    1. A positional pass masks the argument of ``-p``/``--password`` and of
+       ``--bolt``, whose URL may carry the password as userinfo.
+    2. Every value in ``secrets`` — the credentials argparse actually resolved —
+       is then stripped from every token, whatever the spelling that carried it.
+    """
+    redacted: list[str] = []
+    owed: str | None = None
+    for token in argv:
+        if owed is not None and not _is_option_like(token):
+            redacted.append(_mask_value(token, owed, secrets))
+            owed = None
+            continue
+        rendered, owed = _redact_token(token, secrets)
+        redacted.append(rendered)
+    return [_strip_secrets(token, secrets) for token in redacted]
+
+
+# Every field of RunMeta, classified by where its content comes from. The three
+# sets must together cover the dataclass exactly; tests/test_main.py fails if a
+# new field belongs to none of them, so "no field can be added unprotected"
+# holds without anyone remembering to patch a second call site.
+#
+# Round 3 asked for that guarantee and round 4 delivered it as a blanket
+# substring replace over *all* string fields, which is why a password of "2026"
+# rewrote every timestamp to "***-08-28…", "neo4j" ate the scheme and every
+# logger name, "7687" ate the port, and the hostname ate ``host`` and every path
+# in the log — the exact fields an operator reads during triage.
+#
+# Free-form user input, blind-replaced by value.
+_USER_INPUT_META_FIELDS = frozenset({"domain_filter", "heavy", "limit", "argv"})
+# User input whose credential is removed *structurally* at construction by
+# sanitize_url, which keeps the scheme, host, port and path byte-exact. Blind
+# replacement on top would protect nothing (the credential is already gone) and
+# would blank whichever of those the password happened to equal.
+_SANITIZED_META_FIELDS = frozenset({"bolt_url"})
+# Produced by this process, never by an argument. Nothing here can carry a
+# credential, so nothing here may be rewritten because one looks like it.
+_GENERATED_META_FIELDS = frozenset(
+    {"schema_version", "tool_version", "started_at", "finished_at", "duration_seconds", "host"}
+)
+
+
+def _redact_meta(meta: RunMeta, secrets: Sequence[str]) -> RunMeta:
+    """Strip every resolved secret from the user-input fields of ``meta``."""
+    scrubbed: dict[str, Any] = {}
+    for name in _USER_INPUT_META_FIELDS:
+        value = getattr(meta, name)
+        if isinstance(value, str):
+            scrubbed[name] = _strip_secrets(value, secrets)
+        elif isinstance(value, tuple):
+            scrubbed[name] = tuple(
+                _strip_secrets(item, secrets) if isinstance(item, str) else item for item in value
+            )
+    return dataclasses.replace(meta, **scrubbed)
 
 
 def _build_run_meta(args, started_at: float) -> RunMeta:
@@ -123,34 +371,20 @@ def _build_run_meta(args, started_at: float) -> RunMeta:
         host = socket.gethostname()
     except OSError:
         host = ""
-    # Strip the password from argv before recording.
-    redacted_argv: list[str] = []
-    skip_next = False
-    for token in sys.argv:
-        if skip_next:
-            redacted_argv.append("***")
-            skip_next = False
-            continue
-        if token in ("-p", "--password"):
-            redacted_argv.append(token)
-            skip_next = True
-            continue
-        if token.startswith("--password="):
-            redacted_argv.append("--password=***")
-            continue
-        redacted_argv.append(token)
-    return RunMeta(
+    secrets = _resolved_secrets(args)
+    meta = RunMeta(
         tool_version=_CLI_VERSION,
         started_at=started.isoformat(timespec="seconds"),
         finished_at=finished.isoformat(timespec="seconds"),
         duration_seconds=(finished - started).total_seconds(),
-        bolt_url=_sanitize_bolt_url(args.bolt),
+        bolt_url=_sanitize_bolt_url(args.bolt, secrets),
         domain_filter=args.domain or "",
         heavy=bool(args.heavy),
         limit=None if args.no_limit else int(args.limit),
         host=host,
-        argv=tuple(redacted_argv),
+        argv=tuple(_redact_argv(sys.argv, secrets)),
     )
+    return _redact_meta(meta, secrets)
 
 
 def _write_reports(
@@ -171,7 +405,10 @@ def _write_reports(
     except OutputDirError as e:
         raise SystemExit(str(e)) from e
     written = ReportWriter(formats).write_all(
-        report, out_dir, transcript=transcript, basename=basename,
+        report,
+        out_dir,
+        transcript=transcript,
+        basename=basename,
     )
     logger.info("Wrote %d report file(s) to %s", len(written), out_dir)
     for p in written:
@@ -181,8 +418,16 @@ def _write_reports(
 def main():
     """Main entry point for BloodHound analyzer."""
     started_at = time.time()
+    secrets: list[str] = []
+    log_handler: logging.Handler | None = None
     try:
         args = parse_args()
+        # Teach every log handler both resolved credentials — the one the CLI
+        # resolved and the one embedded in the bolt URL — before anything can
+        # log.
+        secrets = _resolved_secrets(args)
+        for value in secrets:
+            register_secret(value)
         # Backward compat: --format json implies --quiet and (if --report not
         # given) keeps emitting the legacy stdout JSON payload.
         legacy_json = args.format == "json"
@@ -190,7 +435,7 @@ def main():
         want_reports = bool(args.report)
 
         if args.log_file:
-            _attach_log_file(args.log_file)
+            log_handler = _attach_log_file(args.log_file)
 
         # Capture stdout when quiet OR when txt-report is requested (so the
         # txt reporter can write the ANSI-stripped transcript).
@@ -235,10 +480,10 @@ def main():
         return _exit_code_for(args, report)
 
     except Neo4jConnectionError as e:
-        logger.error(f"Connection Error: {e}")
+        # utils.neo4j already sanitises; redact again so a future raiser cannot regress this.
+        logger.error(f"Connection Error: {redact(str(e))}")
         print(
-            "\n\033[91m[!] Failed to connect to Neo4j. "
-            "Run with --debug for details.\033[0m",
+            "\n\033[91m[!] Failed to connect to Neo4j. Run with --debug for details.\033[0m",
             file=sys.stderr,
         )
         return 1
@@ -250,11 +495,22 @@ def main():
     except Exception:
         logger.exception("Unexpected error")
         print(
-            "\n\033[91m[!] An unexpected error occurred. "
-            "Run with --debug for details.\033[0m",
+            "\n\033[91m[!] An unexpected error occurred. Run with --debug for details.\033[0m",
             file=sys.stderr,
         )
         return 1
+    finally:
+        # main() is importable and may run more than once per process. A handler
+        # left on the root logger duplicates every record of the next run into
+        # this run's file and leaks its descriptor.
+        if log_handler is not None:
+            logging.getLogger().removeHandler(log_handler)
+            log_handler.close()
+        # Release only what this run registered. clear_secrets() wiped the
+        # process-global registry outright, so an overlapping run — main() is
+        # importable — lost its redaction the moment this one exited.
+        for value in secrets:
+            unregister_secret(value)
 
 
 if __name__ == "__main__":

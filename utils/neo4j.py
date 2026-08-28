@@ -4,6 +4,8 @@ from typing import Any
 
 from py2neo import Graph
 
+from utils.redaction import MASK, redact, sanitize_url, userinfo_password
+
 try:
     # py2neo version compatibility: some versions expose errors differently
     from py2neo.errors import CypherSyntaxError, ServiceUnavailable
@@ -17,6 +19,7 @@ except ImportError:
     class ServiceUnavailable(Exception):  # type: ignore[no-redef]
         pass
 
+
 logger = logging.getLogger(__name__)
 
 
@@ -29,7 +32,14 @@ class Neo4jConnectionError(Exception):
 class Neo4jConnection:
     """Manages connections to Neo4j database with retry logic and validation."""
 
-    def __init__(self, bolt_url: str, username: str, password: str, max_retries: int = 3, connect_timeout: float = 10.0):
+    def __init__(
+        self,
+        bolt_url: str,
+        username: str,
+        password: str,
+        max_retries: int = 3,
+        connect_timeout: float = 10.0,
+    ):
         """Initialize Neo4j connection with retry logic.
 
         Args:
@@ -48,10 +58,17 @@ class Neo4jConnection:
         self.graph = None
         self.max_retries = max_retries
         self.connect_timeout = connect_timeout
+        # Every message built below uses this form; the raw URL may embed the
+        # password as userinfo and must never reach a log or an exception. Both
+        # credentials this connection knows are handed over, because locating a
+        # userinfo span by value is the only way to find one whose password
+        # contains "/" — no parse of the URL can see it.
+        safe_url = sanitize_url(bolt_url, (password, userinfo_password(bolt_url))) or MASK
 
         # Apply socket-level default timeout so py2neo's blocking connect
         # cannot hang forever on an unreachable host.
         import socket
+
         socket.setdefaulttimeout(connect_timeout)
 
         for attempt in range(max_retries):
@@ -60,19 +77,25 @@ class Neo4jConnection:
                 self.graph = Graph(bolt_url, auth=(username, password))
                 # Test the connection
                 self.graph.run("RETURN 1")
-                logger.info(f"Successfully connected to Neo4j at {bolt_url}")
+                logger.info(f"Successfully connected to Neo4j at {safe_url}")
                 return
             except ServiceUnavailable as e:
                 if attempt < max_retries - 1:
-                    wait_time = 2 ** attempt  # Exponential backoff
-                    logger.warning(f"Connection failed (attempt {attempt + 1}), retrying in {wait_time}s: {e}")
+                    wait_time = 2**attempt  # Exponential backoff
+                    logger.warning(
+                        f"Connection failed (attempt {attempt + 1}), "
+                        f"retrying in {wait_time}s: {redact(str(e))}"
+                    )
                     sleep(wait_time)
                 else:
-                    error_msg = f"Failed to connect to Neo4j at {bolt_url} after {max_retries} attempts: {str(e)}"
+                    error_msg = (
+                        f"Failed to connect to Neo4j at {safe_url} after "
+                        f"{max_retries} attempts: {redact(str(e))}"
+                    )
                     logger.error(error_msg)
                     raise Neo4jConnectionError(error_msg) from e
             except Exception as e:
-                error_msg = f"Neo4j connection error: {str(e)}"
+                error_msg = f"Neo4j connection error: {redact(str(e))}"
                 logger.error(error_msg)
                 raise Neo4jConnectionError(error_msg) from e
 
@@ -105,12 +128,12 @@ class Neo4jConnection:
                 results = list(cursor)
             return results if results else []
         except CypherSyntaxError as e:
-            logger.error(f"Cypher syntax error: {str(e)}\nQuery: {query[:100]}...")
+            logger.error(f"Cypher syntax error: {redact(str(e))}\nQuery: {query[:100]}...")
             return []
         except ServiceUnavailable as e:
-            error_msg = f"Neo4j service unavailable: {str(e)}"
+            error_msg = f"Neo4j service unavailable: {redact(str(e))}"
             logger.error(error_msg)
             raise Neo4jConnectionError(error_msg) from e
         except Exception as e:
-            logger.error(f"Error executing query: {str(e)}\nQuery: {query[:100]}...")
+            logger.error(f"Error executing query: {redact(str(e))}\nQuery: {query[:100]}...")
             return []

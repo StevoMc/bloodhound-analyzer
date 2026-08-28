@@ -28,7 +28,7 @@ Read-only. Produces a strategy document, not code.
 ## Context to append when dispatching
 
 ```text
-REPO:       /home/kali/Tools/bloodhound-analyzer
+REPO:       /home/kali/Dev/bloodhound-analyzer
 SCOPE:      <exact file list for this workstream>
 READ FIRST: AGENTS.md, .gauntlet/BAR.md, .gauntlet/memory/baseline.md
 

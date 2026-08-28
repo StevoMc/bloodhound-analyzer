@@ -1,6 +1,7 @@
 """Tests for utils.row_processor.process_rows."""
 
 import logging
+from collections.abc import Sequence
 
 import pytest
 
@@ -24,7 +25,7 @@ def test_none_results_treated_as_empty(capsys):
 
 
 def test_skips_short_or_falsy_rows(caplog):
-    seen = []
+    seen: list[Sequence[int]] = []
     rows = [None, [], (1,), [1, 2, 3]]
     with caplog.at_level(logging.DEBUG, logger="utils.row_processor"):
         process_rows(rows, seen.append, min_columns=3, on_empty=None)
