@@ -1,0 +1,105 @@
+# Verified Baseline
+
+Every number here was produced by running the command, not by reading code.
+Captured on branch `master` @ `48d5d28`, 2026-08-28.
+
+> An earlier exploratory survey claimed "mypy clean, ruff would pass, no errors
+> found". **That was wrong.** It was never verified by execution. This file is
+> the corrective, and it is why the loop forbids a builder from grading itself.
+
+## Environment
+
+| Item | Value |
+| --- | --- |
+| Python | 3.12.13 (pinned via `.python-version`) |
+| Package manager | `uv` 0.11.15 |
+| Git | 2.53.0 |
+| GitHub CLI | **not installed** — no PR automation available |
+| Remote | `https://github.com/StevoMc/bloodhound-analyzer.git` |
+| Git identity | `StevoMc <stevenmc59@gmail.com>` (repo-local) |
+
+## Gate status — RED
+
+| Gate | Command | Exit | Detail |
+| --- | --- | --- | --- |
+| Lint | `uv run ruff check .` | **1** | 2 errors |
+| Types | `uv run mypy .` | **1** | 18 errors in 5 files |
+| Tests | `uv run pytest` | 0 | 132 passed in ~1.4s |
+| `make check` | `make check` | **1** | fails at the lint step |
+
+### Ruff errors (2)
+
+- `utils/timestamp.py` — `SIM105`, `try`/`except`/`pass` should be
+  `contextlib.suppress(TypeError, ValueError)`
+- `utils/findings.py:113` — `UP037`, quoted type annotation `"Finding"` (auto-fixable)
+
+### Mypy errors (18 in 5 files)
+
+- `queries/stats.py:17` — unused `type: ignore`
+- `tests/test_registry.py` — 6 × `arg-type` (test doubles not subclassing `BaseQuery`)
+- `tests/test_core.py` — 8 × `method-assign` / `attr-defined` (monkeypatched methods)
+- `tests/test_base_query.py:111,112` — 2 × `func-returns-value`
+- `tests/test_row_processor.py:27` — missing annotation for `seen`
+
+## Coverage — 65% total, UNENFORCED
+
+Branch + line, `source = [queries, utils, cli, core, main]`. **No
+`--cov-fail-under` configured**, so coverage can silently regress.
+
+`main.py` is listed as a coverage source but is **never imported** by any test —
+coverage emits `module-not-imported`. Its true coverage is 0%.
+
+### Weakest modules — where untested bugs hide
+
+| Module | Cover | Stmts | Miss |
+| --- | --- | --- | --- |
+| `utils/timestamp.py` | **9%** | 36 | 31 |
+| `queries/privilege_escalation.py` | 16% | 61 | 49 |
+| `queries/weak_password_policy.py` | 17% | 48 | 37 |
+| `queries/tier_zero_sessions.py` | 22% | 27 | 19 |
+| `utils/neo4j.py` | 22% | 66 | 49 |
+| `queries/domain_admins.py` | 24% | 45 | 31 |
+| `queries/missing_laps.py` | 24% | 35 | 24 |
+| `queries/stale_accounts.py` | 25% | 40 | 28 |
+| `queries/protected_users.py` | 25% | 26 | 18 |
+| `queries/krbtgt_password.py` | 26% | 35 | 24 |
+| `queries/guest_account.py` | 29% | 22 | 14 |
+| `queries/spn_privileges.py` | 30% | 29 | 18 |
+| `queries/unsupported_os.py` | 31% | 28 | 17 |
+| `queries/stats.py` | 35% | 76 | 45 |
+| `queries/laps.py` | 36% | 22 | 12 |
+| `queries/acl_analysis.py` | 37% | 38 | 21 |
+| `queries/dcsync.py` | 57% | 21 | 8 |
+| `utils/reporters/writer.py` | 61% | 46 | 14 |
+| `core.py` | 68% | 89 | 26 |
+| `utils/reporters/base.py` | 69% | 43 | 14 |
+
+Healthy already (do not regress): `md_reporter` 95%, `cli.py` 94%,
+`txt_reporter` 94%, `csv_reporter` 91%, `rbcd` 90%.
+
+## Existing defences — regression-test these, do not rewrite them
+
+Verified present in source:
+
+- `queries/base.py:21` — `_DOMAIN_FILTER_RE = ^[A-Za-z0-9._-]+$`, an allowlist on
+  the domain filter before it reaches Cypher
+- `utils/reporters/html_reporter.py:634` — `html.escape(..., quote=True)`, plus
+  U+2028/U+2029 JSON hardening
+- `utils/reporters/csv_reporter.py` — leading-quote prefix against formula injection
+- `utils/reporters/md_reporter.py:13` — pipe + newline escaping
+- `utils/reporters/txt_reporter.py:15` — ANSI SGR stripping
+- `utils/reporters/base.py:34,48` — `os.fdopen` atomic writes
+- `utils/reporters/writer.py:37` — `Path(...).expanduser().resolve()`
+- `main.py` — password redaction on the stdout tee
+
+The obvious vulnerability classes are already handled. The value of this run is
+therefore **not** low-hanging fruit — it is the red gate, the 9–37% modules, and
+the deep edge cases.
+
+## Infrastructure gaps
+
+- No `.github/workflows/` — **no CI at all**
+- No `--cov-fail-under` — coverage unenforced
+- No `AGENTS.md` / `CONTRIBUTING.md` before this run
+- `.gitignore` missing `.env`, `*.log`, BloodHound ingest data (`*.zip`,
+  `*_computers.json` etc.), `coverage.xml`, `.idea/`, `.tox/`
