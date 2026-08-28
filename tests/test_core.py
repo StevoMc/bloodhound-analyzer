@@ -17,6 +17,22 @@ def fake_connection(monkeypatch):
     return fake
 
 
+def _stub_executes(analyzer, monkeypatch, side_effect_factory=None):
+    """Patch every query's execute() and return the mocks keyed by query name.
+
+    Handles are returned rather than read back off the instances so the
+    assertions do not have to reach through a patched-out method attribute.
+    """
+    mocks = {}
+    for name, query in analyzer.queries.items():
+        mock = MagicMock(
+            side_effect=side_effect_factory(name) if side_effect_factory else None
+        )
+        monkeypatch.setattr(query, "execute", mock)
+        mocks[name] = mock
+    return mocks
+
+
 def test_analyzer_instantiates_every_registered_query(fake_connection):
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p"
@@ -26,13 +42,16 @@ def test_analyzer_instantiates_every_registered_query(fake_connection):
     assert set(analyzer.queries) == set(all_queries())
 
 
-def test_run_analysis_runs_critical_first(fake_connection):
+def test_run_analysis_runs_critical_first(fake_connection, monkeypatch):
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p"
     )
     call_order = []
-    for name, query in analyzer.queries.items():
-        query.execute = MagicMock(side_effect=lambda n=name: call_order.append(n))
+    _stub_executes(
+        analyzer,
+        monkeypatch,
+        side_effect_factory=lambda n: lambda: call_order.append(n),
+    )
 
     analyzer.run_analysis(heavy=False)
 
@@ -50,49 +69,46 @@ def test_run_analysis_runs_critical_first(fake_connection):
             assert call_order.index(c) < first_non_critical
 
 
-def test_heavy_query_skipped_without_flag(fake_connection):
+def test_heavy_query_skipped_without_flag(fake_connection, monkeypatch):
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p"
     )
-    for query in analyzer.queries.values():
-        query.execute = MagicMock()
+    mocks = _stub_executes(analyzer, monkeypatch)
 
     analyzer.run_analysis(heavy=False)
 
     from queries import heavy_queries
 
     for name in heavy_queries():
-        analyzer.queries[name].execute.assert_not_called()
+        mocks[name].assert_not_called()
 
 
-def test_heavy_query_runs_with_flag(fake_connection):
+def test_heavy_query_runs_with_flag(fake_connection, monkeypatch):
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p"
     )
-    for query in analyzer.queries.values():
-        query.execute = MagicMock()
+    mocks = _stub_executes(analyzer, monkeypatch)
 
     analyzer.run_analysis(heavy=True)
 
     from queries import heavy_queries
 
     for name in heavy_queries():
-        analyzer.queries[name].execute.assert_called_once()
+        mocks[name].assert_called_once()
 
 
-def test_stats_excluded_from_run_analysis(fake_connection):
+def test_stats_excluded_from_run_analysis(fake_connection, monkeypatch):
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p"
     )
-    for query in analyzer.queries.values():
-        query.execute = MagicMock()
+    mocks = _stub_executes(analyzer, monkeypatch)
 
     analyzer.run_analysis(heavy=False)
 
-    analyzer.queries["stats"].execute.assert_not_called()
+    mocks["stats"].assert_not_called()
     # ...and runs separately on print_stats()
     analyzer.print_stats()
-    analyzer.queries["stats"].execute.assert_called_once()
+    mocks["stats"].assert_called_once()
 
 
 def test_list_domains_handles_empty(fake_connection, capsys):
