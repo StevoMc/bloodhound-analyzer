@@ -475,6 +475,32 @@ def test_main_list_domains_short_circuits(monkeypatch, stub_analyzer):
     stub_analyzer.run_analysis.assert_not_called()
 
 
+def test_main_writes_no_credential_into_any_report_file(monkeypatch, tmp_path, stub_analyzer):
+    """End-to-end: the run record reaches every format, so grep all of them."""
+    stub_analyzer.summary_data.side_effect = lambda meta: ReportSummary(
+        critical_total=0,
+        info_total=0,
+        queries=(),
+        findings=(),
+        meta=meta,
+    )
+    out_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bhqc", f"-b={_SECRET_URL}", f"-p={_SECRET}", "--report", "all", "-o", str(out_dir)],
+    )
+
+    assert main.main() == 0
+
+    written = sorted(out_dir.iterdir())
+    assert [p.suffix for p in written].count(".json") >= 1
+    for path in written:
+        contents = path.read_text(encoding="utf-8", errors="replace")
+        assert _SECRET not in contents, path.name
+        assert _URL_SECRET not in contents, path.name
+
+
 def test_main_connection_error_returns_one(monkeypatch, capsys):
     from utils.neo4j import Neo4jConnectionError
 
