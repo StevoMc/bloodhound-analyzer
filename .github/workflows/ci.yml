@@ -1,9 +1,10 @@
 name: CI
 
 on:
-  # Branch-filtered so a push to a PR branch does not run the job twice.
+  # Unfiltered: AGENTS.md forbids committing to master and there is no PR
+  # automation or GitHub CLI here, so a [master] push filter ran the gate on
+  # no branch at all. Work happens on fix/…, test/…, chore/… branches.
   push:
-    branches: [master]
   pull_request:
 
 # Least privilege: the gate only needs to read the checked-out tree.
@@ -24,6 +25,10 @@ jobs:
       # immutable commit SHA rather than a tag an upstream owner can move.
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Otherwise the job token is written into .git/config and stays
+          # readable by every later step, including third-party actions.
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
