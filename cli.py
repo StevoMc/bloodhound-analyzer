@@ -81,8 +81,11 @@ def _bolt_url(value: str) -> str:
         # at parse time, rather than after a full analysis run has been completed.
         _ = urlsplit(value).port
     except ValueError as e:
-        # CPython quotes only the port substring, so no userinfo can leak.
-        raise argparse.ArgumentTypeError(f"invalid port: {e}") from e
+        # The caught message can embed the whole netloc, userinfo included
+        # (urllib's NFKC check does exactly that), so none of it may be echoed.
+        raise argparse.ArgumentTypeError(
+            "port must be an integer between 0 and 65535",
+        ) from e
     return value
 
 
