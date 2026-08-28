@@ -5,9 +5,11 @@ mock so only the entry point's own logic is under test.
 """
 
 import argparse
+import datetime as _dt
 import io
 import logging
 import os
+import socket
 import stat
 import sys
 import threading
@@ -18,7 +20,7 @@ import pytest
 import cli
 import main
 from utils.findings import ReportSummary, RunMeta
-from utils.redaction import clear_secrets
+from utils.redaction import clear_secrets, register_secret
 
 _SECRET = "sup3r-s3cret-pw"
 _URL_SECRET = "Url-P@ssw0rd"
@@ -28,6 +30,10 @@ _SECRET_URL = f"bolt://neo4j:{_URL_SECRET}@dc01:7687"
 # ordinary AD password, and round 3 emitted it in all five report formats.
 _SLASH_SECRET = "2024/Summer!"
 _SLASH_URL = f"bolt://neo4j:{_SLASH_SECRET}@dc01.corp.local:7687"
+# The documented escape hatch for the shape above: percent-encode the "/", which
+# puts the whole credential back inside the RFC authority where it can be seen.
+_ENCODED_SECRET = "2024%2FSummer!"
+_ENCODED_URL = f"bolt://neo4j:{_ENCODED_SECRET}@dc01.corp.local:7687"
 
 
 @pytest.fixture(autouse=True)
@@ -486,12 +492,14 @@ def test_main_list_domains_short_circuits(monkeypatch, stub_analyzer):
     ("bolt_url", "url_secret", "cli_secret"),
     [
         (_SECRET_URL, _URL_SECRET, _SECRET),
-        # The "/"-in-password class, unexercised end-to-end until now: the URL
-        # secret is invisible to every RFC parse and the CLI secret differs
-        # from it, so neither can mask the other by accident.
-        (_SLASH_URL, _SLASH_SECRET, "cliPassword"),
-        ("bolt://neo4j:1/2@dc01:7687", "1/2", "cliPassword"),
-        ("neo4j+s://neo4j:99/x/y@dc01:7687", "99/x/y", "cliPassword"),
+        # The "/"-in-password class, spelled the way the CLI now requires. Both
+        # the encoded form in the URL and the decoded form the driver
+        # authenticates with must be absent from every artefact.
+        (_ENCODED_URL, _ENCODED_SECRET, "cliPassword"),
+        (_ENCODED_URL, _SLASH_SECRET, "cliPassword"),
+        # A space in the password: accepted by cli._bolt_url, and until MEDIUM 4
+        # never resolved, so nothing was ever registered from it.
+        ("bolt://neo4j:pa ss@dc01:7687", "pa ss", "cliPassword"),
     ],
 )
 def test_main_writes_no_credential_into_any_report_file(
@@ -776,6 +784,29 @@ def test_main_end_to_end_writes_reports_without_the_secret(monkeypatch, tmp_path
         assert _SECRET not in path.read_text(encoding="utf-8"), path
 
 
+def test_two_runs_detach_the_log_handler_instead_of_stacking_them(
+    monkeypatch, tmp_path, stub_analyzer
+):
+    """MEDIUM 10: _attach_log_file had no removal path, and main() is importable.
+    A handler left on the root logger writes every record of the *next* run into
+    this run's file as well, and leaks the descriptor for the life of the
+    process. Two runs, so the duplicate is visible.
+    """
+    log_file = tmp_path / "run.log"
+    root = logging.getLogger()
+    before = len(root.handlers)
+    for _ in range(2):
+        monkeypatch.setattr(
+            sys, "argv", ["bhqc", "-p", _SECRET, "--debug", "--log-file", str(log_file)]
+        )
+        assert main.main() == 0
+
+    assert len(root.handlers) == before
+    assert not [h for h in root.handlers if isinstance(h, main._PrivateFileHandler)]
+    # One "Debug mode enabled" per run. A leaked handler makes it three.
+    assert log_file.read_text(encoding="utf-8").count("Debug mode enabled") == 2
+
+
 def test_main_keyboard_interrupt_is_clean(monkeypatch, capsys):
     monkeypatch.setattr(main, "BloodHoundAnalyzer", MagicMock(side_effect=KeyboardInterrupt))
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
@@ -813,23 +844,69 @@ def test_build_run_meta_never_leaks_a_secret_through_bolt_url(monkeypatch):
     assert _SLASH_SECRET not in repr(meta.as_dict())
 
 
-def test_run_meta_redaction_covers_every_string_field():
-    """A field added later must be protected without anyone remembering to."""
+def test_every_run_meta_field_is_classified():
+    """CRITICAL 1 asked that no field can be added unprotected. The guarantee is
+    the classification, not a blanket sweep: a field added to RunMeta belongs to
+    none of the three sets and fails here until somebody decides which it is.
+    """
     import dataclasses
 
-    meta = RunMeta(
-        tool_version="v1",
-        started_at="s",
-        finished_at="f",
-        bolt_url=f"bolt://neo4j:{_SECRET}@dc01:7687",
-        domain_filter=_SECRET,
-        host=_SECRET,
-        argv=("bhqc", _SECRET),
+    declared = {f.name for f in dataclasses.fields(RunMeta)}
+    classified = (
+        main._USER_INPUT_META_FIELDS | main._SANITIZED_META_FIELDS | main._GENERATED_META_FIELDS
     )
-    scrubbed = main._redact_meta(meta, [_SECRET])
-    for field in dataclasses.fields(scrubbed):
-        value = getattr(scrubbed, field.name)
-        assert _SECRET not in str(value), field.name
+    assert declared == classified, f"unclassified RunMeta fields: {declared ^ classified}"
+    assert not (main._USER_INPUT_META_FIELDS & main._SANITIZED_META_FIELDS)
+    assert not (main._USER_INPUT_META_FIELDS & main._GENERATED_META_FIELDS)
+    assert not (main._SANITIZED_META_FIELDS & main._GENERATED_META_FIELDS)
+
+
+def test_run_meta_scrubs_a_secret_a_user_input_field_echoes(monkeypatch):
+    """The central redaction, exercised where it is the only layer that acts:
+    -d is free-form user input that reaches every report verbatim, and a
+    password reused as the domain name is echoed by nothing else.
+    """
+    reused = "Summer2026"
+    monkeypatch.setattr(sys, "argv", ["bhqc"])
+    meta = main._build_run_meta(_args(password=reused, domain=reused), 0.0)
+    assert meta.domain_filter == main.MASK
+
+
+# A timestamp whose ISO rendering contains "2026", so a sweep over the generated
+# fields is visible rather than theoretical.
+_FIXED_START = _dt.datetime(2026, 8, 28, 18, 21, 29, tzinfo=_dt.UTC).timestamp()
+_BENIGN_PASSWORD = "Benign-Passw0rd"
+
+
+@pytest.mark.parametrize(
+    "password",
+    [
+        "7687",  # the port
+        "neo4j",  # the Neo4j default user, the scheme's sibling, the database
+        "bolt",  # the scheme
+        "2026",  # the year in every timestamp
+        "dc01.corp.local",  # the host in the bolt URL
+        socket.gethostname(),  # the machine's own name
+        "1.0.0",  # the tool version
+    ],
+)
+def test_a_password_colliding_with_the_record_does_not_corrupt_it(monkeypatch, password):
+    """HIGH 3: substring-replacing each secret across every RunMeta string field
+    rewrote "2026-08-28T…" to "***-08-28T…", "bolt://…:7687" to "bolt://…:***",
+    and the hostname to "***" — silent corruption of exactly the fields an
+    operator reads during triage, with no security value to trade for it.
+    """
+    monkeypatch.setattr(sys, "argv", ["bhqc"])
+    url = "bolt://dc01.corp.local:7687/neo4j"
+    benign = main._build_run_meta(_args(bolt=url, password=_BENIGN_PASSWORD), _FIXED_START)
+    hostile = main._build_run_meta(_args(bolt=url, password=password), _FIXED_START)
+
+    for field in ("tool_version", "started_at", "host", "bolt_url"):
+        assert getattr(hostile, field) == getattr(benign, field), field
+    assert hostile.started_at == "2026-08-28T18:21:29+00:00"
+    assert hostile.bolt_url == url
+    # finished_at is "now", so compare by parseability rather than by equality.
+    assert _dt.datetime.fromisoformat(hostile.finished_at)
 
 
 # Every credential-bearing shape cli._bolt_url accepts, paired with the password
@@ -840,30 +917,73 @@ _CREDENTIAL_URLS = [
     (_SECRET_URL, _URL_SECRET),
     (f"bolt://neo4j:{_SECRET}@dc01.corp.local:7687", _SECRET),
     ("bolt://neo4j:pa@ss@dc01:7687", "pa@ss"),
-    (_SLASH_URL, _SLASH_SECRET),
-    ("bolt://neo4j:1/2@dc01:7687", "1/2"),
-    ("neo4j+ssc://neo4j:99/x/y@dc01:7687", "99/x/y"),
-    ("bolt+s://neo4j:2024/Summer!@[::1]:7687", "2024/Summer!"),
-    ("bolt://neo4j:2024/Summer!@dc01", "2024/Summer!"),
-    ("BOLT://neo4j:2024/Summer!@dc01:7687", "2024/Summer!"),
+    # MEDIUM 4: whitespace inside the password. cli._bolt_url accepts it, and
+    # the old "\S*" scan stopped at the space, so nothing was ever resolved.
+    ("bolt://neo4j:pa ss@dc01:7687", "pa ss"),
+    ("bolt://neo4j:pa\tss@dc01:7687", "pa\tss"),
+    (_ENCODED_URL, _ENCODED_SECRET),
+    ("bolt+s://neo4j:2024%2FSummer!@[::1]:7687", "2024%2FSummer!"),
+    ("bolt://neo4j:2024%2FSummer!@dc01", "2024%2FSummer!"),
+    ("BOLT://neo4j:2024%2FSummer!@dc01:7687", "2024%2FSummer!"),
+    ("bolt://neo4j:pä§ß@dc01:7687", "pä§ß"),
+    ("bolt://neo4j::::@dc01:7687", ":::"),
+]
+
+# The one shape no parse can settle: an "@" past the end of the RFC authority.
+# "bolt://neo4j:2024/Summer!@dc01:7687" (a password containing "/") and
+# "bolt://dc01:7687/path@x" (no credential at all) are the same string. Reading
+# it as a credential registers legitimate URL structure as a process-global
+# secret; reading it through urlsplit republishes "neo4j:2024" as host:port.
+_AMBIGUOUS_URLS = [
+    _SLASH_URL,
+    "bolt://neo4j:1/2@dc01:7687",
+    "neo4j+ssc://neo4j:99/x/y@dc01:7687",
+    "bolt+s://neo4j:2024/Summer!@[::1]:7687",
+    "bolt://neo4j:2024/Summer!@dc01",
+    "BOLT://neo4j:2024/Summer!@dc01:7687",
+    "bolt://neo4j:pa/ss@dc01:7687",
+    "bolt://neo4j:pw/x@dc01:7687",
+    "bolt://dc01:7687/path@x",
+    "bolt://dc01:7687/db?owner=a@b",
 ]
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        # A non-numeric first segment makes urlsplit raise on .port, so the CLI
-        # refuses the URL before any report can be written. Only a *numeric*
-        # segment — "2024/Summer!" — survives validation, which is exactly the
-        # shape that reached all five formats.
-        "bolt://neo4j:pa/ss@dc01:7687",
-        "bolt://neo4j:pw/x@dc01:7687",
-    ],
-)
-def test_cli_rejects_a_slash_password_whose_first_segment_is_not_a_port(url):
-    """The validator is the first gate; pin which shapes it stops."""
+@pytest.mark.parametrize("url", _AMBIGUOUS_URLS)
+def test_cli_refuses_a_url_whose_credential_cannot_be_located(url):
+    """The validator is the first gate. Four rounds of guessing at this shape
+    either published the password or destroyed the host and port; refusing it
+    with two documented spellings is the only answer that does neither.
+    """
     with pytest.raises(argparse.ArgumentTypeError):
         cli._bolt_url(url)
+
+
+@pytest.mark.parametrize("url", _AMBIGUOUS_URLS)
+def test_the_refusal_echoes_no_part_of_the_url(url):
+    """The message round 2 shipped for a bad port echoed "user:pw@" back."""
+    with pytest.raises(argparse.ArgumentTypeError) as excinfo:
+        cli._bolt_url(url)
+    message = str(excinfo.value)
+    assert _SLASH_SECRET not in message
+    assert "dc01" not in message
+    assert "neo4j" not in message
+
+
+@pytest.mark.parametrize("url", [_ENCODED_URL, "bolt://neo4j:pa%40ss@dc01:7687"])
+def test_percent_encoding_is_a_working_escape_hatch(url):
+    """The refusal above is only legitimate if the spelling it names works."""
+    assert cli._bolt_url(url) == url
+
+
+def test_both_spellings_of_an_encoded_password_are_registered(monkeypatch, _no_credential_env):
+    """The driver authenticates with the *decoded* password, so that is the form
+    a driver-side error message can quote back at us.
+    """
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-b", _ENCODED_URL])
+    args = cli.parse_args(["-b", _ENCODED_URL, "-p", _SECRET])
+    resolved = main._resolved_secrets(args)
+    assert _ENCODED_SECRET in resolved
+    assert _SLASH_SECRET in resolved
 
 
 @pytest.mark.parametrize(("url", "embedded"), _CREDENTIAL_URLS)
@@ -883,6 +1003,53 @@ def test_no_run_meta_field_holds_a_resolved_secret(monkeypatch, _no_credential_e
     haystack = " ".join(meta.argv) + repr(meta.as_dict())
     for secret in secrets:
         assert secret not in haystack
+
+
+def test_redacted_argv_masks_a_secret_inside_a_non_credential_token(monkeypatch, tmp_path):
+    """The by-value layer, exercised where the positional layer cannot reach.
+
+    ``--log-file`` is not a credential option, so nothing masks its argument by
+    position; a password embedded in the log path leaves by value or not at all.
+    Round 4's tests for this layer asserted only that the *whole* secret string
+    was absent, which sanitize_url already guaranteed for every URL they used,
+    so deleting the layer changed nothing any of them could see.
+    """
+    secret = "Summer2026!"
+    log_path = str(tmp_path / f"bhqc-{secret}.log")
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", secret, "--log-file", log_path])
+    rendered = main._redact_argv(sys.argv, [secret])
+    assert rendered == [
+        "bhqc",
+        "-p",
+        main.MASK,
+        "--log-file",
+        str(tmp_path / f"bhqc-{main.MASK}.log"),
+    ]
+    assert secret not in " ".join(rendered)
+
+
+def test_run_meta_argv_masks_a_secret_inside_a_non_credential_token(monkeypatch, tmp_path):
+    """The same layer, end to end through the record every report embeds."""
+    secret = "Summer2026!"
+    log_path = str(tmp_path / f"bhqc-{secret}.log")
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", secret, "--log-file", log_path])
+    meta = main._build_run_meta(_args(password=secret), 0.0)
+    assert secret not in " ".join(meta.argv)
+    assert secret not in repr(meta.as_dict())
+
+
+def test_a_password_below_the_masking_floor_is_still_removed_structurally(monkeypatch):
+    """MEDIUM 5, stated as the trade it is. ``maskable`` stops blind substring
+    replacement of a 1-2 character password, because that shreds every log line
+    it occurs in. It does not stop *structural* removal: the userinfo span is
+    located exactly, so the credential still never reaches the record.
+    """
+    url = "bolt://neo4j::@dc01.corp.local:7687/neo4j"
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-b", url, "-p", "x"])
+    meta = main._build_run_meta(_args(bolt=url, password="x"), 0.0)
+    assert meta.bolt_url == "bolt://dc01.corp.local:7687/neo4j"
+    assert "neo4j::@" not in " ".join(meta.argv)
+    assert list(meta.argv) == ["bhqc", "-b", "bolt://dc01.corp.local:7687/neo4j", "-p", main.MASK]
 
 
 def test_redacted_argv_marks_a_bolt_url_it_cannot_render(monkeypatch):
@@ -941,10 +1108,33 @@ def test_attach_log_file_refuses_a_fifo_without_blocking(tmp_path):
 
 
 def test_attach_log_file_refuses_a_device_node():
-    """HIGH 3: only a regular file is a valid log target."""
-    finished, error = _attach_off_thread("/dev/null")
+    """HIGH 3: a planted non-regular target is not a valid log file."""
+    finished, error = _attach_off_thread("/dev/zero")
     assert finished
     assert isinstance(error, SystemExit)
+
+
+def test_attach_log_file_accepts_dev_null_as_a_discard_sink():
+    """LOW: the S_ISREG guard exists to refuse a *planted* target, not the sink
+    the operator explicitly named. "--log-file /dev/null" is a common idiom and
+    had no escape hatch at all.
+    """
+    handler = main._attach_log_file(os.devnull)
+    assert isinstance(handler, logging.NullHandler)
+    assert handler in logging.getLogger().handlers
+
+
+def test_attach_log_file_error_does_not_echo_a_secret_in_the_path(tmp_path):
+    """SystemExit's message goes to stderr unformatted, so no handler's
+    formatter can scrub it: "--log-file /tmp/bhqc-<pw>.log" leaked on failure.
+    """
+    secret = "Summer2026!"
+    register_secret(secret)
+    blocker = tmp_path / f"bhqc-{secret}"
+    blocker.write_text("x", encoding="utf-8")
+    with pytest.raises(SystemExit) as excinfo:
+        main._attach_log_file(str(blocker / "app.log"))
+    assert secret not in str(excinfo.value)
 
 
 def test_attach_log_file_refuses_a_hardlink_to_another_file(tmp_path):
