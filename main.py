@@ -90,13 +90,42 @@ def _exit_code_for(args, report: ReportSummary) -> int:
     return 0
 
 
+class _PrivateFileHandler(logging.FileHandler):
+    """``FileHandler`` for a log that may quote directory contents.
+
+    Opens with ``O_NOFOLLOW`` so a symlink planted at the path is refused rather
+    than written through, and re-applies ``0600`` on every open because the mode
+    argument of ``os.open`` only takes effect when the file is created.
+    """
+
+    def __init__(self, filename: Path) -> None:
+        super().__init__(filename, mode="a", encoding="utf-8")
+
+    def _open(self) -> io.TextIOWrapper:
+        fd = os.open(
+            self.baseFilename,
+            os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            os.close(fd)
+            raise
+        return os.fdopen(fd, "a", encoding=self.encoding)
+
+
 def _attach_log_file(path: str) -> None:
     """Add a FileHandler so stderr logs are mirrored to ``path``."""
-    log_path = Path(path).expanduser().resolve()
+    expanded = Path(path).expanduser()
+    # Resolve the parent only: resolving the whole path would silently follow a
+    # symlink planted at the log name and defeat the O_NOFOLLOW check below.
+    log_path = expanded.parent.resolve() / expanded.name
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    # The log can carry directory contents, so create it private to the user.
-    os.close(os.open(log_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600))
-    handler = logging.FileHandler(log_path, encoding="utf-8")
+    try:
+        handler: logging.Handler = _PrivateFileHandler(log_path)
+    except OSError as e:
+        raise SystemExit(f"--log-file {log_path} cannot be opened: {e.strerror}") from e
     handler.setFormatter(RedactingFormatter(_LOG_FORMAT))
     logging.getLogger().addHandler(handler)
 
