@@ -13,11 +13,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import cli
 import main
 from utils.findings import ReportSummary, RunMeta
 from utils.redaction import clear_secrets
 
 _SECRET = "sup3r-s3cret-pw"
+_URL_SECRET = "Url-P@ssw0rd"
+_SECRET_URL = f"bolt://neo4j:{_URL_SECRET}@dc01:7687"
 
 
 @pytest.fixture(autouse=True)
@@ -64,6 +67,7 @@ def _report(*, critical: int = 0, info: int = 0) -> ReportSummary:
 def _args(**overrides) -> argparse.Namespace:
     base = {
         "bolt": "bolt://127.0.0.1:7687",
+        "password": None,
         "domain": "",
         "heavy": False,
         "no_limit": False,
@@ -129,6 +133,9 @@ def test_exit_code_default_policy_is_never():
         # Bundled short flags: -q and -v take no value, so -p still owns the rest.
         (["bhqc", f"-qvp{_SECRET}"], ["bhqc", "-qvp***"]),
         (["bhqc", "-qvp", _SECRET], ["bhqc", "-qvp", "***"]),
+        # argparse also splits a short option on "=", so the value excludes it.
+        (["bhqc", f"-p={_SECRET}"], ["bhqc", "-p=***"]),
+        (["bhqc", f"-qvp={_SECRET}"], ["bhqc", "-qvp=***"]),
         # --bolt may carry the password as userinfo, in all four spellings.
         (
             ["bhqc", "-b", f"bolt://neo4j:{_SECRET}@dc01:7687"],
@@ -145,6 +152,16 @@ def test_exit_code_default_policy_is_never():
         (
             ["bhqc", f"--bolt=bolt://neo4j:{_SECRET}@dc01:7687"],
             ["bhqc", "--bolt=bolt://dc01:7687"],
+        ),
+        # ... including "-b=URL" and its bundled form, where the "=" made the
+        # URL unparseable and the whole credential used to survive verbatim.
+        (
+            ["bhqc", f"-b=bolt://neo4j:{_SECRET}@dc01:7687"],
+            ["bhqc", "-b=bolt://dc01:7687"],
+        ),
+        (
+            ["bhqc", f"-vb=bolt://neo4j:{_SECRET}@dc01:7687"],
+            ["bhqc", "-vb=bolt://dc01:7687"],
         ),
         (
             ["bhqc", "-u", "neo4j", "-p", _SECRET, "--heavy"],
@@ -165,11 +182,15 @@ def test_build_run_meta_redacts_password_from_argv(monkeypatch, argv, expected):
     [
         ["bhqc", f"-p{_SECRET}"],
         ["bhqc", "-p", _SECRET],
+        ["bhqc", f"-p={_SECRET}"],
         ["bhqc", f"--password={_SECRET}"],
         ["bhqc", "--password", _SECRET],
         ["bhqc", f"-qvp{_SECRET}"],
+        ["bhqc", f"-qvp={_SECRET}"],
         ["bhqc", f"--passw={_SECRET}"],
         ["bhqc", f"-bbolt://neo4j:{_SECRET}@dc01:7687"],
+        ["bhqc", f"-b=bolt://neo4j:{_SECRET}@dc01:7687"],
+        ["bhqc", f"-vb=bolt://neo4j:{_SECRET}@dc01:7687"],
         ["bhqc", "--bolt", f"bolt://neo4j:{_SECRET}@dc01:7687"],
     ],
 )
@@ -218,6 +239,137 @@ def test_build_run_meta_trailing_password_flag_is_still_redacted(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p"])
     meta = main._build_run_meta(_args(), 0.0)
     assert list(meta.argv) == ["bhqc", "-p"]
+
+
+def test_value_layer_masks_a_secret_the_positional_pass_cannot_see(monkeypatch):
+    """Redaction is by value: an unrecognised spelling still loses the secret."""
+    monkeypatch.setattr(sys, "argv", ["bhqc", "--some-future-flag", f"pre{_SECRET}post"])
+    meta = main._build_run_meta(_args(password=_SECRET), 0.0)
+    assert list(meta.argv) == ["bhqc", "--some-future-flag", "pre***post"]
+
+
+def test_value_layer_masks_the_url_password_wherever_it_appears(monkeypatch):
+    """The bolt userinfo password is a resolved value, not just a URL fragment."""
+    monkeypatch.setattr(sys, "argv", ["bhqc", "--note", _URL_SECRET])
+    meta = main._build_run_meta(_args(bolt=_SECRET_URL), 0.0)
+    assert _URL_SECRET not in repr(meta.as_dict())
+
+
+def test_resolved_secrets_returns_longest_first():
+    """A secret containing another must be masked whole, so order by length."""
+    args = _args(password="pw", bolt=f"bolt://neo4j:{_URL_SECRET}@dc01:7687")
+    assert main._resolved_secrets(args) == [_URL_SECRET, "pw"]
+
+
+def test_resolved_secrets_is_empty_without_credentials():
+    assert main._resolved_secrets(_args()) == []
+
+
+def test_build_run_meta_survives_a_hostname_failure(monkeypatch):
+    """A run record is still written when the box cannot name itself."""
+    monkeypatch.setattr(sys, "argv", ["bhqc"])
+    monkeypatch.setattr(main.socket, "gethostname", MagicMock(side_effect=OSError("no dns")))
+    assert main._build_run_meta(_args(), 0.0).host == ""
+
+
+# ---------------------------------------------------------------------------
+# Credential redaction — matrix generated from the real argparse parser
+# ---------------------------------------------------------------------------
+
+
+def _option_strings(dest: str) -> list[str]:
+    """Every option string the real parser registered for ``dest``."""
+    parser = cli._build_parser(env={})
+    for action in parser._actions:
+        if action.dest == dest:
+            return list(action.option_strings)
+    raise AssertionError(f"no argparse action declares dest={dest!r}")
+
+
+def _spellings(option: str, value: str) -> list[list[str]]:
+    """Every way argparse can be asked to carry ``value`` on ``option``.
+
+    Generated from the option string rather than hand-listed, so a spelling
+    cannot be forgotten the way ``-b=URL`` was.
+    """
+    if option.startswith("--"):
+        forms = [[option, value], [f"{option}={value}"]]
+        # argparse accepts any unambiguous prefix of a long option.
+        forms += [[option[:n], value] for n in range(3, len(option))]
+        forms += [[f"{option[:n]}={value}"] for n in range(3, len(option))]
+        return forms
+    letter = option[1:]
+    # A short option may be attached, "="-separated, and bundled behind any
+    # number of valueless flags in either of those shapes.
+    return [
+        [option, value],
+        [f"{option}{value}"],
+        [f"{option}={value}"],
+        [f"-q{letter}{value}"],
+        [f"-q{letter}={value}"],
+        [f"-v{letter}={value}"],
+        [f"-qv{letter}{value}"],
+        [f"-qv{letter}={value}"],
+    ]
+
+
+def _credential_argv_matrix() -> list[list[str]]:
+    cases: list[list[str]] = []
+    for option in _option_strings("password"):
+        cases += _spellings(option, _SECRET)
+    for option in _option_strings("bolt"):
+        # A bolt-only argv still needs a resolvable password, or argparse errors
+        # out before it can resolve anything at all.
+        cases += [form + ["-p", _SECRET] for form in _spellings(option, _SECRET_URL)]
+    return cases
+
+
+_ARGV_MATRIX = _credential_argv_matrix()
+
+
+@pytest.fixture
+def _no_credential_env(monkeypatch):
+    """parse_args() reads os.environ; keep a developer's shell out of the test."""
+    for name in (
+        "BLOODHOUND_BOLT",
+        "BLOODHOUND_USERNAME",
+        "BLOODHOUND_PASSWORD",
+        "BLOODHOUND_PASSWORD_FILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_generated_matrix_covers_the_spellings_that_leaked():
+    """Pin the three forms round 2 missed; the matrix above is generated."""
+    for required in (
+        [f"-p={_SECRET}"],
+        [f"-b={_SECRET_URL}", "-p", _SECRET],
+        [f"-vb={_SECRET_URL}", "-p", _SECRET],
+    ):
+        assert required in _ARGV_MATRIX
+    assert len(_ARGV_MATRIX) >= 40
+
+
+@pytest.mark.parametrize("argv", _ARGV_MATRIX, ids=[" ".join(a) for a in _ARGV_MATRIX])
+def test_every_argparse_spelling_of_a_credential_is_redacted(monkeypatch, _no_credential_env, argv):
+    """Ask the real parser what it resolved, then prove no token still holds it."""
+    monkeypatch.setattr(sys, "argv", ["bhqc", *argv])
+    try:
+        args = cli.parse_args(list(argv))
+    except SystemExit:
+        # argparse rejects this spelling, so no value can be resolved from it;
+        # the positional layer alone must still mask what the token carries.
+        rendered = " ".join(main._redact_argv(["bhqc", *argv]))
+        assert _SECRET not in rendered
+        assert _URL_SECRET not in rendered
+        return
+
+    secrets = main._resolved_secrets(args)
+    assert secrets, f"argparse resolved a credential-free namespace from {argv!r}"
+    meta = main._build_run_meta(args, 0.0)
+    haystack = " ".join(meta.argv) + repr(meta.as_dict())
+    for secret in secrets:
+        assert secret not in haystack
 
 
 @pytest.mark.parametrize(
