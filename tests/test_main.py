@@ -423,6 +423,55 @@ def test_attach_log_file_keeps_mode_on_an_existing_file(tmp_path):
     assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
 
 
+def test_attach_log_file_tightens_a_world_readable_file(tmp_path):
+    """The 0600 of os.open applies only at creation; an existing log must be fixed."""
+    log_file = tmp_path / "run.log"
+    log_file.write_text("", encoding="utf-8")
+    log_file.chmod(0o644)
+    main._attach_log_file(str(log_file))
+    assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+
+
+def test_attach_log_file_refuses_a_symlinked_path(tmp_path):
+    """A symlink planted at the log path must not be written through."""
+    victim = tmp_path / "victim"
+    victim.write_text("original\n", encoding="utf-8")
+    victim.chmod(0o644)
+    link = tmp_path / "run.log"
+    link.symlink_to(victim)
+
+    with pytest.raises(SystemExit):
+        main._attach_log_file(str(link))
+
+    logging.getLogger("utils.test").error("must not be recorded")
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    assert victim.read_text(encoding="utf-8") == "original\n"
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o644
+
+
+def test_attach_log_file_refuses_a_symlink_to_a_missing_target(tmp_path):
+    """O_CREAT through a dangling symlink would create the attacker's target."""
+    victim = tmp_path / "not-there"
+    link = tmp_path / "run.log"
+    link.symlink_to(victim)
+
+    with pytest.raises(SystemExit):
+        main._attach_log_file(str(link))
+    assert not victim.exists()
+
+
+def test_attach_log_file_aborts_when_the_mode_cannot_be_tightened(tmp_path, monkeypatch):
+    """A log that cannot be made private must not be written to at all."""
+
+    def refuse(*_args, **_kwargs):
+        raise OSError(1, "Operation not permitted")
+
+    monkeypatch.setattr(main.os, "fchmod", refuse)
+    with pytest.raises(SystemExit):
+        main._attach_log_file(str(tmp_path / "run.log"))
+
+
 def test_attach_log_file_mirrors_records(tmp_path):
     log_file = tmp_path / "run.log"
     main._attach_log_file(str(log_file))
