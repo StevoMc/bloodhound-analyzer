@@ -8,7 +8,7 @@ judges its own output — that is Agent 1's job, with fresh context.
 ## Dispatch brief
 
 ```text
-REPO:       /home/kali/Tools/bloodhound-analyzer
+REPO:       /home/kali/Dev/bloodhound-analyzer
 BRANCH:     <workstream branch>   (already created for you, off master)
 SCOPE:      <exact file list — do not touch anything outside it>
 READ FIRST: AGENTS.md, .gauntlet/BAR.md, .gauntlet/memory/baseline.md

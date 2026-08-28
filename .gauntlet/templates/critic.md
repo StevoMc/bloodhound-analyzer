@@ -32,7 +32,7 @@ The builder never grades its own work.
 ## Context to append when dispatching
 
 ```text
-REPO:       /home/kali/Tools/bloodhound-analyzer
+REPO:       /home/kali/Dev/bloodhound-analyzer
 BRANCH:     <workstream branch>
 DIFF:       git --no-pager diff master...<branch>
 READ FIRST: AGENTS.md, .gauntlet/BAR.md, .gauntlet/memory/baseline.md
