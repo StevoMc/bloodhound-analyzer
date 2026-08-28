@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  # Branch-filtered so a push to a PR branch does not run the job twice.
   push:
+    branches: [master]
   pull_request:
 
 # Least privilege: the gate only needs to read the checked-out tree.
@@ -29,8 +31,10 @@ jobs:
           python-version: "3.12"
           enable-cache: true
 
+      # --locked fails the gate on a drifted uv.lock instead of quietly
+      # regenerating it, so CI resolves exactly what was reviewed.
       - name: Install dependencies
-        run: uv sync
+        run: uv sync --locked
 
       # `make check` is the gate of record (AGENTS.md); invoke it rather than
       # re-listing its steps here, so CI and local runs cannot diverge.
