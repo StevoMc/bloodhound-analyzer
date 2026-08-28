@@ -125,6 +125,15 @@ def test_userinfo_password_resolves_the_embedded_credential(url, expected):
     assert userinfo_password(url) == expected
 
 
+def test_userinfo_password_resolves_after_a_leading_prefix():
+    """Round-3 LOW: anchored matching let any leading text defeat resolution.
+    argparse accepts "-b=URL", so the value can reach here with a leading "=".
+    """
+    url = f"bolt://neo4j:{_SECRET}@dc01:7687"
+    assert userinfo_password(f"={url}") == _SECRET
+    assert userinfo_password(f"connecting to {url}") == _SECRET
+
+
 # ---------------------------------------------------------------------------
 # redact / register_secret
 # ---------------------------------------------------------------------------
