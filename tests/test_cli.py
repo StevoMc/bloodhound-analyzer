@@ -3,6 +3,7 @@
 import argparse
 import io
 import sys
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -190,6 +191,40 @@ def test_bolt_url_port_error_does_not_echo_credentials():
     with pytest.raises(argparse.ArgumentTypeError) as excinfo:
         cli._bolt_url("bolt://neo4j:sup3r-s3cret-pw@dc01.corp.local:99999")
     assert "sup3r-s3cret-pw" not in str(excinfo.value)
+
+
+# U+2100 normalises to "a/c", which trips urllib's NFKC check.
+_NFKC_PASSWORD = "P\u2100W0rd"
+_NFKC_URL = f"bolt://neo4j:{_NFKC_PASSWORD}@10.0.0.1:7687"
+
+
+def test_urlsplit_really_does_embed_the_whole_netloc_in_its_message():
+    """Pins the upstream behaviour the validator must never pass through."""
+    with pytest.raises(ValueError) as excinfo:
+        urlsplit(_NFKC_URL).port
+    assert _NFKC_PASSWORD in str(excinfo.value)
+
+
+def test_bolt_url_nfkc_error_does_not_echo_the_netloc():
+    """The only ValueError shape that carries userinfo must not be interpolated."""
+    with pytest.raises(argparse.ArgumentTypeError) as excinfo:
+        cli._bolt_url(_NFKC_URL)
+    message = str(excinfo.value)
+    assert _NFKC_PASSWORD not in message
+    assert "neo4j" not in message
+    assert "10.0.0.1" not in message
+    assert "port" in message
+
+
+def test_invalid_bolt_netloc_via_argparse_does_not_print_credentials(monkeypatch, capsys):
+    """argparse prints the type function's message straight to stderr."""
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-b", _NFKC_URL, "-p", "pw"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert _NFKC_PASSWORD not in err
+    assert "--bolt" in err and "port" in err
 
 
 def test_bolt_url_accepts_ipv6_literal():
