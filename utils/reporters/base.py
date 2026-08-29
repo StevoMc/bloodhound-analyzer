@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import re
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
+from typing import Any
 
 from utils.findings import Finding, ReportContext, ReportSummary
 
@@ -40,6 +42,30 @@ _ANSI_RE = re.compile(
 def strip_ansi(text: str) -> str:
     """Remove ANSI escape sequences from ``text``."""
     return _ANSI_RE.sub("", text)
+
+
+# json.dumps can encode these directly as object keys; anything else raises.
+_JSON_KEY_TYPES = (str, int, float, bool, type(None))
+
+
+def json_safe(value: Any) -> Any:
+    """Return ``value`` with everything ``json.dumps`` cannot encode replaced.
+
+    A non-finite float serialises as a bare ``NaN``/``Infinity`` token that
+    strict JSON parsers reject, and a non-str mapping key raises ``TypeError``
+    outright. Both degrade to their ``str`` form so one bad field never costs
+    the whole artifact.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {
+            (k if isinstance(k, _JSON_KEY_TYPES) else str(k)): json_safe(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    return value
 
 
 def safe_filename(name: str) -> str:

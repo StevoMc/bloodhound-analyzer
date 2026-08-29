@@ -21,6 +21,7 @@ from utils.findings import (
 )
 from utils.reporters import (
     CsvReporter,
+    HtmlReporter,
     JsonReporter,
     MarkdownReporter,
     TxtReporter,
@@ -689,3 +690,251 @@ def test_md_report_is_terminal_safe(tmp_path: Path):
     rows = _md_findings_rows(text)
     assert rows[0][1] == "T"
     assert rows[0][2] == "[2JS"
+
+
+# ---------------------------------------------------------------------------
+# HTML — escaping in every context, degradation, formatting branches
+# ---------------------------------------------------------------------------
+
+
+def _html_for(summary: ReportSummary, tmp_path: Path) -> str:
+    HtmlReporter().write(summary, _ctx(tmp_path))
+    return (tmp_path / "report.html").read_text(encoding="utf-8")
+
+
+def test_html_escapes_all_text_contexts(tmp_path: Path):
+    """H1 [REG]: no data-derived start tag may survive the parse."""
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="<script>alert(1)</script>",
+        source="<img src=x onerror=alert(1)>",
+        target="</body><iframe src=x></iframe>",
+        domain="<svg/onload=alert(1)>",
+        flags=("<object data=x></object>",),
+        detail="</td></tr><tr><td>injected",
+        extra={"<k>": "<v>"},
+    )
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    for tag, _attrs in _parse_html(text).tags:
+        assert tag not in {"img", "svg", "iframe", "object", "embed", "form"}, tag
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text
+
+
+def test_html_severity_cannot_inject_event_handler_attribute(tmp_path: Path):
+    """B3/H3: ``severity`` was interpolated raw into data-sev / data-sort while
+    the very next line escaped ``query``. One ``_esc`` closes the asymmetry."""
+    payload = "x' onmouseover='alert(1)"
+    finding = Finding(query="q", severity=payload, title="t")
+    summary = ReportSummary(
+        critical_total=0,
+        info_total=1,
+        queries=(QuerySummaryRow("q", payload, 1),),
+        findings=(finding,),
+    )
+    text = _html_for(summary, tmp_path)
+    for tag, attrs in _parse_html(text).tags:
+        for name, _value in attrs:
+            assert not name.startswith("on"), f"<{tag} {name}=...> from severity"
+    assert "onmouseover" not in text.lower() or "&#x27;" in text
+
+
+def test_html_no_user_field_reaches_href_or_src(tmp_path: Path):
+    """H4 [REG]: a javascript: URL in AD data must never become clickable."""
+    finding = Finding(
+        query="q",
+        severity="info",
+        title="javascript:alert(1)",
+        source="javascript:alert(1)",
+        target="data:text/html,<script>alert(1)</script>",
+        detail="javascript:alert(1)",
+    )
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    for _tag, attrs in _parse_html(text).tags:
+        for name, value in attrs:
+            if name in {"href", "src"} and value:
+                assert not value.lower().startswith(("javascript:", "data:")), value
+
+
+def test_html_query_name_cannot_break_out_of_id_or_href(tmp_path: Path):
+    """H5 [REG]: the anchor/id pair is built from the query name."""
+    payload = "q' id='x"
+    finding = Finding(query=payload, severity="info", title="t")
+    summary = ReportSummary(
+        critical_total=0,
+        info_total=1,
+        queries=(QuerySummaryRow(payload, "info", 1),),
+        findings=(finding,),
+    )
+    text = _html_for(summary, tmp_path)
+    for tag, attrs in _parse_html(text).tags:
+        names = [n for n, _ in attrs]
+        assert len(names) == len(set(names)), f"<{tag}> got a duplicated attribute"
+
+
+def test_html_embedded_json_neutralises_script_break_and_line_seps(tmp_path: Path):
+    """H2 [REG]: the ``#bha-data`` payload must stay inside its script tag."""
+    finding = Finding(
+        query="q",
+        severity="info",
+        title="t",
+        extra={"a": "</script><script>alert(1)</script>", "b": "<!-- -->    "},
+    )
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    marker = "<script type='application/json' id='bha-data'>"
+    start = text.index(marker) + len(marker)
+    blob = text[start : text.index("</script>", start)]
+    assert "</script>" not in blob
+    assert " " not in blob and " " not in blob
+    payload = json.loads(blob)
+    assert payload["findings"][0]["extra"]["a"] == "</script><script>alert(1)</script>"
+
+
+def test_html_extra_cell_degrades_on_unserialisable_extra(tmp_path: Path):
+    """H6 (html_reporter.py:670-671): a bad ``extra`` degrades one cell."""
+    bad_key = cast("Mapping[str, object]", {(1, 2): "value-kept"})
+    finding = Finding(query="q", severity="info", title="t", extra=bad_key)
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    assert "value-kept" in text
+
+
+def test_html_search_blob_degrades_on_unserialisable_extra(tmp_path: Path):
+    """B9 (html_reporter.py:686): ``_search_blob`` called ``json.dumps``
+    unguarded, so a bad ``extra`` aborted the whole HTML render while CSV
+    and Markdown degraded one cell."""
+    bad_key = cast("Mapping[str, object]", {(1, 2): "blobbed"})
+    finding = Finding(query="q", severity="info", title="t", extra=bad_key)
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    assert "data-search='" in text
+    assert "blobbed" in text
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [(0.85, "850 ms"), (6.34, "6.34 s"), (72.0, "1 m 12 s"), (3852.0, "1 h 04 m 12 s")],
+)
+def test_html_fmt_duration_branches(seconds: float, expected: str):
+    """H7 (html_reporter.py:762-767): the minute and hour branches."""
+    from utils.reporters.html_reporter import _fmt_duration
+
+    assert _fmt_duration(seconds) == expected
+
+
+@pytest.mark.parametrize("seconds", [float("nan"), float("inf"), float("-inf")])
+def test_html_fmt_duration_does_not_crash_on_nonfinite(seconds: float, tmp_path: Path):
+    """B5/H9: ``int(round(nan))`` raised and killed the entire HTML render."""
+    from utils.reporters.html_reporter import _fmt_duration
+
+    assert isinstance(_fmt_duration(seconds), str)
+    meta = RunMeta(tool_version="1.0.0", duration_seconds=seconds)
+    report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=meta)
+    written = HtmlReporter().write(report, _ctx(tmp_path))
+    assert written[0].exists()
+
+
+def test_html_time_el_empty_iso_emits_nothing(tmp_path: Path):
+    """H8 (html_reporter.py:774): an empty timestamp renders no <time>."""
+    from utils.reporters.html_reporter import _time_el
+
+    assert _time_el("") == ""
+    meta = RunMeta(tool_version="1.0.0", started_at="", finished_at="")
+    report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=meta)
+    text = _html_for(report, tmp_path)
+    assert "<time" not in text
+
+
+def test_html_empty_report_is_valid_parseable_html(tmp_path: Path):
+    """H11: no queries and no findings still yields a well-formed document."""
+    report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=None)
+    text = _html_for(report, tmp_path)
+    assert "No findings recorded." in text
+    tags = [t for t, _ in _parse_html(text).tags]
+    assert "html" in tags and "body" in tags
+    assert text.rstrip().endswith("</html>")
+
+
+def test_html_is_self_contained(tmp_path: Path, sample_summary):
+    """H12 [REG]: no remote asset may be referenced from the report."""
+    text = _html_for(sample_summary, tmp_path)
+    for _tag, attrs in _parse_html(text).tags:
+        for name, value in attrs:
+            if name in {"href", "src"} and value:
+                assert not value.lower().startswith(("http://", "https://", "//")), value
+    assert text.count("<style>") == 1
+
+
+# ---------------------------------------------------------------------------
+# JSON — strict-parser validity and round-tripping
+# ---------------------------------------------------------------------------
+
+
+def _strict_constant(name: str) -> object:
+    """``json.loads`` accepts NaN/Infinity by default; this refuses them."""
+    raise AssertionError(f"report.json contains the bare JSON constant {name}")
+
+
+def _load_strict(path: Path) -> object:
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=_strict_constant)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_json_nonfinite_floats_are_valid_json(tmp_path: Path, value: float):
+    """B4/J2: bare ``NaN``/``Infinity`` is invalid JSON for strict parsers."""
+    finding = Finding(query="q", severity="info", title="t", extra={"score": value})
+    meta = RunMeta(tool_version="1.0.0", duration_seconds=value)
+    summary = ReportSummary(
+        critical_total=0,
+        info_total=1,
+        queries=(QuerySummaryRow("q", "info", 1),),
+        findings=(finding,),
+        meta=meta,
+    )
+    JsonReporter().write(summary, _ctx(tmp_path))
+    payload = _load_strict(tmp_path / "report.json")
+    assert isinstance(payload, dict)
+    assert payload["findings"][0]["extra"]["score"] in ("nan", "inf", "-inf")
+
+
+def test_json_non_str_extra_key_does_not_abort_the_report(tmp_path: Path):
+    """J3: a non-str ``extra`` key raised TypeError and lost report.json."""
+    bad_key = cast("Mapping[str, object]", {(1, 2): "kept"})
+    finding = Finding(query="q", severity="info", title="t", extra=bad_key)
+    JsonReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    payload = _load_strict(tmp_path / "report.json")
+    assert isinstance(payload, dict)
+    assert "kept" in json.dumps(payload["findings"][0]["extra"])
+
+
+def test_json_control_chars_and_datetime_roundtrip(tmp_path: Path):
+    """J1/J4 [REG]: control characters escape and non-JSON types use str()."""
+    import datetime as dt
+
+    finding = Finding(
+        query="q",
+        severity="info",
+        title="t",
+        extra={
+            "ctrl": "a\x00b\x1b[2Jc",
+            "when": dt.datetime(2026, 1, 1, tzinfo=dt.UTC),
+            "raw": b"\xff\xfe",
+        },
+    )
+    JsonReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    raw = (tmp_path / "report.json").read_text(encoding="utf-8")
+    assert "\x00" not in raw and "\x1b" not in raw
+    assert "\\u0000" in raw and "\\u001b" in raw
+    payload = _load_strict(tmp_path / "report.json")
+    extra = payload["findings"][0]["extra"]  # type: ignore[index]  # asserted dict shape
+    assert extra["ctrl"] == "a\x00b\x1b[2Jc"
+    assert extra["when"].startswith("2026-01-01")
+
+
+def test_json_preserves_rtl_override_and_unicode_as_data(tmp_path: Path):
+    """U1/U2: display-name tricks must survive as data, not be interpreted."""
+    payload = "admin‮gnp.exe‍аdmin"  # RTL override, ZWJ, Cyrillic homoglyph
+    finding = Finding(query="q", severity="info", title=payload, source="x" * 256)
+    JsonReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    loaded = _load_strict(tmp_path / "report.json")
+    first = loaded["findings"][0]  # type: ignore[index]  # asserted dict shape
+    assert first["title"] == payload
+    assert len(first["source"]) == 256

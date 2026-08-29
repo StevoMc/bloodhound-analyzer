@@ -17,6 +17,7 @@ from utils.reporters.base import (
     Reporter,
     atomic_write_text,
     group_by_query,
+    json_safe,
     safe_filename,
     strip_ansi,
 )
@@ -51,7 +52,7 @@ def _extra_cell(extra: object) -> str:
     if not extra:
         return ""
     try:
-        return json.dumps(extra, default=str, sort_keys=True, separators=(",", ":"))
+        return json.dumps(json_safe(extra), default=str, sort_keys=True, separators=(",", ":"))
     except (TypeError, ValueError):
         return str(extra)
 

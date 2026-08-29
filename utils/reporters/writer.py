@@ -13,7 +13,7 @@ from pathlib import Path
 
 from utils.findings import ReportContext, ReportSummary
 from utils.reporters import REPORTERS
-from utils.reporters.base import atomic_write_text
+from utils.reporters.base import atomic_write_text, json_safe
 
 
 class OutputDirError(Exception):
@@ -71,7 +71,7 @@ def _write_meta_sidecar(report: ReportSummary, ctx: ReportContext) -> Path | Non
             "queries_with_findings": len(report.queries),
         },
     }
-    atomic_write_text(target, json.dumps(payload, indent=2, default=str) + "\n")
+    atomic_write_text(target, json.dumps(json_safe(payload), indent=2, default=str) + "\n")
     return target
 
 
