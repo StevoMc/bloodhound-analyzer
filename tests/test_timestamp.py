@@ -19,6 +19,7 @@ import pytest
 
 import utils.timestamp as timestamp
 from queries.constants import MIN_VALID_LASTLOGON_TS
+from utils.colors import C
 from utils.timestamp import check_timestamp, describe_lastlogon, format_lastlogon_age
 
 NOW = dt.datetime(2026, 8, 28, 12, 0, tzinfo=dt.UTC)
@@ -230,12 +231,6 @@ def check_token_for(years: int) -> str:
 
 
 @pytest.mark.parametrize("value", HOSTILE_LASTLOGON, ids=case_id)
-def test_u1_never_raises_on_hostile_corpus(value: object) -> None:
-    """M1: no input may produce an exception that would abort a run."""
-    assert isinstance(format_lastlogon_age(value), str)
-
-
-@pytest.mark.parametrize("value", HOSTILE_LASTLOGON, ids=case_id)
 def test_u2_output_is_one_of_three_classes(value: object) -> None:
     """M2: an age string, ``NEVER`` or ``UNKNOWN`` — nothing else."""
     rendered = format_lastlogon_age(value)
@@ -314,6 +309,17 @@ def test_u5_unparseable_inputs_render_unknown(value: object, frozen_now: None) -
     assert format_lastlogon_age(value) == "UNKNOWN"
 
 
+def test_u5b_nan_and_inf_are_rejected_by_the_guard_not_the_handler() -> None:
+    """The ``isnan``/``isinf`` guard, not ``_resolve_epoch``'s broad ``except``.
+
+    Both would still render UNKNOWN without it (``int(nan)``/``int(inf)`` raise
+    into the handler), so only calling ``_classify`` directly can tell the two
+    paths apart.
+    """
+    assert timestamp._classify(float("nan")) == "UNKNOWN"
+    assert timestamp._classify(float("inf")) == "UNKNOWN"
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -387,6 +393,26 @@ def test_u9b_year_10000_seconds_are_read_as_milliseconds(value: int, frozen_now:
     the precedence of M4 over the row's ``UNKNOWN`` is a visible choice.
     """
     assert format_lastlogon_age(value) == "NEVER"
+
+
+@pytest.mark.parametrize("scale", ["milliseconds", "filetime"])
+@pytest.mark.parametrize("epoch", [YEAR_10000 - 1, YEAR_10000], ids=case_id)
+def test_u9c_year_10000_ceiling_is_exact_post_normalisation(
+    epoch: int, scale: str, frozen_now: None
+) -> None:
+    """M7/M1: the ceiling must be ``>=``; one second past it may not escape.
+
+    ``_age_days`` deliberately sits outside ``_resolve_epoch``'s handler and
+    ``fromtimestamp(253402300800)`` raises ``ValueError``, so a ``>`` ceiling
+    would abort a whole run rather than one row. Nothing in the corpus lands
+    within orders of magnitude of the boundary, so both auto-detected units are
+    supplied here to hit it exactly after normalisation.
+    """
+    value = epoch * 1000 if scale == "milliseconds" else ft(epoch)
+    assert timestamp._detect_units(value) == epoch
+    assert timestamp._classify(value) == ("UNKNOWN" if epoch == YEAR_10000 else epoch)
+    assert describe_lastlogon(value) == ("UNKNOWN", None)
+    assert plain(check_timestamp(value)) == "UNKNOWN"
 
 
 def test_u10_min_valid_constant_matches_queries_constants() -> None:
@@ -473,6 +499,20 @@ def test_u14b_bare_dot_fractions_are_never_not_unknown(value: str, frozen_now: N
     assert format_lastlogon_age(value) == "NEVER"
 
 
+def test_u14c_iso_strings_tolerate_surrounding_whitespace(frozen_now: None) -> None:
+    """The ``.strip()`` before ISO parsing is load-bearing, not decoration."""
+    with pytest.raises(ValueError):
+        dt.datetime.fromisoformat(" 2024-01-01T00:00:00Z ")
+    assert format_lastlogon_age(" 2024-01-01T00:00:00Z ") == format_lastlogon_age(1704067200)
+
+
+def test_u14d_int_is_parsed_before_float_to_keep_19_digit_precision() -> None:
+    """Coercing via ``float()`` first would round this into the int64 sentinel."""
+    assert float("9223372036854775806") == float(2**63)
+    assert format_lastlogon_age("9223372036854775806") == "UNKNOWN"
+    assert format_lastlogon_age(float("9223372036854775806")) == "NEVER"
+
+
 def test_u15_result_independent_of_host_timezone(host_tz: str, frozen_now: None) -> None:
     """M8/B4: identical output under UTC, Berlin and New York."""
     assert format_lastlogon_age(ts(365)) == "1+ years ago"
@@ -489,6 +529,20 @@ def test_u15b_dst_transition_days_are_stable(host_tz: str, monkeypatch: pytest.M
     monkeypatch.setattr(timestamp, "_now", lambda: dt.datetime(2025, 10, 27, 12, 0, tzinfo=dt.UTC))
     ambiguous = int(dt.datetime(2025, 10, 26, 0, 30, tzinfo=dt.UTC).timestamp())
     assert format_lastlogon_age(ambiguous) == "1 days ago"
+
+
+def test_u15c_naive_iso_is_read_as_utc_under_every_host_tz(host_tz: str, frozen_now: None) -> None:
+    """M8 on the S1 ISO path: a naive ISO string is UTC, never host-local.
+
+    Dropping the ``replace(tzinfo=UTC)`` makes ``timestamp()`` interpret the
+    string in the host zone. The two values straddle a whole-day boundary from
+    opposite sides, so a positive offset (Berlin) moves the first and a
+    negative one (New York) moves the second.
+    """
+    assert format_lastlogon_age("2025-08-29T13:00:00") == "363 days ago"
+    assert format_lastlogon_age("2025-08-29T11:00:00") == "364 days ago"
+    # Control: an explicit offset must be honoured, not overwritten.
+    assert format_lastlogon_age("2025-08-29T13:00:00+00:00") == "363 days ago"
 
 
 def test_u16_leap_day_year_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -546,12 +600,6 @@ def test_describe_lastlogon_epoch_is_normalised_seconds(value: object) -> None:
 # ---------------------------------------------------------------------------
 # C1-C9 — check_timestamp
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("value", HOSTILE_LASTLOGON, ids=case_id)
-def test_c1_never_raises_on_hostile_corpus(value: object) -> None:
-    """M1/B9: the real Neo4j type is float — ``check_timestamp`` must take it."""
-    assert isinstance(check_timestamp(value), str)
 
 
 @pytest.mark.parametrize(
@@ -642,3 +690,9 @@ def test_c9b_no_color_yields_bare_token(value: object, monkeypatch: pytest.Monke
     rendered = check_timestamp(value)
     assert rendered in CHECK_TOKENS
     assert "\x1b" not in rendered
+
+
+def test_c9c_never_and_unknown_get_distinct_colours(frozen_now: None) -> None:
+    """A report reader has to tell "no logon" from "unreadable" at a glance."""
+    assert check_timestamp(None) == f"{C.PURPLE}NEVER{C.RESET}"
+    assert check_timestamp("abc") == f"{C.GRAY}UNKNOWN{C.RESET}"
