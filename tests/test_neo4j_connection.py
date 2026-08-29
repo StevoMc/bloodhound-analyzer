@@ -13,7 +13,9 @@ all wired to sentinel classes py2neo never raises.
 import logging
 import socket
 import ssl
+import threading
 import traceback
+from time import monotonic, sleep
 from unittest.mock import MagicMock
 
 import py2neo.errors
@@ -50,21 +52,108 @@ def _isolate():
     socket.setdefaulttimeout(None)
 
 
-def _offline(monkeypatch):
-    """Stub the TCP pre-flight so no test touches the network.
-
-    Only the timeout tests below drive the real one; everything else is about
-    message content or result handling and must not resolve dc01.corp.local.
-    """
-    monkeypatch.setattr(neo4j_mod, "_probe_address", lambda *_: None)
-
-
 def _connect(monkeypatch, exc, *, url=_URL, max_retries=1, expected=Neo4jConnectionError):
-    _offline(monkeypatch)
     monkeypatch.setattr(neo4j_mod, "Graph", MagicMock(side_effect=exc))
     with pytest.raises(expected) as excinfo:
-        Neo4jConnection(url, "neo4j", _SECRET, max_retries=max_retries)
+        Neo4jConnection(url, "neo4j", _SECRET, max_retries=max_retries, preflight=False)
     return excinfo.value
+
+
+# Bolt 4.3 — what the live Neo4j 4.4.42 answers py2neo's own proposal with.
+_AGREED_4_3 = b"\x00\x00\x03\x04"
+
+
+class _Peer:
+    """A localhost TCP peer that answers the Bolt handshake as a test asks.
+
+    ``reply=None`` never calls ``accept()``: the kernel still completes the TCP
+    handshake from the listen backlog, so the connect succeeds and nothing is
+    ever sent. That is exactly the E8 endpoint — one that speaks TCP and never
+    speaks Bolt — which used to leave the constructor blocked forever.
+    """
+
+    def __init__(self, reply: bytes | None):
+        self._reply = reply
+        self.received: list[bytes] = []
+        self._stop = threading.Event()
+        self._listener = socket.socket()
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(8)
+        self.port: int = self._listener.getsockname()[1]
+        self._thread: threading.Thread | None = None
+        if reply is not None:
+            self._thread = threading.Thread(target=self._serve, daemon=True)
+            self._thread.start()
+
+    def _serve(self) -> None:
+        self._listener.settimeout(0.1)
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(1.0)
+                try:
+                    handshake = b""
+                    while len(handshake) < 20:
+                        chunk = conn.recv(20 - len(handshake))
+                        if not chunk:
+                            break
+                        handshake += chunk
+                    self.received.append(handshake)
+                    if self._reply:
+                        conn.sendall(self._reply)
+                except OSError:
+                    # A probe that hung up mid-handshake is the point of some of
+                    # these peers, not a fault of the peer.
+                    pass
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(2)
+        self._listener.close()
+
+
+@pytest.fixture
+def peer():
+    """Build localhost Bolt peers and shut every one of them down afterwards."""
+    built: list[_Peer] = []
+
+    def build(reply: bytes | None) -> _Peer:
+        built.append(_Peer(reply))
+        return built[-1]
+
+    yield build
+    for one in built:
+        one.close()
+
+
+def _construct_off_thread(url, join_timeout, **kwargs):
+    """Run the constructor on another thread and report whether it came back.
+
+    A regression in the handshake bound blocks forever, so asserting on elapsed
+    time alone would hang the suite instead of failing it.
+    """
+    outcome: dict = {}
+
+    def run() -> None:
+        started = monotonic()
+        try:
+            Neo4jConnection(url, "neo4j", _SECRET, **kwargs)
+            outcome["raised"] = None
+        except BaseException as e:  # what escaped is exactly what is asserted on
+            outcome["raised"] = e
+        outcome["elapsed"] = monotonic() - started
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(join_timeout)
+    outcome["returned"] = not thread.is_alive()
+    return outcome
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +232,46 @@ def _tls_mismatch_error() -> ConnectionUnavailable:
             return unavailable
 
 
+def _malformed_address_error() -> ConnectionUnavailable:
+    """A bolt URL py2neo could not turn into an address at all.
+
+    ``bolt://host:notaport`` carries the string port all the way into
+    ``Wire.open``'s ``s.connect(address)``, where CPython raises a builtin
+    TypeError. Verified against py2neo 2021.2.4: the chain is
+    ConnectionUnavailable -> TypeError -> IndexError, the same *shape* as a Bolt
+    version disagreement and nothing to do with the protocol.
+    """
+    try:
+        raise TypeError("'str' object cannot be interpreted as an integer")
+    except TypeError as unusable:
+        try:
+            raise ConnectionUnavailable(
+                "Cannot open connection to ConnectionProfile('bolt://dc01.corp.local:notaport')"
+            ) from unusable
+        except ConnectionUnavailable as unavailable:
+            return unavailable
+
+
+def _broken_wire_after_a_security_refusal() -> ConnectionBroken:
+    """A wire that broke, with the server's Security refusal still beneath it.
+
+    The head is retryable and the evidence underneath it is not.
+    """
+    try:
+        raise ClientError(
+            "The client is unauthorized due to authentication failure.",
+            "Neo.ClientError.Security.Unauthorized",
+        )
+    except ClientError:
+        try:
+            raise OSError(104, "Connection reset by peer")
+        except OSError:
+            try:
+                raise ConnectionBroken("Wire broken after 0.1s idle")
+            except ConnectionBroken as broken:
+                return broken
+
+
 def _refused_error() -> ConnectionUnavailable:
     """A refused or unreachable host: an OSError under ConnectionUnavailable."""
     try:
@@ -174,33 +303,30 @@ def test_the_module_binds_the_real_py2neo_exception_classes():
 
 
 def test_a_refused_host_is_retried_max_retries_times_with_backoff(monkeypatch):
-    _offline(monkeypatch)
     graph = MagicMock(side_effect=_refused_error())
     monkeypatch.setattr(neo4j_mod, "Graph", graph)
     slept: list[float] = []
     monkeypatch.setattr(neo4j_mod, "sleep", slept.append)
 
     with pytest.raises(Neo4jNetworkError):
-        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3)
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3, preflight=False)
 
     assert graph.call_count == 3
     assert slept == [1, 2]
 
 
 def test_a_real_service_unavailable_is_retried(monkeypatch):
-    _offline(monkeypatch)
     graph = MagicMock(side_effect=ServiceUnavailable("Routing table is empty"))
     monkeypatch.setattr(neo4j_mod, "Graph", graph)
     monkeypatch.setattr(neo4j_mod, "sleep", lambda _: None)
 
     with pytest.raises(Neo4jNetworkError):
-        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3)
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3, preflight=False)
 
     assert graph.call_count == 3
 
 
 def test_a_transient_error_is_retried(monkeypatch):
-    _offline(monkeypatch)
     graph = MagicMock(
         side_effect=TransientError(
             "deadlock detected", "Neo.TransientError.Transaction.DeadlockDetected"
@@ -210,18 +336,17 @@ def test_a_transient_error_is_retried(monkeypatch):
     monkeypatch.setattr(neo4j_mod, "sleep", lambda _: None)
 
     with pytest.raises(Neo4jNetworkError):
-        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=2)
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=2, preflight=False)
 
     assert graph.call_count == 2
 
 
 def test_a_retry_that_succeeds_stops_retrying(monkeypatch):
-    _offline(monkeypatch)
     graph = MagicMock(side_effect=[_refused_error(), MagicMock()])
     monkeypatch.setattr(neo4j_mod, "Graph", graph)
     monkeypatch.setattr(neo4j_mod, "sleep", lambda _: None)
 
-    conn = Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3)
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3, preflight=False)
 
     assert graph.call_count == 2
     assert conn.graph is not None
@@ -260,14 +385,13 @@ def test_a_protocol_error_is_distinguishable(monkeypatch):
 @pytest.mark.parametrize("factory", [_wrong_password_error, _lockout_error])
 def test_an_auth_failure_is_never_retried(monkeypatch, factory):
     """Hammering a rejected password is how an account gets locked out."""
-    _offline(monkeypatch)
     graph = MagicMock(side_effect=factory())
     monkeypatch.setattr(neo4j_mod, "Graph", graph)
     slept: list[float] = []
     monkeypatch.setattr(neo4j_mod, "sleep", slept.append)
 
     with pytest.raises(Neo4jAuthError):
-        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3)
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3, preflight=False)
 
     assert graph.call_count == 1
     assert slept == []
@@ -275,14 +399,13 @@ def test_an_auth_failure_is_never_retried(monkeypatch, factory):
 
 @pytest.mark.parametrize("factory", [_not_a_bolt_server_error, _tls_mismatch_error])
 def test_a_protocol_error_is_never_retried(monkeypatch, factory):
-    _offline(monkeypatch)
     graph = MagicMock(side_effect=factory())
     monkeypatch.setattr(neo4j_mod, "Graph", graph)
     slept: list[float] = []
     monkeypatch.setattr(neo4j_mod, "sleep", slept.append)
 
     with pytest.raises(Neo4jProtocolError):
-        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3)
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3, preflight=False)
 
     assert graph.call_count == 1
     assert slept == []
@@ -292,6 +415,44 @@ def test_the_failure_kind_reaches_the_message(monkeypatch):
     """The operator reads the log, not the exception class."""
     assert "[auth]" in str(_connect(monkeypatch, _wrong_password_error(), expected=Neo4jAuthError))
     assert "[network]" in str(_connect(monkeypatch, _refused_error(), expected=Neo4jNetworkError))
+
+
+def test_a_malformed_address_is_not_reported_as_a_protocol_failure(monkeypatch):
+    """A TypeError below the head used to mean "Bolt versions disagree" on its
+    own, so a URL with an unparseable port sent the operator to inspect the
+    server's protocol instead of their own typo. Only py2neo's two version
+    TypeErrors say protocol; the rest were raised on the arguments we passed."""
+    graph = MagicMock(side_effect=_malformed_address_error())
+    monkeypatch.setattr(neo4j_mod, "Graph", graph)
+    slept: list[float] = []
+    monkeypatch.setattr(neo4j_mod, "sleep", slept.append)
+
+    with pytest.raises(Neo4jConnectionError) as excinfo:
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3, preflight=False)
+
+    assert type(excinfo.value) is Neo4jConnectionError
+    assert excinfo.value.kind == "unknown"
+    assert "[unknown]" in str(excinfo.value)
+    # No retry either: no backoff makes a URL parseable.
+    assert graph.call_count == 1
+    assert slept == []
+
+
+def test_a_security_error_anywhere_in_the_chain_outranks_the_head(monkeypatch):
+    """Deliberate policy, and the one place this module errs on purpose. The
+    head is a broken wire, which is retryable, but the server refused the
+    credentials before it broke — and hammering a refusal is how an account gets
+    locked out. Auth wins, and the remaining attempts are given up."""
+    graph = MagicMock(side_effect=_broken_wire_after_a_security_refusal())
+    monkeypatch.setattr(neo4j_mod, "Graph", graph)
+    slept: list[float] = []
+    monkeypatch.setattr(neo4j_mod, "sleep", slept.append)
+
+    with pytest.raises(Neo4jAuthError):
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=5, preflight=False)
+
+    assert graph.call_count == 1
+    assert slept == []
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +480,19 @@ def test_the_connect_timeout_reaches_the_socket(monkeypatch):
     assert seen == [5.0]
 
 
+def _resolve_to(monkeypatch, peer_port, *, copies=1):
+    """Point every hostname at a local peer and record what was looked up."""
+    info = socket.getaddrinfo("127.0.0.1", peer_port, type=socket.SOCK_STREAM)[0]
+    looked_up: list[tuple] = []
+
+    def fake_getaddrinfo(host, port, **kwargs):
+        looked_up.append((host, port))
+        return [info] * copies
+
+    monkeypatch.setattr(neo4j_mod.socket, "getaddrinfo", fake_getaddrinfo)
+    return looked_up
+
+
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
@@ -329,45 +503,57 @@ def test_the_connect_timeout_reaches_the_socket(monkeypatch):
         (f"bolt://neo4j:{_SECRET}@dc01.corp.local:7687", ("dc01.corp.local", 7687)),
     ],
 )
-def test_the_preflight_targets_the_urls_own_address(monkeypatch, url, expected):
-    seen: list[tuple] = []
-
-    def fake_create_connection(address, timeout=None):
-        seen.append((address, timeout))
-        return MagicMock()
-
-    monkeypatch.setattr(neo4j_mod.socket, "create_connection", fake_create_connection)
+def test_the_preflight_targets_the_urls_own_address(monkeypatch, peer, url, expected):
+    server = peer(_AGREED_4_3)
+    looked_up = _resolve_to(monkeypatch, server.port)
+    # The +s row is here for its port, not its transport; hand the raw socket
+    # back so this test stays about which address was resolved.
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", lambda self, sock, **kwargs: sock)
     monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
 
-    Neo4jConnection(url, "neo4j", _SECRET, connect_timeout=3.0)
+    Neo4jConnection(url, "neo4j", _SECRET, connect_timeout=5.0)
 
-    assert seen == [(expected, 3.0)]
+    assert looked_up == [expected]
 
 
 def test_the_preflight_is_skipped_when_the_url_cannot_be_sanitised(monkeypatch):
     """cli._bolt_url refuses the ambiguous "@ after the host" shape, but a
     library caller can still pass it. Probing a guessed address is worse than
     not probing, so the attempt goes straight to py2neo."""
-    seen: list[tuple] = []
 
-    def fake_create_connection(address, timeout=None):
-        seen.append((address, timeout))
-        return MagicMock()
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a withheld URL must not be resolved")
 
-    monkeypatch.setattr(neo4j_mod.socket, "create_connection", fake_create_connection)
+    monkeypatch.setattr(neo4j_mod.socket, "getaddrinfo", forbidden)
     graph = MagicMock()
     monkeypatch.setattr(neo4j_mod, "Graph", graph)
 
     Neo4jConnection("bolt://dc01.corp.local:7687/path@x", "neo4j", _SECRET)
 
-    assert seen == []
     assert graph.call_count == 1
 
 
-def test_the_process_wide_socket_timeout_is_never_mutated(monkeypatch):
+def test_a_withheld_url_is_masked_in_the_failure_message_never_guessed_at(monkeypatch):
+    """sanitize_url returns "" for a URL whose credential span it cannot find.
+    The message has to name the mask; falling back to the raw URL republishes
+    the very userinfo sanitize_url refused to reason about."""
+    error = _connect(
+        monkeypatch,
+        _refused_error(),
+        url=f"bolt://neo4j:{_SECRET}@dc01.corp.local:7687/path@x",
+        expected=Neo4jNetworkError,
+    )
+
+    assert f"at {MASK} after" in str(error)
+    assert "dc01.corp.local:7687/path" not in str(error)
+    assert _SECRET not in str(error)
+
+
+def test_the_process_wide_socket_timeout_is_never_mutated(monkeypatch, peer):
     """setdefaulttimeout leaked a non-blocking default into every later socket
     in the process and was never restored on success."""
-    _offline(monkeypatch)
+    server = peer(_AGREED_4_3)
+    _resolve_to(monkeypatch, server.port)
     monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
     assert socket.getdefaulttimeout() is None
 
@@ -376,8 +562,14 @@ def test_the_process_wide_socket_timeout_is_never_mutated(monkeypatch):
     assert socket.getdefaulttimeout() is None
 
 
-def test_the_process_wide_socket_timeout_survives_a_failed_connect(monkeypatch):
-    _connect(monkeypatch, _refused_error(), expected=Neo4jNetworkError)
+def test_the_process_wide_socket_timeout_survives_a_failed_connect(monkeypatch, peer):
+    server = peer(b"")  # accepts, then hangs up without answering
+    _resolve_to(monkeypatch, server.port)
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+
+    with pytest.raises(Neo4jNetworkError):
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=1, connect_timeout=5.0)
+
     assert socket.getdefaulttimeout() is None
 
 
@@ -389,6 +581,176 @@ def test_a_non_positive_connect_timeout_is_rejected(monkeypatch, connect_timeout
     assert socket.getdefaulttimeout() is None
 
 
+def test_a_peer_that_accepts_tcp_and_never_speaks_bolt_is_bounded(monkeypatch, peer):
+    """E8, and the reason the connect deadline alone was not enough.
+
+    py2neo's Wire is back in blocking mode by the time it reads the handshake,
+    so an endpoint that completes the TCP handshake and then says nothing left
+    the constructor running indefinitely — measured still alive after 30s with
+    connect_timeout=6.0. The pre-flight has to finish the handshake itself.
+    """
+    silent = peer(None)
+    _resolve_to(monkeypatch, silent.port)
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+
+    outcome = _construct_off_thread(_URL, 20.0, max_retries=1, connect_timeout=0.75, preflight=True)
+
+    assert outcome["returned"], "the constructor never came back: the handshake is unbounded"
+    assert isinstance(outcome["raised"], Neo4jNetworkError)
+    assert outcome["elapsed"] < 5.0, outcome["elapsed"]
+
+
+def test_the_preflight_proposes_exactly_what_py2neo_proposes(monkeypatch, peer):
+    """A narrower proposal than py2neo's could be refused by a server py2neo
+    would have negotiated with, turning the probe into a false failure."""
+    server = peer(_AGREED_4_3)
+    _resolve_to(monkeypatch, server.port)
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+
+    Neo4jConnection(_URL, "neo4j", _SECRET, connect_timeout=5.0)
+
+    assert server.received == [
+        b"\x60\x60\xb0\x17\x00\x03\x03\x04\x00\x00\x00\x04\x00\x00\x00\x03\x00\x00\x00\x02"
+    ]
+
+
+def test_a_server_that_can_agree_no_bolt_version_is_a_protocol_failure(monkeypatch, peer):
+    """Four zero bytes is Bolt's own "no version in common". Retrying it is
+    delay, so it must not be classified as a reachability problem."""
+    server = peer(b"\x00\x00\x00\x00")
+    _resolve_to(monkeypatch, server.port)
+    graph = MagicMock()
+    monkeypatch.setattr(neo4j_mod, "Graph", graph)
+    slept: list[float] = []
+    monkeypatch.setattr(neo4j_mod, "sleep", slept.append)
+
+    with pytest.raises(Neo4jProtocolError):
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3, connect_timeout=5.0)
+
+    assert graph.call_count == 0
+    assert slept == []
+
+
+def test_a_peer_that_hangs_up_during_the_handshake_is_a_network_failure(monkeypatch, peer):
+    server = peer(b"")
+    _resolve_to(monkeypatch, server.port)
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+
+    with pytest.raises(Neo4jNetworkError):
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=1, connect_timeout=5.0)
+
+
+def test_the_connect_timeout_is_a_budget_for_the_whole_preflight(monkeypatch, peer):
+    """socket.create_connection applied the timeout to *each* getaddrinfo
+    result. An AD FQDN round-robining across four DCs — the normal case — thus
+    multiplied the caller's deadline by four: 4 x 2.0s measured at 8.00s.
+    """
+    silent = peer(None)
+    _resolve_to(monkeypatch, silent.port, copies=4)
+    attempts: list[object] = []
+    real_connect = socket.socket.connect
+
+    def counting_connect(self, address):
+        attempts.append(address)
+        return real_connect(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", counting_connect)
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+
+    outcome = _construct_off_thread(_URL, 30.0, max_retries=1, connect_timeout=1.0)
+
+    assert outcome["returned"]
+    assert isinstance(outcome["raised"], Neo4jNetworkError)
+    assert len(attempts) == 4, "every resolved address still has to get a turn"
+    assert outcome["elapsed"] < 2.0, outcome["elapsed"]
+
+
+@pytest.mark.parametrize(
+    ("scheme", "secured"),
+    [
+        ("bolt", []),
+        ("neo4j", []),
+        ("bolt+s", ["dc01.corp.local"]),
+        ("neo4j+ssc", ["dc01.corp.local"]),
+    ],
+)
+def test_only_a_tls_scheme_secures_the_probe_socket(monkeypatch, peer, scheme, secured):
+    """py2neo secures the wire before it writes the preamble for these schemes.
+    Sending the preamble in the clear to one of them is read as a ClientHello,
+    and skipping TLS altogether leaves the read unbounded again."""
+    server = peer(_AGREED_4_3)
+    _resolve_to(monkeypatch, server.port)
+    seen: list[str | None] = []
+
+    def spy_wrap(self, sock, *, server_hostname=None, **kwargs):
+        seen.append(server_hostname)
+        raise ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", spy_wrap)
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+    url = f"{scheme}://dc01.corp.local:7687"
+
+    if secured:
+        with pytest.raises(Neo4jProtocolError):
+            Neo4jConnection(url, "neo4j", _SECRET, max_retries=1, connect_timeout=5.0)
+    else:
+        Neo4jConnection(url, "neo4j", _SECRET, connect_timeout=5.0)
+
+    assert seen == secured
+
+
+def test_a_connect_that_spends_the_budget_leaves_none_for_the_handshake(monkeypatch, peer):
+    """The deadline is taken once, before the connect. A connect that uses all
+    of it must not hand the handshake read a fresh, full timeout — that is how
+    one attempt quietly costs twice what the caller asked for."""
+    silent = peer(None)
+    _resolve_to(monkeypatch, silent.port)
+    real_connect = socket.socket.connect
+
+    def slow_connect(self, address):
+        result = real_connect(self, address)
+        sleep(0.3)
+        return result
+
+    monkeypatch.setattr(socket.socket, "connect", slow_connect)
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+
+    with pytest.raises(Neo4jNetworkError, match="connect_timeout"):
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=1, connect_timeout=0.2)
+
+
+def test_a_hostname_that_resolves_to_no_address_is_left_to_py2neo(monkeypatch):
+    """getaddrinfo raises rather than returning an empty list, so there is
+    nothing to probe and no failure of our own to invent."""
+    monkeypatch.setattr(neo4j_mod.socket, "getaddrinfo", lambda host, port, **kwargs: [])
+    graph = MagicMock()
+    monkeypatch.setattr(neo4j_mod, "Graph", graph)
+
+    Neo4jConnection(_URL, "neo4j", _SECRET, connect_timeout=5.0)
+
+    assert graph.call_count == 1
+
+
+def test_construction_can_be_asked_not_to_touch_the_network(monkeypatch):
+    """The pre-flight made construction resolve DNS and open a socket, which it
+    never did before. Suppressing it must not require monkeypatching a private:
+    master's own test file failed 12 of 17 tests against the new code, on real
+    DNS, until it reached in and stubbed _probe_address."""
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("preflight=False still touched the network")
+
+    monkeypatch.setattr(neo4j_mod.socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    graph = MagicMock()
+    monkeypatch.setattr(neo4j_mod, "Graph", graph)
+
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
+
+    assert conn.graph is graph.return_value
+    assert graph.call_args.args[0] == _URL
+
+
 # ---------------------------------------------------------------------------
 # E. Construction guards
 # ---------------------------------------------------------------------------
@@ -398,7 +760,6 @@ def test_a_non_positive_connect_timeout_is_rejected(monkeypatch, connect_timeout
 def test_a_non_positive_max_retries_is_rejected(monkeypatch, max_retries):
     """range(0) used to return a connection with graph=None and no exception,
     after which every query silently reported no findings."""
-    _offline(monkeypatch)
     graph = MagicMock()
     monkeypatch.setattr(neo4j_mod, "Graph", graph)
 
@@ -436,11 +797,15 @@ def test_slash_password_url_is_still_reduced_to_host_port_and_database(monkeypat
     """HIGH 1 at this call site: sanitize_url is handed the password, because a
     "/" inside it makes urlsplit report host "neo4j" and port "2024".
     """
-    _offline(monkeypatch)
     monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
     password = "2024/Summer!"
     with caplog.at_level(logging.INFO, logger="utils.neo4j"):
-        Neo4jConnection(f"bolt://neo4j:{password}@dc01.corp.local:7687/graph", "neo4j", password)
+        Neo4jConnection(
+            f"bolt://neo4j:{password}@dc01.corp.local:7687/graph",
+            "neo4j",
+            password,
+            preflight=False,
+        )
     assert "Successfully connected to Neo4j at bolt://dc01.corp.local:7687/graph" in caplog.text
     assert password not in caplog.text
     assert "bolt://neo4j:2024" not in caplog.text
@@ -455,13 +820,12 @@ def test_connection_failure_is_not_logged_with_credentials(monkeypatch, caplog):
 def test_every_retry_attempt_is_logged_without_credentials(monkeypatch, caplog):
     """Was asserting the literal "retrying in" while the retry branch was dead;
     the attempt count is the fact that proves the branch ran."""
-    _offline(monkeypatch)
     graph = MagicMock(side_effect=_refused_error())
     monkeypatch.setattr(neo4j_mod, "Graph", graph)
     monkeypatch.setattr(neo4j_mod, "sleep", lambda _: None)
 
     with caplog.at_level(logging.WARNING, logger="utils.neo4j"), pytest.raises(Neo4jNetworkError):
-        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3)
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3, preflight=False)
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 2
@@ -470,10 +834,9 @@ def test_every_retry_attempt_is_logged_without_credentials(monkeypatch, caplog):
 
 
 def test_success_is_not_logged_with_credentials(monkeypatch, caplog):
-    _offline(monkeypatch)
     monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
     with caplog.at_level(logging.INFO, logger="utils.neo4j"):
-        Neo4jConnection(_URL, "neo4j", _SECRET)
+        Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
     assert "Successfully connected" in caplog.text
     assert _SECRET not in caplog.text
 
@@ -490,11 +853,10 @@ def test_a_bare_password_is_masked_without_a_secret_registry(monkeypatch):
         f"netloc 'neo4j:{password}@dc01.corp.local:7687' contains invalid "
         "characters under NFKC normalization"
     )
-    _offline(monkeypatch)
     monkeypatch.setattr(neo4j_mod, "Graph", MagicMock(side_effect=leak))
 
     with pytest.raises(Neo4jConnectionError) as excinfo:
-        Neo4jConnection(url, "neo4j", password, max_retries=1)
+        Neo4jConnection(url, "neo4j", password, max_retries=1, preflight=False)
 
     assert password not in str(excinfo.value)
     assert MASK in str(excinfo.value)
@@ -502,6 +864,48 @@ def test_a_bare_password_is_masked_without_a_secret_registry(monkeypatch):
     # reachable, so a caller that renders a raw traceback still depends on
     # RedactingFormatter. A future logger.exception() here would leak.
     assert password in str(excinfo.value.__cause__)
+
+
+def test_a_secret_that_starts_with_another_secret_is_masked_whole(monkeypatch):
+    """The URL userinfo and the password argument need not agree, and one can be
+    a prefix of the other. Masking the shorter first leaves the tail of the
+    longer one in the message: "neo4j:***-extra@..." is a partial credential."""
+    in_url = "abcdef-not-a-real-secret"
+    real = f"{in_url}-extra"
+    leak = ValueError(
+        f"netloc 'neo4j:{real}@dc01.corp.local:7687' contains invalid "
+        "characters under NFKC normalization"
+    )
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock(side_effect=leak))
+
+    with pytest.raises(Neo4jConnectionError) as excinfo:
+        Neo4jConnection(
+            f"bolt://neo4j:{in_url}@dc01.corp.local:7687",
+            "neo4j",
+            real,
+            max_retries=1,
+            preflight=False,
+        )
+
+    message = str(excinfo.value)
+    assert real not in message
+    assert in_url not in message
+    assert "-extra" not in message, "the longer secret was masked in pieces"
+
+
+def test_a_url_with_no_userinfo_does_not_mask_every_character(monkeypatch):
+    """userinfo_password returns "" when the URL carries no credential. Handing
+    that to str.replace inserts the mask between every character and destroys
+    the only description of the failure the operator has."""
+    error = _connect(
+        monkeypatch,
+        _refused_error(),
+        url="bolt://dc01.corp.local:7687",
+        expected=Neo4jNetworkError,
+    )
+
+    assert "Cannot open connection" in str(error)
+    assert f"{MASK}C{MASK}a" not in str(error)
 
 
 def test_py2neos_own_error_shapes_carry_no_credential(monkeypatch):
@@ -519,9 +923,8 @@ def test_py2neos_own_error_shapes_carry_no_credential(monkeypatch):
 
 @pytest.fixture
 def conn(monkeypatch):
-    _offline(monkeypatch)
     monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
-    return Neo4jConnection(_URL, "neo4j", _SECRET)
+    return Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
 
 
 def test_run_query_returns_the_table(conn):
@@ -584,6 +987,19 @@ def test_run_query_rejects_a_non_string_query(conn, query, caplog):
     with caplog.at_level(logging.ERROR, logger="utils.neo4j"):
         assert conn.run_query(query) == []
     assert "Invalid query" in caplog.text
+
+
+def test_a_close_racing_a_query_never_reports_zero_findings(conn, monkeypatch):
+    """The guard read self.graph and the statement read it a second time. A
+    close() landing between the two nulled it, the AttributeError was caught
+    below, and the query returned [] — an outage wearing a clean domain's
+    clothes, which is the one shape this module exists to remove."""
+    live = conn.graph
+    live.run = MagicMock(return_value=MagicMock(to_table=lambda: [["a", 1]]))
+    reads = iter([live, None])
+    monkeypatch.setattr(Neo4jConnection, "graph", property(lambda self: next(reads)), raising=False)
+
+    assert conn.run_query("MATCH (n) RETURN n") == [["a", 1]]
 
 
 def test_run_query_without_a_graph_returns_empty(conn, caplog):
@@ -653,14 +1069,48 @@ def test_run_query_after_close_raises_instead_of_reporting_no_findings(conn):
 
 
 def test_the_connection_is_a_context_manager(monkeypatch):
-    _offline(monkeypatch)
     graph = MagicMock()
     monkeypatch.setattr(neo4j_mod, "Graph", graph)
 
-    with Neo4jConnection(_URL, "neo4j", _SECRET) as opened:
+    with Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False) as opened:
         assert opened.graph is graph.return_value
 
     assert graph.return_value.service.connector.close.call_count == 1
+
+
+def test_a_failing_close_never_replaces_the_exception_in_flight(monkeypatch, caplog):
+    """close() reaches two levels into py2neo privates. Letting it throw out of
+    __exit__ swapped the caller's own error for that one — the RuntimeError was
+    demoted to __context__ and `except RuntimeError:` stopped matching it."""
+    graph = MagicMock()
+    graph.return_value.service.connector.close.side_effect = AttributeError(
+        f"Mock object has no attribute 'service' while closing {_URL}"
+    )
+    monkeypatch.setattr(neo4j_mod, "Graph", graph)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="utils.neo4j"),
+        pytest.raises(RuntimeError, match="THE REAL ERROR"),
+        Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False),
+    ):
+        raise RuntimeError("THE REAL ERROR")
+
+    assert "Failed to close the Neo4j connection" in caplog.text
+    assert _SECRET not in caplog.text
+
+
+def test_the_error_classification_is_importable_from_the_utils_package():
+    """A caller branching on the failure kind should not have to reach past the
+    package for it. main.py still maps every kind to exit 1 — that wiring is not
+    this module's — so the [kind] tag in the log line is where the distinction
+    is readable today."""
+    import utils
+
+    assert utils.Neo4jAuthError is Neo4jAuthError
+    assert utils.Neo4jProtocolError is Neo4jProtocolError
+    assert utils.Neo4jNetworkError is Neo4jNetworkError
+    for name in ("Neo4jAuthError", "Neo4jProtocolError", "Neo4jNetworkError"):
+        assert name in utils.__all__
 
 
 def test_the_conftest_mock_only_stubs_methods_the_class_really_has(mock_neo4j_connection):
@@ -699,10 +1149,9 @@ def test_the_conftest_mock_only_stubs_methods_the_class_really_has(mock_neo4j_co
     ],
 )
 def test_every_scheme_the_cli_accepts_reaches_the_driver_verbatim(monkeypatch, url):
-    _offline(monkeypatch)
     graph = MagicMock()
     monkeypatch.setattr(neo4j_mod, "Graph", graph)
 
-    Neo4jConnection(url, "neo4j", _SECRET)
+    Neo4jConnection(url, "neo4j", _SECRET, preflight=False)
 
     assert graph.call_args.args[0] == url
