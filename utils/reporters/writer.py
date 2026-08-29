@@ -36,9 +36,12 @@ def resolve_output_dir(
     if output_dir:
         given = Path(output_dir).expanduser()
         # Check before resolving: .resolve() dereferences the link, which made
-        # the is_symlink() guard below dead for this branch.
-        if given.is_symlink():
-            raise OutputDirError(f"--output-dir must not be a symlink: {given}")
+        # the is_symlink() guard below dead for this branch. Every component is
+        # checked, not just the last one: a symlinked *parent* is resolved
+        # through just as silently as a symlinked leaf.
+        link = next((p for p in (given, *given.parents) if p.is_symlink()), None)
+        if link is not None:
+            raise OutputDirError(f"--output-dir must not be a symlink: {link}")
         target = given.resolve()
     else:
         ts = (now or _dt.datetime.now(_dt.UTC)).strftime("%Y%m%dT%H%M%SZ")
