@@ -12,6 +12,7 @@ all wired to sentinel classes py2neo never raises.
 
 import logging
 import socket
+import ssl
 import traceback
 from unittest.mock import MagicMock
 
@@ -120,6 +121,24 @@ def _not_a_bolt_server_error() -> ConnectionUnavailable:
             raise ConnectionUnavailable(
                 "Cannot open connection to ConnectionProfile('bolt://dc01.corp.local:7474')"
             ) from unsupported
+        except ConnectionUnavailable as unavailable:
+            return unavailable
+
+
+def _tls_mismatch_error() -> ConnectionUnavailable:
+    """A plaintext server answering a ``bolt+s://`` client.
+
+    Refused and TLS-refused arrive as the same py2neo WireError; only the
+    ssl.SSLError underneath separates them, and only one of the two can ever
+    come good on a retry.
+    """
+    try:
+        raise ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+    except ssl.SSLError as handshake:
+        try:
+            raise ConnectionUnavailable(
+                "Cannot open connection to ConnectionProfile('bolt+s://dc01.corp.local:7687')"
+            ) from handshake
         except ConnectionUnavailable as unavailable:
             return unavailable
 
@@ -234,6 +253,9 @@ def test_a_protocol_error_is_distinguishable(monkeypatch):
     )
     assert bad_signature.kind == "protocol"
 
+    tls = _connect(monkeypatch, _tls_mismatch_error(), expected=Neo4jProtocolError)
+    assert tls.kind == "protocol"
+
 
 @pytest.mark.parametrize("factory", [_wrong_password_error, _lockout_error])
 def test_an_auth_failure_is_never_retried(monkeypatch, factory):
@@ -251,9 +273,10 @@ def test_an_auth_failure_is_never_retried(monkeypatch, factory):
     assert slept == []
 
 
-def test_a_protocol_error_is_never_retried(monkeypatch):
+@pytest.mark.parametrize("factory", [_not_a_bolt_server_error, _tls_mismatch_error])
+def test_a_protocol_error_is_never_retried(monkeypatch, factory):
     _offline(monkeypatch)
-    graph = MagicMock(side_effect=_not_a_bolt_server_error())
+    graph = MagicMock(side_effect=factory())
     monkeypatch.setattr(neo4j_mod, "Graph", graph)
     slept: list[float] = []
     monkeypatch.setattr(neo4j_mod, "sleep", slept.append)
