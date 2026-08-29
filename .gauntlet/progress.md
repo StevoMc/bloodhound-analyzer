@@ -15,8 +15,8 @@ scope is `cli.py` + `main.py`.
 | `ruff check` | exit 1 (2 errors) | **exit 0** | exit 0 |
 | `ruff format --check` | not enforced | **exit 0** | exit 0 |
 | `mypy` | exit 1 (18 errors) | **exit 0** | exit 0 |
-| `pytest` | 132 passed | **1309 passed** on master, 0 skip/xfail | all pass |
-| coverage | 65% (unenforced) | **82.15% on master**, floor 74 enforced | 88% enforced |
+| `pytest` | 132 passed | **1532 passed** on master, 0 skip/xfail | all pass |
+| coverage | 65% (unenforced) | **84.14% on master**, floor 74 enforced | 88% enforced |
 | `make check` | **RED** | **GREEN** | GREEN |
 | CI | none | workflow runs on every push + PR, YAML-tested | runs on every branch |
 
@@ -26,8 +26,8 @@ scope is `cli.py` + `main.py`.
 | --- | --- | --- | --- | --- |
 | 0 | Gate + CI + hygiene | `chore/gauntlet-wave0-gate` | 5 | **PASS — merged** |
 | 1 | timestamp | `test/gauntlet-timestamp` | 2 | **PASS — merged** (`ef60b82`) |
-| 1 | neo4j connection | `test/gauntlet-neo4j` | 1+ | CHANGES REQUIRED — 2 HIGH, round 2 running |
-| 1 | reporters | `test/gauntlet-reporters` | 1+ | CHANGES REQUIRED — 1 HIGH, round 2 running |
+| 1 | neo4j connection | `test/gauntlet-neo4j` | 4 | CHANGES REQUIRED x3 — round 4 running, ceiling is 5 |
+| 1 | reporters | `test/gauntlet-reporters` | 5 | **PASS — merged** (`b8077b1`) |
 | 2a | query framework core | `test/gauntlet-query-core` | 0 | blocked by W1 |
 | 2b | query implementations | `test/gauntlet-queries-*` | 0 | blocked by W2a |
 | 3 | cli + main | `test/gauntlet-cli-main` | 0 | blocked by W2 |
@@ -176,3 +176,26 @@ checkout ended on `test/gauntlet-reporters` carrying a `tests/test_timestamp.py`
 written by the *timestamp* builder. No commits were lost (a rate limit had
 stopped all three first), but the lesson stands. Every parallel workstream now
 gets its own `git worktree` under the job scratch dir with its own `.venv`.
+
+
+## Wave 1 - reporters round log (workstream complete, merged at `b8077b1`)
+
+| Round | Verdict | Outcome |
+| --- | --- | --- |
+| 1 | CHANGES REQUIRED | 100% line **and** branch on all 8 modules - and the stated strip-before-lead fix had **no biting test**: reverting two statements left 584/584 green while a DDE formula reached `findings.csv` unprefixed |
+| 2 | PASS (critic), **orchestrator override** | The ANSI-strip fix desynchronised the HTML row keys from the embedded JSON, so a finding whose AD name carried an escape byte silently vanished from "Copy JSON" (5 in, 4 matched). Evidence suppression introduced by the fix for the previous evidence-suppression bug |
+| 3 | PASS (critic), **orchestrator override** | Copy JSON fixed by mapping on position, verified in a real jsdom DOM. But `strip_ansi` still **deleted** an attacker-chosen span from 4 of 5 formats, and round 3's own test *forbade* the better fix - a wrong invariant encoded in the suite |
+| 4 | CHANGES REQUIRED | Deletion fixed, verified over 16.7M samples. Critic then found a HIGH nowhere anyone had looked: csv and md strip the **joined** flags string, so a computer's attacker-written operatingSystem ending in ESC-[ ate the OWNED marker out of three artifacts while three others kept it |
+| 5 | **PASS** | Four strip-after-join sites fixed; the builder **overruled the critic** on a fourth it had marked "safe" and was right (a field-boundary collision on the record-separator key, confirmed by the orchestrator and by the round-5 critic). 70 mutants; **50 branch-wide mutants killed, 0 survivors** |
+
+**Two nets added for the bug class itself:** a behavioural test enumerated from
+`dataclasses.fields` (so a new field is covered automatically) and an AST invariant
+refusing a sanitiser applied to a join of unstripped parts. The critic attacked the
+AST net in 11 shapes and evaded it in 7 - **every one is caught by the behavioural
+net**, so no real bug escapes; recorded as LOW.
+
+## Live verification on merged master (`b8077b1`)
+
+Full run against the real BloodHound CE graph: exit 0, **477 findings** (unchanged
+across the whole wave - no regression), credential absent from every artefact, all
+8 formats parse, and **0 raw ESC bytes** across txt/md/csv/html/summary.
