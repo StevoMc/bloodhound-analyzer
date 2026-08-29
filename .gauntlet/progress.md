@@ -561,3 +561,59 @@ Two builders this round declined an orchestrator instruction and were right both
 measurement rather than an opinion. A brief that cannot be argued with produces
 compliant wrong answers; the standing rule that a workstream reports BLOCKED rather
 than lowering the bar is what made both refusals legible.
+
+
+---
+
+## Second convergent finding - three blind critics, one root class
+
+**Line-terminator handling in the reporters.** Three critics, on three different
+branches, reviewing three different diffs, none able to see the others' work:
+
+1. **Wave 3's critic** - `utils/reporters/txt_reporter.py:50`. A `\n` in a
+   `QueryError.message` forges a finding line: `report.txt` gains an unprefixed
+   `  - FORGED@EVIL.CORP | forged finding | CRITICAL`, byte-identical in shape to
+   `_format_finding_line`. **Reachable today** - `utils/neo4j.py:514` builds its message
+   with an embedded newline. Defeats the module's own stated invariant at `:46-47`:
+   "a parser reading this file must not mistake an error for a finding."
+2. **Batch D's critic** - `utils/reporters/txt_reporter.py:19-26`. `_ANSI_RE` does not
+   match a bare LF or CR, so a newline in `detail`, `domain`, a `flags` element or an
+   `extra` value splits one finding into physical lines byte-identical to genuine ones;
+   the CR variant overwrites the source line on `cat`. No test anywhere asserts on a
+   bare `\n`/`\r` in `report.txt` - the closest, `tests/test_reporters.py:1497`, uses
+   `source="\x1b\n[2JS"`, whose LF is swallowed by `_ANSI_RE`'s `\x1b[\s\S]?` branch.
+3. **Batch A's critic** - `utils/reporters/md_reporter.py:44-45`. `_esc` maps `\n` and
+   `\r` to a space but **not U+2028/U+2029**, so a name carrying U+2028 splits a
+   Markdown findings row across lines.
+
+One class: **a report format that treats a line break as structure, fed a field that
+can contain one.** The threat model makes this load-bearing - object names,
+descriptions and SPNs are attacker-controlled, and a forged finding line is worse than
+a missing one because it is trusted.
+
+Wave 3's round 2 owns the `txt` half (both 1 and 2). **The `md` U+2028 case has no
+owner** - `utils/` is out of scope for every query batch. Queued alongside Wave 4.
+
+### Orchestration lesson 7
+
+Both convergent findings this run were found by *critics*, not builders, and both
+crossed workstream boundaries that no single agent could see across. The builders each
+had a scoped file list; the critics each had a threat model. **Scope makes builders
+efficient and makes them blind; the threat model is what let three independent
+reviewers land on the same root cause from three directions.** Worth preserving: give
+critics the threat model, not just the diff.
+
+---
+
+## Wave 2b - merge status
+
+| Batch | Verdict | master |
+| --- | --- | --- |
+| B | PASS (round 1) | merged `46e0524` |
+| A | PASS (round 2) | merged **`ef57398`** |
+| C | round 2 with critic | pending |
+| D | round 2 building | pending |
+| Wave 3 | PASS, merge held | round 2 building |
+
+`master` now: **2008 passed, 94.26%**, floor still 89. Ratchet to be raised at wave
+close, not before - a floor raised mid-wave would fail the branches still in flight.
