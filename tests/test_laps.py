@@ -1,0 +1,189 @@
+"""Contract for :class:`~queries.laps.LAPSQuery`.
+
+``_render`` sliced its row (``row[:6]``). A real ``py2neo.Record`` raises
+``TypeError`` on a slice — measured against the live graph, and reproducible
+offline — and ``TypeError`` is inside the ``process_rows`` allow-list, so every
+LAPS edge was dropped one at a time whenever ``utils.neo4j`` took its documented
+``list(cursor)`` fallback (Wave 2a RISK-2 / B-2).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from py2neo.cypher import Record
+
+from queries.laps import LAPSQuery
+from utils.findings import Finding, FindingSink
+from utils.formatting import reset_active_query, set_active_query
+from utils.neo4j import Neo4jConnection
+
+COLUMNS = ["g.name", "u.name", "type(rr)", "u.admincount", "g.owned", "u.owned"]
+
+
+def tuple_row(
+    g_name: object = "IT-ADMINS@CORP.LOCAL",
+    u_name: object = "PC1.CORP.LOCAL",
+    rel: object = "ReadLAPSPassword",
+    admincount: object = False,
+    g_owned: object = False,
+    u_owned: object = False,
+) -> tuple[object, ...]:
+    return (g_name, u_name, rel, admincount, g_owned, u_owned)
+
+
+def record_row(*values: object) -> Record:
+    """A row shaped exactly as ``list(cursor)`` yields it."""
+    return Record(COLUMNS, list(values))
+
+
+def run(rows: Any, domain_filter: str = "") -> tuple[LAPSQuery, list[Finding], str]:
+    sink = FindingSink()
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = rows
+    query = LAPSQuery(connection=connection, domain_filter=domain_filter, sink=sink)
+    out = io.StringIO()
+    token = set_active_query(query)
+    try:
+        with contextlib.redirect_stdout(out):
+            query.execute()
+    finally:
+        reset_active_query(token)
+    return query, sink.all(), out.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# The row shape the driver actually produces
+# ---------------------------------------------------------------------------
+
+
+def test_real_record_rows_produce_findings() -> None:
+    """B-2: with the slice in place all of these were silently discarded."""
+    query, findings, stdout = run(
+        [
+            record_row("IT-ADMINS@CORP.LOCAL", "PC1.CORP.LOCAL", "ReadLAPSPassword", True, 0, 0),
+            record_row("HELPDESK@CORP.LOCAL", "PC2.CORP.LOCAL", "ReadLAPSPassword", 0, 1, 1),
+        ]
+    )
+
+    assert [(f.source, f.target) for f in findings] == [
+        ("IT-ADMINS@CORP.LOCAL", "PC1.CORP.LOCAL"),
+        ("HELPDESK@CORP.LOCAL", "PC2.CORP.LOCAL"),
+    ]
+    assert query.rows_failed == 0
+    assert query.failures == []
+    assert "PC2.CORP.LOCAL" in stdout
+
+
+def test_a_record_row_is_never_reported_as_an_empty_domain() -> None:
+    """The whole point of B-2: no signal at all reached the operator."""
+    query, findings, _ = run([record_row(*tuple_row())])
+    assert findings
+    assert not any(kind == "rows" for kind, _ in query.failures)
+
+
+def test_tuple_rows_still_work() -> None:
+    """`to_table()` — the primary path — yields plain tuples."""
+    _, findings, _ = run([tuple_row(), tuple_row(u_name="PC9.CORP.LOCAL")])
+    assert [f.target for f in findings] == ["PC1.CORP.LOCAL", "PC9.CORP.LOCAL"]
+
+
+# ---------------------------------------------------------------------------
+# The counter must never claim findings the reports do not hold
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        tuple_row(g_name=None),
+        tuple_row(u_name=None),
+        tuple_row(rel=None),
+    ],
+    ids=["null-source", "null-target", "null-relationship"],
+)
+def test_an_unrenderable_row_is_not_counted_as_a_finding(row: tuple[object, ...]) -> None:
+    """18 of 1520 live nodes carry a null ``name``, and ``(g)`` is unlabelled.
+
+    A silent ``return`` still ran the counter in ``BaseQuery.process_rows``, so
+    the stdout summary and ``queries[].count`` claimed findings that no report
+    contained.
+    """
+    query, findings, _ = run([row])
+    assert findings == []
+    assert query.finding_count == 0
+    assert query.rows_failed == 1
+
+
+def test_the_counter_and_the_sink_agree_on_a_mixed_result() -> None:
+    query, findings, _ = run([tuple_row(), tuple_row(g_name=None), tuple_row(u_name="PC3.CORP")])
+    assert query.finding_count == len(findings) == 2
+    assert query.rows_failed == 1
+
+
+def test_one_unrenderable_row_never_suppresses_the_rest() -> None:
+    query, findings, _ = run([tuple_row(g_name=None), tuple_row(u_name="PC7.CORP")])
+    assert [f.target for f in findings] == ["PC7.CORP"]
+    assert query.failures == []
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+
+def test_flags_are_derived_from_the_ownership_and_admincount_columns() -> None:
+    _, findings, _ = run([tuple_row(admincount=True, g_owned=True, u_owned=True)])
+    assert set(findings[0].flags) == {"OWNED", "AdminCount"}
+    assert findings[0].extra["target_admincount"] is True
+    assert findings[0].extra["relation"] == "ReadLAPSPassword"
+
+
+def test_admincount_only_counts_when_it_is_exactly_true() -> None:
+    """BloodHound writes this as a bool; a truthy string is a shape change."""
+    _, findings, _ = run([tuple_row(admincount="yes", u_owned="yes")])
+    assert findings[0].flags == ()
+    assert findings[0].extra["target_admincount"] is True
+
+
+def test_a_null_admincount_records_false_rather_than_none() -> None:
+    _, findings, _ = run([tuple_row(admincount=None)])
+    assert findings[0].extra["target_admincount"] is False
+
+
+def test_an_empty_result_records_nothing() -> None:
+    query, findings, stdout = run([])
+    assert findings == []
+    assert query.finding_count == 0
+    assert "No entries found" in stdout
+
+
+# ---------------------------------------------------------------------------
+# Cypher construction
+# ---------------------------------------------------------------------------
+
+
+def test_the_domain_filter_scopes_both_ends_of_the_edge() -> None:
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = []
+    query = LAPSQuery(connection=connection, domain_filter="CORP.LOCAL")
+    with contextlib.redirect_stdout(io.StringIO()):
+        query.execute()
+
+    sent = connection.run_query.call_args[0][0]
+    assert sent.count(' {domain: "CORP.LOCAL"}') == 2
+    assert "MATCH (g {domain: " in sent
+    assert "MATCH (u:Computer {domain: " in sent
+
+
+def test_the_query_carries_no_hardcoded_row_cap() -> None:
+    """A server-side LIMIT is a truncation `--no-limit` cannot lift."""
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = []
+    with contextlib.redirect_stdout(io.StringIO()):
+        LAPSQuery(connection=connection).execute()
+    assert "LIMIT" not in connection.run_query.call_args[0][0].upper()
