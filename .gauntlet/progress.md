@@ -28,7 +28,7 @@ scope is `cli.py` + `main.py`.
 | 1 | timestamp | `test/gauntlet-timestamp` | 2 | **PASS — merged** (`ef60b82`) |
 | 1 | neo4j connection | `test/gauntlet-neo4j` | 5 | **PASS — merged** (`a39ca9e`) |
 | 1 | reporters | `test/gauntlet-reporters` | 5 | **PASS — merged** (`b8077b1`) |
-| 2a | query framework core | `test/gauntlet-query-core` | 0 | blocked by W1 |
+| 2a | query framework core | `test/gauntlet-query-core` | 3 | **PASS — merged** (`d091a5c`) |
 | 2b | query implementations | `test/gauntlet-queries-*` | 0 | blocked by W2a |
 | 3 | cli + main | `test/gauntlet-cli-main` | 0 | blocked by W2 |
 | 3 | core orchestration | `test/gauntlet-core` | 0 | blocked by W2 |
@@ -266,3 +266,55 @@ verify by execution, never by reading.
   mis-parses a `/` password (pre-existing, CLI-unreachable).
 - LOW - `maskable`'s length floor is executed on every construction and asserted by
   nothing; removing it leaves the suite green and blinds triage output.
+
+
+## WAVE 2a COMPLETE - merged at `d091a5c`, ratchet raised to 89
+
+`master` @ `5fd163f`: **1857 passed, 89.95%, floor 84 -> 89**, all gates green.
+
+| Round | Verdict | Outcome |
+| --- | --- | --- |
+| 1 | CHANGES REQUIRED | The CRITICAL swallow fixed - but the propagation half shipped without its containment half. `py2neo.TransientError` (deadlock, per-query OOM) is a **statement-level `Neo4jError`** that **Wave 1 had misclassified as a connection error**; one transient then aborted a run master completed with 29 findings and two report files. The new tests also *certified* that abort, which would have blocked Wave 3 - the same shape as the bug the wave was sent to fix |
+| 2 | PASS (critic), **orchestrator held** | Both halves hold. `ConnectionLimit` had no biting test at any seam, and the failure channel's capture half was in scope but skipped |
+| 3 | **PASS** | 19/19 membership mutants killed; the failure channel now carries contained faults; 22 attribution constructions and 52 credential cases clean |
+
+### The finding that matters most
+
+**Wave 1's `TransientError` misclassification survived five rounds and six critics.**
+Nothing ever drove a transient through `run_query`, so it was structurally
+undetectable for exactly as long as `queries/base.py` swallowed everything. Fixing
+the swallow made it visible.
+
+**One module's defect was invisible until a different module stopped hiding it.** No
+amount of reviewing `utils/neo4j.py` in isolation would have found it - and it is the
+clearest argument in this run for decomposing along real coupling seams rather than
+reviewing modules one at a time.
+
+### Live verification on merged master
+| check | result |
+| --- | --- |
+| `--no-limit` / `-n 5` | exit 0, **477 findings each**, identical |
+| credential in any artefact | **0 files** |
+| dead host (the CRITICAL) | **exit 1** - no longer "no findings, exit 0" |
+
+### Carried into Wave 3
+1. `core._run_one` - record-and-continue on `Neo4jConnectionError`, abort on
+   `Neo4jAuthError`. Verified applyable: the boundary leaves 1857 passing.
+2. `utils/findings.py` - `RunMeta.complete`, `ReportSummary.errors`, rendered in **all
+   five** formats. `BaseQuery.failures` now carries six kinds:
+   `network`/`auth`/`protocol`/`unknown` (propagated), **`statement`** (contained
+   server rejection), `rows`, `sink`.
+3. `main.py:97-103` - the exit-code table, **including code 3 overriding
+   `--fail-on never`**. A partial outage still exits 0 today.
+4. **Coupling Wave 3 must respect:** `core.py:130-135` `print_stats()` bypasses
+   `_run_one`, and that bypass is the **only** reason the exit-code tests still pass
+   once the S5.1 boundary lands. Exit code 3 must land in the same change or the
+   suite goes green while being wrong.
+5. `core.py:76` - `--list-domains` must be non-zero on a dead connection.
+6. `cli.py:69` - the same `re.match` bug as B-3, harmless today only because
+   `BaseQuery` re-validates.
+7. `utils/neo4j.py` `except Exception: return []` records nothing (LOW-3); the
+   thread-safety contract should name `last_statement_error` (LOW-1).
+8. A zero-match domain filter is still indistinguishable from a clean domain
+   (`-d NOSUCH.CORP`, wrong case, a real empty child domain) - needs a run-level
+   "did this filter match any Domain node?" probe in `core.py`.
