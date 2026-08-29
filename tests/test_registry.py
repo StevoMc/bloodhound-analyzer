@@ -262,7 +262,7 @@ def test_g6_a_non_basequery_is_rejected_at_decoration(clean_registry, bad):
 def test_g6b_a_plain_class_that_is_not_a_basequery_is_rejected(clean_registry):
     with pytest.raises(TypeError, match="expects a BaseQuery subclass"):
         # Deliberately not a BaseQuery subclass; mypy is right to object.
-        @register_query("plain")  # type: ignore[arg-type]
+        @register_query("plain")  # type: ignore[arg-type]  # the wrong type is the test
         class Plain:
             title = "Plain"
 
