@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -438,3 +440,128 @@ def test_findings_sorted_critical_first() -> None:
     # critical "a" findings should be ordered by title.
     crit_titles = [f.title for f in summary.findings if f.severity == "critical"]
     assert crit_titles == sorted(crit_titles)
+
+
+# ---------------------------------------------------------------------------
+# PA1 — cross-reporter identity parity
+# ---------------------------------------------------------------------------
+
+_Identity = tuple[str, str, str, str, str]
+
+_MD_FINDINGS_HEADER = "| Severity | Title | Source | Target | Domain | Flags | Detail | Extra |"
+
+
+def _csv_identities(out_dir: Path) -> list[_Identity]:
+    with (out_dir / "findings.csv").open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.reader(fh))
+    header = rows[0]
+    idx = {name: header.index(name) for name in ("query", "severity", "title", "source", "target")}
+    return [
+        (r[idx["query"]], r[idx["severity"]], r[idx["title"]], r[idx["source"]], r[idx["target"]])
+        for r in rows[1:]
+    ]
+
+
+def _json_identities(out_dir: Path) -> list[_Identity]:
+    payload = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    return [
+        (
+            f["query"],
+            f["severity"],
+            f["title"],
+            f.get("source", ""),
+            f.get("target", ""),
+        )
+        for f in payload["findings"]
+    ]
+
+
+class _FindingKeyCollector(HTMLParser):
+    """Pull every ``data-finding-key`` out of the rendered document.
+
+    stdlib ``html.parser`` on purpose: bandit's suite uses BeautifulSoup for
+    the same job but bs4 is not a dependency here and must not become one.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.keys: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for name, value in attrs:
+            if name == "data-finding-key" and value is not None:
+                self.keys.append(value)
+
+
+def _html_identities(out_dir: Path) -> list[_Identity]:
+    parser = _FindingKeyCollector()
+    parser.feed((out_dir / "report.html").read_text(encoding="utf-8"))
+    parser.close()
+    out: list[_Identity] = []
+    for key in parser.keys:
+        query, severity, title, source, target = key.split("\x1f")
+        out.append((query, severity, title, source, target))
+    return out
+
+
+def _md_identities(out_dir: Path) -> list[_Identity]:
+    lines = (out_dir / "report.md").read_text(encoding="utf-8").splitlines()
+    out: list[_Identity] = []
+    query = ""
+    for i, line in enumerate(lines):
+        heading = re.match(r"^### `(.+?)` \(.+?\) — \d+ finding\(s\)$", line)
+        if heading:
+            query = heading.group(1)
+        if line != _MD_FINDINGS_HEADER:
+            continue
+        for row in lines[i + 2 :]:
+            if not row.startswith("|"):
+                break
+            cells = [c.strip() for c in re.split(r"(?<!\\)\|", row.strip().strip("|"))]
+            out.append((query, cells[0], cells[1], cells[2], cells[3]))
+    return out
+
+
+def _txt_identities(out_dir: Path) -> list[_Identity]:
+    out: list[_Identity] = []
+    query = severity = ""
+    for line in (out_dir / "report.txt").read_text(encoding="utf-8").splitlines():
+        header = re.match(r"^\[(\w+)\] (\S+) \(\d+ finding\(s\)\)$", line)
+        if header:
+            severity, query = header.group(1), header.group(2)
+            continue
+        if not line.startswith("  - "):
+            continue
+        parts = line[4:].split(" | ")
+        fields = {p.split("=", 1)[0]: p.split("=", 1)[1] for p in parts[1:] if "=" in p}
+        out.append((query, severity, parts[0], fields.get("source", ""), fields.get("target", "")))
+    return out
+
+
+def test_all_reporters_agree_on_finding_identities_and_counts(
+    tmp_path: Path, fixed_summary: ReportSummary
+) -> None:
+    """PA1: one summary, five formats, one set of finding identities.
+
+    Every reporter must emit the same ``(query, severity, title, source,
+    target)`` set *and* the same row count. A reporter that silently drops,
+    duplicates or mangles a finding fails here even when its own golden
+    snapshot still matches.
+    """
+    ctx = _ctx(tmp_path)
+    for reporter in (CsvReporter, JsonReporter, HtmlReporter, MarkdownReporter, TxtReporter):
+        reporter().write(fixed_summary, ctx)
+
+    expected = [(f.query, f.severity, f.title, f.source, f.target) for f in fixed_summary.findings]
+    assert len(expected) == 3
+
+    extracted = {
+        "csv": _csv_identities(tmp_path),
+        "json": _json_identities(tmp_path),
+        "html": _html_identities(tmp_path),
+        "md": _md_identities(tmp_path),
+        "txt": _txt_identities(tmp_path),
+    }
+    for name, identities in extracted.items():
+        assert len(identities) == len(expected), f"{name} emitted {len(identities)} rows"
+        assert sorted(identities) == sorted(expected), name
