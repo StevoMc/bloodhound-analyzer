@@ -11,10 +11,24 @@ from utils.formatting import print_critical, print_no_findings
 # Operating-system name fragments that indicate an unsupported Windows
 # release at time of writing. Conservative: only fragments whose mainstream
 # support has fully ended and which are unambiguous in BloodHound's
-# ``operatingsystem`` field. ``ME``/``XP``/``7`` are word-bounded in the
-# Cypher regex below to avoid matching e.g. "Windows Server 2019"
-# (which contains "201" but is supported).
-_UNSUPPORTED_OS_REGEX = r"(?i).*(windows\\s*(2000|2003|2008|xp|vista|me|7|8(?!\\.1)|nt))"
+# ``operatingsystem`` field.
+#
+# Cypher's ``=~`` is a *full* match (java.util.regex ``Matcher.matches``), so
+# the pattern has to cover the whole property value. Without the trailing group
+# only a value ending in the version fragment matched at all: measured against
+# Neo4j 4.4.42, "Windows XP Professional", "Windows 7 Professional" and
+# "Windows NT 4.0" were all False, and this critical query reported nothing.
+# ``(\s+server)?`` closes the second half of the same hole — the server
+# releases are spelled "Windows Server 2003", with the word in between.
+# Trailing ``\D`` keeps "Windows 7" from matching "Windows 7000", and the
+# ``8(?!\.1)`` look-ahead keeps the supported 8.1 out.
+_UNSUPPORTED_OS_PATTERN = (
+    r"(?i).*windows(\s+server)?\s*(2000|2003|2008|xp|vista|me|7|8(?!\.1)|nt)(\D.*)?"
+)
+
+# The pattern is embedded in a single-quoted Cypher string literal, which
+# consumes one level of backslash escaping before the regex engine sees it.
+_UNSUPPORTED_OS_REGEX = _UNSUPPORTED_OS_PATTERN.replace("\\", "\\\\")
 
 
 @register_query("unsupported_os", critical=True)
@@ -46,9 +60,14 @@ class UnsupportedOSQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            name, os_name, owned = row[:3]
+            # Indexed, never sliced: ``row[:3]`` raises TypeError on a real
+            # py2neo.Record and process_rows' allow-list swallows it, dropping
+            # every row of a critical query without a finding to show for it.
+            name, os_name, owned = row[0], row[1], row[2]
             if name is None:
-                return
+                # Raised, not returned: a silent return still counts the row as
+                # a finding in BaseQuery.process_rows.
+                raise ValueError("unsupported-OS row with a null computer name")
             flags = []
             if os_name:
                 flags.append(str(os_name))
