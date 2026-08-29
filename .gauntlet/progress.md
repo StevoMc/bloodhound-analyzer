@@ -15,8 +15,8 @@ scope is `cli.py` + `main.py`.
 | `ruff check` | exit 1 (2 errors) | **exit 0** | exit 0 |
 | `ruff format --check` | not enforced | **exit 0** | exit 0 |
 | `mypy` | exit 1 (18 errors) | **exit 0** | exit 0 |
-| `pytest` | 132 passed | **1532 passed** on master, 0 skip/xfail | all pass |
-| coverage | 65% (unenforced) | **84.14% on master**, floor 74 enforced | 88% enforced |
+| `pytest` | 132 passed | **1650 passed** on master, 0 skip/xfail | all pass |
+| coverage | 65% (unenforced) | **84.84% on master, floor 84 enforced** | 88% enforced |
 | `make check` | **RED** | **GREEN** | GREEN |
 | CI | none | workflow runs on every push + PR, YAML-tested | runs on every branch |
 
@@ -26,7 +26,7 @@ scope is `cli.py` + `main.py`.
 | --- | --- | --- | --- | --- |
 | 0 | Gate + CI + hygiene | `chore/gauntlet-wave0-gate` | 5 | **PASS — merged** |
 | 1 | timestamp | `test/gauntlet-timestamp` | 2 | **PASS — merged** (`ef60b82`) |
-| 1 | neo4j connection | `test/gauntlet-neo4j` | 4 | CHANGES REQUIRED x3 — round 4 running, ceiling is 5 |
+| 1 | neo4j connection | `test/gauntlet-neo4j` | 5 | **PASS — merged** (`a39ca9e`) |
 | 1 | reporters | `test/gauntlet-reporters` | 5 | **PASS — merged** (`b8077b1`) |
 | 2a | query framework core | `test/gauntlet-query-core` | 0 | blocked by W1 |
 | 2b | query implementations | `test/gauntlet-queries-*` | 0 | blocked by W2a |
@@ -218,3 +218,51 @@ dispatching the next builder, or give the critic its own `git worktree` pinned t
 the commit under review (`git worktree add --detach <path> <sha>`). This is the same
 class of error as the first orchestration lesson above - shared mutable state between
 concurrent agents - in a different mechanism.
+
+
+## WAVE 1 COMPLETE - all three workstreams merged
+
+| Workstream | Rounds | Verdict | Merge |
+| --- | --- | --- | --- |
+| timestamp | 2 | PASS | `ef60b82` |
+| reporters | 5 | PASS | `b8077b1` |
+| neo4j | 5 | PASS | `a39ca9e` |
+
+`master` @ `23c4b3c`: **1650 passed, 84.84%, floor raised 74 -> 84**, all gates green.
+The floor bites - verified by execution: config floor 90 exits 1, `--cov-fail-under=85`
+reports `FAIL ... 84.84%`.
+
+### Live verification on the completed wave
+Full run against the real BloodHound CE graph: exit 0, **477 findings** (identical
+to the pre-Wave-0 baseline - no finding gained or lost across the entire effort),
+credential absent from every artefact, **0 raw ESC bytes** across all five text
+formats. Both `bolt://` and `neo4j://` against a dead port now exit 1 in **3.1 s**
+with `--connect-timeout 2`.
+
+### Wave 1 neo4j round log
+
+| Round | Verdict | Outcome |
+| --- | --- | --- |
+| 1 | CHANGES REQUIRED | The module sat at **99% coverage with retry, connect-timeout and its error contract entirely DEAD** - a failed import rebound the exception names to inert sentinels and the tests imported those sentinels. Fixed; rejected on a silent Bolt peer hanging forever and the raise-contract being swallowed downstream |
+| 2 | PASS (critic), **orchestrator override** | Handshake bounded, but the budget was divided by addresses never tried and the docstring denied it |
+| 3 | CHANGES REQUIRED | **A regression**: the probe resolved AF_UNSPEC while py2neo opens one socket of one family, so it spent the budget on an address the driver would never use - a healthy IPv4 DC needing 0.04 s refused after 10 s |
+| 4 | CHANGES REQUIRED | Address-set defect genuinely closed, but routed through `ConnectionProfile` - **not the parser `Graph` builds**. Three of six CLI schemes lost the pre-flight; `neo4j://` ran past a 40 s cap with `--connect-timeout 2` doing nothing |
+| 5 | **PASS** | Switched to `ServiceProfile`. All six schemes bounded at 2.01 s. 48 mutants, 45 killed; all four prior survivors pinned, every full revert killed |
+
+**The lesson this workstream taught, four times over:** its stated contract was false
+in rounds 2, 3, 4 and (narrowly, for routing URLs) 5 - and every falsehood was written
+in good faith after reading real library source. Each was wrong because the source
+read was not the code path that runs. **A critic reading the same source would have
+agreed with the builder every time.** Only running it against the real driver exposed
+the gap. This is the strongest evidence in the whole run for the loop's core rule:
+verify by execution, never by reading.
+
+### Carried into Wave 3 from the neo4j round-5 verdict
+- **MEDIUM** - for `neo4j*` routing URLs py2neo dials **at least two** addresses, and
+  the second is chosen by the routing table, not the operator; that hop is unbounded.
+  Measured >30 s on all four module versions, so **not a regression** - but the
+  docstring's "the single address py2neo will dial" over-claims. One-sentence fix.
+- LOW - a password fragment reaches the error message and DEBUG log when py2neo
+  mis-parses a `/` password (pre-existing, CLI-unreachable).
+- LOW - `maskable`'s length floor is executed on every construction and asserted by
+  nothing; removing it leaves the suite green and blinds triage output.
