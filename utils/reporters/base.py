@@ -80,10 +80,19 @@ def _json_safe(value: Any, path: set[int]) -> Any:
     path.add(marker)
     try:
         if isinstance(value, Mapping):
-            return {
-                (k if isinstance(k, _JSON_KEY_TYPES) else str(k)): _json_safe(v, path)
-                for k, v in value.items()
-            }
+            out: dict[Any, Any] = {}
+            for k, v in value.items():
+                key = k if isinstance(k, _JSON_KEY_TYPES) else str(k)
+                if key in out:
+                    # str()-ing a non-str key can collide with a key already
+                    # present; dropping the entry is silent evidence loss, so
+                    # disambiguate instead.
+                    suffix = 2
+                    while f"{key} ({suffix})" in out:
+                        suffix += 1
+                    key = f"{key} ({suffix})"
+                out[key] = _json_safe(v, path)
+            return out
         return [_json_safe(v, path) for v in value]
     finally:
         path.discard(marker)
