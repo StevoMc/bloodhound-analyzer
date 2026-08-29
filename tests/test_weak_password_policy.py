@@ -241,3 +241,77 @@ def test_an_unfiltered_run_sends_no_selector() -> None:
     connection = section_connection()
     run(connection)
     assert not any("domain:" in statement for statement in sent(connection))
+
+
+@pytest.mark.parametrize(
+    ("marker", "clause"),
+    [
+        ("m.dontreqpreauth = TRUE", "m.name IS NOT NULL"),
+        ("u.hasspn = TRUE", "u.name IS NOT NULL"),
+        ("u.pwdneverexpires = TRUE", "u.name IS NOT NULL"),
+    ],
+    ids=["domain-admin", "service-account", "never-expires"],
+)
+def test_no_section_returns_a_null_named_account(marker: str, clause: str) -> None:
+    """A null-named principal reaching the handler lands in ``failed``, not
+    ``skipped``, and core maps that ``failures`` entry to a non-zero exit that
+    overrides ``--fail-on never``. The server drops the row instead."""
+    connection = section_connection()
+    run(connection)
+    statement = next(q for q in sent(connection) if marker in q)
+    assert clause in statement
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "u.pwdneverexpires = TRUE",
+        "u.enabled = TRUE",
+        "(u.admincount = TRUE OR u.hasspn = TRUE)",
+    ],
+)
+def test_the_never_expires_section_keeps_every_filter_it_needs(clause: str) -> None:
+    """Its filters are the whole of its precision: a disabled account cannot be
+    used, and an unprivileged one with a non-expiring password is not a finding."""
+    connection = section_connection()
+    run(connection)
+    statement = next(q for q in sent(connection) if "u.pwdneverexpires = TRUE" in q)
+    assert clause in statement
+
+
+@pytest.mark.parametrize("section", ["domain_admin", "service_account", "never_expires"])
+def test_a_row_shorter_than_the_return_clause_is_skipped_not_mis_indexed(section: str) -> None:
+    """`min_columns=4` matches the four-column RETURN; lower, the handler indexes
+    off the end of the row and the account is filed as a render failure."""
+    connection = section_connection({section: [tuple_row()[:3]]})
+    query, findings, _ = run(connection)
+    assert findings == []
+    assert query.rows_failed == 0
+    assert query.finding_count == 0
+
+
+@pytest.mark.parametrize("section", ["domain_admin", "service_account", "never_expires"])
+def test_an_exhausted_iterator_does_not_add_a_second_empty_sentence(section: str) -> None:
+    """`on_empty=None`: each section already prints its own wording, and
+    "No entries found" underneath it says the same thing in the wrong words."""
+    connection = section_connection({section: iter([])})
+    _, findings, stdout = run(connection)
+    assert findings == []
+    assert "No entries found" not in stdout
+
+
+@pytest.mark.parametrize(
+    ("section", "label"),
+    [
+        ("domain_admin", "domain admin weak-pwd row"),
+        ("service_account", "service account weak-pwd row"),
+        ("never_expires", "pwd-never-expires row"),
+    ],
+)
+def test_a_total_render_failure_is_announced_under_its_own_section_label(
+    section: str, label: str
+) -> None:
+    connection = section_connection({section: [tuple_row(name=None)]})
+    query, _, stdout = run(connection)
+    assert f"{label}: all 1 row(s) failed to render" in stdout
+    assert query.failures == [("rows", f"{label}: all 1 row(s) failed to render")]
