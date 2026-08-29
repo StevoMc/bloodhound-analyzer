@@ -34,6 +34,17 @@ _CONNECTION_ERRORS: tuple[type[BaseException], ...] = (
 # and so is the pre-flight probe's own failure.
 _SERVICE_ERRORS: tuple[type[BaseException], ...] = (*_CONNECTION_ERRORS, OSError)
 
+# What ``run_query`` treats as the connection failing under an in-flight
+# statement. TransientError is excluded because it is the one member that is
+# also a Neo4jError: the server answered, over a healthy connection, and aborted
+# this one statement (deadlock, per-query OOM, LockClientStopped). Raising it
+# from here cost a 17-query run every remaining query and every report over a
+# single statement. At *connect* time it is genuinely retryable, so _classify
+# still sees it in _CONNECTION_ERRORS above.
+_LOST_CONNECTION_ERRORS: tuple[type[BaseException], ...] = tuple(
+    e for e in _CONNECTION_ERRORS if e is not TransientError
+)
+
 # Byte for byte what py2neo 2021.2.4 puts on the wire (client/bolt.py:380-386):
 # the Bolt magic preamble followed by its four version proposals. Proposing
 # anything else risks a server refusing the probe that py2neo could talk to.
@@ -348,6 +359,13 @@ class Neo4jConnection:
         self.max_retries = max_retries
         self.connect_timeout = connect_timeout
         self._closed = False
+        # The one statement fault ``run_query`` contained, or None. Cleared at
+        # the head of every call, so it always describes the call that just
+        # returned and never an earlier one. ``queries.base.BaseQuery`` reads it
+        # straight after the call: the ``[]`` a contained rejection returns has
+        # a clean domain's shape, so without this the containment leaves no
+        # trace anywhere an operator can reach.
+        self.last_statement_error: tuple[str, str] | None = None
         # Every message built below uses this form; the raw URL may embed the
         # password as userinfo and must never reach a log or an exception. Both
         # credentials this connection knows are handed over, because locating a
@@ -433,21 +451,27 @@ class Neo4jConnection:
         Returns:
             List of query results (as list of tuples/dicts from py2neo). Empty
             list for an invalid query or a server-side rejection of this one
-            statement; never a truncated result.
+            statement; never a truncated result. A rejection also sets
+            :attr:`last_statement_error`, which is cleared at the head of every
+            call, so the caller that receives the empty list can tell it from a
+            domain that genuinely holds nothing.
 
         Raises:
-            Neo4jNetworkError: If the service becomes unreachable, drops the
-                connection, or aborts the statement transiently.
+            Neo4jNetworkError: If the service becomes unreachable or drops the
+                connection. A statement the server itself aborts — including a
+                transient one — is contained like any other rejection.
             Neo4jConnectionError: If this connection has been closed.
 
         Raising is deliberate — an empty list here is indistinguishable from a
-        clean domain — but as of this writing it reaches no operator. Every
-        query goes through ``queries.base.BaseQuery.run_query``, which wraps this
-        call in ``except Exception: … return []``, so a mid-run cluster outage
-        still ends as zero findings and exit 0. That swallow is owned by
-        ``queries/base.py`` and is not this module's to remove; until it is
-        fixed, this contract binds direct callers of this class only.
+        clean domain. ``queries.base.BaseQuery.run_query`` used to wrap this call
+        in ``except Exception: … return []``, which put a mid-run cluster outage
+        back on a clean domain's footing; that swallow is gone, so this contract
+        now reaches the operator — and with it the cost of misfiling a statement
+        fault as a connection failure, which is why TransientError is contained.
         """
+        # Cleared before anything else can return: a fault this call did not
+        # produce must never be attributed to it.
+        self.last_statement_error = None
         if not query or not isinstance(query, str):
             logger.error("Invalid query: must be a non-empty string")
             return []
@@ -471,16 +495,19 @@ class Neo4jConnection:
             # if it were the whole result.
             results = list(cursor) if to_table is None else to_table()
             return results if results else []
-        except _CONNECTION_ERRORS as e:
+        except _LOST_CONNECTION_ERRORS as e:
             error_msg = f"Neo4j service unavailable: {_mask(str(e), self._secrets)}"
             logger.error(error_msg)
             raise _classify(e)(error_msg) from e
         except Neo4jError as e:
-            # The server rejected this statement (syntax, arithmetic, schema).
-            # One bad query must not abort a whole run.
-            logger.error(
-                f"Neo4j error [{e.code}]: {_mask(str(e), self._secrets)}\nQuery: {query[:100]}..."
-            )
+            # The server rejected this statement (syntax, arithmetic, schema,
+            # or a transient abort). One bad query must not abort a whole run —
+            # but the [] that containment returns is exactly what a clean domain
+            # returns, so the rejection is recorded for the caller instead of
+            # living only in a log the report never sees.
+            detail = _mask(str(e), self._secrets)
+            self.last_statement_error = ("statement", f"{type(e).__name__} [{e.code}]: {detail}")
+            logger.error(f"Neo4j error [{e.code}]: {detail}\nQuery: {query[:100]}...")
             return []
         except Exception as e:
             logger.error(

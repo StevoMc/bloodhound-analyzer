@@ -26,6 +26,7 @@ import pytest
 from py2neo.errors import (
     ClientError,
     ConnectionBroken,
+    ConnectionLimit,
     ConnectionUnavailable,
     ProtocolError,
     ServiceUnavailable,
@@ -412,6 +413,41 @@ def test_a_retry_that_succeeds_stops_retrying(monkeypatch):
 # ---------------------------------------------------------------------------
 # B. Failure-class differentiation
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ConnectionBroken("Wire broken after 0.1s idle"),
+        ConnectionLimit("Connection pool is full"),
+        ConnectionUnavailable("Connection has been closed"),
+        ServiceUnavailable("Failed to connect to any of the addresses"),
+        TransientError("deadlock detected", "Neo.TransientError.Transaction.DeadlockDetected"),
+    ],
+)
+def test_every_connection_error_reaches_connect_time_as_a_retryable_network_failure(
+    monkeypatch, exc
+):
+    """The second seam ``_CONNECTION_ERRORS`` feeds: ``_classify`` via
+    ``_SERVICE_ERRORS``.
+
+    One case per member, hard-coded rather than derived from the tuple, so
+    deleting a name deletes a defence and not the test that guards it. The kind
+    is what decides the retry: only ``Neo4jNetworkError`` is attempted again, so
+    a member that falls out of the tuple stops being retried at all — silently,
+    because the connect still fails with a ``Neo4jConnectionError`` either way.
+    """
+    graph = MagicMock(side_effect=exc)
+    monkeypatch.setattr(neo4j_mod, "Graph", graph)
+    slept: list[float] = []
+    monkeypatch.setattr(neo4j_mod, "sleep", slept.append)
+
+    with pytest.raises(Neo4jNetworkError) as excinfo:
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3, preflight=False)
+
+    assert excinfo.value.kind == "network"
+    assert graph.call_count == 3
+    assert slept == [1, 2]
 
 
 def test_an_auth_failure_is_distinguishable_from_a_network_failure(monkeypatch):
@@ -1717,14 +1753,94 @@ def test_run_query_swallows_a_real_cypher_syntax_error(conn, caplog):
         ServiceUnavailable("Failed to execute query after 3 tries"),
         ConnectionUnavailable("Connection has been closed"),
         ConnectionBroken("Wire broken after 0.1s idle"),
-        TransientError("deadlock detected", "Neo.TransientError.Transaction.DeadlockDetected"),
+        ConnectionLimit("Connection pool is full"),
     ],
 )
 def test_run_query_reraises_a_real_service_failure(conn, exc):
-    """Returning [] here reports a mid-run cluster outage as zero findings."""
+    """Returning [] here reports a mid-run cluster outage as zero findings.
+
+    One entry per member of ``_CONNECTION_ERRORS`` that must escape, because the
+    tuple is read at two seams and both are silent about a missing name.
+    ``ConnectionLimit`` was the member no test named at either: moving it to the
+    contained side turned an exhausted pool into zero findings and exit 0, and
+    dropping it from the tuple downgraded the same failure to the unclassified
+    ``Neo4jConnectionError``. ``pytest.raises`` on the *narrow* class catches
+    both, since the base class is a parent and not a subclass.
+    """
     conn.graph.run = MagicMock(side_effect=exc)
     with pytest.raises(Neo4jNetworkError):
         conn.run_query("MATCH (n) RETURN n")
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        TransientError("deadlock detected", "Neo.TransientError.Transaction.DeadlockDetected"),
+        TransientError("out of memory", "Neo.TransientError.General.OutOfMemoryError"),
+        TransientError("lock client stopped", "Neo.TransientError.Transaction.LockClientStopped"),
+    ],
+)
+def test_run_query_contains_a_transient_statement_fault(conn, caplog, exc):
+    """A TransientError reaching *this* method is not the service failing.
+
+    It is a Neo4jError: the server answered, over a connection that is still
+    open, and aborted this one statement. Listing it with the connection
+    failures raised Neo4jNetworkError from a healthy connection, and once
+    queries/base.py stopped swallowing that, one deadlock cost the run its other
+    sixteen queries and every report. It is retryable at *connect* time, where
+    ``test_a_transient_error_is_retried`` still holds it.
+    """
+    conn.graph.run = MagicMock(side_effect=exc)
+    with caplog.at_level(logging.ERROR, logger="utils.neo4j"):
+        assert conn.run_query("MATCH (n) RETURN n") == []
+    assert exc.code in caplog.text
+
+
+def test_run_query_records_a_contained_rejection_for_the_caller(conn):
+    """Containment returns ``[]`` — the value a clean domain returns. The
+    rejection is written onto the connection so ``queries.base`` can tell the
+    two apart; before this it survived only in a log no report ever reads, and a
+    deadlock on one query serialised as "this query found nothing"."""
+    conn.graph.run = MagicMock(
+        side_effect=ClientError('Invalid input "n"', "Neo.ClientError.Statement.SyntaxError")
+    )
+
+    assert conn.run_query("MATCH (n RETURN n") == []
+    assert conn.last_statement_error == (
+        "statement",
+        "ClientError [Neo.ClientError.Statement.SyntaxError]: "
+        '[Statement.SyntaxError] Invalid input "n"',
+    )
+
+
+def test_a_new_query_never_inherits_the_previous_statements_rejection(conn):
+    """The record lives on a connection 17 queries share, so which call it
+    belongs to has to be unambiguous: it is cleared at the head of every call,
+    before any branch of the method can return."""
+    conn.graph.run = MagicMock(
+        side_effect=ClientError("bad", "Neo.ClientError.Statement.SyntaxError")
+    )
+    assert conn.run_query("MATCH bad") == []
+    assert conn.last_statement_error is not None
+
+    conn.graph.run = MagicMock(return_value=MagicMock(to_table=lambda: [["a", 1]]))
+    assert conn.run_query("RETURN 1") == [["a", 1]]
+    assert conn.last_statement_error is None
+
+
+def test_a_service_failure_leaves_no_stale_statement_rejection_behind(conn):
+    """A raise is reported by the raise. Clearing at the *head* rather than on
+    the way out is what stops the previous statement's rejection from being
+    recorded a second time against the query that actually lost the service."""
+    conn.graph.run = MagicMock(
+        side_effect=ClientError("bad", "Neo.ClientError.Statement.SyntaxError")
+    )
+    assert conn.run_query("MATCH bad") == []
+
+    conn.graph.run = MagicMock(side_effect=ServiceUnavailable("cluster gone"))
+    with pytest.raises(Neo4jNetworkError):
+        conn.run_query("MATCH (n) RETURN n")
+    assert conn.last_statement_error is None
 
 
 def test_run_query_service_unavailable_has_no_credentials(conn, caplog):
