@@ -484,6 +484,39 @@ def test_rc2_a_record_from_inside_a_handler_does_not_double_count():
     assert query.finding_count == len(sink.all()) == 2
 
 
+def test_rc2b_the_handler_guard_is_released_when_the_row_is_done():
+    """RC2's other half. ``_recording_row`` suppresses the increment while a
+    counted row is being rendered; left set, every later ``record()`` — the
+    per-section summary a query writes after its loop — lands in the sink
+    without being counted, and ``finding_count`` under-reports the run.
+    """
+    query, sink = _rows_query()
+
+    query.process_rows(
+        [["A", 1], ["B", 2]],
+        lambda row: query.record("Row finding", source=str(row[0]), increment=False),
+        min_columns=2,
+        on_empty=None,
+    )
+    assert query._recording_row is False
+    query.record("Section summary", detail="2 rows")
+
+    assert query.finding_count == len(sink.all()) == 3
+
+
+@pytest.mark.parametrize("field", ["source", "target", "domain", "detail"])
+def test_rc6b_a_null_text_field_is_normalised_not_rejected(field):
+    """The complement of RC6. 18 of 1520 live nodes carry a null ``name``, and
+    a query that forwards one must record an empty string rather than raise —
+    ``value is not None`` is what keeps the type check off that path."""
+    query, sink = _rows_query()
+
+    query.record("t", **{field: None})
+
+    (finding,) = sink.all()
+    assert getattr(finding, field) == ""
+
+
 @pytest.mark.parametrize("given", ["CRITICAL", "Critical", " critical ", "cRiTiCaL"])
 def test_rc3_a_mis_cased_severity_is_not_silently_downgraded(given):
     """RC3/B-5: ``_SEVERITY_RANK`` only knows lowercase, so "CRITICAL" sorted
@@ -558,6 +591,59 @@ def test_rc7_a_raising_sink_is_recorded_rather_than_lost_silently():
         reset_active_query(token)
 
     assert query.failures == [("sink", "RuntimeError: disk full")]
+
+
+@pytest.mark.parametrize("boom", [RuntimeError("disk full"), TypeError("not JSON-safe")])
+def test_rc7b_a_sink_failure_from_inside_a_row_handler_never_diverges_the_counter(boom):
+    """RC7/M34, the half ``capture_finding`` cannot observe.
+
+    ``test_rc7`` goes through ``utils.formatting._capture``, whose
+    ``suppress(Exception)`` eats the re-raise — the line runs (so it is covered)
+    but nothing can see whether it happened. The 17 shipped queries also call
+    ``self.record`` *directly* from a row handler
+    (``unconstrained_delegation.py:109``), and there the re-raise is the only
+    thing standing between a lost finding and a counter that claims it landed:
+    without it ``execute()`` returns normally with ``finding_count == 5`` and
+    five findings missing from every report.
+
+    Both exception shapes are pinned because ``process_rows`` contains one of
+    them and not the other, and the counter must agree with the sink either way.
+    """
+
+    class RaisingSink:
+        """A sink that fails every write, and reports only what really landed."""
+
+        def __init__(self):
+            self.recorded = []
+
+        def record(self, finding):
+            raise boom
+
+        def all(self):
+            return list(self.recorded)
+
+    rows = [[f"WS{i:02d}", "Windows Server 2019"] for i in range(5)]
+    query, _ = _rows_query()
+    sink = RaisingSink()
+    query.sink = sink
+
+    def _render(row):
+        # Shaped like unconstrained_delegation._render_computer: print, then
+        # record into the structured sink from inside the handler.
+        query.record("Unconstrained computer", source=str(row[0]), detail=str(row[1]))
+
+    def _run():
+        query.process_rows(rows, _render, min_columns=2, on_empty=None)
+
+    if isinstance(boom, RuntimeError):
+        with pytest.raises(RuntimeError):
+            _run()
+    else:
+        _run()  # TypeError is inside the process_rows allow-list
+
+    persisted = len(sink.all())
+    assert query.finding_count == persisted == 0
+    assert query.failures[0][0] == "sink"
 
 
 def test_rc8_record_without_a_sink_still_counts(mock_neo4j_connection):
@@ -709,3 +795,72 @@ def test_l7_rows_skipped_by_min_columns_do_not_consume_the_limit(capsys):
     assert [f.source for f in sink.all()] == ["A", "B", "C"]
     assert query.rows_shown == 2
     assert query.truncated is True
+
+
+def test_l8_the_truncation_notice_counts_the_rows_that_rendered(capsys):
+    """The denominator is ``stats.handled``, not ``stats.seen``.
+
+    Skipped rows never reach the sink, so counting them would have the notice
+    promise "All 6 are recorded in the reports" over four recorded findings —
+    the same over-claim, one number along, as the report that called an outage a
+    clean domain.
+    """
+    query, sink = _rows_query(limit=1)
+    rows = [["A", 1], None, ["B", 2], (1,), ["C", 3], ["D", 4]]
+
+    query.process_rows(
+        rows,
+        lambda row: query.record("F", source=str(row[0]), increment=False),
+        min_columns=2,
+        on_empty=None,
+    )
+
+    out = capsys.readouterr().out
+    assert query.rows_seen == 6
+    assert len(sink.all()) == 4
+    assert "1 of 4 rows printed" in out
+    assert "All 4 are recorded" in out
+    assert " 6 " not in out
+
+
+def test_rp1_each_section_of_a_query_names_itself_in_the_failure_record():
+    """H18/QA §2H: ``self.failures`` is the only thing Wave 3 will render, so a
+    three-section query (``unconstrained_delegation``: users, DCs, non-DC
+    computers) must be able to say *which* section could not be rendered.
+    Dropping the ``context`` argument collapses all three onto the class name.
+    """
+    from py2neo.cypher import Record
+
+    query, _ = _rows_query()
+    unrenderable = [Record(["name", "os"], ["WS01", "Windows"])]  # Record slicing raises
+
+    for section in ("unconstrained user row", "unconstrained DC row"):
+        query.process_rows(
+            unrenderable,
+            lambda row: row[:2],
+            min_columns=2,
+            on_empty=None,
+            context=section,
+        )
+
+    assert query.failures == [
+        ("rows", "unconstrained user row: all 1 row(s) failed to render"),
+        ("rows", "unconstrained DC row: all 1 row(s) failed to render"),
+    ]
+
+
+def test_rp2_a_section_without_a_context_falls_back_to_the_query_name():
+    """The other half of the ``context or`` fallback: an unlabelled call must
+    still identify the query, never log an unhelpful ``None row``."""
+    from py2neo.cypher import Record
+
+    query, _ = _rows_query()
+
+    query.process_rows(
+        [Record(["name", "os"], ["WS01", "Windows"])],
+        lambda row: row[:2],
+        min_columns=2,
+        on_empty=None,
+    )
+
+    assert query.failures == [("rows", "Rows row: all 1 row(s) failed to render")]
