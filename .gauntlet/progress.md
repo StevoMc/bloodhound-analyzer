@@ -473,3 +473,91 @@ Convergence across blind agents is the strongest signal this loop produces. Thre
 agents with different scopes, different worktrees and no shared context found one root
 cause from three directions. When that happens, stop treating it as a per-batch
 residual and give it a workstream.
+
+
+---
+
+## Wave 2b / Wave 3 - round 2 status
+
+| Workstream | Round 1 | Round 2 | State |
+| --- | --- | --- | --- |
+| batch B | **PASS** | - | **merged, `master @ 46e0524`** |
+| batch A | CHANGES REQUIRED | built, 20/20 mutants killed | critic running |
+| batch C | CHANGES REQUIRED | built, 35/35 mutants killed | critic running |
+| batch D | - | - | critic running |
+| Wave 3 | **PASS** | building | merge held (see below) |
+
+### Wave 3 passed its critic and the merge was held anyway
+
+The critic's bar is Critical/High and it applied that bar correctly: 47 mutants, 39
+killed, 1 equivalent, a 198-case credential sweep with 0 leaks, and all four of the
+builder's disclosures upheld. Nothing it found met that bar.
+
+The orchestrator's **merge** bar adds one condition the critic's does not: **no
+regression against `master`**. Two findings compound:
+
+```
+-d NOSUCH.CORP   exit=0  complete:true  18/18 succeeded  errors=0
+                 artefacts mentioning the unmatched filter: 0 files
+--list-domains -o <non-empty>:   master exit 0 (lists 5 domains)   HEAD exit 1
+```
+
+A zero-match domain filter is still indistinguishable from a clean domain in all five
+formats - the wave's own named failure shape, and LIVE-4's whole point - and the
+command the new warning tells the operator to run is the one that now fails. Neither is
+severe alone; together they are worth one tightening round on an isolated branch.
+
+Also carried: **section 5.4's clause (3) does not bite independently.** That
+four-clause test exists precisely because the original bug survived five critic rounds
+by satisfying each clause one at a time. Clause (3) turned out to be satisfied by the
+`meta` block alone. A regression test that cannot fail for its stated reason is the
+defect it was written to prevent, one level up.
+
+### Batch A round 2 - the regression is recovered
+
+```
+no DISTINCT (truth)   : 58 rows
+round-1 shipped (name): 56 rows   <- the regression
+round-2 fixed (objid) : 58 rows   <- recovered
+```
+
+`report.json` carries 5 `MYFAKECA` findings with 5 distinct `target_objectid`s where
+round 1 had 3. The builder re-ran the round-1 critic's *combined* mutant (conftest
+fixture returning a tuple **plus** `row[:N]` restored in two modules) and confirmed only
+the two new fixture tests failed - reproducing the critic's mechanism rather than
+taking it on description.
+
+### Batch C round 2 - and a correction to the orchestrator's own brief
+
+All five previously-missed EOL spellings now match; zero false positives across the
+supported corpus; the precision rule holds both directions (`Windows Server 2019
+Standard 2003 compatible` misses, `Windows Server 2003 on 2019 hardware` matches).
+
+**The builder overrode an explicit orchestrator instruction, correctly.** The brief
+said Windows 10 reached EOL 2025-10-14 and implied it should be flagged. The builder
+declined with dates: consumer ESU runs to 2026-10-13 (today is 2026-08-29, still
+inside), commercial to 2028-10-10, and **LTSC 2021 to 2032-01-13** - which the
+`operatingsystem` string cannot distinguish from a consumer SKU. Flagging bare `10`
+would fire on `Windows 10 IoT Enterprise LTSC 2021`, a real SKU in exactly the estates
+this tool runs against: a false positive on a critical query. It flagged 8.1 instead,
+which has no ESU at all. The instruction was wrong and the measurement corrected it.
+
+It also fixed the *harness* rather than the samples: the divergent constructs (`\D`,
+`\s`) are gone from production so only `(?i)` differs between Java and Python, and the
+residual `\b` gap (Java counts Nd only, Python also Nl/No) is asserted as an executable
+boundary instead of a comment.
+
+### Orchestration lesson 5
+
+A PASS from the critic is the loop's exit condition, not automatically the merge
+condition. The critic judges the diff on its own terms; the orchestrator additionally
+owns *"does this make `master` worse in any way it was not before"*. Those are
+different questions, and Wave 3 is the case that separated them.
+
+### Orchestration lesson 6
+
+Two builders this round declined an orchestrator instruction and were right both times
+- batch D on the cross-domain filter, batch C on Windows 10. Both refused with a
+measurement rather than an opinion. A brief that cannot be argued with produces
+compliant wrong answers; the standing rule that a workstream reports BLOCKED rather
+than lowering the bar is what made both refusals legible.
