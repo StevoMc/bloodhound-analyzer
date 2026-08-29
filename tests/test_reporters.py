@@ -1132,3 +1132,122 @@ def test_safe_filename_truncation_can_collide_on_long_prefixes():
     prefix = "q" * 120
     assert safe_filename(prefix + "_alpha") == safe_filename(prefix + "_beta")
     assert len(safe_filename(prefix + "_alpha")) == 120
+
+
+# ---------------------------------------------------------------------------
+# json_safe — the shared serialisation guard
+# ---------------------------------------------------------------------------
+
+
+class _NoStr:
+    """A value ``json.dumps(default=str)`` still cannot encode."""
+
+    def __str__(self) -> str:
+        raise TypeError("this object refuses to stringify")
+
+
+def test_json_safe_breaks_container_cycles():
+    """A self-referencing ``extra`` must degrade, not blow the stack."""
+    from utils.reporters.base import json_safe
+
+    cyclic: dict[str, object] = {"name": "x"}
+    cyclic["self"] = cyclic
+    safe = json_safe(cyclic)
+    assert safe == {"name": "x", "self": "<circular>"}
+    assert json.loads(json.dumps(safe))["self"] == "<circular>"
+
+
+def test_json_safe_leaves_ordinary_values_untouched():
+    from utils.reporters.base import json_safe
+
+    payload = {"a": 1, "b": [1, 2.5, True, None], "c": {"d": "e"}}
+    assert json_safe(payload) == {"a": 1, "b": [1, 2.5, True, None], "c": {"d": "e"}}
+
+
+@pytest.mark.parametrize(
+    ("reporter", "filename"),
+    [(CsvReporter, "findings.csv"), (MarkdownReporter, "report.md"), (HtmlReporter, "report.html")],
+)
+def test_extra_cell_falls_back_to_str_when_json_cannot_encode(
+    tmp_path: Path, reporter: type, filename: str
+):
+    """C10 / M7 / H6: the last-resort ``str(extra)`` guard still degrades one
+    cell for a value that ``default=str`` itself cannot handle."""
+    finding = Finding(query="q", severity="info", title="t", extra={"bad": _NoStr()})
+    reporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    text = (tmp_path / filename).read_text(encoding="utf-8")
+    assert "_NoStr object" in text
+
+
+# ---------------------------------------------------------------------------
+# Unicode, surrogates and scale
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reporter", "lost"),
+    [
+        (CsvReporter, "findings.csv"),
+        (MarkdownReporter, "report.md"),
+        (HtmlReporter, "report.html"),
+        (TxtReporter, "report.txt"),
+    ],
+)
+def test_unpaired_surrogate_aborts_that_file_and_leaves_no_temp(
+    tmp_path: Path, reporter: type, lost: str
+):
+    """H10/U3: an unencodable field aborts the write. Documented, not fixed —
+    a lone surrogate cannot arrive from UTF-8-decoded Neo4j data. What must
+    hold is per-file atomicity: no partial file, no ``.tmp-*`` residue."""
+    finding = Finding(query="q", severity="info", title="lone \udcff surrogate")
+    with pytest.raises(UnicodeEncodeError):
+        reporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    assert _temp_leftovers(tmp_path) == []
+    assert not (tmp_path / lost).exists()
+
+
+def test_json_reporter_survives_an_unpaired_surrogate(tmp_path: Path):
+    """U3, JSON half: ``ensure_ascii`` escapes the surrogate, so unlike the
+    other four formats report.json is still produced."""
+    finding = Finding(query="q", severity="info", title="lone \udcff surrogate")
+    JsonReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    raw = (tmp_path / "report.json").read_text(encoding="utf-8")
+    assert "\\udcff" in raw
+    assert _temp_leftovers(tmp_path) == []
+
+
+def test_reporters_scale_to_a_large_finding_set(tmp_path: Path):
+    """S1: grouping must stay O(n) — every reporter completes on 20 000 rows."""
+    findings = tuple(
+        Finding(
+            query=f"q{i % 20}",
+            severity="critical" if i % 2 else "info",
+            title=f"finding {i}",
+            source=f"HOST{i}.CORP",
+        )
+        for i in range(20_000)
+    )
+    summary = ReportSummary(
+        critical_total=10_000,
+        info_total=10_000,
+        queries=tuple(QuerySummaryRow(f"q{i}", "critical", 1000) for i in range(20)),
+        findings=findings,
+    )
+    for reporter in (CsvReporter, MarkdownReporter, HtmlReporter, JsonReporter, TxtReporter):
+        reporter().write(summary, _ctx(tmp_path))
+    assert len(json.loads((tmp_path / "report.json").read_text())["findings"]) == 20_000
+
+
+def test_reporters_handle_one_very_large_field(tmp_path: Path):
+    """S2: a single multi-megabyte detail must be written intact."""
+    payload = "D" * 2_000_000
+    finding = Finding(query="q", severity="info", title="t", detail=payload)
+    for reporter in (CsvReporter, MarkdownReporter, HtmlReporter, JsonReporter, TxtReporter):
+        reporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    previous = csv.field_size_limit(sys.maxsize)
+    try:
+        rows = _read_csv(tmp_path / "findings.csv")
+    finally:
+        csv.field_size_limit(previous)
+    assert rows[1][7] == payload
+    assert payload in (tmp_path / "report.txt").read_text(encoding="utf-8")

@@ -56,16 +56,28 @@ def json_safe(value: Any) -> Any:
     outright. Both degrade to their ``str`` form so one bad field never costs
     the whole artifact.
     """
+    return _json_safe(value, set())
+
+
+def _json_safe(value: Any, path: set[int]) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
-    if isinstance(value, Mapping):
-        return {
-            (k if isinstance(k, _JSON_KEY_TYPES) else str(k)): json_safe(v)
-            for k, v in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [json_safe(v) for v in value]
-    return value
+    if not isinstance(value, (Mapping, list, tuple)):
+        return value
+    # Container cycles would recurse forever; json.dumps guards the same way.
+    marker = id(value)
+    if marker in path:
+        return "<circular>"
+    path.add(marker)
+    try:
+        if isinstance(value, Mapping):
+            return {
+                (k if isinstance(k, _JSON_KEY_TYPES) else str(k)): _json_safe(v, path)
+                for k, v in value.items()
+            }
+        return [_json_safe(v, path) for v in value]
+    finally:
+        path.discard(marker)
 
 
 def safe_filename(name: str) -> str:

@@ -645,7 +645,15 @@ def _safe_json(payload: Any) -> str:
     literal substring ``<script>alert(1)</script>`` never appears in the
     rendered document).
     """
-    raw = json.dumps(json_safe(payload), default=str, ensure_ascii=False, separators=(",", ":"))
+    try:
+        raw = json.dumps(json_safe(payload), default=str, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        # R3(c): this was the one unguarded dumps in the module, so a single
+        # unencodable field cost the whole document. The visible tables are
+        # server-rendered and unaffected, so degrade the payload instead.
+        raw = json.dumps(
+            json_safe(payload), default=repr, ensure_ascii=False, separators=(",", ":")
+        )
     return (
         raw.replace("<", "\\u003c")
         .replace(">", "\\u003e")
