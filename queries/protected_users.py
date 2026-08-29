@@ -24,7 +24,7 @@ class ProtectedUsersQuery(BaseQuery):
         MATCH (u:User{self.domain_filter})
         WHERE coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'
         AND u.enabled = TRUE
-        OPTIONAL MATCH (u)-[:MemberOf*1..]->(g:Group)
+        OPTIONAL MATCH (u)-[:MemberOf*1..]->(g:Group{self.domain_filter})
             WHERE g.objectid =~ '(?i).*S-1-5-.*-525$'
         WITH u, count(g) AS protected
         RETURN u.name, u.owned, protected
@@ -40,10 +40,15 @@ class ProtectedUsersQuery(BaseQuery):
 
         def handler(row) -> None:
             nonlocal in_count, out_count
-            name, owned, protected = row[:3]
+            # tuple() first: a py2neo Record raises TypeError when sliced, and
+            # process_rows' allow-list swallows that into a dropped row.
+            name, owned, protected = tuple(row)[:3]
             if name is None:
                 return
-            if protected and int(protected) > 0:
+            # ``count(g)`` is always an int. int() on anything else either
+            # aborts the run (OverflowError) or drops a Tier Zero user; an
+            # unrecognised count must surface the account, not hide it.
+            if isinstance(protected, int) and protected > 0:
                 in_count += 1
                 print_finding(
                     "Protected Users member",

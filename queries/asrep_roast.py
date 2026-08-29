@@ -45,16 +45,27 @@ class ASRepRoastQuery(BaseQuery):
 
     @staticmethod
     def _render(row, *, kind: str, with_admincount: bool) -> None:
+        # tuple() first: a py2neo Record raises TypeError when sliced, and
+        # process_rows' allow-list swallows that into a dropped row.
+        values = tuple(row)
         if with_admincount:
-            name, enabled, admincount, owned = row[:4]
+            name, enabled, admincount, owned = values[:4]
         else:
-            name, enabled, owned = row[:3]
+            name, enabled, owned = values[:3]
             admincount = False
-        if name is None or enabled is None:
+        # An uncollected ``enabled`` used to drop the row entirely, losing an
+        # AS-REP roastable account from every report.
+        if name is None:
             return
         flags: list[str] = []
         if admincount is True:
             flags.append("AdminCount")
         if owned:
             flags.append("OWNED")
-        print_status_row(kind, name, enabled=enabled, flags=flags)
+        print_status_row(
+            kind,
+            name,
+            enabled=enabled,
+            flags=flags,
+            detail="" if isinstance(enabled, bool) else "enabled state unknown",
+        )
