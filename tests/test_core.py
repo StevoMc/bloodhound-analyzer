@@ -121,3 +121,76 @@ def test_list_domains_prints_results(fake_connection, capsys):
     out = capsys.readouterr().out
     assert "CORP.LOCAL" in out
     assert "DEV.LOCAL" in out
+
+
+# ===========================================================================
+# §3.8 — the seam between base.py and core.py. ADDITIVE only: core.py belongs
+# to Wave 3. These pin what base.py now guarantees at that boundary, and
+# document, executably, what core.py still has to do with it.
+# ===========================================================================
+
+
+def test_i1_a_full_outage_run_never_produces_a_clean_report(fake_connection):
+    """I1/B-1: the whole point of the wave. Before the fix this run completed
+    normally with ``{"critical_total": 0, "info_total": 0, "queries": []}`` and
+    printed "[+] No findings recorded."."""
+    from utils.neo4j import Neo4jConnectionError, Neo4jNetworkError
+
+    fake_connection.run_query.side_effect = Neo4jNetworkError("cluster gone")
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+
+    with pytest.raises(Neo4jConnectionError):
+        analyzer.run_analysis(heavy=False)
+
+    # The failure is legible per query, which is what _run_one must read.
+    failed = [name for name, q in analyzer.queries.items() if q.failures]
+    assert failed, "no query recorded why it produced nothing"
+    assert all(kind == "network" for name in failed for kind, _ in analyzer.queries[name].failures)
+
+
+def test_i1b_a_clean_run_records_no_failures(fake_connection):
+    """The counterweight: the two runs must be distinguishable in *both*
+    directions, or "always incomplete" would pass I1."""
+    fake_connection.run_query.return_value = []
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+
+    analyzer.run_analysis(heavy=False)
+
+    assert all(q.failures == [] for q in analyzer.queries.values())
+    assert all(q.truncated is False for q in analyzer.queries.values())
+
+
+def test_i3_sixteen_of_seventeen_is_visible_on_the_query_objects(fake_connection, monkeypatch):
+    """I3: base.py supplies the per-query record; ``core._run_one`` gaining the
+    §5.1 boundary (record the failure, continue) and ``ReportSummary`` gaining
+    an ``errors`` channel are Wave 3's — ``utils/findings.py`` is out of scope
+    for Wave 2a, so this asserts the *inputs* that contract needs, not the
+    rendered output.
+    """
+    from utils.neo4j import Neo4jConnectionError, Neo4jNetworkError
+
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    names = list(analyzer.queries)
+    doomed = names[0]
+
+    def _fetch(bound):
+        return lambda: bound.run_query("MATCH (n) RETURN n")
+
+    for name, query in analyzer.queries.items():
+        if name == doomed:
+            query.connection = MagicMock(spec=Neo4jConnection)
+            query.connection.run_query = MagicMock(side_effect=Neo4jNetworkError("gone"))
+            monkeypatch.setattr(query, "execute", MagicMock(side_effect=_fetch(query)))
+        else:
+            monkeypatch.setattr(query, "execute", MagicMock())
+
+    attempted, failed = 0, 0
+    for name in names:
+        attempted += 1
+        try:
+            analyzer._run_one(name)
+        except Neo4jConnectionError:
+            failed += 1
+
+    assert (attempted, failed) == (len(names), 1)
+    assert [n for n, q in analyzer.queries.items() if q.failures] == [doomed]
