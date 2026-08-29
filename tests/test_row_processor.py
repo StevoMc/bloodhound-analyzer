@@ -317,3 +317,13 @@ def test_p16_stats_are_returned_for_a_healthy_run():
     stats = process_rows([[1, 2], [3, 4]], lambda row: None, min_columns=2, on_empty=None)
     assert (stats.seen, stats.handled, stats.skipped, stats.failed) == (2, 2, 0, 0)
     assert stats.total_failure is False
+
+
+def test_p15b_the_default_context_label_reaches_the_operator_too(capsys):
+    """The ``context="row"`` default is not log-only: it names the section in
+    the total-failure banner for every direct caller that omits it.
+    ``BaseQuery.process_rows`` always supplies a label, so nothing else executes
+    the default into anything an operator can read.
+    """
+    process_rows([[1, 2]], _raiser(ValueError), min_columns=2, on_empty=None)
+    assert "[!] row: all 1 row(s) failed to render" in capsys.readouterr().out
