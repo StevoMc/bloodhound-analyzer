@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import Any
+
 from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import (
@@ -26,7 +29,7 @@ class RBCDQuery(BaseQuery):
         print("\n[*] Resource-Based Constrained Delegation abuse")
         query = f"""
         MATCH p=(m{self.domain_filter})-[r:AllowedToAct]->(n{self.domain_filter})
-        RETURN m.name,n.name,m.owned,n.owned
+        RETURN DISTINCT m.name,n.name,m.owned,n.owned
         ORDER BY m.name,n.name
         """
         self.process_rows(
@@ -48,7 +51,7 @@ class RBCDQuery(BaseQuery):
         WHERE NOT m IN exclude
         AND {_NOISE_EXCLUDE_CLAUSE}
         UNWIND r as rr
-        RETURN m.name,n.name,m.owned,n.owned,type(rr)
+        RETURN DISTINCT m.name,n.name,m.owned,n.owned,type(rr)
         ORDER BY m.name,n.name
         """
         self.process_rows(
@@ -58,8 +61,12 @@ class RBCDQuery(BaseQuery):
             context="RBCD configure row",
         )
 
-    def _render_abuse(self, row) -> None:
-        m_name, n_name, m_owned, n_owned = row[:4]
+    def _render_abuse(self, row: Sequence[Any]) -> None:
+        # Indexed, never sliced: ``utils.neo4j`` can hand back py2neo ``Record``
+        # rows, whose ``__getitem__`` rejects a slice with a TypeError that
+        # ``process_rows`` is allowed to swallow — one per row, so the whole
+        # section disappears into "no entries found".
+        m_name, n_name, m_owned, n_owned = row[0], row[1], row[2], row[3]
         if m_name is None or n_name is None:
             return
         flags = [
@@ -80,8 +87,9 @@ class RBCDQuery(BaseQuery):
             increment=False,
         )
 
-    def _render_can_configure(self, row) -> None:
-        m_name, n_name, m_owned, n_owned, rel_type = row[:5]
+    def _render_can_configure(self, row: Sequence[Any]) -> None:
+        m_name, n_name, m_owned, n_owned = row[0], row[1], row[2], row[3]
+        rel_type = row[4]
         if m_name is None or n_name is None:
             return
         flags = [
