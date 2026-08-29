@@ -133,6 +133,9 @@ def test_record_rows_still_produce_findings(cls: type[BaseQuery], row: list[Any]
     assert len(findings) >= 1
     assert query.rows_failed == 0
     assert query.failures == []
+    # A dropped row is invisible twice over: the finding vanishes and
+    # ``process_rows`` still counts it, so the counter outruns the sink.
+    assert query.finding_count == len(findings)
 
 
 @pytest.mark.parametrize(("cls", "row"), BATCH, ids=BATCH_IDS)
@@ -417,6 +420,8 @@ class TestDCSync:
         assert findings[0].source == "SVC@P.CORP"
         assert findings[0].detail == "enabled state unknown"
         assert query.rows_failed == 0
+        # The drop was invisible twice: no finding, yet the row was counted.
+        assert query.finding_count == len(findings)
         assert "SVC@P.CORP" in stdout
 
     def test_a_known_enabled_state_carries_no_unknown_marker(self) -> None:
@@ -444,6 +449,19 @@ class TestDCSync:
         _, findings, stdout = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None]])
         assert findings[0].domain == "P.CORP"
         assert "--> " in stdout
+
+    def test_the_captured_target_carries_no_terminal_chrome(self) -> None:
+        """The sink must receive the value, never the colourised suffix."""
+        _, findings, _ = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None]])
+        assert findings[0].domain == "P.CORP"
+        assert "-->" not in findings[0].domain
+        assert "\x1b" not in findings[0].domain
+
+    def test_a_hostile_target_domain_is_captured_verbatim(self) -> None:
+        """Escaping belongs to the reporters; the sink holds the AD value."""
+        hostile = "P.CORP\x1b[31m\n|="
+        _, findings, _ = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, hostile, None]])
+        assert findings[0].domain == hostile
 
     def test_owned_principal_is_flagged_only_on_a_true(self) -> None:
         _, owned, _ = run(DCSyncQuery, [["A@P.CORP", True, "P.CORP", True]])
@@ -519,6 +537,8 @@ class TestASRepRoast:
         assert findings[0].source == "A@P.CORP"
         assert findings[0].detail == "enabled state unknown"
         assert query.rows_failed == 0
+        # The drop was invisible twice: no finding, yet the row was counted.
+        assert query.finding_count == len(findings)
 
     def test_a_known_enabled_state_carries_no_unknown_marker(self) -> None:
         _, findings, _ = run(ASRepRoastQuery, [["A@P.CORP", False, None]], [])
