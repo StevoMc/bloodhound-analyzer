@@ -14,6 +14,7 @@ import io
 from unittest.mock import MagicMock
 
 import pytest
+from py2neo.cypher import Record
 
 from queries import krbtgt_password, stale_accounts
 from queries.base import BaseQuery
@@ -28,7 +29,7 @@ from utils.neo4j import Neo4jConnection
 RECENT_TS = 1700000000
 
 
-def run(query_cls: type[BaseQuery], rows: list[list[object]]) -> tuple[list[Finding], str]:
+def run(query_cls: type[BaseQuery], rows: list[object]) -> tuple[list[Finding], str]:
     """Execute ``query_cls`` over ``rows``, returning its findings and stdout."""
     sink = FindingSink()
     connection = MagicMock(spec=Neo4jConnection)
@@ -44,19 +45,33 @@ def run(query_cls: type[BaseQuery], rows: list[list[object]]) -> tuple[list[Find
     return sink.all(), stdout.getvalue()
 
 
-def stale_row(lastlogon: object, name: object = "DA@CORP") -> list[object]:
+# Every builder below returns a real ``py2neo.Record``, not a list.
+# ``utils.neo4j.run_query`` yields Records on its ``list(cursor)`` fallback and
+# a Record raises ``TypeError`` on slicing, which ``process_rows`` swallows one
+# row at a time. Wave 1 built these fixtures from lists, which is how all three
+# modules reached 100% coverage while every ``row[:N]`` unpack dropped every
+# real row and reported the domain as clean.
+
+
+def stale_row(lastlogon: object, name: object = "DA@CORP", owned: object = False) -> Record:
     """A stale-accounts row: name, lastlogon, enabled, owned."""
-    return [name, lastlogon, True, False]
+    return Record(
+        ["m.name", "m.lastlogontimestamp", "m.enabled", "m.owned"],
+        [name, lastlogon, True, owned],
+    )
 
 
-def laps_row(lastlogon: object, name: object = "PC1.CORP") -> list[object]:
+def laps_row(lastlogon: object, name: object = "PC1.CORP", owned: object = False) -> Record:
     """A missing-LAPS row: name, operatingsystem, lastlogon, owned."""
-    return [name, "Windows 10", lastlogon, False]
+    return Record(
+        ["c.name", "c.operatingsystem", "c.lastlogontimestamp", "c.owned"],
+        [name, "Windows 10", lastlogon, owned],
+    )
 
 
-def krbtgt_row(pwdlastset: object, name: object = "KRBTGT@CORP") -> list[object]:
+def krbtgt_row(pwdlastset: object, name: object = "KRBTGT@CORP") -> Record:
     """A krbtgt row: name, domain, pwdlastset."""
-    return [name, "CORP", pwdlastset]
+    return Record(["u.name", "u.domain", "u.pwdlastset"], [name, "CORP", pwdlastset])
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +145,7 @@ def test_a3d_stale_accounts_days_since_logon_is_exact(
 
 def test_stale_accounts_reports_valid_age_and_flags() -> None:
     """REG: a real epoch still renders days, the epoch, and the OWNED badge."""
-    findings, stdout = run(StaleAccountsQuery, [[*stale_row(RECENT_TS)[:3], True]])
+    findings, stdout = run(StaleAccountsQuery, [stale_row(RECENT_TS, owned=True)])
     finding = findings[0]
     assert finding.detail.startswith("last logon ")
     assert finding.extra["lastlogon_ts"] == RECENT_TS
@@ -172,7 +187,7 @@ def test_missing_laps_active_recent_computer_is_flagged() -> None:
     import time
 
     recent = int(time.time()) - 3600
-    findings, stdout = run(MissingLAPSQuery, [[*laps_row(recent)[:3], True]])
+    findings, stdout = run(MissingLAPSQuery, [laps_row(recent, owned=True)])
     assert set(findings[0].flags) == {"ACTIVE", "Windows 10", "OWNED"}
     assert "Missing LAPS" in stdout
 

@@ -14,6 +14,7 @@ from collections.abc import Callable, Sequence
 from unittest.mock import MagicMock
 
 import pytest
+from py2neo.cypher import Record
 
 from queries.domain_admins import DomainAdminsQuery
 from tests.test_timestamp import HOSTILE_LASTLOGON, case_id, ft
@@ -26,12 +27,30 @@ from utils.timestamp import describe_lastlogon, format_lastlogon_age
 TERMINAL = {"NEVER", "UNKNOWN"}
 
 
-def row(name: object, lastlogon: object) -> list[object]:
-    """A Domain Admin row: name, enabled, hasspn, asrep, unconstrained, ts, owned."""
-    return [name, True, False, False, False, lastlogon, False]
+#: The columns ``DomainAdminsQuery`` RETURNs, in order.
+DA_KEYS = [
+    "m.name",
+    "m.enabled",
+    "m.hasspn",
+    "m.dontreqpreauth",
+    "m.unconstraineddelegation",
+    "m.lastlogontimestamp",
+    "m.owned",
+]
 
 
-def run_rows(rows: list[list[object]]) -> tuple[DomainAdminsQuery, FindingSink, str]:
+def row(name: object, lastlogon: object) -> Record:
+    """A Domain Admin row: name, enabled, hasspn, asrep, unconstrained, ts, owned.
+
+    A real ``py2neo.Record``, not a list: ``utils.neo4j.run_query`` returns
+    Records on its ``list(cursor)`` fallback, and a Record raises ``TypeError``
+    on slicing. Wave 1 built this fixture from lists and so took the module to
+    100% coverage while ``_render``'s ``row[:7]`` dropped every real row.
+    """
+    return Record(DA_KEYS, [name, True, False, False, False, lastlogon, False])
+
+
+def run_rows(rows: list[object]) -> tuple[DomainAdminsQuery, FindingSink, str]:
     """Execute the query over ``rows``, returning it with its sink and stdout."""
     sink = FindingSink()
     connection = MagicMock(spec=Neo4jConnection)
@@ -47,7 +66,7 @@ def run_rows(rows: list[list[object]]) -> tuple[DomainAdminsQuery, FindingSink, 
     return query, sink, stdout.getvalue()
 
 
-def extras_for(rows: list[list[object]]) -> list[dict[str, object]]:
+def extras_for(rows: list[object]) -> list[dict[str, object]]:
     _, sink, _ = run_rows(rows)
     return [dict(finding.extra) for finding in sink.all()]
 
@@ -186,7 +205,11 @@ def test_i9b_row_processor_still_propagates_everything_else(exc: type[BaseExcept
 
 
 def test_flag_columns_reach_the_structured_finding() -> None:
-    """REG: badge columns still map onto the finding's flag tuple."""
+    """REG: badge columns still map onto the finding's flag tuple.
+
+    Deliberately a plain list: ``cursor.to_table()`` yields tuples, so both
+    driver shapes stay covered in this module.
+    """
     _, sink, stdout = run_rows([["DA@CORP", True, True, True, True, 1700000000, True]])
     (finding,) = sink.all()
     assert set(finding.flags) == {"SPN", "ASREP", "UNCONSTRAINED", "OWNED"}

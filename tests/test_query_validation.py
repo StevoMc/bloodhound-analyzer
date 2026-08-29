@@ -4,6 +4,8 @@ from queries.asrep_roast import ASRepRoastQuery
 from queries.constrained_delegation import ConstrainedDelegationQuery
 from queries.rbcd import RBCDQuery
 from queries.unconstrained_delegation import UnconstrainedDelegationQuery
+from utils.findings import FindingSink
+from utils.formatting import reset_active_query, set_active_query
 
 
 class TestQueryResultValidation:
@@ -60,24 +62,63 @@ class TestQueryResultValidation:
         assert "DC1" in captured.out
 
     def test_unconstrained_delegation_with_null_values(self, mock_neo4j_connection, capsys):
-        """Test UnconstrainedDelegationQuery handles null values."""
+        """A NULL ``name`` is unrenderable; a NULL ``enabled`` is not.
+
+        ``enabled`` is a genuine tri-state — three live users
+        (``NETWORK SERVICE@{GHOST,PHANTOM,WRAITH}.CORP``) carry NULL, and
+        ``utils.formatting.status_label`` exists to render exactly that third
+        state. The renderer used to return early on ``enabled is None``, which
+        threw away an unconstrained-delegation finding (a critical AD
+        misconfiguration) while ``process_rows`` still counted the row, so the
+        per-query count and the report disagreed. This test previously asserted
+        only that the valid row survived, which the bug also satisfied.
+        """
+        sink = FindingSink()
         mock_neo4j_connection.run_query.side_effect = [
             [
-                [None, True, False, False],  # null name
-                ["USER1", None, False, True],  # null enabled
+                [None, True, False, False],  # null name -> not renderable
+                ["USER1", None, False, True],  # null enabled -> still a finding
                 ["USER2", True, False, False],  # valid
             ],
             [],  # no DC results
             [],  # no non-DC computer results
         ]
 
-        query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection)
-        # Should not raise exception
-        query.execute()
+        query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection, sink=sink)
+        token = set_active_query(query)
+        try:
+            query.execute()
+        finally:
+            reset_active_query(token)
 
         captured = capsys.readouterr()
-        # Should skip null entries and process valid one
+        assert "USER1" in captured.out
         assert "USER2" in captured.out
+        assert [f.source for f in sink.all()] == ["USER1", "USER2"]
+        assert sink.all()[0].extra["status"] == "group"
+        assert sink.all()[0].flags == ("OWNED",)
+
+    def test_unconstrained_delegation_null_enabled_computer_is_still_reported(
+        self, mock_neo4j_connection, capsys
+    ):
+        """The same tri-state at the second render site (DC and non-DC rows)."""
+        sink = FindingSink()
+        mock_neo4j_connection.run_query.side_effect = [
+            [],
+            [["DC1.CORP", None, "Windows Server 2019", False]],
+            [[None, True, "Windows 10", False]],  # null name -> not renderable
+        ]
+
+        query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection, sink=sink)
+        token = set_active_query(query)
+        try:
+            query.execute()
+        finally:
+            reset_active_query(token)
+
+        assert [f.source for f in sink.all()] == ["DC1.CORP"]
+        assert sink.all()[0].extra["enabled"] is False
+        assert "DC1.CORP" in capsys.readouterr().out
 
     def test_constrained_delegation_result_unpacking(self, mock_neo4j_connection, capsys):
         """Test ConstrainedDelegationQuery unpacks results correctly."""
