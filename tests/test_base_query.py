@@ -1,11 +1,15 @@
 """Tests for BaseQuery class."""
 
+import re
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
 from queries.base import BaseQuery
+from utils.findings import FindingSink
+from utils.neo4j import Neo4jConnection, Neo4jNetworkError
 
 
 class ConcreteQuery(BaseQuery):
@@ -61,29 +65,43 @@ class TestBaseQuery:
         assert result == []
         mock_neo4j_connection.run_query.assert_called_once()
 
-    def test_run_query_with_invalid_query(self, mock_neo4j_connection):
-        """Test run_query with invalid query string."""
+    @pytest.mark.parametrize("bad", ["", None, b"MATCH (u) RETURN u", 42])
+    def test_run_query_rejects_an_invalid_query_instead_of_returning_empty(
+        self, mock_neo4j_connection, bad
+    ):
+        """B-9/W10: a malformed query is a programming error, never "no findings".
+
+        Replaces the previous test, which asserted ``result == []`` and so
+        certified the bug: an empty list from a query that never ran is
+        indistinguishable from a domain with nothing to report.
+        """
         query = ConcreteQuery(connection=mock_neo4j_connection)
 
-        # Empty query should return empty list
-        result = query.run_query("")
-        assert result == []
+        with pytest.raises(ValueError, match="non-empty string"):
+            query.run_query(bad)
         mock_neo4j_connection.run_query.assert_not_called()
 
-        # Non-string query should return empty list
-        result = query.run_query(None)  # type: ignore
-        assert result == []
-        mock_neo4j_connection.run_query.assert_not_called()
+    def test_run_query_propagates_a_driver_error_instead_of_returning_empty(
+        self, mock_neo4j_connection
+    ):
+        """B-1/W1: the swallow that made a cluster outage look like a clean domain.
 
-    def test_run_query_with_exception(self, mock_neo4j_connection):
-        """Test run_query handles exceptions gracefully."""
-        mock_neo4j_connection.run_query.side_effect = Exception("Connection failed")
+        Replaces the previous test, which asserted ``result == []`` on any
+        exception. Nothing downstream could then tell "we looked and found
+        nothing" from "we could not look", and the run exited 0 saying so.
+        """
+        boom = Neo4jNetworkError("Connection failed")
+        mock_neo4j_connection.run_query.side_effect = boom
 
         query = ConcreteQuery(connection=mock_neo4j_connection)
-        result = query.run_query("MATCH (u:User) RETURN u.name")
+        with pytest.raises(Neo4jNetworkError) as excinfo:
+            query.run_query("MATCH (u:User) RETURN u.name")
 
-        # Should return empty list on exception
-        assert result == []
+        assert excinfo.value is boom
+        # ...and the failure is written down, so a caller that contains it can
+        # still report the run as incomplete.
+        assert query.failures == [("network", "Neo4jNetworkError: Connection failed")]
+        assert query.finding_count == 0
 
     def test_title_attribute(self, mock_neo4j_connection):
         """Test that title attribute is set correctly."""
@@ -128,3 +146,721 @@ class TestBaseQuery:
             domain_filter="CORP.LOCAL",
         )
         assert query.domain_filter == ' {domain: "CORP.LOCAL"}'
+
+
+# ===========================================================================
+# Domain filter (§3.2) — the allow-list is load-bearing: it is the only thing
+# standing between a --domain string and a Cypher literal, because
+# utils.neo4j.run_query has no parameter channel to bind it to.
+# ===========================================================================
+
+
+class Rows(BaseQuery):
+    """Concrete query used by the row/limit/record series below."""
+
+    title = "Rows"
+
+    def execute(self) -> None:
+        pass
+
+
+def _rows_query(**kwargs):
+    """A ``Rows`` bound to a sink, over a connection that is never called."""
+    conn = MagicMock(spec=Neo4jConnection)
+    conn.run_query = MagicMock(return_value=[])
+    sink = FindingSink()
+    return Rows(connection=conn, sink=sink, **kwargs), sink
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "CORP.LOCAL\n",  # B-3: `$` matches before a trailing newline
+        "CORP.LOCAL\r",
+        "CORP.LOCAL\r\n",
+        "CORP.LOCAL\n\n",
+        "\nCORP.LOCAL",
+        "CORP\nLOCAL",
+    ],
+)
+def test_d1_a_trailing_newline_does_not_pass_the_allowlist(mock_neo4j_connection, value):
+    """B-3: ``re.match`` accepted ``"CORP.LOCAL\\n"`` and Neo4j 4.4 takes a raw
+    LF inside a string literal. Not injection — ``"`` and ``\\`` stay blocked —
+    but an allow-list that does not enforce its own alphabet."""
+    with pytest.raises(ValueError, match="Invalid domain filter"):
+        ConcreteQuery(connection=mock_neo4j_connection, domain_filter=value)
+
+
+@pytest.mark.parametrize(
+    ("value", "attack"),
+    [
+        ('EVIL"} OR 1=1 //', "quote breakout + comment"),
+        ('CORP" OR "1"="1', "quote breakout"),
+        ("CORP\\", "backslash escape"),
+        ("CORP\\u0022", "escaped-quote breakout"),
+        ("CORP\x00", "NUL truncation"),
+        ("CORP\x1b[31m", "ANSI escape into the terminal transcript"),
+        ("CORP‮LOCAL", "RTL override spoofing the report"),
+        ("CORP ", "trailing space"),
+        ("CORP LOCAL", "embedded space"),
+        ("CORP\tLOCAL", "tab"),
+        ("CORP\xa0LOCAL", "non-breaking space"),
+        ("CORP;MATCH (n) DETACH DELETE n", "statement chaining"),
+        ("CORP{domain:1}", "brace breakout of the property selector"),
+        ("../../etc/passwd", "path traversal via the filter"),
+    ],
+)
+def test_d2_the_cypher_breakout_alphabet_is_refused(mock_neo4j_connection, value, attack):
+    """D2/B1/B2: every character class in the repo threat model, each named."""
+    with pytest.raises(ValueError, match="Invalid domain filter"):
+        ConcreteQuery(connection=mock_neo4j_connection, domain_filter=value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "١٢٣",  # Arabic-Indic digits: \d would admit them
+        "１２",  # fullwidth digits
+        "ⅣⅤ",  # Roman numeral letters
+        "münchen.corp",  # a deliberate rejection: punycode is the IDN route
+        "ＣＯＲＰ.ＬＯＣＡＬ",
+        "\u017f",  # LATIN SMALL LETTER LONG S: case-folds to "s"
+        "\u212a",  # KELVIN SIGN: case-folds to "k"
+        "CORP\u017f.LOCAL",
+        "COR\u212a.LOCAL",
+    ],
+)
+def test_d3_the_allowlist_is_ascii_by_construction(mock_neo4j_connection, value):
+    """D3/B6/B7: guards against a future rewrite to ``\\d``/``\\w`` (Unicode-aware)
+    *and* against adding ``re.IGNORECASE``, which is not the no-op it looks
+    like: Unicode case-folding maps U+017F and U+212A onto ASCII ``s``/``k``,
+    so ``[A-Za-z]`` would start matching two non-ASCII code points."""
+    with pytest.raises(ValueError, match="Invalid domain filter"):
+        ConcreteQuery(connection=mock_neo4j_connection, domain_filter=value)
+
+
+def test_d8b_the_compiled_pattern_is_safe_even_when_applied_with_match_or_search():
+    """The anchors are not made redundant by ``fullmatch``.
+
+    ``cli.py:69`` compiles the *identical* regex and applies it with
+    ``re.match`` (that module is out of scope for this wave), and any future
+    caller may use ``.search``. So the pattern itself has to be anchored, not
+    merely the one call site that was fixed here.
+    """
+    from queries.base import _DOMAIN_FILTER_RE
+
+    # Without `^`, .search() finds a legal substring inside a hostile string.
+    assert _DOMAIN_FILTER_RE.search('EVIL"} OR 1=1 //CORP') is None
+    assert _DOMAIN_FILTER_RE.search("\x1b[31mCORP") is None
+    # Without `$`, .match() accepts a legal prefix of a hostile string.
+    assert _DOMAIN_FILTER_RE.match("CORP\x00EVIL") is None
+    assert _DOMAIN_FILTER_RE.match('CORP"} OR 1=1 //') is None
+    # And the legal case still matches under all three call styles.
+    assert _DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL")
+    assert _DOMAIN_FILTER_RE.match("CORP.LOCAL")
+    assert _DOMAIN_FILTER_RE.search("CORP.LOCAL")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "CORP.LOCAL",
+        "CHILD.WRAITH.CORP",  # a real child domain on the live instance
+        "xn--mnchen-3ya.corp",  # D4/B8: punycode is the IDN route
+        "corp-1_2.local",
+        "A" * 300,  # B9: no length bound today — pinned, not introduced
+        "0",
+    ],
+)
+def test_d4_the_full_legal_alphabet_is_accepted(mock_neo4j_connection, value):
+    query = ConcreteQuery(connection=mock_neo4j_connection, domain_filter=value)
+    assert query.domain_filter == f' {{domain: "{value}"}}'
+
+
+def test_d5_an_empty_filter_means_no_filter(mock_neo4j_connection):
+    """D5/B5: the documented "no scope" case, and the only empty fragment."""
+    assert ConcreteQuery(connection=mock_neo4j_connection, domain_filter="").domain_filter == ""
+
+
+def test_d6_the_fragment_is_exactly_one_property_selector(mock_neo4j_connection):
+    """D6: the fragment is spliced straight into ``(n:User{...})``, so its shape
+    is part of the defence — one selector, double-quoted, nothing else."""
+    fragment = ConcreteQuery(
+        connection=mock_neo4j_connection, domain_filter="CORP.LOCAL"
+    ).domain_filter
+    assert fragment == ' {domain: "CORP.LOCAL"}'
+    assert fragment.count("{") == fragment.count("}") == 1
+    assert fragment.count('"') == 2
+
+
+def test_d8_the_allowlist_is_anchored_at_both_ends(mock_neo4j_connection):
+    """D8: kills a revert to ``.match`` (end) and a dropped ``^`` (start)."""
+    with pytest.raises(ValueError):
+        ConcreteQuery(connection=mock_neo4j_connection, domain_filter='CORP.LOCAL"')
+    with pytest.raises(ValueError):
+        ConcreteQuery(connection=mock_neo4j_connection, domain_filter='"CORP.LOCAL')
+    with pytest.raises(ValueError):
+        ConcreteQuery(connection=mock_neo4j_connection, domain_filter="CORP.LOCAL\n")
+
+
+def test_d9_no_ad_derived_value_is_ever_interpolated_into_cypher():
+    """D9/C1: structural sweep of every Cypher body in ``queries/``.
+
+    The allow-list defends one hole; this asserts there is only one. Every
+    interpolation into a query string must be ``self.domain_filter`` or a
+    module-level constant — never a row value, a name, or a description.
+    """
+    import ast
+    import pathlib
+
+    # The only non-constant expressions any Cypher body may interpolate, each
+    # a locally computed value with no path from a query result:
+    #   cutoff        - int(datetime.now() - timedelta(days=...)).timestamp()
+    #   pwd_buckets   - a join over module-level bucket constants
+    #   the .replace  - a module constant with two literal arguments
+    allowed_dynamic = {
+        "self.domain_filter",
+        "cutoff",
+        "pwd_buckets",
+        "_TARGET_EXCLUDE_CLAUSE.replace('u.name', 'u2.name')",
+    }
+    offenders: list[str] = []
+    used_dynamic: set[str] = set()
+    seen_modules: set[str] = set()
+    for path in sorted(pathlib.Path("queries").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        constants = {
+            target.id
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        # Names pulled in from queries.constants are module constants too.
+        constants |= {
+            alias.asname or alias.name
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("queries")
+            for alias in node.names
+        }
+        seen_modules.add(path.name)
+        for node in ast.walk(tree):
+            bodies: list[ast.expr] = []
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "query" for t in node.targets
+            ):
+                bodies.append(node.value)
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "run_query"
+            ):
+                bodies.extend(node.args)
+            for body in bodies:
+                if not isinstance(body, ast.JoinedStr):
+                    continue
+                for part in body.values:
+                    if not isinstance(part, ast.FormattedValue):
+                        continue
+                    expr = ast.unparse(part.value)
+                    if expr not in constants:
+                        used_dynamic.add(expr)
+                    if expr not in allowed_dynamic and expr not in constants:
+                        offenders.append(f"{path.name}: {{{expr}}}")
+
+    assert offenders == []
+    # Both directions: an interpolation that disappears must also be noticed,
+    # so the allow-list above can never drift into a rubber stamp.
+    assert used_dynamic == allowed_dynamic
+    assert len(seen_modules) >= 19
+
+
+# ===========================================================================
+# Debug echo (§3.3)
+# ===========================================================================
+
+
+def test_db1_debug_echoes_the_query_exactly_once_before_execution(capsys):
+    """DB1: covers the ``if self.debug`` true branch, and pins the ordering —
+    an echo *after* execution would not help diagnose a hang."""
+    order: list[str] = []
+    conn = MagicMock(spec=Neo4jConnection)
+
+    def _record(_query: str) -> list[object]:
+        order.append("run")
+        return []
+
+    conn.run_query = MagicMock(side_effect=_record)
+    query = ConcreteQuery(connection=conn, debug=True)
+
+    body = "MATCH (u:User) RETURN u.name"
+    query.run_query(body)
+
+    out = capsys.readouterr().out
+    assert out.count(body) == 1
+    assert order == ["run"]
+    assert out.index(body) >= 0 and conn.run_query.call_count == 1
+
+
+def test_db1b_no_echo_when_debug_is_off(capsys):
+    """The false branch of the same gate."""
+    conn = MagicMock(spec=Neo4jConnection)
+    conn.run_query = MagicMock(return_value=[])
+    ConcreteQuery(connection=conn, debug=False).run_query("MATCH (n) RETURN n")
+    assert capsys.readouterr().out == ""
+
+
+def test_db2_a_rejected_query_is_never_echoed(mock_neo4j_connection, capsys):
+    """DB2: validation precedes the echo, so a programming error cannot put a
+    half-built string on the operator's terminal."""
+    query = ConcreteQuery(connection=mock_neo4j_connection, debug=True)
+    with pytest.raises(ValueError):
+        query.run_query("")
+    assert capsys.readouterr().out == ""
+
+
+def test_db3_the_echoed_query_carries_no_control_bytes(mock_neo4j_connection, capsys):
+    """DB3/D4: the only caller-controlled part of a query body is the domain
+    filter, and the allow-list keeps ANSI/NUL/newline out of it."""
+    query = ConcreteQuery(connection=mock_neo4j_connection, domain_filter="CORP.LOCAL", debug=True)
+    body = f"MATCH (u:User{query.domain_filter}) RETURN u.name"
+    query.run_query(body)
+    out = capsys.readouterr().out
+    assert body in out
+    # Strip the colour chrome print_debug wraps around the query itself.
+    echoed = re.sub(r"\x1b\[[0-9;]*m", "", out).split("query: ", 1)[1]
+    assert not any(ch in echoed for ch in ("\x00", "\x1b", "\r", "\t"))
+
+
+def test_d6_log_truncation_does_not_split_a_character(caplog, mock_neo4j_connection):
+    """D6: ``query[:100]`` slices code points, so an astral character on the
+    boundary cannot be halved. Pinned so a future switch to bytes is caught."""
+    import logging as _logging
+
+    body = "MATCH (u) RETURN " + "𝔘" * 200
+    query = ConcreteQuery(connection=mock_neo4j_connection)
+    with caplog.at_level(_logging.DEBUG, logger="queries.base"):
+        query.run_query(body)
+    assert body[:100] in caplog.text
+    assert "�" not in caplog.text
+
+
+# ===========================================================================
+# record() (§3.4)
+# ===========================================================================
+
+
+def test_rc1_record_increments_the_counter_by_default():
+    """RC1/E1: the default path of the public API. Line 138 was never executed
+    by any of the 1650 tests that preceded this one."""
+    query, sink = _rows_query()
+
+    query.record("Missing LAPS", source="WS01")
+
+    assert query.finding_count == 1
+    assert len(sink.all()) == 1
+
+
+def test_rc1b_increment_false_records_without_counting():
+    query, sink = _rows_query()
+    query.record("Missing LAPS", source="WS01", increment=False)
+    assert query.finding_count == 0
+    assert len(sink.all()) == 1
+
+
+def test_rc2_a_record_from_inside_a_handler_does_not_double_count():
+    """RC2/B-7: exactly what the docstring invites the next author to write.
+    ``process_rows`` already counts the row; the direct call must not count it
+    again, or ``finding_count`` reports 4 for a 2-row sink."""
+    query, sink = _rows_query()
+
+    query.process_rows(
+        [["A", 1], ["B", 2]],
+        lambda row: query.record("Finding", source=str(row[0])),
+        min_columns=2,
+        on_empty=None,
+    )
+
+    assert query.finding_count == len(sink.all()) == 2
+
+
+def test_rc2b_the_handler_guard_is_released_when_the_row_is_done():
+    """RC2's other half. ``_recording_row`` suppresses the increment while a
+    counted row is being rendered; left set, every later ``record()`` — the
+    per-section summary a query writes after its loop — lands in the sink
+    without being counted, and ``finding_count`` under-reports the run.
+    """
+    query, sink = _rows_query()
+
+    query.process_rows(
+        [["A", 1], ["B", 2]],
+        lambda row: query.record("Row finding", source=str(row[0]), increment=False),
+        min_columns=2,
+        on_empty=None,
+    )
+    assert query._recording_row is False
+    query.record("Section summary", detail="2 rows")
+
+    assert query.finding_count == len(sink.all()) == 3
+
+
+@pytest.mark.parametrize("field", ["source", "target", "domain", "detail"])
+def test_rc6b_a_null_text_field_is_normalised_not_rejected(field):
+    """The complement of RC6. 18 of 1520 live nodes carry a null ``name``, and
+    a query that forwards one must record an empty string rather than raise —
+    ``value is not None`` is what keeps the type check off that path."""
+    query, sink = _rows_query()
+
+    query.record("t", **{field: None})
+
+    (finding,) = sink.all()
+    assert getattr(finding, field) == ""
+
+
+@pytest.mark.parametrize("given", ["CRITICAL", "Critical", " critical ", "cRiTiCaL"])
+def test_rc3_a_mis_cased_severity_is_not_silently_downgraded(given):
+    """RC3/B-5: ``_SEVERITY_RANK`` only knows lowercase, so "CRITICAL" sorted
+    last and was counted informational — ``--fail-on critical`` then exited 0 on
+    a run full of criticals."""
+    query, sink = _rows_query()
+
+    query.record("DCSync", source="SVC", severity=given)
+
+    (finding,) = sink.all()
+    assert finding.severity == "critical"
+
+
+@pytest.mark.parametrize("given", ["banana", "high", "CRITICALS", "warn", "0"])
+def test_rc4_an_unknown_severity_is_rejected(given):
+    """RC4/E5: an unknown tier sorts last and is counted as informational."""
+    query, _ = _rows_query()
+    with pytest.raises(ValueError, match="Unknown severity"):
+        query.record("t", severity=given)
+
+
+def test_rc4b_an_empty_severity_falls_back_to_the_query_default():
+    """E4: pinned — the empty string is the documented fallback, not an error."""
+    query, sink = _rows_query(severity="critical")
+    query.record("t", severity="")
+    query.record("t2", severity=None)
+    assert [f.severity for f in sink.all()] == ["critical", "critical"]
+
+
+def test_rc5_a_bare_string_flag_is_not_exploded_into_characters():
+    """RC5/E6: ``tuple("OWNED")`` is five one-letter flags in every report."""
+    query, _ = _rows_query()
+    with pytest.raises(TypeError, match="not a bare string"):
+        query.record("t", flags="OWNED")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("title", 123),
+        ("source", object()),
+        ("target", ["a"]),
+        ("domain", 1.5),
+        ("detail", b"bytes"),
+    ],
+)
+def test_rc6_non_string_fields_are_rejected_at_the_boundary(field, value):
+    """RC6/E7: previously these failed at *write* time, after the whole
+    analysis had run — the reports were already lost by then."""
+    query, _ = _rows_query()
+    kwargs = {"title": "t"}
+    kwargs[field] = value
+    with pytest.raises(TypeError, match=field):
+        query.record(**kwargs)
+
+
+def test_rc7_a_raising_sink_is_recorded_rather_than_lost_silently():
+    """RC7/E9/B-8: ``utils.formatting._capture`` wraps ``record()`` in
+    ``suppress(Exception)``, so a sink failure loses the finding while the row
+    stays counted. base.py cannot remove that suppression (formatting.py is
+    Wave 3's) but it writes the loss down before it is swallowed."""
+    from utils.formatting import capture_finding, reset_active_query, set_active_query
+
+    query, _ = _rows_query()
+    query.sink = MagicMock()
+    query.sink.record = MagicMock(side_effect=RuntimeError("disk full"))
+
+    token = set_active_query(query)
+    try:
+        capture_finding("Finding", source="WS01")  # suppress(Exception) inside
+    finally:
+        reset_active_query(token)
+
+    assert query.failures == [("sink", "RuntimeError: disk full")]
+
+
+@pytest.mark.parametrize("boom", [RuntimeError("disk full"), TypeError("not JSON-safe")])
+def test_rc7b_a_sink_failure_from_inside_a_row_handler_never_diverges_the_counter(boom):
+    """RC7/M34, the half ``capture_finding`` cannot observe.
+
+    ``test_rc7`` goes through ``utils.formatting._capture``, whose
+    ``suppress(Exception)`` eats the re-raise — the line runs (so it is covered)
+    but nothing can see whether it happened. The 17 shipped queries also call
+    ``self.record`` *directly* from a row handler
+    (``unconstrained_delegation.py:109``), and there the re-raise is the only
+    thing standing between a lost finding and a counter that claims it landed:
+    without it ``execute()`` returns normally with ``finding_count == 5`` and
+    five findings missing from every report.
+
+    Both exception shapes are pinned because ``process_rows`` contains one of
+    them and not the other, and the counter must agree with the sink either way.
+    """
+
+    class RaisingSink:
+        """A sink that fails every write, and reports only what really landed."""
+
+        def __init__(self):
+            self.recorded = []
+
+        def record(self, finding):
+            raise boom
+
+        def all(self):
+            return list(self.recorded)
+
+    rows = [[f"WS{i:02d}", "Windows Server 2019"] for i in range(5)]
+    query, _ = _rows_query()
+    sink = RaisingSink()
+    query.sink = sink
+
+    def _render(row):
+        # Shaped like unconstrained_delegation._render_computer: print, then
+        # record into the structured sink from inside the handler.
+        query.record("Unconstrained computer", source=str(row[0]), detail=str(row[1]))
+
+    def _run():
+        query.process_rows(rows, _render, min_columns=2, on_empty=None)
+
+    if isinstance(boom, RuntimeError):
+        with pytest.raises(RuntimeError):
+            _run()
+    else:
+        _run()  # TypeError is inside the process_rows allow-list
+
+    persisted = len(sink.all())
+    assert query.finding_count == persisted == 0
+    assert query.failures[0][0] == "sink"
+
+
+def test_rc8_record_without_a_sink_still_counts(mock_neo4j_connection):
+    """RC8/E8: library callers construct BaseQuery with no sink."""
+    query = Rows(connection=mock_neo4j_connection)
+    query.record("t")
+    assert query.finding_count == 1
+
+
+@pytest.mark.parametrize("flags", [None, [], (), ["OWNED", "ASREP"]])
+def test_rc9_flags_normalise_to_a_tuple(flags):
+    """RC9: kills ``flags or ()`` — a list would reach the frozen Finding."""
+    query, sink = _rows_query()
+    query.record("t", flags=flags)
+    (finding,) = sink.all()
+    assert finding.flags == tuple(flags or ())
+    assert isinstance(finding.flags, tuple)
+
+
+def test_rc10_extra_is_copied_not_aliased():
+    """RC10/E11: the Finding is frozen; an aliased dict would still mutate."""
+    query, sink = _rows_query()
+    extra = {"days": 1398}
+    query.record("t", extra=extra)
+    extra["days"] = 0
+    (finding,) = sink.all()
+    assert finding.extra == {"days": 1398}
+
+
+# ===========================================================================
+# --limit (§3.5) — LIVE-1 at base.py's own seam
+# ===========================================================================
+
+
+def test_l1_the_limit_bounds_display_but_never_collection(capsys):
+    """L1/B-4/LIVE-1: at ``-n 5`` the live domain_admins query put 5 of its 26
+    rows in the report and nothing said so. The cap is a display cap: every row
+    must still reach the sink, so ``--fail-on`` decides on true totals."""
+    query, sink = _rows_query(limit=2)
+    rows = [[f"USER{i}", i] for i in range(5)]
+
+    query.process_rows(
+        rows,
+        lambda row: (print(f"[+] {row[0]}"), query.record("F", source=row[0], increment=False))[0],
+        min_columns=2,
+        on_empty=None,
+    )
+
+    out = capsys.readouterr().out
+    assert [f.source for f in sink.all()] == [f"USER{i}" for i in range(5)]
+    assert query.finding_count == 5
+    assert out.count("[+] USER") == 2  # only the first two are printed
+    assert "USER4" not in out
+
+
+def test_l2_truncation_is_recorded_not_only_printed(capsys):
+    """L2/F6: the notice went to stdout and nowhere else, so no report and no
+    exit-code decision could see it. Wave 3 reads these attributes."""
+    query, _ = _rows_query(limit=2)
+
+    query.process_rows(
+        [[f"U{i}", i] for i in range(5)], lambda row: None, min_columns=2, on_empty=None
+    )
+
+    assert query.truncated is True
+    assert (query.rows_seen, query.rows_shown) == (5, 2)
+    assert "truncated" in capsys.readouterr().out
+
+
+def test_l3_no_notice_and_no_flag_when_nothing_was_truncated(capsys):
+    """L3: the false branch of the truncation gate."""
+    query, _ = _rows_query(limit=10)
+
+    query.process_rows([["A", 1]], lambda row: None, min_columns=2, on_empty=None)
+
+    assert query.truncated is False
+    assert "truncated" not in capsys.readouterr().out
+
+
+def test_l3b_no_limit_means_no_truncation(capsys):
+    """F2: ``limit=None`` — the ``--no-limit`` path, previously uncovered."""
+    query, sink = _rows_query(limit=None)
+
+    query.process_rows(
+        [[f"U{i}", i] for i in range(50)],
+        lambda row: query.record("F", source=row[0], increment=False),
+        min_columns=2,
+        on_empty=None,
+    )
+
+    assert query.truncated is False
+    assert len(sink.all()) == 50
+    assert "truncated" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", [0, -1, -50, "5", 2.0, True])
+def test_l4_a_zero_or_negative_limit_is_rejected(mock_neo4j_connection, bad):
+    """L4/B-12: ``limit=0`` silenced every section while announcing "output
+    truncated at 0 rows". cli.py rejects it; library callers did not."""
+    with pytest.raises(ValueError, match="positive int"):
+        Rows(connection=mock_neo4j_connection, limit=bad)
+
+
+def test_l5_the_limit_unit_is_one_process_rows_call(capsys):
+    """L5/F5: a three-section query shows up to 3x limit. Undocumented before;
+    pinned here so a change to per-query is a deliberate, visible one."""
+    query, sink = _rows_query(limit=1)
+
+    for _ in range(3):
+        query.process_rows(
+            [["A", 1], ["B", 2]],
+            lambda row: print(f"[+] {row[0]}"),
+            min_columns=2,
+            on_empty=None,
+        )
+
+    assert capsys.readouterr().out.count("[+] ") == 3
+    assert query.rows_shown == 3
+    assert query.rows_seen == 6
+
+
+def test_l6_the_notice_does_not_promise_what_no_limit_cannot_deliver(capsys):
+    """L6/B-11/F7: six queries carry a hardcoded Cypher ``LIMIT``, so
+    "rerun with --no-limit to see all" was false. The notice now speaks only
+    about printing, and says the data is complete."""
+    query, _ = _rows_query(limit=1)
+
+    query.process_rows([["A", 1], ["B", 2]], lambda row: None, min_columns=2, on_empty=None)
+
+    out = capsys.readouterr().out
+    assert "see all" not in out
+    assert "recorded in the reports" in out
+    assert "1 of 2 rows printed" in out
+
+
+def test_l7_rows_skipped_by_min_columns_do_not_consume_the_limit(capsys):
+    """L7/F9: a NULL-bearing row is not a shown row. With 18 of 1520 live nodes
+    carrying a null name, charging them against the cap would hide real rows."""
+    query, sink = _rows_query(limit=2)
+    rows = [None, [], ["A", 1], (1,), ["B", 2], ["C", 3]]
+
+    query.process_rows(
+        rows,
+        lambda row: query.record("F", source=str(row[0]), increment=False),
+        min_columns=2,
+        on_empty=None,
+    )
+
+    assert [f.source for f in sink.all()] == ["A", "B", "C"]
+    assert query.rows_shown == 2
+    assert query.truncated is True
+
+
+def test_l8_the_truncation_notice_counts_the_rows_that_rendered(capsys):
+    """The denominator is ``stats.handled``, not ``stats.seen``.
+
+    Skipped rows never reach the sink, so counting them would have the notice
+    promise "All 6 are recorded in the reports" over four recorded findings —
+    the same over-claim, one number along, as the report that called an outage a
+    clean domain.
+    """
+    query, sink = _rows_query(limit=1)
+    rows = [["A", 1], None, ["B", 2], (1,), ["C", 3], ["D", 4]]
+
+    query.process_rows(
+        rows,
+        lambda row: query.record("F", source=str(row[0]), increment=False),
+        min_columns=2,
+        on_empty=None,
+    )
+
+    out = capsys.readouterr().out
+    assert query.rows_seen == 6
+    assert len(sink.all()) == 4
+    assert "1 of 4 rows printed" in out
+    assert "All 4 are recorded" in out
+    assert " 6 " not in out
+
+
+def test_rp1_each_section_of_a_query_names_itself_in_the_failure_record():
+    """H18/QA §2H: ``self.failures`` is the only thing Wave 3 will render, so a
+    three-section query (``unconstrained_delegation``: users, DCs, non-DC
+    computers) must be able to say *which* section could not be rendered.
+    Dropping the ``context`` argument collapses all three onto the class name.
+    """
+    from py2neo.cypher import Record
+
+    query, _ = _rows_query()
+    unrenderable = [Record(["name", "os"], ["WS01", "Windows"])]  # Record slicing raises
+
+    for section in ("unconstrained user row", "unconstrained DC row"):
+        query.process_rows(
+            unrenderable,
+            lambda row: row[:2],
+            min_columns=2,
+            on_empty=None,
+            context=section,
+        )
+
+    assert query.failures == [
+        ("rows", "unconstrained user row: all 1 row(s) failed to render"),
+        ("rows", "unconstrained DC row: all 1 row(s) failed to render"),
+    ]
+
+
+def test_rp2_a_section_without_a_context_falls_back_to_the_query_name():
+    """The other half of the ``context or`` fallback: an unlabelled call must
+    still identify the query, never log an unhelpful ``None row``."""
+    from py2neo.cypher import Record
+
+    query, _ = _rows_query()
+
+    query.process_rows(
+        [Record(["name", "os"], ["WS01", "Windows"])],
+        lambda row: row[:2],
+        min_columns=2,
+        on_empty=None,
+    )
+
+    assert query.failures == [("rows", "Rows row: all 1 row(s) failed to render")]

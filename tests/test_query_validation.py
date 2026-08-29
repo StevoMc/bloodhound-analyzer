@@ -46,9 +46,10 @@ class TestQueryResultValidation:
                 ["USER1", True, True, False],
                 ["USER2", False, False, True],
             ],
-            [  # Computer results
+            [  # DC results
                 ["DC1", True, False, "Windows 2019", False],
             ],
+            [],  # non-DC computer results
         ]
 
         query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection)
@@ -66,7 +67,8 @@ class TestQueryResultValidation:
                 ["USER1", None, False, True],  # null enabled
                 ["USER2", True, False, False],  # valid
             ],
-            [],  # no computer results
+            [],  # no DC results
+            [],  # no non-DC computer results
         ]
 
         query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection)

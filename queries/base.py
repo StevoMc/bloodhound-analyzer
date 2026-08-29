@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -19,6 +21,11 @@ logger = logging.getLogger(__name__)
 # parse time, but BaseQuery is also used directly from tests and from
 # library callers, so we re-validate here. Identical regex.
 _DOMAIN_FILTER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+# Severity tiers understood by ``utils.findings._SEVERITY_RANK``. Anything else
+# sorts last and is counted as informational, so ``severity="CRITICAL"`` would
+# quietly demote a critical finding and take ``--fail-on critical`` with it.
+_SEVERITY_TIERS = frozenset({"critical", "info"})
 
 
 class BaseQuery(ABC):
@@ -53,21 +60,33 @@ class BaseQuery(ABC):
                 queries can apply it as ``(n:User{self.domain_filter})``.
             debug: When ``True``, generated Cypher is echoed before each
                 request.
-            limit: Optional per-section row limit. ``None`` disables
-                truncation. When set, ``process_rows`` stops invoking the
-                handler after ``limit`` rows and prints a truncation note.
+            limit: Optional per-section row limit, counted per
+                ``process_rows`` call (a query with three sections shows up to
+                three times ``limit``). ``None`` disables truncation. The cap
+                bounds *display only*: every row is still recorded into the
+                sink, so a limited run's report is complete.
 
         Raises:
             ValueError: If ``domain_filter`` contains characters outside the
                 ``[A-Za-z0-9._-]`` allow-list (defense in depth against
-                Cypher injection).
+                Cypher injection), or if ``limit`` is not a positive int.
         """
         self.connection = connection
         self.domain_filter = self._build_domain_filter(domain_filter)
         self.debug = debug
-        self.limit = limit
+        self.limit = self._validate_limit(limit)
         self.finding_count = 0
         self.sink = sink
+        # Execution telemetry. ``core`` (Wave 3) reads these to tell an
+        # incomplete run from a clean one; zero findings alone cannot.
+        self.failures: list[tuple[str, str]] = []
+        self.truncated = False
+        self.rows_seen = 0
+        self.rows_shown = 0
+        self.rows_failed = 0
+        # True while a counted row handler is running, so a ``record()`` call
+        # from inside a handler does not double-count the row.
+        self._recording_row = False
         # Stable identifier under which findings are recorded. Defaults to
         # the class name so ad-hoc instantiation in tests still works; the
         # registry passes the registered name.
@@ -83,13 +102,26 @@ class BaseQuery(ABC):
 
     @staticmethod
     def _build_domain_filter(value: str) -> str:
+        # fullmatch, not match: ``$`` also matches *before* a trailing newline,
+        # so ``re.match`` accepted "CORP.LOCAL\n" and Neo4j takes a raw LF
+        # inside a string literal. The allow-list must enforce its own alphabet.
         if not value:
             return ""
-        if not _DOMAIN_FILTER_RE.match(value):
+        if not _DOMAIN_FILTER_RE.fullmatch(value):
             raise ValueError(
                 "Invalid domain filter: only letters, digits, '.', '_' and '-' are allowed."
             )
         return f' {{domain: "{value}"}}'
+
+    @staticmethod
+    def _validate_limit(limit: int | None) -> int | None:
+        # ``limit=0``/negative silenced every section while announcing
+        # "truncated at 0 rows"; cli.py rejects it, library callers did not.
+        if limit is None:
+            return None
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValueError(f"limit must be a positive int or None, got {limit!r}")
+        return limit
 
     @abstractmethod
     def execute(self) -> None:
@@ -132,50 +164,126 @@ class BaseQuery(ABC):
             increment: When ``True`` (default), bump :attr:`finding_count`.
                 Set ``False`` from auto-capture wrappers (e.g. the
                 formatting helpers) where ``process_rows`` already owns
-                the counter to avoid double-counting.
+                the counter to avoid double-counting. Ignored while a
+                :meth:`process_rows` handler is running — that loop already
+                counts the row, so a direct ``record()`` from a handler cannot
+                double-count.
+
+        Raises:
+            TypeError: If a text field is not a ``str``, or ``flags`` is a bare
+                string (which would be recorded one character per flag).
+            ValueError: If the resolved severity is not a known tier.
         """
-        if increment:
+        tier = self._normalise_severity(severity)
+        flag_tuple = self._normalise_flags(flags)
+        for name, value in (
+            ("title", title),
+            ("source", source),
+            ("target", target),
+            ("domain", domain),
+            ("detail", detail),
+        ):
+            # Rejected here, not at write time: a TypeError raised by the json
+            # reporter arrives after the whole analysis has already run.
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"record() {name} must be a str, got {type(value).__name__}")
+
+        if increment and not self._recording_row:
             self.finding_count += 1
         if self.sink is None:
             return
         finding = Finding(
             query=self.query_name,
-            severity=severity or self.severity,
+            severity=tier,
             title=title,
             source=source or "",
             target=target or "",
             domain=domain or "",
-            flags=tuple(flags) if flags else (),
+            flags=flag_tuple,
             detail=detail or "",
             extra=dict(extra) if extra else {},
         )
-        self.sink.record(finding)
+        try:
+            self.sink.record(finding)
+        except Exception as exc:
+            # utils.formatting._capture wraps this call in suppress(Exception),
+            # so a raising sink loses the finding while the row stays counted.
+            # Recording the loss here survives that suppression.
+            self.failures.append(("sink", f"{type(exc).__name__}: {exc}"))
+            raise
+
+    def _normalise_severity(self, severity: str | None) -> str:
+        """Resolve and validate the tier for one finding."""
+        tier = (severity or self.severity or "").strip().lower()
+        if tier not in _SEVERITY_TIERS:
+            raise ValueError(
+                f"Unknown severity {severity!r}: expected one of {sorted(_SEVERITY_TIERS)}"
+            )
+        return tier
+
+    @staticmethod
+    def _normalise_flags(flags: Sequence[str] | None) -> tuple[str, ...]:
+        """Reject a bare string; ``tuple("OWNED")`` is five one-letter flags."""
+        if isinstance(flags, (str, bytes)):
+            raise TypeError("record() flags must be a sequence of strings, not a bare string")
+        return tuple(flags) if flags else ()
 
     # ------------------------------------------------------------------
     # Helpers shared by subclasses
     # ------------------------------------------------------------------
     def run_query(self, query: str) -> list[Any]:
-        """Execute a Cypher query, swallowing connector errors.
+        """Execute a Cypher query.
 
         Args:
             query: Cypher query string.
 
         Returns:
-            List of result rows. Empty list on validation or driver error.
+            List of result rows. Empty only when the server genuinely returned
+            nothing, or rejected this one statement (``utils.neo4j`` contains
+            that case so one bad query cannot abort a 17-query run). A contained
+            rejection still lands in :attr:`failures` under the ``"statement"``
+            kind, so an empty list never has to stand for both outcomes.
+
+        Raises:
+            ValueError: If ``query`` is empty or not a string. A programming
+                error must not be reported as "no findings".
+            utils.neo4j.Neo4jConnectionError: If the connection failed. This
+                used to be swallowed into ``[]``, which made a total cluster
+                outage indistinguishable from a clean domain — zero findings,
+                an empty report and exit 0, the answer an operator acts on.
+            Exception: Anything else the connector raises propagates too; every
+                failure is appended to :attr:`failures` on the way out.
         """
         if not query or not isinstance(query, str):
-            logger.error("Invalid query: must be a non-empty string")
-            return []
+            raise ValueError("Query must be a non-empty string")
 
         if self.debug:
             print_debug(query)
         logger.debug("Executing query: %s...", query[:100])
 
         try:
-            return self.connection.run_query(query)
-        except Exception as exc:  # noqa: BLE001 - intentional broad catch
+            rows = self.connection.run_query(query)
+        except Exception as exc:
+            # ``kind`` is set by every utils.neo4j error class (auth/network/
+            # protocol) so a caller can branch without matching message text.
+            kind = str(getattr(exc, "kind", "") or type(exc).__name__)
+            # utils.neo4j masks registered secrets before raising; the class
+            # name alone is safe for anything else.
+            self.failures.append((kind, f"{type(exc).__name__}: {exc}"))
             logger.error("Query execution failed: %s", exc)
-            return []
+            raise
+        # A statement the server itself rejected is contained by utils.neo4j and
+        # comes back as ``[]`` — the same value a clean domain returns. The
+        # connection wrote the rejection down for exactly this read, which
+        # happens here and nowhere else, so the entry belongs to the call that
+        # just returned. ``getattr`` with a default because a duck-typed
+        # connection (or a ``spec``-limited double) has no such attribute, and a
+        # connection that reports nothing must not have a failure invented for
+        # it.
+        fault: tuple[str, str] | None = getattr(self.connection, "last_statement_error", None)
+        if fault is not None:
+            self.failures.append(fault)
+        return rows
 
     def process_rows(
         self,
@@ -189,27 +297,52 @@ class BaseQuery(ABC):
         """Convenience wrapper around :func:`utils.row_processor.process_rows`.
 
         Defaults ``context`` to ``f"{ClassName} row"`` so log messages
-        identify which query produced the warning. Also enforces ``self.limit``
-        and accumulates ``self.finding_count``.
+        identify which query produced the warning. Also applies ``self.limit``,
+        accumulates ``self.finding_count`` and the row telemetry, and records a
+        query failure when no row rendered at all.
+
+        ``self.limit`` caps what is *printed*, per call. Rows past the cap are
+        still handed to ``handler`` with stdout redirected, so their findings
+        reach the sink and every report: a capped run is short on screen, never
+        short in the data. ``--fail-on`` therefore decides on the true totals.
         """
-        emitted = 0
+        label = context or f"{self.__class__.__name__} row"
+        shown = 0
         truncated = False
 
         def counting_handler(row: Sequence[Any]) -> None:
-            nonlocal emitted, truncated
-            if self.limit is not None and emitted >= self.limit:
-                truncated = True
-                return
-            handler(row)
-            emitted += 1
-            self.finding_count += 1
+            nonlocal shown, truncated
+            self._recording_row = True
+            try:
+                if self.limit is not None and shown >= self.limit:
+                    truncated = True
+                    # Single-threaded by construction (core runs queries
+                    # sequentially), so swapping sys.stdout here is safe.
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        handler(row)
+                else:
+                    handler(row)
+                    shown += 1
+                self.finding_count += 1
+            finally:
+                self._recording_row = False
 
-        process_rows(
+        stats = process_rows(
             results,
             counting_handler,
             min_columns=min_columns,
             on_empty=on_empty,
-            context=context or f"{self.__class__.__name__} row",
+            context=label,
         )
+        self.rows_seen += stats.seen
+        self.rows_shown += shown
+        self.rows_failed += stats.failed
+        if stats.total_failure:
+            self.failures.append(("rows", f"{label}: all {stats.failed} row(s) failed to render"))
         if truncated:
-            print(f"[…] output truncated at {self.limit} rows; rerun with --no-limit to see all.")
+            self.truncated = True
+            print(
+                f"[…] display truncated: {shown} of {stats.handled} rows printed. "
+                f"All {stats.handled} are recorded in the reports; "
+                f"rerun with --no-limit to print them."
+            )
