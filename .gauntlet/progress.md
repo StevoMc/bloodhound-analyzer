@@ -383,3 +383,93 @@ that their changed-file sets are disjoint (`queries/*` per batch vs
 `cli/core/main/findings/reporters`, and only batch A touches `tests/conftest.py`).
 Checking mergeability *before* the first merge, rather than discovering a conflict
 half-way through the sequence, is cheap and belongs in the loop.
+
+
+---
+
+## Wave 2b batch D - round 1 built (`test/gauntlet-queries-d`), critic dispatched
+
+Six modules: `privilege_escalation`, `domain_admins`, `stale_accounts`,
+`krbtgt_password`, `missing_laps`, `unconstrained_delegation`.
+Gates all exit 0 - 1963 passed (+106), 91.43%, floor 89. **33 mutants, 33 killed.**
+
+Four of the six were at **100% with the bug present**. The coverage column is
+worthless on its own; the mutation table is the evidence.
+
+### Third dead-detection bug of the run
+
+`privilege_escalation.py:47` `WHERE target.owned = FALSE`. Orchestrator confirmed live:
+
+```
+Computer  total= 34  owned=FALSE ->  0   coalesce -> 34   NULL=34
+User      total= 99  owned=FALSE ->  0   coalesce -> 99   NULL=99
+```
+
+BloodHound only writes `owned` when an operator marks a node, so the "computers with
+a direct admin path to critical servers" section of a **critical-severity** query was
+structurally incapable of returning a row. Same class as the `unsupported_os` regex
+that matched nothing. Fixed with `coalesce(target.owned, false) = false`.
+
+### Findings truncated by a hardcoded LIMIT
+
+`stale_accounts:73` `LIMIT 20` - the orchestrator counted **34** stale computers on
+this graph. The section returned 20 and the run exited 0. `privilege_escalation`'s
+four LIMITs (50/30/30/50) measured latent on this graph but capped a critical query
+in a way `--no-limit` could never lift. All five removed, all five restore-mutants
+killed.
+
+### The slice bug, reproduced live
+
+Forcing `utils/neo4j.py:496`'s `list(cursor)` fallback: 158 rows seen, **0 findings
+before, 158 after**, `rows_failed` 158 before. All 10 site mutants killed.
+
+### A deliberate non-fix, argued with numbers
+
+The brief told batch D to fix the cross-domain leak in `domain_admins.py:20`. It
+**declined**, and reported the leak also exists in `stale_accounts.py:31`:
+
+| filter | today | both sides filtered | lost |
+| --- | --- | --- | --- |
+| (none) | 26 | 26 | - |
+| `WRAITH.CORP` | 6 | 5 | `JD@PHANTOM.CORP` |
+| `PHANTOM.CORP` | 17 | 16 | `DU@WRAITH.CORP` |
+
+`DU@WRAITH.CORP`'s only admin membership is `ADMINISTRATORS@PHANTOM.CORP`, so
+filtering both sides makes a foreign-forest Domain Admin invisible under **every**
+`-d` value - trading a visible out-of-domain row for a silent false negative. The
+decision is recorded in a test and mutant D02 (filter the member too) is killed, so a
+later "fix" has to argue with the numbers. Passed to the critic to judge on its
+merits rather than accepted on the orchestrator's say-so.
+
+---
+
+## Convergent finding - three independent agents, one root cause
+
+`queries/base.py` `process_rows.counting_handler` increments `finding_count` once per
+handler call, so a handler that legitimately declines a row still counts it.
+`core.py:145` then prints a number larger than the report files contain.
+
+Found independently, from three different directions, by agents that could not see
+each other's work:
+
+1. **Wave 3** - reported it as a residual: `QuerySummaryRow.count` can exceed
+   `critical + info`.
+2. **Batch D** - reported it as **BLOCKED** and pinned it by value
+   (`finding_count == 2`, sink == 1) rather than reaching outside its scope.
+3. **Batch A's critic** - hit it from the other side: a non-`str` `source` makes
+   `record()` raise, `utils/formatting.py:75` suppresses it, and the row is printed
+   and counted while reaching no report - **with no signal anywhere**, because
+   `process_rows` sees `handled += 1`.
+
+Three independent confirmations make this a real defect, not an artefact of one
+agent's harness. It does **not** affect the exit code - Wave 3 made
+`critical_total` / `info_total` sink-derived, so the screen and `_exit_code_for` now
+agree. It needs its own workstream: a way for a handler to signal "declined", which
+only `queries/base.py` can provide. **Queued as Wave 4.**
+
+### Orchestration lesson 4
+
+Convergence across blind agents is the strongest signal this loop produces. Three
+agents with different scopes, different worktrees and no shared context found one root
+cause from three directions. When that happens, stop treating it as a per-batch
+residual and give it a workstream.
