@@ -1,5 +1,7 @@
 """Tests for queries._registry."""
 
+from typing import Any
+
 import pytest
 
 from queries._registry import (
@@ -336,3 +338,50 @@ def test_g10_the_production_registry_survives_the_mutating_tests():
     assert list(all_queries()) == _EXPECTED_ORDER
     assert critical_queries() == _EXPECTED_CRITICAL
     assert heavy_queries() == _EXPECTED_HEAVY
+
+
+def test_g12_every_registration_error_names_what_it_rejected(clean_registry):
+    """Each guard's message can lose its ``{name!r}``/``{cls!r}`` with the whole
+    suite green, because every assertion above matches only the fixed substring.
+    With 19 queries registered, ``"Duplicate query registration"`` on its own
+    does not tell the author which name collided, and ``"expects a BaseQuery
+    subclass"`` does not say what arrived instead.
+    """
+
+    @register_query("taken")
+    class Taken(StubQuery):
+        title = "Taken"
+
+    # Widened rather than suppressed: the wrong type *is* the test, and an
+    # ``ignore`` on the call line would also hide a genuine error in the name.
+    not_a_query: Any = object
+    with pytest.raises(TypeError) as wrong_type:
+        register_query("not_a_query")(not_a_query)
+    assert "'not_a_query'" in str(wrong_type.value)
+    assert repr(object) in str(wrong_type.value)
+
+    with pytest.raises(ValueError) as untitled:
+
+        @register_query("untitled")
+        class Untitled(BaseQuery):
+            def execute(self) -> None:
+                pass
+
+    assert "'untitled'" in str(untitled.value)
+
+    with pytest.raises(ValueError) as both:
+
+        @register_query("both", critical=True, heavy=True)
+        class Both(StubQuery):
+            title = "Both"
+
+    assert "'both'" in str(both.value)
+
+    with pytest.raises(ValueError) as duplicate:
+
+        @register_query("taken")
+        class Second(StubQuery):
+            title = "Second"
+
+    assert "'taken'" in str(duplicate.value)
+    assert all_queries() == {"taken": Taken}
