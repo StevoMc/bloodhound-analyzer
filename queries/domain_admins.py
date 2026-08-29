@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib
-import logging
-
 from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import DOMAIN_ADMIN_RIDS_RE
 from utils.formatting import print_status_row
-from utils.timestamp import format_lastlogon_age
-
-logger = logging.getLogger(__name__)
+from utils.timestamp import describe_lastlogon
 
 
 @register_query("domain_admins")
@@ -55,14 +50,12 @@ class DomainAdminsQuery(BaseQuery):
         extra: dict[str, object] = {}
         suffix = ""
         if lastlogon is not None:
-            try:
-                age_str = format_lastlogon_age(lastlogon)
-                extra["last_logon"] = age_str
-                with contextlib.suppress(TypeError, ValueError):
-                    extra["lastlogon_ts"] = int(lastlogon)
-                suffix = f" (lastlog {age_str})"
-            except (ValueError, TypeError, OSError, OverflowError) as exc:
-                logger.debug("Error formatting timestamp: %s", exc)
+            age_str, epoch = describe_lastlogon(lastlogon)
+            extra["last_logon"] = age_str
+            # Only a real age has an epoch; NEVER/UNKNOWN must not ship one.
+            if epoch is not None:
+                extra["lastlogon_ts"] = epoch
+            suffix = f" (lastlog {age_str})"
         # Domain is parseable from name@DOMAIN.
         domain = ""
         if isinstance(name, str) and "@" in name:
