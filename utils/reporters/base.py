@@ -21,33 +21,31 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 
 
 # CSI (colour, cursor moves, "\x1b[2J" screen clear), OSC (window-title
-# rewrites, terminated by BEL or ST) and any remaining escape sequence.
-# All of them reach the terminal when an operator runs `cat report.txt`.
+# rewrites), and any remaining escape sequence. All of them reach the terminal
+# when an operator runs `cat report.txt`.
 # The final ESC alternative uses [\s\S]? rather than "." because "." does not
 # match a newline: a terminal in the escape state executes LF and *stays in
 # escape*, so "ESC LF [ 2J" still cleared the screen. The trailing "?" also
 # catches a lone ESC at end of input.
 # [\x07\x80-\x9f] neutralises a bare BEL and the 8-bit C1 equivalents (CSI
 # 0x9b, OSC 0x9d, ST 0x9c, ...), which are live on 8-bit and Latin-1 terminals.
-# _OSC_BODY deliberately excludes every control byte *and the space*: an OSC
-# alternative whose body was "anything up to the terminator" swallowed whole
-# spans of the report between an introducer in one AD object and a terminator
-# in a later one, deleting the findings printed in between. Real OSC payloads
-# (window titles, hyperlinks) are short unspaced tokens, so what a matched pair
-# can still consume is bounded to exactly that shape: a single run carrying no
-# space, no newline and no other control byte, on one line —
-# strip_ansi("A\x9dB\x9cC") is "AC". Anything wider, and every adjacency the
-# transcript pipeline prints is separated by at least a space, leaves the
-# introducer and terminator to be removed individually by the alternatives
-# below, deleting no text at all.
-_OSC_BODY = r"[^\x00-\x20\x7f-\x9f]*"
-_OSC_END = r"(?:\x07|\x1b\\|\x9c)"
+# There is deliberately *no* alternative spanning an OSC introducer to its
+# terminator. Consuming the body deleted an attacker-chosen run of their own AD
+# object's name from report.txt, findings.csv, report.md and the HTML tables
+# while report.json kept it — evidence alteration, and reachable inside a
+# single field, where the attacker supplies introducer, body and terminator
+# with no separator between them (bounding the body to an unspaced run only
+# ever covered the whole-transcript path, where printed adjacencies carry one).
+# Removing the introducer ("\x1b]" or 0x9d) and the terminator (BEL, "\x1b\\"
+# or 0x9c) individually is exactly as terminal-safe: an OSC string has meaning
+# only because of its introducer, so with that gone "0;pwned" is inert text.
+# No alternative here spans an arbitrary run of report text: each removes only
+# the bytes a terminal would itself consume as part of that sequence — a CSI's
+# parameter and intermediate bytes included, the OSC introducer's two alone.
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"
-    rf"|\x1b\]{_OSC_BODY}{_OSC_END}"
     r"|\x1b[@-Z\\-_]"
     r"|\x1b[\s\S]?"
-    rf"|\x9d{_OSC_BODY}{_OSC_END}"
     r"|[\x07\x80-\x9f]"
 )
 

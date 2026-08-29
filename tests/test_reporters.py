@@ -345,7 +345,8 @@ def test_strip_ansi_removes_a_trailing_lone_escape():
 def test_strip_ansi_c1_8bit_controls():
     """8-bit C1 CSI/OSC introducers are live on 8-bit and Latin-1 terminals."""
     assert "\x9b" not in strip_ansi("\x9b2J")
-    assert strip_ansi("\x9d0;pwned\x9ctitle") == "title"
+    # Only the two control bytes go; the body survives as inert text (round 4).
+    assert strip_ansi("\x9d0;pwned\x9ctitle") == "0;pwnedtitle"
     # No C1 control byte survives, whatever follows it.
     for payload in ("\x9b2J", "\x9d0;t\x9c", "\x84", "\x9e", "\x9f"):
         assert not any("\x80" <= ch <= "\x9f" for ch in strip_ansi(payload)), payload
@@ -1424,10 +1425,12 @@ def test_csv_formula_lead_behind_an_ansi_prefix_is_still_prefixed(tmp_path: Path
     from utils.reporters.csv_reporter import _safe
 
     assert _safe("\x1b[0m" + _INJECTION_BAIT) == "'" + _INJECTION_BAIT
-    # Every prefix here is fully removed by strip_ansi; an 8-bit CSI such as
-    # "\x9b0m" only loses its introducer byte, so its "0m" remains real data
+    # Every prefix here is fully removed by strip_ansi. Excluded on purpose:
+    # an 8-bit CSI such as "\x9b0m", and — since round 4 stopped strip_ansi
+    # deleting an OSC body — "\x1b]0;title\x07" and "\x9d0;t\x9c" too. Those
+    # lose their control bytes only, so their "0;title"/"0;t" remains real data
     # and the cell correctly no longer leads with a formula character.
-    for prefix in ("\x1b[0m", "\x1b]0;title\x07", "\x1b\n", "\x07", "\x9d0;t\x9c"):
+    for prefix in ("\x1b[0m", "\x1b\n", "\x07"):
         for lead in ("=", "+", "-", "@", "\t", "\r", "\n"):
             assert _safe(prefix + lead + "1+1") == "'" + lead + "1+1", (prefix, lead)
 
@@ -1694,16 +1697,17 @@ def test_txt_transcript_keeps_findings_between_two_c1_introducers(tmp_path: Path
 @pytest.mark.parametrize("intro", ["\x9d", "\x1b]"])
 @pytest.mark.parametrize("end", ["\x9c", "\x07", "\x1b\\"])
 @pytest.mark.parametrize("gap", [" ", "\n", "\t", "\r", "\x0b", "\x1b[0m"])
-def test_strip_ansi_osc_body_stops_at_a_space_or_any_control_byte(intro: str, end: str, gap: str):
-    """LOW 1: the comment claimed "text is never deleted to strip them", which is
-    false — ``strip_ansi("A\\x9dB\\x9cC") == "AC"``. The bound is narrower than
-    the claim but real, and only ever exercised with a *spaced* middle, so the
-    class ``[^\\x00-\\x20\\x7f-\\x9f]`` was free to lose a member (dropping the
-    newline is a surviving mutant today) and silently re-arm span deletion.
+def test_strip_ansi_keeps_a_separated_span_between_two_osc_bytes(intro: str, end: str, gap: str):
+    """LOW 1, kept and re-aimed in round 4: this is the transcript-side bound.
 
-    What actually protects the transcript is that the body may not contain a
-    space, a newline, or any other control byte, so nothing that looks like
-    report text can be swallowed however the print format strings change.
+    Round 3 protected the transcript by bounding the OSC body to a run with no
+    space, no newline and no other control byte, which made this matrix the
+    thing standing between the suite and a body class that quietly lost a
+    member. Round 4 removed the spanning alternative outright, so the matrix now
+    guards the stronger statement: whatever separates two AD objects — a space,
+    a newline, a tab, a CR, a VT, or a colour sequence — an introducer in one
+    and a terminator in a later one must not take the findings printed between
+    them. It still fails the moment any alternative spans an OSC pair again.
     """
     payload = f"objectA{intro}EVIDENCE_ONE{gap}EVIDENCE_TWO{end}objectB"
     cleaned = strip_ansi(payload)
@@ -1715,21 +1719,111 @@ def test_strip_ansi_osc_body_stops_at_a_space_or_any_control_byte(intro: str, en
 
 @pytest.mark.parametrize("intro", ["\x9d", "\x1b]"])
 @pytest.mark.parametrize("end", ["\x9c", "\x07", "\x1b\\"])
-def test_strip_ansi_consumes_one_unspaced_run_between_a_matched_pair(intro: str, end: str):
-    """LOW 1, the residual, recorded as a decision rather than left in a comment:
-    a run with no space and no control byte *is* deleted, because that is the
-    shape of a real OSC payload. Reachability in the transcript is nil only
-    because every adjacency printed there carries a separator — which is what
-    the test above pins."""
-    assert strip_ansi(f"A{intro}payload{end}B") == "AB"
+def test_strip_ansi_deletes_no_text_between_a_matched_osc_pair(intro: str, end: str):
+    """HIGH (round 4). Round 3 recorded this deletion as intended. It is not.
+
+    Bounding the OSC body to an unspaced run only ever covered the whole-
+    transcript path (``txt_reporter.py:78``), where every printed adjacency
+    carries a separator. It never covered a *single field*, where the attacker
+    supplies introducer, body and terminator inside one AD value with nothing
+    between them — an unbounded run, so a whole ``servicePrincipalName`` or a
+    1024-char ``description`` fits. That deleted a chosen span of the
+    attacker's own object name from ``report.txt``, ``findings.csv``,
+    ``findings/<query>.csv``, ``report.md`` and the HTML tables while
+    ``report.json`` kept it: evidence alteration in a security tool.
+
+    Removing the introducer and the terminator individually is exactly as
+    terminal-safe. An OSC string has meaning only because of its introducer;
+    with that gone the body is inert text.
+    """
+    assert strip_ansi(f"A{intro}payload{end}B") == "ApayloadB"
 
 
-def test_strip_ansi_still_consumes_a_well_formed_osc_string():
-    """MEDIUM 4 [REG]: bounding the OSC body must not stop a real window-title
-    sequence from being consumed whole."""
-    assert strip_ansi("\x1b]0;pwned\x07host") == "host"
-    assert strip_ansi("\x9d0;pwned\x9ctitle") == "title"
-    assert strip_ansi("\x1b]8;;http://evil\x1b\\link") == "link"
+# 10-char sentinels, one per attacker-controlled free-text field, each wrapped
+# in an OSC introducer/terminator pair with no separator anywhere.
+_OSC_SENTINELS = {
+    "title": "TITLESENT1",
+    "source": "SRCSENTIN1",
+    "target": "TGTSENTIN1",
+    "detail": "DTLSENTIN1",
+}
+
+
+@pytest.mark.parametrize("intro", ["\x9d", "\x1b]"])
+@pytest.mark.parametrize("end", ["\x9c", "\x07", "\x1b\\"])
+def test_every_report_format_keeps_a_field_span_wrapped_in_osc_bytes(
+    tmp_path: Path, intro: str, end: str
+):
+    """HIGH (round 4) end to end: the two invariants must hold *together*.
+
+    Before the fix these sentinels were absent from ``report.txt``,
+    ``findings.csv``, ``findings/q.csv``, ``report.md`` and the rendered HTML
+    tables, and present only in ``report.json`` and ``#bha-data`` — an attacker
+    deleting a chosen span of their own AD object's name from four of five
+    formats, so an analyst grepping the deliverable for the real value finds
+    nothing. Losslessness alone is not the property: every artifact must stay
+    terminal-safe at the same time, which is why both are asserted per file.
+    """
+    from utils.reporters.writer import ReportWriter
+
+    def wrap(field: str) -> str:
+        return f"pre{intro}{_OSC_SENTINELS[field]}{end}post"
+
+    finding = Finding(
+        query="q",
+        severity="critical",
+        domain="CORP",
+        title=wrap("title"),
+        source=wrap("source"),
+        target=wrap("target"),
+        detail=wrap("detail"),
+    )
+    report = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow("q", "critical", 1),),
+        findings=(finding,),
+    )
+    ReportWriter(["txt", "csv", "md", "json", "html"]).write_all(report, tmp_path)
+
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    marker = "<script type='application/json' id='bha-data'>"
+    start = html.index(marker) + len(marker)
+
+    artifacts = {
+        "report.txt": (tmp_path / "report.txt").read_text(encoding="utf-8"),
+        "findings.csv": (tmp_path / "findings.csv").read_text(encoding="utf-8"),
+        "findings/q.csv": (tmp_path / "findings" / "q.csv").read_text(encoding="utf-8"),
+        "report.md": (tmp_path / "report.md").read_text(encoding="utf-8"),
+        "report.html": html,
+        # The rendered rows specifically: surviving only in the embedded payload
+        # is precisely the bug, so the visible table is checked on its own.
+        "report.html <tbody>": "".join(re.findall(r"<tbody>(.*?)</tbody>", html, re.S)),
+        "report.html #bha-data": html[start : html.index("</script>", start)],
+        "report.json": (tmp_path / "report.json").read_text(encoding="utf-8"),
+    }
+    for name, text in artifacts.items():
+        for field, sentinel in _OSC_SENTINELS.items():
+            assert sentinel in text, (name, field, intro, end)
+        assert "\x1b" not in text and "\x07" not in text, name
+        assert not any("\x80" <= ch <= "\x9f" for ch in text), name
+
+
+def test_strip_ansi_neutralises_a_well_formed_osc_string_without_deleting_it():
+    """MEDIUM 4 [REG], corrected in round 4: a real window-title or hyperlink
+    sequence must stop being a *sequence*, not stop existing. Every byte a
+    terminal acts on — the introducer and the terminator — goes; the payload
+    stays as ordinary characters an analyst can still grep for."""
+    assert strip_ansi("\x1b]0;pwned\x07host") == "0;pwnedhost"
+    assert strip_ansi("\x9d0;pwned\x9ctitle") == "0;pwnedtitle"
+    assert strip_ansi("\x1b]8;;http://evil\x1b\\link") == "8;;http://evillink"
+    for cleaned in (
+        strip_ansi("\x1b]0;pwned\x07host"),
+        strip_ansi("\x9d0;pwned\x9ctitle"),
+        strip_ansi("\x1b]8;;http://evil\x1b\\link"),
+    ):
+        assert "\x1b" not in cleaned and "\x07" not in cleaned
+        assert not any("\x80" <= ch <= "\x9f" for ch in cleaned)
 
 
 def test_strip_ansi_removes_a_bare_bel():
