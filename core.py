@@ -61,6 +61,10 @@ class BloodHoundAnalyzer:
         # report can say 16-of-17 instead of implying it looked everywhere.
         self.attempted: list[str] = []
         self.aborted = False
+        # Scope record: set by run_analysis from check_domain_scope so the
+        # answer travels into every report, not just onto a stdout line that
+        # --quiet and -r json both swallow.
+        self.domain_filter_matched = True
         self._run_errors: list[QueryError] = []
         critical_set = set(critical_queries())
         self.queries: dict[str, BaseQuery] = {
@@ -158,7 +162,7 @@ class BloodHoundAnalyzer:
         Args:
             heavy: When ``True``, also include queries flagged as heavy.
         """
-        self.check_domain_scope()
+        self.domain_filter_matched = self.check_domain_scope()
         plan = self._plan(heavy)
         for position, name in enumerate(plan):
             if not self._run_guarded(name):
@@ -187,6 +191,11 @@ class BloodHoundAnalyzer:
         return True
 
     def _run_one(self, name: str) -> None:
+        # Counted before the lookup: a name the plan reached and could not
+        # instantiate was still attempted, and leaving it out made the status
+        # line say "17 of 17 attempted queries succeeded, 1 failed" — eighteen
+        # outcomes from seventeen attempts.
+        self.attempted.append(name)
         query = self.queries.get(name)
         if query is None:
             logger.warning("Query %r is registered but not instantiated", name)
@@ -194,7 +203,6 @@ class BloodHoundAnalyzer:
                 QueryError(query=name, kind="missing", message="registered but not instantiated")
             )
             return
-        self.attempted.append(name)
         print_title(query.title)
         token = set_active_query(query)
         before = len(query.failures)
@@ -205,12 +213,17 @@ class BloodHoundAnalyzer:
             # but a connection error raised anywhere else in execute() would
             # otherwise be contained here with nothing written down — and a seam
             # that swallows silently is the whole bug this wave removes.
-            if len(query.failures) == before:
+            # Matched by *this* exception's text rather than by a count, because
+            # a query that contained an earlier fault and then raised a different
+            # one made "something was recorded" true while the escaping cause —
+            # the one an operator triages — was recorded nowhere.
+            raw = f"{type(exc).__name__}: {exc}"
+            if all(message != raw for _kind, message in query.failures[before:]):
                 self._run_errors.append(
                     QueryError(
                         query=name,
                         kind=str(getattr(exc, "kind", "") or "unknown"),
-                        message=redact(f"{type(exc).__name__}: {exc}"),
+                        message=redact(raw),
                     )
                 )
             if isinstance(exc, Neo4jAuthError):
@@ -279,6 +292,7 @@ class BloodHoundAnalyzer:
                 queries_failed=len(failed),
                 complete=not errors,
                 truncated=any(q.truncated for q in self.queries.values()),
+                domain_filter_matched=self.domain_filter_matched,
             )
         return ReportSummary.from_counts(
             self._iter_query_counts(),
@@ -306,6 +320,16 @@ class BloodHoundAnalyzer:
         ]
 
         print_title("Summary")
+        if not self.domain_filter_matched:
+            # Repeated here, not only where the probe ran: the warning is
+            # seventeen query sections above this line, and "[+] No findings
+            # recorded." is the sentence the operator acts on.
+            print(
+                f"  {C.YELLOW}[!] EMPTY SCOPE{C.RESET} — --domain "
+                f"{self.domain_filter} matched no domain in this database; "
+                "these totals describe an empty scope, not a clean domain."
+            )
+            print()
         errors = report.errors
         if errors:
             # Printed before the totals, because "[+] No findings recorded."

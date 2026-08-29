@@ -1434,8 +1434,9 @@ def test_attach_log_file_refuses_a_path_with_no_filename(path):
     """LOW 7 called main.py:184 dead because ``main.py:437`` short-circuits on a
     falsy ``--log-file``. It is not dead: ``--log-file .`` — a plausible typo
     for "log into this directory" — is truthy and has an empty ``Path.name``,
-    and reaches this guard. Deleting it makes the run open the *parent*
-    directory under the current directory's name.
+    and reaches this guard. Deleting it does not let the run succeed — the open
+    still fails — but it fails with the wrong diagnostic, which is what the
+    assertion below pins.
     """
     with pytest.raises(SystemExit) as excinfo:
         main._attach_log_file(path)
@@ -1504,3 +1505,104 @@ def test_main_emits_the_legacy_stdout_json(monkeypatch, capsys, stub_analyzer):
     payload = json.loads(capsys.readouterr().out)
     assert payload["run_status"]["complete"] is False
     assert payload["errors"][0]["query"] == "domain_admins"
+
+
+# ===========================================================================
+# Wave 3 MEDIUM 3 — --list-domains writes no report, so the empty-dir guard
+# must not govern it (it does on HEAD; it did not on master)
+# ===========================================================================
+
+
+def test_list_domains_still_works_with_a_non_empty_output_dir(monkeypatch, tmp_path, stub_analyzer):
+    """Measured against master: ``--list-domains -r json -o <non-empty>`` was
+    exit 0 and listed every domain; resolving the report directory before
+    connecting made it exit 1 on a directory nothing would be written to — and
+    ``--list-domains`` is exactly where an unmatched ``--domain`` sends the
+    operator next.
+    """
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "existing.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bhqc", "-p", _SECRET, "--list-domains", "--report", "json", "-o", str(out)],
+    )
+
+    assert main.main() == 0
+    stub_analyzer.list_domains.assert_called_once()
+    # The directory is untouched: nothing written, nothing overwritten.
+    assert [p.name for p in out.iterdir()] == ["existing.txt"]
+
+
+def test_list_domains_creates_no_report_directory(monkeypatch, tmp_path, stub_analyzer):
+    """The related LOW: ``--list-domains -r json`` used to create and abandon an
+    empty ``bh-report-<UTC>Z``. Master created it only at write time."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--list-domains", "--report", "json"])
+
+    assert main.main() == 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_normal_run_still_resolves_the_output_dir_before_connecting(
+    monkeypatch, tmp_path, stub_analyzer
+):
+    """The counterweight to both: LIVE-2/LIVE-3 ordering must survive. Without
+    ``--list-domains`` the guard still fires before the constructor runs."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "existing.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--report", "json", "-o", str(out)])
+
+    with pytest.raises(SystemExit) as excinfo:
+        main.main()
+
+    assert "is not empty" in str(excinfo.value)
+    stub_analyzer.ctor.assert_not_called()
+
+
+# ===========================================================================
+# Wave 3 MEDIUM 2 — a --domain filter that matched nothing is not exit 0
+# ===========================================================================
+
+
+def _scoped_report(domain: str, *, matched: bool, **kwargs) -> ReportSummary:
+    return _report(
+        meta=RunMeta(complete=True, domain_filter=domain, domain_filter_matched=matched),
+        **kwargs,
+    )
+
+
+def test_an_unmatched_domain_filter_is_never_exit_zero():
+    """The same totals, the only difference being whether the scope existed.
+    A run that looked at an empty slice of the graph has no more of an answer
+    about that domain than one whose queries failed.
+    """
+    matched = _scoped_report("WRAITH.CORP", matched=True)
+    missed = _scoped_report("NOSUCH.CORP", matched=False)
+
+    assert main._exit_code_for(_args(fail_on="never"), matched) == 0
+    assert main._exit_code_for(_args(fail_on="never"), missed) == 3
+    # ...and it outranks the finding thresholds, exactly as incompleteness does.
+    for policy in ("never", "critical", "any"):
+        assert main._exit_code_for(_args(fail_on=policy), missed) == 3
+    assert (
+        main._exit_code_for(
+            _args(fail_on="critical"), _scoped_report("NOSUCH.CORP", matched=False, critical=9)
+        )
+        == 3
+    )
+
+
+def test_main_maps_an_unmatched_domain_filter_to_exit_three(monkeypatch, stub_analyzer):
+    stub_analyzer.summary_data.return_value = _scoped_report("NOSUCH.CORP", matched=False)
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "-d", "NOSUCH.CORP"])
+    assert main.main() == 3
+
+
+def test_main_maps_a_matched_domain_filter_to_exit_zero(monkeypatch, stub_analyzer):
+    """The counterweight: a genuinely clean scoped domain must still be 0."""
+    stub_analyzer.summary_data.return_value = _scoped_report("WRAITH.CORP", matched=True)
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "-d", "WRAITH.CORP"])
+    assert main.main() == 0

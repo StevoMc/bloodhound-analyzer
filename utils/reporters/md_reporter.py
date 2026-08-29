@@ -71,6 +71,7 @@ def _status_section(report: ReportSummary) -> list[str]:
             f"{truncated}",
             "",
         ]
+    out.extend(_scope_block(report))
     if report.errors:
         out.extend(["| Failed query | Kind | Error |", "|---|---|---|"])
         out.extend(
@@ -78,6 +79,28 @@ def _status_section(report: ReportSummary) -> list[str]:
         )
         out.append("")
     return out
+
+
+def _scope_block(report: ReportSummary) -> list[str]:
+    """What ``--domain`` actually selected, stated whichever way it went.
+
+    A run whose filter matched nothing is complete — every query ran — and
+    still has no answer about the domain the operator meant, so this is its
+    own banner rather than a clause bolted onto the run-status one.
+    """
+    m = report.meta
+    if m is None or not m.domain_filter:
+        return []
+    scope = _esc(m.domain_filter)
+    if m.domain_filter_matched:
+        return [f"> **Domain scope:** `--domain {scope}` matched a domain in this database.", ""]
+    return [
+        "> [!WARNING]",
+        f"> **Domain scope: NO MATCH.** `--domain {scope}` matched no domain in this "
+        "database, so the totals below describe an empty scope, not a clean domain. "
+        "Names are case-sensitive; run `--list-domains` to see them.",
+        "",
+    ]
 
 
 def _meta_section(report: ReportSummary) -> list[str]:

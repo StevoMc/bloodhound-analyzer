@@ -97,15 +97,19 @@ def _make_stdout_redirect(
 def _exit_code_for(args, report: ReportSummary) -> int:
     """Map the run to a process exit code.
 
-    | 0 | complete, nothing met the threshold (requires ``complete``) |
+    | 0 | complete, in scope, nothing met the threshold               |
     | 1 | could not start (raised, not returned here)                 |
-    | 2 | complete, findings met the ``--fail-on`` threshold          |
-    | 3 | incomplete — one or more queries could not execute          |
+    | 2 | complete, in scope, findings met the ``--fail-on`` threshold |
+    | 3 | a query could not execute, or ``--domain`` matched nothing  |
     """
     # First, and above every --fail-on value: "never fail on findings" is not
     # "never fail on blindness". A run that could not look everywhere has no
     # answer to apply a threshold to, so incomplete-and-over-threshold is 3.
-    if not report.complete:
+    # A run whose --domain matched no domain in this database looked at an
+    # empty slice: nothing failed, but its zero totals are equally not an
+    # answer about the domain the operator named, so it lands here too rather
+    # than exiting 0 on a typo or on BloodHound's uppercase FQDNs.
+    if not report.complete or not report.scope_matched:
         return 3
     if args.fail_on == "critical" and report.critical_total > 0:
         return 2
@@ -381,6 +385,7 @@ _GENERATED_META_FIELDS = frozenset(
         "queries_failed",
         "complete",
         "truncated",
+        "domain_filter_matched",
     }
 )
 
@@ -476,8 +481,13 @@ def main():
         quiet = args.quiet or legacy_json
         want_reports = bool(args.report)
         # Before the log file is opened (its path may sit inside this very
-        # directory) and before we connect to anything.
-        out_dir = _resolve_report_dir(args) if want_reports else None
+        # directory) and before we connect to anything. --list-domains returns
+        # before any reporter runs, so the empty-directory guard must not govern
+        # it: master resolved the directory at write time and listed happily
+        # into a non-empty -o, and refusing to list into a directory nothing
+        # will be written to is a regression — one hit by the very operator the
+        # unmatched-scope warning has just sent to --list-domains.
+        out_dir = _resolve_report_dir(args) if want_reports and not args.list_domains else None
 
         if args.log_file:
             log_handler = _attach_log_file(args.log_file)

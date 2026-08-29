@@ -150,12 +150,14 @@ Environment:
   BLOODHOUND_PASSWORD_FILE
 
 Exit codes:
-  0  complete run, nothing met the --fail-on threshold
+  0  complete run, in scope, nothing met the --fail-on threshold
   1  could not start (connection refused, bad credentials, unusable output dir)
-  2  complete run, findings met the --fail-on threshold
-  3  incomplete run: a query could not execute, so the totals are a floor.
+  2  complete run, in scope, findings met the --fail-on threshold
+  3  the totals are not an answer: a query could not execute, or --domain
+     matched no domain in this database and the run looked at an empty slice.
      Overrides --fail-on never - "never fail on findings" is not "never fail
-     on blindness". The reports name every failed query.
+     on blindness". The reports name every failed query and any unmatched
+     --domain filter.
 
 A password embedded in --bolt must be percent-encoded (%2F for '/', %40 for
 '@'); an unencoded '@' after the host cannot be told from a path and is

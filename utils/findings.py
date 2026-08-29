@@ -190,6 +190,13 @@ class RunMeta:
     queries_failed: int = 0
     complete: bool = True
     truncated: bool = False
+    # Scope record, and deliberately not part of ``complete``: when ``--domain``
+    # names a domain this database does not have, every query still runs and
+    # still succeeds — it simply runs against an empty slice. "17 of 17
+    # succeeded" is true and "zero findings" is not a clean-domain result, so
+    # the two facts travel as two flags rather than as one overloaded one.
+    # ``True`` when no filter was given: the whole graph is always in scope.
+    domain_filter_matched: bool = True
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -209,6 +216,7 @@ class RunMeta:
             "queries_failed": self.queries_failed,
             "complete": self.complete,
             "truncated": self.truncated,
+            "domain_filter_matched": self.domain_filter_matched,
         }
 
 
@@ -236,6 +244,17 @@ class ReportSummary:
         if self.errors:
             return False
         return self.meta is None or self.meta.complete
+
+    @property
+    def scope_matched(self) -> bool:
+        """False when ``--domain`` named a domain this database does not have.
+
+        Orthogonal to :attr:`complete`: nothing failed, so the run is complete,
+        but it looked at an empty slice of the graph and its zero totals say
+        nothing about the domain the operator meant. Reporters render the two
+        separately and ``main._exit_code_for`` refuses exit 0 for either.
+        """
+        return self.meta is None or self.meta.domain_filter_matched
 
     def run_status(self) -> dict[str, int]:
         """The execution record every reporter renders alongside the totals.
