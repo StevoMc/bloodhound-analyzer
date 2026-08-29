@@ -59,6 +59,8 @@ class StaleAccountsQuery(BaseQuery):
         print(f"\n[*] Stale Computer Accounts (last logon > {self.STALE_DAYS} days ago)")
         # Skip tombstone / orphan objects with no FQDN (no '.') and no '@' —
         # they're typically uningested partial records and not actionable.
+        # No ``LIMIT``: the old cap of 20 dropped 11 of 31 live stale computers
+        # from the report, and --no-limit could not lift a server-side cap.
         query = f"""
         MATCH (c:Computer{self.domain_filter})
         WHERE (
@@ -70,7 +72,6 @@ class StaleAccountsQuery(BaseQuery):
         AND c.name CONTAINS '.'
         RETURN DISTINCT c.name, c.lastlogontimestamp, c.enabled, c.owned
         ORDER BY c.lastlogontimestamp ASC
-        LIMIT 20
         """
         self._render("Computer", self.run_query(query))
 
@@ -80,7 +81,8 @@ class StaleAccountsQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            name, lastlogon, _enabled, owned = row[:4]
+            # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+            name, lastlogon, _enabled, owned = row[0], row[1], row[2], row[3]
             if name is None:
                 return
             # NULL, 0, -1 and pre-2000 sentinels all mean "never logged in";
