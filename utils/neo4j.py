@@ -2,7 +2,7 @@ import logging
 import socket
 import ssl
 from collections.abc import Iterator, Sequence
-from time import sleep
+from time import monotonic, sleep
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
@@ -37,6 +37,28 @@ _CONNECTION_ERRORS: tuple[type[BaseException], ...] = (
 # Classification also has to recognise a raw OSError: py2neo's WireError is one,
 # and so is the pre-flight probe's own failure.
 _SERVICE_ERRORS: tuple[type[BaseException], ...] = (*_CONNECTION_ERRORS, OSError)
+
+# The schemes py2neo secures with TLS before it speaks Bolt, so the pre-flight
+# has to do the same or its handshake is read as a ClientHello.
+_SECURE_SCHEMES = frozenset({"bolt+s", "bolt+ssc", "neo4j+s", "neo4j+ssc"})
+
+# Byte for byte what py2neo 2021.2.4 puts on the wire (client/bolt.py:380-386):
+# the Bolt magic preamble followed by its four version proposals. Proposing
+# anything else risks a server refusing the probe that py2neo could talk to.
+_BOLT_HANDSHAKE = (
+    b"\x60\x60\xb0\x17\x00\x03\x03\x04\x00\x00\x00\x04\x00\x00\x00\x03\x00\x00\x00\x02"
+)
+
+# What a Bolt server answers when it can agree none of them (client/bolt.py:388).
+_BOLT_NO_VERSION = b"\x00\x00\x00\x00"
+
+# The probe is a liveness check, never the connection: its socket carries no
+# credential and is closed before py2neo opens its own, verified one. Verifying
+# here would add a second, differently configured trust decision that could
+# reject a server py2neo accepts.
+_TLS_PROBE = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+_TLS_PROBE.check_hostname = False
+_TLS_PROBE.verify_mode = ssl.CERT_NONE
 
 
 class Neo4jConnectionError(Exception):
@@ -84,10 +106,29 @@ def _causes(exc: BaseException) -> Iterator[BaseException]:
         current = current.__cause__ or current.__context__
 
 
+def _is_bolt_version_failure(exc: BaseException) -> bool:
+    """True only for the bare ``TypeError`` py2neo raises over a Bolt version.
+
+    ``client/bolt.py`` reports a version it cannot speak as
+    ``TypeError("Unsupported protocol version %d.%d")`` (304) and a failed
+    negotiation as ``TypeError("Unable to agree supported protocol version")``
+    (359). Every *other* TypeError beneath a py2neo error was raised on the
+    arguments we handed it: ``bolt://host:notaport`` reaches ``socket.connect``
+    with a string port and fails with "'str' object cannot be interpreted as an
+    integer", which is a malformed URL and not a server speaking the wrong
+    protocol. Treating those alike sent the operator to inspect the wrong layer.
+    """
+    return isinstance(exc, TypeError) and "protocol version" in str(exc)
+
+
 def _classify(exc: BaseException) -> type[Neo4jConnectionError]:
     """Pick the error class that tells an operator what to do next."""
     chain = list(_causes(exc))
     if any(isinstance(e, Neo4jError) and e.category == "Security" for e in chain):
+        # Deliberately outranks the head: a Security code anywhere in the chain
+        # means the server answered and refused the credentials, and retrying
+        # that is how an account gets locked out. A transient drop that happens
+        # to carry one loses its retries, which is the safe way to be wrong.
         return Neo4jAuthError
     # A Bolt version disagreement surfaces as a bare TypeError from the
     # handshake, re-raised as ConnectionUnavailable; only below the head, so a
@@ -95,9 +136,13 @@ def _classify(exc: BaseException) -> type[Neo4jConnectionError]:
     # reaches us as an OSError too, and would otherwise be retried three times
     # for a handshake that can never succeed.
     if any(isinstance(e, ProtocolError | ssl.SSLError) for e in chain) or any(
-        isinstance(e, TypeError) for e in chain[1:]
+        _is_bolt_version_failure(e) for e in chain[1:]
     ):
         return Neo4jProtocolError
+    if any(isinstance(e, TypeError) for e in chain[1:]):
+        # py2neo could not use the address at all. Naming it "network" would
+        # spend three attempts and two backoffs on a URL no retry can fix.
+        return Neo4jConnectionError
     if any(isinstance(e, _SERVICE_ERRORS) for e in chain):
         return Neo4jNetworkError
     return Neo4jConnectionError
@@ -117,13 +162,76 @@ def _mask(text: str, secrets: Sequence[str]) -> str:
     return cleaned
 
 
-def _probe_address(safe_url: str, timeout: float) -> None:
-    """Open and close one TCP connection to ``safe_url`` under a real deadline.
+def _remaining(deadline: float) -> float:
+    """Seconds left before ``deadline``; raise once it has passed.
 
-    py2neo builds the bolt socket itself and calls ``settimeout(None)`` on it
-    before connecting, which overrides ``socket.setdefaulttimeout`` and leaves no
-    public argument to pass a deadline through. Connecting once ourselves is the
-    only point at which ``connect_timeout`` reaches a socket at all.
+    A socket timeout of 0 puts the socket in non-blocking mode instead of
+    expiring it, so the budget can never be handed on once spent.
+    """
+    left = deadline - monotonic()
+    if left <= 0:
+        raise TimeoutError("Bolt handshake did not complete within connect_timeout")
+    return left
+
+
+def _bolt_handshake(sock: socket.socket, deadline: float) -> bytes:
+    """Propose the Bolt versions py2neo proposes and read the 4-byte answer.
+
+    This is the half that ``settimeout`` on the connect alone never covered: a
+    peer that accepts TCP and then says nothing leaves py2neo blocked in
+    ``Wire.read`` forever, because ``Wire.__init__`` has already put its socket
+    back into blocking mode. Every read here is under ``deadline``.
+    """
+    reply = b""
+    while len(reply) < 4:
+        sock.settimeout(_remaining(deadline))
+        chunk = sock.recv(4 - len(reply))
+        if not chunk:
+            raise ConnectionResetError("Peer closed the connection during the Bolt handshake")
+        reply += chunk
+    return reply
+
+
+def _probe_one(info: Any, hostname: str, budget: float, *, secure: bool) -> None:
+    """Connect, secure and shake hands with one resolved address, then hang up.
+
+    ``budget`` covers all three: the deadline is taken once and every later wait
+    gets only what is left of it.
+    """
+    family, socktype, proto, _canonical, address = info
+    deadline = monotonic() + budget
+    sock = socket.socket(family, socktype, proto)
+    try:
+        sock.settimeout(budget)
+        sock.connect(address)
+        if secure:
+            sock.settimeout(_remaining(deadline))
+            sock = _TLS_PROBE.wrap_socket(sock, server_hostname=hostname)
+        sock.settimeout(_remaining(deadline))
+        sock.sendall(_BOLT_HANDSHAKE)
+        reply = _bolt_handshake(sock, deadline)
+    finally:
+        sock.close()
+    if reply == _BOLT_NO_VERSION:
+        raise ProtocolError("Server could not agree a Bolt protocol version")
+
+
+def _probe_address(safe_url: str, timeout: float) -> None:
+    """Complete one bounded Bolt handshake against ``safe_url``, then hang up.
+
+    py2neo builds the bolt socket itself and calls ``settimeout(None)`` on it,
+    which overrides ``socket.setdefaulttimeout`` and leaves no public argument to
+    pass a deadline through — not for the connect, and not for the handshake read
+    after it. Doing both here first is the only point at which ``connect_timeout``
+    reaches a socket at all.
+
+    ``timeout`` is the budget for the whole pre-flight, shared evenly between the
+    addresses the host resolves to. ``socket.create_connection`` spent it on
+    *each* of them, so an AD FQDN round-robining across four DCs quietly
+    multiplied the caller's deadline by four.
+
+    An address is only rejected when every one of them fails, so the probe can
+    never refuse an endpoint py2neo would have reached.
     """
     parts = urlsplit(safe_url)
     host = parts.hostname
@@ -131,11 +239,46 @@ def _probe_address(safe_url: str, timeout: float) -> None:
         # sanitize_url withheld the URL; probing a guess is worse than not
         # probing, so hand the attempt straight to py2neo.
         return
-    socket.create_connection((host, parts.port or _DEFAULT_BOLT_PORT), timeout=timeout).close()
+    infos = socket.getaddrinfo(host, parts.port or _DEFAULT_BOLT_PORT, type=socket.SOCK_STREAM)
+    budget = timeout / len(infos) if infos else timeout
+    secure = parts.scheme in _SECURE_SCHEMES
+    failure: BaseException | None = None
+    for info in infos:
+        try:
+            _probe_one(info, host, budget, secure=secure)
+        except (OSError, ProtocolError) as error:
+            failure = error
+        else:
+            return
+    if failure is not None:
+        raise failure
 
 
 class Neo4jConnection:
-    """Manages connections to Neo4j database with retry logic and validation."""
+    """A Neo4j connection with classified failures and a bounded pre-flight.
+
+    ``connect_timeout`` is a real deadline, but only over the pre-flight this
+    class performs itself: one DNS resolution, then TCP connect, TLS where the
+    scheme asks for it, and the Bolt handshake, with every resolved address
+    sharing the budget. Three waits are **not** bounded, and are recorded here
+    rather than implied away:
+
+    * ``socket.getaddrinfo``. Nothing but the resolver's own configuration
+      limits it, and a URL whose credential span cannot be located
+      (``sanitize_url`` withholds it) skips the pre-flight altogether.
+    * The ``Graph(...)`` connect that follows a *successful* pre-flight. py2neo
+      calls ``settimeout(None)`` on its own socket and exposes no deadline, so a
+      peer that goes silent between the probe and that connect can still block
+      indefinitely. The probe narrows the window; it cannot close it.
+    * Every statement afterwards. py2neo 2021.2.4 accepts no per-query timeout
+      — ``Connector.begin``'s is commented out and nothing below it takes one —
+      so ``run_query`` blocks for as long as the server holds the statement.
+
+    Not thread-safe. One connection belongs to one thread: a ``close()``
+    concurrent with a ``run_query()`` is unsynchronised, and the only guarantee
+    is that the query runs against the graph it read or reports the failure —
+    never that it silently returns no rows.
+    """
 
     def __init__(
         self,
@@ -144,6 +287,8 @@ class Neo4jConnection:
         password: str,
         max_retries: int = 3,
         connect_timeout: float = 10.0,
+        *,
+        preflight: bool = True,
     ):
         """Initialize Neo4j connection with retry logic.
 
@@ -152,7 +297,14 @@ class Neo4jConnection:
             username: Username for authentication
             password: Password for authentication
             max_retries: Number of connection attempts (default: 3, minimum: 1)
-            connect_timeout: Per-attempt TCP connect timeout in seconds (> 0).
+            connect_timeout: Budget in seconds (> 0) for the whole pre-flight of
+                one attempt, shared between the addresses the host resolves to.
+            preflight: Resolve and probe the address before handing the URL to
+                py2neo (default: True). Construction therefore performs DNS and
+                a real TCP/Bolt handshake, which it did not before. A caller
+                that must not touch the network — a test, or an embedder with
+                its own reachability check — passes ``False`` and goes straight
+                to ``Graph(...)``, with no deadline on the connect.
 
         Raises:
             Neo4jConnectionError: If connection fails after all retries, or if
@@ -187,7 +339,8 @@ class Neo4jConnection:
         for attempt in range(1, max_retries + 1):
             try:
                 logger.debug(f"Attempting Neo4j connection (attempt {attempt}/{max_retries})")
-                _probe_address(safe_url, connect_timeout)
+                if preflight:
+                    _probe_address(safe_url, connect_timeout)
                 graph = Graph(bolt_url, auth=(username, password))
                 graph.run("RETURN 1")
             except Exception as e:
@@ -229,7 +382,13 @@ class Neo4jConnection:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception as e:
+            # close() reaches two levels into py2neo privates. Letting it throw
+            # here replaces the exception in flight: the caller's `except` no
+            # longer matches, and the real failure survives only as __context__.
+            logger.warning(f"Failed to close the Neo4j connection: {_mask(str(e), self._secrets)}")
 
     def run_query(self, query: str) -> list[dict[str, Any]]:
         """Execute a Cypher query with error handling and validation.
@@ -244,22 +403,33 @@ class Neo4jConnection:
 
         Raises:
             Neo4jNetworkError: If the service becomes unreachable, drops the
-                connection, or aborts the statement transiently. Returning an
-                empty list there would report a cluster outage as zero findings.
+                connection, or aborts the statement transiently.
             Neo4jConnectionError: If this connection has been closed.
+
+        Raising is deliberate — an empty list here is indistinguishable from a
+        clean domain — but as of this writing it reaches no operator. Every
+        query goes through ``queries.base.BaseQuery.run_query``, which wraps this
+        call in ``except Exception: … return []``, so a mid-run cluster outage
+        still ends as zero findings and exit 0. That swallow is owned by
+        ``queries/base.py`` and is not this module's to remove; until it is
+        fixed, this contract binds direct callers of this class only.
         """
         if not query or not isinstance(query, str):
             logger.error("Invalid query: must be a non-empty string")
             return []
+        # Read once. Re-reading self.graph after the guard let a concurrent
+        # close() null it between the check and the use, and the AttributeError
+        # that followed was caught below and reported as no findings.
+        graph = self.graph
         if self._closed:
             raise Neo4jConnectionError("Neo4j connection is closed")
-        if not self.graph:
+        if graph is None:
             logger.error("No Neo4j graph instance available to run query")
             return []
 
         try:
             # run returns a Cursor-like object; convert to a list of rows
-            cursor = self.graph.run(query)
+            cursor = graph.run(query)
             to_table = getattr(cursor, "to_table", None)
             # Only a cursor that has no to_table() at all falls back to
             # iteration. Catching a *failure* of to_table() here re-iterated a
