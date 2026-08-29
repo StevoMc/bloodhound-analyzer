@@ -8,23 +8,33 @@ from queries._registry import register_query
 from queries.base import BaseQuery
 from utils.formatting import print_critical, print_no_findings
 
-# Operating-system name fragments that indicate an unsupported Windows
-# release at time of writing. Conservative: only fragments whose mainstream
-# support has fully ended and which are unambiguous in BloodHound's
-# ``operatingsystem`` field.
+# Fragments naming a Windows release that can no longer receive a security
+# update on any programme. Dated 2026-08-29, last update each one could get:
+# 2000 2010-07-13, 2003 2015-07-14, 2008/R2 2023-01-10 (ESU), XP 2014-04-08,
+# Vista 2017-04-11, ME 2006-07-11, NT 2004-12-31, 7 2023-01-10 (ESU),
+# 8 2016-01-12 and 8.1 2023-01-10.
 #
+# Deliberately absent, because each is still inside an extended-security-update
+# window on that date and a critical query may not cry wolf: Server 2012/R2
+# (ESU to 2026-10-13) and Windows 10 (consumer ESU to 2026-10-13, commercial to
+# 2028-10-10, LTSC 2021 to 2032-01-13 — and ``operatingsystem`` cannot tell an
+# LTSC SKU from a consumer one). Re-date this list, do not extend it blindly.
+_EOL_FRAGMENTS = "2000|2003|2008|xp|vista|me|millennium|nt|7|8"
+
 # Cypher's ``=~`` is a *full* match (java.util.regex ``Matcher.matches``), so
-# the pattern has to cover the whole property value. Without the trailing group
-# only a value ending in the version fragment matched at all: measured against
-# Neo4j 4.4.42, "Windows XP Professional", "Windows 7 Professional" and
-# "Windows NT 4.0" were all False, and this critical query reported nothing.
-# ``(\s+server)?`` closes the second half of the same hole — the server
-# releases are spelled "Windows Server 2003", with the word in between.
-# Trailing ``\D`` keeps "Windows 7" from matching "Windows 7000", and the
-# ``8(?!\.1)`` look-ahead keeps the supported 8.1 out.
-_UNSUPPORTED_OS_PATTERN = (
-    r"(?i).*windows(\s+server)?\s*(2000|2003|2008|xp|vista|me|7|8(?!\.1)|nt)(\D.*)?"
-)
+# the pattern has to span the whole property value:
+#   .*\bwindows\b  tolerates a prefix — "Microsoft Windows XP Professional";
+#   [^0-9]*        admits arbitrary product-name text between the brand and the
+#                  version ("Windows Server(R) 2008", "Windows Web Server 2008
+#                  R2", "Windows Small Business Server 2003") but stops at the
+#                  first digit, so the first number after the brand *is* the
+#                  version and "Windows Server 2019 Standard" cannot reach a
+#                  fragment further right;
+#   \b(...)\b      makes the fragment a whole token, so "Windows 7000" is not
+#                  Windows 7 and "Datacenter"/"Home" are not NT/ME.
+# ``[^0-9]`` and not ``\D``: Java's ``\d`` is ASCII-only where Python's is not,
+# and the offline harness has to evaluate this pattern the way the server does.
+_UNSUPPORTED_OS_PATTERN = rf"(?i).*\bwindows\b[^0-9]*\b({_EOL_FRAGMENTS})\b.*"
 
 # The pattern is embedded in a single-quoted Cypher string literal, which
 # consumes one level of backslash escaping before the regex engine sees it.
@@ -46,6 +56,7 @@ class UnsupportedOSQuery(BaseQuery):
         MATCH (c:Computer{self.domain_filter})
         WHERE c.operatingsystem =~ '{_UNSUPPORTED_OS_REGEX}'
         AND c.enabled = TRUE
+        AND c.name IS NOT NULL
         AND c.name CONTAINS '.'
         AND (
             c.lastlogontimestamp >= {cutoff}
@@ -65,8 +76,11 @@ class UnsupportedOSQuery(BaseQuery):
             # every row of a critical query without a finding to show for it.
             name, os_name, owned = row[0], row[1], row[2]
             if name is None:
-                # Raised, not returned: a silent return still counts the row as
-                # a finding in BaseQuery.process_rows.
+                # Unreachable from the server — ``c.name IS NOT NULL`` above
+                # removes the row — so this never lands in ``failures`` on a
+                # live run. Kept for a driver that hands back a null anyway:
+                # raised, not returned, because a silent return still counts
+                # the row as a finding in BaseQuery.process_rows.
                 raise ValueError("unsupported-OS row with a null computer name")
             flags = []
             if os_name:
