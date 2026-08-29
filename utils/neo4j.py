@@ -6,7 +6,7 @@ from time import monotonic, sleep
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
-from py2neo import ConnectionProfile, Graph
+from py2neo import Graph, ServiceProfile
 from py2neo.errors import (
     ConnectionBroken,
     ConnectionLimit,
@@ -225,14 +225,24 @@ def _probe_address(safe_url: str, timeout: float) -> None:
     after it. Doing both here first is the only point at which ``connect_timeout``
     reaches a socket at all.
 
-    The address is not resolved here, it is asked of py2neo.
-    ``ConnectionProfile(url).address`` is what ``Wire.open`` (``wiring.py:43-66``)
-    opens ``socket(family=address.family)`` on and hands to one ``connect()``:
-    one socket, one family, one address, since ``socket.connect`` uses only the
+    Nothing about the endpoint is decided here; every part of it is asked of the
+    same class ``Graph`` asks. ``GraphService.__init__`` builds a
+    ``ServiceProfile`` (``database.py:115``), never a ``ConnectionProfile``: its
+    ``_apply_protocol`` (``__init__.py:496-501``) reads every ``neo4j*`` scheme
+    as ``bolt`` with ``routing=True``, where ``ConnectionProfile`` raises
+    ``ValueError: Unknown protocol 'neo4j'``. Asking the parser the driver does
+    not use left all three ``neo4j*`` schemes ``cli`` accepts unprobed, so
+    ``connect_timeout`` went unenforced on half the URLs ``cli`` can produce.
+
+    ``profile.address`` is what ``Wire.open`` (``wiring.py:43-66``) opens
+    ``socket(family=address.family)`` on and hands to one ``connect()``: one
+    socket, one family, one address, since ``socket.connect`` uses only the
     first answer of the family its socket was opened with. ``getaddrinfo`` asked
     a different question — it is AF_UNSPEC — so it offered an AAAA that a
     ``host:port`` URL is never opened on, and the budget went to addresses the
-    driver would not use.
+    driver would not use. Routing does not move that address: the connector's
+    only initial router is this same profile (``client/__init__.py:948``), so a
+    ``neo4j://`` URL's first Bolt socket is opened on it too.
 
     What that is worth against py2neo, exactly: py2neo dials this same address
     with ``timeout=None`` and waits on it indefinitely, and this probe waits at
@@ -240,20 +250,21 @@ def _probe_address(safe_url: str, timeout: float) -> None:
     is therefore one that needs longer than ``timeout``.
 
     It can still pass an endpoint py2neo cannot open, which is the harmless
-    direction, and does so in three places. A URL ``ConnectionProfile`` will not
-    parse goes unprobed: every ``neo4j*`` scheme ``cli`` accepts raises
-    ``ValueError: Unknown protocol 'neo4j'``, which py2neo then raises itself on
-    the next line. So does one py2neo would speak HTTP rather than Bolt to. And
-    where py2neo's own ``netloc.partition("@")`` reads a different authority
-    than ``sanitize_url`` located — a password holding ``@`` or ``/`` — this
-    probes the host ``sanitize_url`` found.
+    direction, and does so in four places. A URL whose credential span
+    ``sanitize_url`` could not locate is not probed at all, and neither is one
+    ``ServiceProfile`` itself rejects. A URL py2neo would speak HTTP rather than
+    Bolt to gets neither the handshake nor the deadline; ``cli`` accepts no such
+    scheme, so that one reaches library callers only. And where py2neo's own
+    ``netloc.partition("@")`` reads a different authority than ``sanitize_url``
+    located — a password holding ``@`` — this probes the host ``sanitize_url``
+    found.
     """
     if not urlsplit(safe_url).hostname:
         # sanitize_url withheld the URL; probing a guess is worse than not
         # probing, so hand the attempt straight to py2neo.
         return
     try:
-        profile = ConnectionProfile(safe_url)
+        profile = ServiceProfile(safe_url)
     except ValueError:
         # Nothing for the driver to dial, so nothing here to test.
         return
