@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import logging
 import re
 from typing import Any
 from unittest.mock import MagicMock
@@ -28,7 +29,7 @@ import pytest
 from py2neo.cypher import Record
 
 import core
-from queries.stats import _STAT_SPECS, _USER_COUNT_KEYS, StatsQuery, _as_int, _column, _read_int
+from queries.stats import _STAT_SPECS, _USER_COUNT_KEYS, StatsQuery, _column, _read_int
 from utils.neo4j import Neo4jConnection
 
 DOMAIN = "WRAITH.CORP"
@@ -143,6 +144,278 @@ def stat_failures(query: StatsQuery) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# A connection that *evaluates* the aggregation instead of answering a canned
+# tuple. ``fake_connection`` above keys on a substring of one RETURN alias and
+# hands back a fixed row, so no test it backs can observe a change to a
+# ``CASE WHEN`` body: ``c.haslaps = TRUE`` -> ``FALSE`` turned live LAPS
+# coverage from 2.94% into 97.06% with all 2040 tests still green. Everything
+# below reads the statement the query actually built and counts the fixture
+# population against it, so the predicates are under test rather than assumed.
+# ---------------------------------------------------------------------------
+
+# Fixed so a bucket boundary cannot drift with the wall clock.
+NOW = 1_800_000_000
+YEAR = 365 * 86400
+
+_TOKEN_RE = re.compile(r"\s*(<=|>=|<>|[()\[\],=<>+*/-]|[A-Za-z_][A-Za-z_0-9.]*|\d+(?:\.\d+)?)")
+_SUM_CASE_RE = re.compile(r"^sum\(CASE WHEN (.+) THEN 1 ELSE 0 END\)$")
+_COUNT_RE = re.compile(r"^count\((?:DISTINCT )?(\w+)\)$")
+
+# Cypher's three-valued logic: a comparison against a missing property is NULL,
+# ``NOT NULL`` is NULL, and only ``true`` reaches the THEN branch.
+Ternary = bool | None
+
+
+class _Cond:
+    """A recursive-descent reader for the predicate grammar these statements use.
+
+    Deliberately tiny and deliberately strict: anything it was not taught raises,
+    so a future clause cannot be silently evaluated as ``True``.
+    """
+
+    def __init__(self, text: str) -> None:
+        self.tokens = _TOKEN_RE.findall(text)
+        self.pos = 0
+
+    def _peek(self) -> str | None:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def _take(self, expected: str | None = None) -> str:
+        token = self.tokens[self.pos]
+        if expected is not None and token.upper() != expected:
+            raise AssertionError(f"expected {expected!r}, got {token!r}")
+        self.pos += 1
+        return token
+
+    def parse(self, node: dict[str, Any], now: int) -> Ternary:
+        self.node, self.now = node, now
+        value = self._conjunction()
+        assert self.pos == len(self.tokens), f"trailing tokens: {self.tokens[self.pos :]}"
+        return value
+
+    def _conjunction(self) -> Ternary:
+        values = [self._term()]
+        while (token := self._peek()) and token.upper() in {"AND", "OR"}:
+            operator = self._take().upper()
+            assert operator == "AND", "OR is not part of the grammar this reader knows"
+            values.append(self._term())
+        if any(v is False for v in values):
+            return False
+        return None if any(v is None for v in values) else True
+
+    def _term(self) -> Ternary:
+        if (token := self._peek()) and token.upper() == "NOT":
+            self._take()
+            inner = self._term()
+            return None if inner is None else not inner
+        return self._comparison()
+
+    def _comparison(self) -> Ternary:
+        left = self._expr()
+        token = self._peek()
+        assert token is not None, "a bare value is not a predicate"
+        if token.upper() == "IN":
+            self._take()
+            self._take("[")
+            members = [self._expr()]
+            while self._peek() == ",":
+                self._take()
+                members.append(self._expr())
+            self._take("]")
+            if left is None:
+                return None
+            return any(left == member for member in members)
+        operator = self._take()
+        right = self._expr()
+        if left is None or right is None:
+            return None
+        if operator == "=":
+            return left == right
+        if operator == "<":
+            return left < right
+        if operator == ">":
+            return left > right
+        raise AssertionError(f"unknown operator {operator!r}")
+
+    def _expr(self) -> Any:
+        value = self._unary()
+        while self._peek() in {"-", "+", "*"}:
+            operator = self._take()
+            right = self._unary()
+            if value is None or right is None:
+                return None
+            value = {"-": value - right, "+": value + right, "*": value * right}[operator]
+        return value
+
+    def _unary(self) -> Any:
+        if self._peek() == "-":
+            self._take()
+            value = self._unary()
+            return None if value is None else -value
+        return self._primary()
+
+    def _primary(self) -> Any:
+        token = self._take()
+        if token == "(":
+            value = self._expr()
+            self._take(")")
+            return value
+        if token.upper() == "TRUE":
+            return True
+        if token.upper() == "FALSE":
+            return False
+        if re.fullmatch(r"\d+\.\d+", token):
+            return float(token)
+        if token.isdigit():
+            return int(token)
+        if token == "now":
+            return self.now
+        assert "." in token, f"unknown identifier {token!r}"
+        return self.node.get(token.split(".", 1)[1])
+
+
+def return_items(statement: str) -> list[tuple[str, str]]:
+    """``(expression, alias)`` for each RETURN column, in the server's order."""
+    body = statement.split("RETURN", 1)[1]
+    items: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for char in body:
+        if char in "([":
+            depth += 1
+        elif char in ")]":
+            depth -= 1
+        if char == "," and depth == 0:
+            items.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    items.append("".join(current))
+    out: list[tuple[str, str]] = []
+    for item in items:
+        expression, _, alias = " ".join(item.split()).rpartition(" AS ")
+        out.append((expression.strip(), alias.strip()))
+    return out
+
+
+def evaluate(statement: str, nodes: list[dict[str, Any]], now: int = NOW) -> tuple[Any, ...]:
+    """Run one aggregation statement against an in-memory population."""
+    values: list[Any] = []
+    for expression, alias in return_items(statement):
+        assert alias, f"un-aliased RETURN column: {expression!r}"
+        if _COUNT_RE.fullmatch(expression):
+            values.append(len(nodes))
+            continue
+        match = _SUM_CASE_RE.fullmatch(expression)
+        assert match, f"unrecognised aggregate: {expression!r}"
+        values.append(sum(1 for node in nodes if _Cond(match.group(1)).parse(node, now) is True))
+    return tuple(values)
+
+
+def user(
+    *,
+    enabled: bool = True,
+    pwdlastset: float = NOW - 3 * YEAR,
+    lastlogon: float = NOW - 400 * 86400,
+    hasspn: bool = False,
+    dontreqpreauth: bool = False,
+) -> dict[str, Any]:
+    return {
+        "enabled": enabled,
+        "pwdlastset": pwdlastset,
+        "lastlogon": lastlogon,
+        "hasspn": hasspn,
+        "dontreqpreauth": dontreqpreauth,
+    }
+
+
+# A population shaped like the live graph and unbalanced on purpose: most users
+# are disabled, so every predicate that forgets ``u.enabled = TRUE`` puts a
+# numerator over a denominator it does not belong to and prints above 100%.
+POPULATION: list[dict[str, Any]] = [
+    *[user() for _ in range(40)],
+    *[
+        user(enabled=False, pwdlastset=NOW - 12 * YEAR, lastlogon=NOW - 4000 * 86400)
+        for _ in range(60)
+    ],
+    # "never set" sentinels, which the NOT ... IN [-1.0, 0.0] guards drop.
+    *[user(pwdlastset=-1.0, lastlogon=-1.0) for _ in range(5)],
+    *[
+        user(
+            pwdlastset=NOW - 100 * 86400,
+            lastlogon=NOW - 10 * 86400,
+            hasspn=True,
+            dontreqpreauth=True,
+        )
+        for _ in range(3)
+    ],
+    *[
+        user(pwdlastset=NOW - 100 * 86400, lastlogon=NOW - 10 * 86400, hasspn=True)
+        for _ in range(4)
+    ],
+    *[
+        user(
+            enabled=False,
+            pwdlastset=NOW - 12 * YEAR,
+            lastlogon=NOW - 4000 * 86400,
+            hasspn=True,
+            dontreqpreauth=True,
+        )
+        for _ in range(2)
+    ],
+]
+
+# 34 computers, one of them LAPS-managed: the live GHOST/WRAITH ratio, and the
+# one that reads 97.06% instead of 2.94% if ``c.haslaps = TRUE`` flips.
+COMPUTERS: list[dict[str, Any]] = [
+    {"haslaps": True},
+    *[{"haslaps": False} for _ in range(33)],
+]
+
+# What the server returns for POPULATION/COMPUTERS, recomputed by hand from the
+# clauses each alias is built from. Pinned so a predicate change has to explain
+# itself here rather than in a number nobody looks at.
+EXPECTED_COUNTS: dict[str, int] = {
+    "users_all": 114,
+    "users_enabled": 52,
+    "users_disabled": 62,
+    "stale_all": 102,
+    "stale_enabled": 40,
+    "users_spn": 7,
+    "users_asrep": 3,
+    "pwd_gt_1y": 40,
+    "pwd_gt_2y": 40,
+    "pwd_gt_5y": 0,
+    "pwd_gt_10y": 0,
+    "computers_all": 34,
+    "computers_laps": 1,
+    "users_da": 5,
+}
+
+
+def graph_connection(
+    *,
+    users: list[dict[str, Any]] | None = None,
+    computers: list[dict[str, Any]] | None = None,
+    da: int = EXPECTED_COUNTS["users_da"],
+) -> MagicMock:
+    """A connection that answers by evaluating the Cypher it was handed."""
+    population = POPULATION if users is None else users
+    machines = COMPUTERS if computers is None else computers
+
+    def dispatch(query: str) -> list[Any]:
+        if "count(u) AS users_all" in query:
+            return [evaluate(query, population)]
+        if "count(c) AS computers_all" in query:
+            return [evaluate(query, machines)]
+        return [(da,)]
+
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query = MagicMock(side_effect=dispatch)
+    return connection
+
+
+# ---------------------------------------------------------------------------
 # Bug 1 — the domain filter never reached a single statistics query
 # ---------------------------------------------------------------------------
 
@@ -233,19 +506,6 @@ def test_a_roasting_numerator_counts_the_population_it_is_divided_by(count_key: 
     render(connection)
     clause = user_statement(connection).split(f"AS {count_key}")[0].rsplit("sum(CASE WHEN", 1)[1]
     assert "u.enabled = TRUE" in clause, clause
-
-
-def test_no_percentage_can_exceed_one_hundred_percent() -> None:
-    """Every numerator's population is its denominator's, so this is arithmetic."""
-    text = render(
-        fake_connection(
-            user_row=(7, 2, 4, 4, 2, 1, 0, 2, 2, 0, 0), computer_row=(1, 0), da_row=(2,)
-        ),
-        DOMAIN,
-    )
-    for label, cell in percentages(text).items():
-        if re.fullmatch(r"\d+(\.\d+)?", cell):
-            assert float(cell) <= 100.0, (label, cell)
 
 
 # ---------------------------------------------------------------------------
@@ -351,8 +611,10 @@ def test_an_unreadable_cell_is_named_rather_than_passed_off_as_a_genuine_zero() 
     assert "users_all: unreadable str" in reported
     assert "computers_all: unreadable object" in reported
     assert "computers_laps: unreadable list" in reported
-    # core reads self.failures to tell an incomplete run from a clean one, and
-    # the operator reading the table needs to see it next to the zeroes.
+    # Nothing on this branch reads self.failures: the printed line is the only
+    # signal an operator gets, and main.py writes the transcript carrying it only
+    # when "txt" is among --report -- so `--quiet -r json` still exits 0 with a
+    # table of zeroes. Wave 3 adds the consumer that maps the record to exit 3.
     assert "13 statistic(s) could not be read" in text
 
 
@@ -439,25 +701,6 @@ def test_a_dict_row_missing_a_key_reads_as_zero() -> None:
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        (7, 7),
-        (7.9, 7),
-        ("7", 7),
-        (None, 0),
-        (True, 1),
-        (False, 0),
-        ("", 0),
-        ("banana", 0),
-        (object(), 0),
-        ([], 0),
-    ],
-)
-def test_as_int_never_raises(value: object, expected: int) -> None:
-    assert _as_int(value) == expected
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
         (7, (7, None)),
         (0, (0, None)),
         (False, (0, None)),
@@ -483,3 +726,141 @@ def test_read_int_says_why_a_zero_is_a_zero(value: object, expected: tuple) -> N
 )
 def test_column_never_raises(row: object, index: int, expected: object) -> None:
     assert _column(row, index) == expected
+
+
+# ---------------------------------------------------------------------------
+# What the aggregation expressions actually count
+# ---------------------------------------------------------------------------
+
+
+def test_every_aggregate_counts_the_population_its_clause_describes() -> None:
+    """The table, evaluated against a population instead of a canned tuple.
+
+    Nothing reached the ``CASE WHEN`` bodies before this: ``dispatch`` matched a
+    substring of one RETURN alias and answered with a fixed row, so every
+    predicate in the two batched statements was unpinned. Deleting
+    ``u.enabled = TRUE`` from the password-age buckets took live ``pwd_gt_1y``
+    from 72 to 81 over a ``users_enabled`` denominator of 74 — 109.46% — with
+    all 2040 tests still green.
+    """
+    parsed = totals(render(graph_connection()))
+    assert {key: parsed[label_for(key)] for key in EXPECTED_COUNTS} == EXPECTED_COUNTS
+
+
+def test_the_percentage_column_is_pinned_against_that_population() -> None:
+    """Counts and percentages fail independently: a numerator can be right while
+    the denominator it is divided by belongs to another population."""
+    assert percentages(render(graph_connection())) == {
+        "All users": "N/A",
+        "All users (enabled)": "45.61",
+        "All users (disabled)": "54.39",
+        "Users with 'domain admins' rights (enabled only)": "9.62",
+        "Not logged (all) since 6 months": "89.47",
+        "Not logged (enabled) since 6 months": "76.92",
+        "Password not changed > 1 y (enabled only)": "76.92",
+        "Password not changed > 2 y (enabled only)": "76.92",
+        "Password not changed > 5 y (enabled only)": "0.0",
+        "Password not changed > 10 y (enabled only)": "0.0",
+        "Users with SPN (enabled only)": "13.46",
+        "Users with AS REP ROAST (enabled only)": "5.77",
+        "All Computers": "N/A",
+        "LAPS Computers": "2.94",
+    }
+
+
+def test_no_percentage_can_exceed_one_hundred_percent() -> None:
+    """Two thirds of this population is disabled, so any numerator that forgets
+    ``u.enabled = TRUE`` while sitting over ``users_enabled`` breaks 100% here.
+    The hand-picked fixture row this used to render could not: it was numbers,
+    and the bug is in the Cypher."""
+    for label, cell in percentages(render(graph_connection())).items():
+        if re.fullmatch(r"\d+(\.\d+)?", cell):
+            assert float(cell) <= 100.0, (label, cell)
+
+
+@pytest.mark.parametrize(
+    "count_key",
+    [
+        spec.count_key
+        for spec in _STAT_SPECS
+        if spec.denom_key == "users_enabled" and spec.count_key in _USER_COUNT_KEYS
+    ],
+)
+def test_a_numerator_over_users_enabled_is_itself_scoped_to_enabled_users(count_key: str) -> None:
+    """Derived from _STAT_SPECS, not listed: a row added with an ``users_enabled``
+    denominator and an unscoped numerator is the >100% bug, every time."""
+    connection = graph_connection()
+    render(connection)
+    clause = user_statement(connection).split(f"AS {count_key}")[0].rsplit("sum(CASE WHEN", 1)[1]
+    assert "u.enabled = TRUE" in clause, clause
+
+
+def test_laps_coverage_counts_the_computers_that_have_laps() -> None:
+    """``c.haslaps = TRUE`` -> ``FALSE`` prints live coverage of 2.94% as 97.06%:
+    a plausible-looking security number that is exactly inverted."""
+    text = render(graph_connection())
+    assert totals(text)["LAPS Computers"] == 1
+    assert percentages(text)["LAPS Computers"] == "2.94"
+
+
+def test_the_disabled_row_counts_disabled_users() -> None:
+    """``u.enabled = FALSE`` -> ``TRUE`` printed the enabled count under the
+    disabled label — live, 22 became 74."""
+    parsed = totals(render(graph_connection()))
+    assert parsed[label_for("users_disabled")] == 62
+    assert parsed[label_for("users_enabled")] == 52
+    assert parsed[label_for("users_disabled")] + parsed[label_for("users_enabled")] == 114
+
+
+def test_the_bucket_boundaries_are_years_and_the_stale_window_is_six_months() -> None:
+    """``_SECS_PER_DAY = 86400`` -> ``8640`` took live ``pwd_gt_10y`` from 0 to 72
+    and turned "not logged since 6 months" into "not logged since 18 days"."""
+    parsed = totals(render(graph_connection()))
+    assert parsed[label_for("pwd_gt_1y")] == 40
+    assert parsed[label_for("pwd_gt_10y")] == 0
+    assert parsed[label_for("stale_enabled")] == 40
+    # A 3-year-old password is over the 1y and 2y lines and under the 5y one.
+    assert parsed[label_for("pwd_gt_2y")] == 40
+    assert parsed[label_for("pwd_gt_5y")] == 0
+
+
+def test_a_never_set_timestamp_is_not_an_ancient_one() -> None:
+    """``NOT u.pwdlastset IN [-1.0, 0.0]``: BloodHound writes -1.0 for "never",
+    and -1.0 is older than every cutoff, so dropping the guard ages five
+    never-logged-on accounts into every bucket at once."""
+    parsed = totals(render(graph_connection()))
+    assert parsed[label_for("pwd_gt_1y")] == 40
+    assert parsed[label_for("stale_all")] == 102
+
+
+def test_the_evaluating_harness_refuses_a_clause_it_cannot_read() -> None:
+    """A reader that answered ``True`` for anything it did not understand would
+    make every assertion above vacuous the first time a clause changed shape."""
+    with pytest.raises(AssertionError):
+        evaluate("RETURN sum(CASE WHEN u.enabled STARTS WITH 'x' THEN 1 ELSE 0 END) AS n", [user()])
+    with pytest.raises(AssertionError):
+        evaluate("RETURN collect(u) AS n", [user()])
+    with pytest.raises(AssertionError):
+        evaluate(
+            "RETURN sum(CASE WHEN u.enabled = TRUE OR u.owned = TRUE THEN 1 ELSE 0 END) AS n",
+            [user()],
+        )
+
+
+def test_a_missing_property_is_null_and_null_never_reaches_the_then_branch() -> None:
+    """Cypher's three-valued logic, which is why an absent property is not a
+    zero: ``NOT null`` is null, and only true counts."""
+    statement = (
+        "RETURN sum(CASE WHEN u.enabled = TRUE THEN 1 ELSE 0 END) AS a, "
+        "sum(CASE WHEN NOT u.lastlogon IN [-1.0, 0.0] THEN 1 ELSE 0 END) AS b"
+    )
+    assert evaluate(statement, [{}, {"enabled": True, "lastlogon": 5.0}]) == (1, 1)
+
+
+def test_an_unreadable_statistic_is_logged_as_well_as_printed(caplog: Any) -> None:
+    """Two independent traces of the same loss. Nothing on this branch reads the
+    failure list, so without the log record the only trace is a line on stdout."""
+    with caplog.at_level(logging.WARNING, logger="queries.stats"):
+        run(fake_connection(user_row=("banana",) * 11))
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("users_all" in message and "unreadable str" in message for message in warnings)

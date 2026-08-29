@@ -34,8 +34,11 @@ _PWD_AGE_BUCKET_YEARS = (1, 2, 5, 10)
 # already passed the ``[A-Za-z0-9._-]`` allow-list.
 _DOMAIN_VALUE_RE = re.compile(r'\{domain: "([^"]+)"\}')
 
-# ``kind`` under which an unreadable aggregate is filed in BaseQuery.failures,
-# which is what core reads to tell an incomplete run from a clean one.
+# ``kind`` under which an unreadable aggregate is filed in BaseQuery.failures.
+# Nothing on this branch reads that record: the only thing an operator sees is
+# the line execute() prints below, and main.py captures the transcript carrying
+# it only when "txt" is among --report, so ``--quiet -r json`` exits 0 with a
+# table of zeroes. Wave 3 adds the consumer that turns it into an exit code.
 _STAT_FAILURE = "stats"
 
 
@@ -120,11 +123,6 @@ def _read_int(value: Any) -> tuple[int, str | None]:
         return int(value), None
     except (TypeError, ValueError):
         return 0, f"unreadable {type(value).__name__}"
-
-
-def _as_int(value: Any) -> int:
-    """The count alone, for callers that have nowhere to report the reason."""
-    return _read_int(value)[0]
 
 
 def _format_pct(part: int, total: int) -> float | str:
