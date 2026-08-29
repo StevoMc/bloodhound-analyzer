@@ -6,8 +6,9 @@ from datetime import datetime, timedelta
 
 from queries._registry import register_query
 from queries.base import BaseQuery
-from queries.constants import DOMAIN_ADMIN_RIDS_RE, MIN_VALID_LASTLOGON_TS
+from queries.constants import DOMAIN_ADMIN_RIDS_RE
 from utils.formatting import print_critical, print_no_findings
+from utils.timestamp import _now, describe_lastlogon
 
 
 @register_query("stale_accounts", critical=True)
@@ -82,18 +83,21 @@ class StaleAccountsQuery(BaseQuery):
             name, lastlogon, _enabled, owned = row[:4]
             if name is None:
                 return
-            # BloodHound uses NULL, 0, -1 OR a sentinel near epoch (e.g. 1)
-            # to mean "never logged in". Anything before 2000-01-01 is bogus.
-            if lastlogon is None or lastlogon <= 0 or int(lastlogon) < MIN_VALID_LASTLOGON_TS:
-                detail = "never logged in"
-                days: int | None = None
+            # NULL, 0, -1 and pre-2000 sentinels all mean "never logged in";
+            # anything else unreadable must stay distinguishable from that.
+            age, epoch = describe_lastlogon(lastlogon)
+            days: int | None = None
+            if epoch is None:
+                detail = "never logged in" if age == "NEVER" else "last logon unreadable"
             else:
-                days = int((datetime.now().timestamp() - lastlogon) / 86400)
+                # Through the shared clock seam: this number is persisted to
+                # every report format, so it has to be assertable.
+                days = int((_now().timestamp() - epoch) / 86400)
                 detail = f"last logon {days} days ago"
             extra: dict[str, object] = {"account_kind": obj_type}
             if days is not None:
                 extra["days_since_logon"] = days
-                extra["lastlogon_ts"] = int(lastlogon)
+                extra["lastlogon_ts"] = epoch
             print_critical(
                 f"Stale {obj_type}",
                 source=name,

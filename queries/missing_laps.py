@@ -8,6 +8,7 @@ from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import MIN_VALID_LASTLOGON_TS
 from utils.formatting import print_critical, print_no_findings
+from utils.timestamp import describe_lastlogon
 
 
 @register_query("missing_laps", critical=True)
@@ -49,10 +50,9 @@ class MissingLAPSQuery(BaseQuery):
             name, os_name, lastlogon, owned = row[:4]
             if name is None:
                 return
-            try:
-                ts = int(lastlogon) if lastlogon is not None else 0
-            except (TypeError, ValueError):
-                ts = 0
+            # 0 for anything the shared normaliser rejects (NULL, sentinels,
+            # FILETIME garbage) so a bogus stamp never reads as "in use".
+            ts = describe_lastlogon(lastlogon)[1] or 0
             active = ts >= MIN_VALID_LASTLOGON_TS and ts >= cutoff
             flags = []
             if active:
