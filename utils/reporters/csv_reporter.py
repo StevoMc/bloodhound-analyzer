@@ -65,7 +65,11 @@ def _finding_row(f: Finding) -> list[str]:
         _safe(f.source),
         _safe(f.target),
         _safe(f.domain),
-        _safe(", ".join(f.flags)),
+        # Strip each flag *before* joining, as txt and html do. Stripping the
+        # joined string let a trailing CSI introducer in one flag consume the
+        # ", " separator plus the head of the next one — "ACTIVE, Windows\x1b[, OWNED"
+        # became "ACTIVE, Windows 10WNED", deleting the OWNED evidence marker.
+        _safe(", ".join(strip_ansi(flag) for flag in f.flags)),
         _safe(f.detail),
         # _safe cannot fire on today's _extra_cell — json.dumps always leads
         # with "{" and ensure_ascii escapes every control byte — but it is one

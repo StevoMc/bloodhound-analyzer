@@ -1,6 +1,8 @@
 """Tests for the multi-format reporters."""
 
+import ast
 import csv
+import dataclasses
 import json
 import os
 import re
@@ -1434,6 +1436,20 @@ def test_csv_formula_lead_behind_an_ansi_prefix_is_still_prefixed(tmp_path: Path
         for lead in ("=", "+", "-", "@", "\t", "\r", "\n"):
             assert _safe(prefix + lead + "1+1") == "'" + lead + "1+1", (prefix, lead)
 
+    # The excluded prefixes need their own assertion, or nothing pins the
+    # mechanism that replaced them (round 5). An OSC body survives as inert
+    # text, so the cell leads with that text and Excel already treats it as a
+    # string — no quote needed, and adding one would corrupt the evidence.
+    for prefix in ("\x1b]0;title\x07", "\x9d0;t\x9c", "\x9b0m"):
+        for lead in ("=", "+", "-", "@", "\t", "\r", "\n"):
+            body = strip_ansi(prefix)
+            assert _safe(prefix + lead + "1+1") == body + lead + "1+1", (prefix, lead)
+            assert not _safe(prefix + lead + "1+1").startswith("'"), (prefix, lead)
+    assert _safe("\x1b]0;title\x07=1+1") == "0;title=1+1"
+    # An OSC with an empty body leaves nothing in front of the lead, so the
+    # cell does still start with "=" and the quote is still required.
+    assert _safe("\x1b]\x07=1+1") == "'=1+1"
+
     finding = Finding(query="q", severity="critical", title="t", source="\x1b[0m" + _INJECTION_BAIT)
     CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
     rows = _read_csv(tmp_path / "findings.csv")
@@ -1648,13 +1664,14 @@ def test_html_copy_json_never_matches_rows_by_payload_bytes(tmp_path: Path):
     # A short copy must never render as a plain success.
     assert "Copied ${got} of ${visibleRows.length} finding(s)" in _JS
     # Two more source-text pins (round 4). Both mutants survive the whole suite
-    # because nothing here executes the JS, and both are silent evidence errors:
+    # because nothing here executes the JS. Only the first is a *silent* error:
     # dropping ":not(.hidden)" makes Copy JSON ignore the active filter and copy
     # *more* than the analyst sees, which the shortfall toast above can never
     # catch — visibleRows is the sole source of both `want` and that denominator,
-    # so an over-copy still reports got === visibleRows.length. And `want.add(i)`
+    # so an over-copy still reports got === visibleRows.length. `want.add(i)`
     # without Number() stores the dataset string, which never equals the numeric
-    # filter index, so the clipboard gets 0 findings.
+    # filter index, so the clipboard gets 0 findings — loudly, via the shortfall
+    # toast ("Copied 0 of 1 finding(s)"); the pin keeps it from regressing at all.
     assert "tbody tr:not(.hidden)" in _JS
     assert "want.add(Number(i))" in _JS
 
@@ -2082,3 +2099,301 @@ def test_atomic_write_bytes_cleans_temp_on_keyboard_interrupt(tmp_path: Path, mo
     with pytest.raises(KeyboardInterrupt):
         atomic_write_bytes(tmp_path / "blob.bin", b"data")
     assert _temp_leftovers(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# Round 5 — "concatenate independent attacker-controlled values, then strip
+# once". Four reporter sites built one string out of several AD fields and
+# ANSI-stripped the result: a sequence introducer left dangling at the end of
+# one value then consumed the separator and the head of the next. txt and the
+# HTML flag badges already stripped each element first; these did not.
+# ---------------------------------------------------------------------------
+
+
+# The operating-system string a computer account writes about itself, ending in
+# a CSI introducer with no final byte yet. ", O" completes it: "," (0x2c) and
+# " " (0x20) are CSI intermediate bytes and "O" (0x4f) a valid final byte.
+_LAPS_OS = "Windows 10\x1b["
+_LAPS_FLAGS = ("ACTIVE", _LAPS_OS, "OWNED")
+_LAPS_FLAGS_RENDERED = "ACTIVE, Windows 10, OWNED"
+
+
+def _laps_finding() -> Finding:
+    return Finding(
+        query="missing_laps",
+        severity="critical",
+        title="Computer without LAPS",
+        source="WS01.CORP.LOCAL",
+        domain="CORP.LOCAL",
+        flags=_LAPS_FLAGS,
+    )
+
+
+def test_csv_flags_are_stripped_before_they_are_joined(tmp_path: Path):
+    """HIGH (round 5): ``_safe(", ".join(f.flags))`` deleted the OWNED marker.
+
+    ``queries/missing_laps.py`` appends ``str(c.operatingsystem)`` to ``flags``
+    and ``"OWNED"`` on the next line, and its Cypher constrains ``haslaps``,
+    ``enabled`` and ``name`` — never the OS attribute. A computer account writes
+    its own ``operatingSystem`` and SharpHound collects it verbatim, so the
+    dangling ``\\x1b[`` is attacker-supplied. Stripping the *joined* string let
+    it eat ``", O"``: ``findings.csv`` and ``findings/missing_laps.csv`` read
+    ``ACTIVE, Windows 10WNED`` while ``report.txt``, ``report.json`` and
+    ``report.html`` all kept the marker. An analyst grepping the CSV deliverable
+    for OWNED misses an already-compromised host, and the six artifacts disagree
+    about the same finding.
+    """
+    from utils.reporters.csv_reporter import _FINDING_HEADER
+
+    CsvReporter().write(_one_finding_summary(_laps_finding()), _ctx(tmp_path))
+
+    for path in (tmp_path / "findings.csv", tmp_path / "findings" / "missing_laps.csv"):
+        cell = _read_csv(path)[1][_FINDING_HEADER.index("flags")]
+        assert cell == _LAPS_FLAGS_RENDERED, path.name
+        assert "OWNED" in cell, path.name
+
+
+def test_md_flags_are_stripped_before_they_are_joined(tmp_path: Path):
+    """HIGH (round 5), the Markdown half of the same site: ``_esc(', '.join(...))``
+    dropped the OWNED marker from ``report.md`` for the same payload."""
+    MarkdownReporter().write(_one_finding_summary(_laps_finding()), _ctx(tmp_path))
+
+    row = _md_findings_rows((tmp_path / "report.md").read_text(encoding="utf-8"))[0]
+    assert row[5] == _LAPS_FLAGS_RENDERED
+    assert "OWNED" in row[5]
+
+
+def test_html_search_blob_is_stripped_before_it_is_joined(tmp_path: Path):
+    """MEDIUM (round 5): ``_search_blob`` joins nine fields with " " — 0x20, a
+    CSI *intermediate* byte — and stripped the whole blob once.
+
+    With a title ending in ``\\x1b[`` the separator and the first character of
+    ``source`` were eaten, so ``data-search`` lost the ``w`` of ``ws01``. The
+    Source cell still rendered ``WS01.CORP.LOCAL``, but an analyst typing
+    ``ws01`` into the filter matched nothing, ``filterRows`` added ``.hidden``,
+    and Copy JSON then correctly omitted a row the analyst could see.
+    """
+    finding = Finding(
+        query="kerberoast",
+        severity="critical",
+        title="Kerberoastable\x1b[",
+        source="WS01.CORP.LOCAL",
+        domain="CORP.LOCAL",
+    )
+    row = _finding_rows(_html_for(_one_finding_summary(finding), tmp_path))[0]
+
+    assert "ws01.corp.local" in row["data-search"]
+    assert "kerberoastable" in row["data-search"]
+    # The rendered cell and the search index must agree about the same row.
+    assert "WS01.CORP.LOCAL" in _html_for(_one_finding_summary(finding), tmp_path)
+
+
+def test_html_finding_key_keeps_every_field_separator(tmp_path: Path):
+    """Round 5, the fourth site: ``"\\x1f".join((query, severity, title, source,
+    target))`` was stripped after joining.
+
+    ``\\x1f`` is neither a CSI parameter nor an intermediate byte, so no value
+    can be eaten across the boundary — but the ``\\x1b[\\s\\S]?`` alternative
+    matches ESC plus *any* single character, so a field ending in a lone ESC
+    swallowed the separator itself. ``title="TITLE\\x1b"`` with ``source="SRC"``
+    then produced the same key as ``title="TITLESRC"`` with an empty source:
+    two different findings, one identity.
+    """
+    finding = Finding(query="q", severity="critical", title="TITLE\x1b", source="SRC", target="TGT")
+    row = _finding_rows(_html_for(_one_finding_summary(finding), tmp_path))[0]
+
+    assert row["data-finding-key"] == "\x1f".join(("q", "critical", "TITLE", "SRC", "TGT"))
+    assert row["data-finding-key"].count("\x1f") == 4
+
+
+# Every prefix here is a sequence introducer left dangling at the end of a
+# value: the first three are CSI openers still waiting for a final byte, the
+# last a lone ESC. All four reach past their own field when the strip happens
+# after the join.
+_DANGLING_INTRODUCERS = ("\x1b[", "\x1b[0;", "\x1b[?1", "\x1b")
+
+_FINDING_FIELD_NAMES = tuple(f.name for f in dataclasses.fields(Finding))
+
+
+def _sentinel_finding(carrier: str, dangling: str) -> tuple[Finding, tuple[str, ...]]:
+    """A finding whose every field carries its own alphabetic sentinel.
+
+    ``dangling`` is appended to ``carrier``. Field kinds are read off the
+    dataclass, so a field added to :class:`Finding` later is covered without
+    anyone remembering to extend this list.
+    """
+    words = iter("ALFA BRAVO CHARLIE DELTA ECHO FOXTROT GOLF HOTEL INDIA JULIETT KILO LIMA".split())
+    sentinels: list[str] = []
+
+    def token() -> str:
+        sentinels.append(f"{next(words)}MARK")
+        return sentinels[-1]
+
+    values: dict[str, Any] = {}
+    for fld in dataclasses.fields(Finding):
+        annotation = str(fld.type)
+        if annotation.startswith("tuple"):
+            values[fld.name] = (token(), token(), token())
+        elif annotation.startswith(("Mapping", "dict")):
+            values[fld.name] = {token(): token()}
+        else:
+            values[fld.name] = token()
+
+    # A sentinel's first character is a letter, i.e. a valid CSI final byte, so
+    # a dangling introducer in the field before it eats the separator and that
+    # letter — the whole token then no longer appears in the artifact.
+    carried = values[carrier]
+    if isinstance(carried, tuple):
+        values[carrier] = (carried[0] + dangling, *carried[1:])
+    elif isinstance(carried, dict):
+        values[carrier] = {k + dangling: v for k, v in carried.items()}
+    else:
+        values[carrier] = carried + dangling
+    return Finding(**values), tuple(sentinels)
+
+
+@pytest.mark.parametrize("dangling", _DANGLING_INTRODUCERS)
+@pytest.mark.parametrize("carrier", _FINDING_FIELD_NAMES)
+def test_no_reporter_lets_one_field_eat_the_next_across_a_join(
+    tmp_path: Path, carrier: str, dangling: str
+):
+    """Round 5, the general property, end to end: nothing an attacker puts at
+    the end of one field may delete any part of another.
+
+    This is what the suite was missing — the three sites the review found were
+    found by reading, not by a failing test. Sweeping every field against every
+    artifact catches the next join too: before the fix this failed 34 times
+    (flags in ``findings.csv``/``findings/<q>.csv``/``report.md``, seven
+    carriers in ``data-search``, four in ``data-finding-key``) and passed for
+    ``report.txt`` and ``report.json``, which already strip per element.
+    """
+    from utils.reporters.writer import ReportWriter
+
+    finding, sentinels = _sentinel_finding(carrier, dangling)
+    report = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow(finding.query, finding.severity, 1, 1, 0),),
+        findings=(finding,),
+    )
+    ReportWriter(["txt", "csv", "md", "json", "html"]).write_all(report, tmp_path)
+
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    per_query = next(iter((tmp_path / "findings").glob("*.csv")))
+    artifacts = {
+        "report.txt": (tmp_path / "report.txt").read_text(encoding="utf-8"),
+        "findings.csv": (tmp_path / "findings.csv").read_text(encoding="utf-8"),
+        f"findings/{per_query.name}": per_query.read_text(encoding="utf-8"),
+        "report.md": (tmp_path / "report.md").read_text(encoding="utf-8"),
+        "report.json": (tmp_path / "report.json").read_text(encoding="utf-8"),
+        "report.html": html,
+    }
+    for name, text in artifacts.items():
+        for sentinel in sentinels:
+            assert sentinel in text, (name, carrier, dangling, sentinel)
+        assert "\x1b" not in text and "\x07" not in text, name
+        assert not any("\x80" <= ch <= "\x9f" for ch in text), name
+
+    # Two HTML joins carry no visible text of their own, so the loop above
+    # cannot see them: the free-text index and the row's rendered identity.
+    (row,) = _finding_rows(html)
+    for sentinel in sentinels:
+        assert sentinel.lower() in row["data-search"], (carrier, dangling, sentinel)
+    assert row["data-finding-key"].count("\x1f") == 4, (carrier, dangling)
+
+
+# The four sites above were all the same source shape: a ``str.join`` of raw
+# fields handed to a sanitiser. The behavioural test proves today's reporters
+# are clean; this one refuses the shape itself, so a join added to a *new*
+# field — or one whose loss the sentinels happen not to reach — is caught in
+# the source rather than in an operator's deliverable.
+_SANITISERS = frozenset({"strip_ansi", "_esc", "_safe"})
+
+
+def _callee(node: ast.Call) -> str | None:
+    fn = node.func
+    if isinstance(fn, ast.Name):
+        return fn.id
+    return fn.attr if isinstance(fn, ast.Attribute) else None
+
+
+def _sanitises(node: ast.AST) -> bool:
+    """True if ``node`` applies a sanitiser anywhere inside itself."""
+    return any(isinstance(n, ast.Call) and _callee(n) in _SANITISERS for n in ast.walk(node))
+
+
+def _joins_raw(node: ast.AST, tainted: set[str]) -> bool:
+    """True if ``node`` builds one string out of parts that were never stripped."""
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and _callee(sub) == "join" and not _sanitises(sub.args[0]):
+            return True
+        if isinstance(sub, ast.Name) and sub.id in tainted:
+            return True
+        if isinstance(sub, ast.Call) and _callee(sub) in tainted:
+            return True
+    return False
+
+
+def _strip_after_join_sites(source: str, filename: str) -> list[str]:
+    """Every ``sanitiser(<join of unstripped parts>)`` in one reporter module.
+
+    Locals and helper functions carry the taint, so ``blob = " ".join(fields)``
+    followed by ``_esc(blob)`` and ``_esc(_search_blob(f))`` are both found —
+    the second is how the HTML free-text index hid it.
+    """
+    tree = ast.parse(source)
+    functions = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    tainted: set[str] = set()
+    while True:
+        before = set(tainted)
+        for fn in functions:
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Assign) and _joins_raw(node.value, tainted):
+                    tainted.update(t.id for t in node.targets if isinstance(t, ast.Name))
+                elif isinstance(node, ast.Return) and node.value is not None:
+                    if _joins_raw(node.value, tainted):
+                        tainted.add(fn.name)
+        if tainted == before:
+            break
+
+    return sorted(
+        {
+            f"{filename}:{node.lineno} {ast.unparse(node)[:90]}"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and _callee(node) in _SANITISERS
+            for arg in node.args
+            if _joins_raw(arg, tainted)
+        }
+    )
+
+
+def test_no_reporter_strips_after_joining_unstripped_fields():
+    """Round 5, the property itself: strip each element, then join.
+
+    Before the fix this reported four sites — ``csv_reporter._finding_row``,
+    ``md_reporter._findings_section``, ``html_reporter._search_blob`` (through
+    the helper) and the ``\\x1f`` row key. A future author who joins a new pair
+    of fields and sanitises the result fails here without having to guess which
+    sentinel would have gone missing.
+    """
+    import utils.reporters
+
+    package = Path(utils.reporters.__file__).parent
+    modules = sorted(package.glob("*.py"))
+    assert [p.name for p in modules] == [
+        "__init__.py",
+        "base.py",
+        "csv_reporter.py",
+        "html_reporter.py",
+        "json_reporter.py",
+        "md_reporter.py",
+        "txt_reporter.py",
+        "writer.py",
+    ], "a new reporter module must be swept too"
+
+    offenders = [
+        site
+        for module in modules
+        for site in _strip_after_join_sites(module.read_text(encoding="utf-8"), module.name)
+    ]
+    assert offenders == [], offenders

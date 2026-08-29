@@ -723,6 +723,11 @@ def _extra_cell(extra: object) -> str:
 
 def _search_blob(f: Finding) -> str:
     """Lower-cased haystack used by the JS free-text filter."""
+    # Each part is stripped *before* joining: " " (0x20) is a CSI intermediate
+    # byte, so stripping the joined blob let a trailing "\x1b[" in one field eat
+    # the separator and the first character of the next. The Source cell still
+    # rendered "WS01.CORP.LOCAL" while typing "ws01" hid the row, and Copy JSON
+    # then correctly omitted a finding the analyst could see.
     parts = [
         f.query,
         f.severity,
@@ -731,10 +736,10 @@ def _search_blob(f: Finding) -> str:
         f.target,
         f.domain,
         f.detail,
-        " ".join(f.flags),
+        " ".join(strip_ansi(flag) for flag in f.flags),
         _extra_json(f.extra),
     ]
-    return " ".join(p for p in parts if p).lower()
+    return " ".join(strip_ansi(p) for p in parts if p).lower()
 
 
 # ---------------------------------------------------------------------------
@@ -974,7 +979,14 @@ def _findings_section(findings: tuple[Finding, ...]) -> str:
             # Rendered identity of the row, for tooling that reads the DOM. It
             # is ANSI-stripped like every other rendered field, so it must not
             # be matched against the payload, which keeps the raw bytes.
-            fkey = _esc("\x1f".join((f.query, f.severity, f.title, f.source, f.target)))
+            # Stripped per component for the same reason: a field ending in a
+            # lone ESC otherwise swallowed the "\x1f" that separates it from the
+            # next, merging two fields into one ambiguous key.
+            fkey = _esc(
+                "\x1f".join(
+                    strip_ansi(v) for v in (f.query, f.severity, f.title, f.source, f.target)
+                )
+            )
             rows.append(
                 f"<tr data-sev='{_esc(f.severity)}' data-search='{blob}' "
                 f"data-finding-key='{fkey}' data-finding-index='{position}'>"

@@ -129,10 +129,15 @@ def _findings_section(findings: tuple[Finding, ...]) -> list[str]:
         lines.append("| Severity | Title | Source | Target | Domain | Flags | Detail | Extra |")
         lines.append("|---|---|---|---|---|---|---|---|")
         for f in items:
+            # Strip each flag *before* joining, as txt and html do. Stripping the
+            # joined string let a trailing CSI introducer in one flag consume the
+            # ", " separator plus the head of the next one, deleting the OWNED
+            # evidence marker from the table while report.json still carried it.
+            flags = ", ".join(strip_ansi(flag) for flag in f.flags)
             lines.append(
                 f"| {_esc(f.severity)} | {_esc(f.title)} | {_esc(f.source)} "
                 f"| {_esc(f.target)} | {_esc(f.domain)} "
-                f"| {_esc(', '.join(f.flags))} | {_esc(f.detail)} "
+                f"| {_esc(flags)} | {_esc(f.detail)} "
                 f"| {_esc(_extra_cell(f.extra))} |"
             )
         lines.append("")
