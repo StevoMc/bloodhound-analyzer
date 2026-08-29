@@ -1,0 +1,382 @@
+"""The error-propagation contract of ``queries.base.BaseQuery.run_query``.
+
+Wave 1 made ``utils.neo4j.run_query`` raise on a cluster outage. That raise died
+one frame later in ``except Exception: return []``, so a total outage produced
+zero findings, an empty report and exit 0 — the same observable as a clean
+domain, and the answer an operator acts on.
+
+Every test here is a regression around that boundary. The rule the file
+enforces: **an empty result must only ever mean the server answered with
+nothing.** Anything else propagates, and is written down on the query object on
+the way out so a caller that contains it can still report the run as incomplete.
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+from collections.abc import Sequence
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from py2neo.errors import ServiceUnavailable
+
+import core
+import main
+import utils.neo4j as neo4j_mod
+from queries.base import BaseQuery
+from utils.findings import FindingSink
+from utils.neo4j import (
+    Neo4jAuthError,
+    Neo4jConnection,
+    Neo4jConnectionError,
+    Neo4jNetworkError,
+    Neo4jProtocolError,
+)
+from utils.redaction import clear_secrets
+
+_SECRET = "sup3r-s3cret-pw"
+_URL = "bolt://dc01.corp.local:7687"
+
+# Every class utils.neo4j raises when the *service* is at fault, not one
+# statement. All four must escape base.run_query.
+_OUTAGE_CLASSES = [
+    Neo4jConnectionError,
+    Neo4jAuthError,
+    Neo4jNetworkError,
+    Neo4jProtocolError,
+]
+_KIND_FOR = {
+    Neo4jConnectionError: "unknown",
+    Neo4jAuthError: "auth",
+    Neo4jNetworkError: "network",
+    Neo4jProtocolError: "protocol",
+}
+
+
+class Probe(BaseQuery):
+    """A query shaped like the real ones: fetch, then render every row."""
+
+    title = "Probe"
+
+    def execute(self) -> None:
+        rows = self.run_query("MATCH (u:User) RETURN u.name, u.enabled")
+        self.process_rows(rows, self._render, min_columns=2, on_empty=None)
+
+    def _render(self, row: Sequence[Any]) -> None:
+        name, enabled = row[:2]
+        self.record("Probe finding", source=str(name), detail=str(enabled), increment=False)
+
+
+def _connection(**kwargs: Any) -> MagicMock:
+    conn = MagicMock(spec=Neo4jConnection)
+    conn.run_query = MagicMock(**kwargs)
+    return conn
+
+
+def _probe(conn: MagicMock, **kwargs: Any) -> tuple[Probe, FindingSink]:
+    sink = FindingSink()
+    return Probe(connection=conn, sink=sink, **kwargs), sink
+
+
+# ---------------------------------------------------------------------------
+# W1 / W2 — the raise survives the seam
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("exc_class", _OUTAGE_CLASSES)
+def test_w1_every_connection_error_subclass_propagates_from_run_query(exc_class):
+    """W1: ``except Exception: return []`` swallowed all four of these."""
+    query, _ = _probe(_connection(side_effect=exc_class("service down")))
+
+    with pytest.raises(exc_class):
+        query.run_query("MATCH (n) RETURN n")
+
+
+@pytest.mark.parametrize("exc_class", _OUTAGE_CLASSES)
+def test_w1b_the_failure_is_recorded_with_its_classification(exc_class):
+    """The kind lets a caller branch (abort on auth, continue on network)
+    without matching message text."""
+    query, _ = _probe(_connection(side_effect=exc_class("service down")))
+
+    with pytest.raises(exc_class):
+        query.run_query("MATCH (n) RETURN n")
+
+    assert query.failures == [(_KIND_FOR[exc_class], f"{exc_class.__name__}: service down")]
+
+
+@pytest.mark.parametrize("exc_class", _OUTAGE_CLASSES)
+def test_w2_the_error_escapes_execute_without_becoming_data(exc_class):
+    """W2: the failure is not converted into "no findings"."""
+    query, sink = _probe(_connection(side_effect=exc_class("service down")))
+
+    with pytest.raises(exc_class):
+        query.execute()
+
+    assert sink.all() == []
+    assert query.finding_count == 0
+    assert query.failures  # ...but the query knows it failed.
+
+
+# ---------------------------------------------------------------------------
+# W3 — the four observables of the CRITICAL, asserted together
+# ---------------------------------------------------------------------------
+
+
+def test_a_neo4j_outage_is_never_indistinguishable_from_a_clean_domain(monkeypatch, tmp_path):
+    """The bug survived five critic rounds by satisfying each observable alone.
+
+    1. ``run_query`` raises rather than returning ``[]``;
+    2. the outage run never reaches a summary claiming zero findings;
+    3. a caller that *contains* the failure can still tell the two runs apart —
+       the clean run's queries carry no failures, the outage run's all do;
+    4. the process exits non-zero even under ``--fail-on never``.
+    """
+    outage = _connection(side_effect=Neo4jNetworkError("cluster gone"))
+    clean = _connection(return_value=[])
+
+    # (1)
+    query, _ = _probe(outage)
+    with pytest.raises(Neo4jNetworkError):
+        query.run_query("MATCH (n) RETURN n")
+
+    # (2) the analyzer cannot produce a summary at all for an outage run.
+    monkeypatch.setattr(core, "Neo4jConnection", lambda **kw: outage)
+    analyzer = core.BloodHoundAnalyzer(bolt_url=_URL, username="neo4j", password=_SECRET)
+    with pytest.raises(Neo4jConnectionError):
+        analyzer.run_analysis(heavy=False)
+    assert analyzer.summary_data().critical_total == 0  # no findings were captured...
+    # ...and the failure is legible on the query objects, which is what
+    # core._run_one (Wave 3) reads to mark the run incomplete.
+    assert any(q.failures for q in analyzer.queries.values())
+
+    # (3) the same construction over a healthy connection leaves none.
+    monkeypatch.setattr(core, "Neo4jConnection", lambda **kw: clean)
+    healthy = core.BloodHoundAnalyzer(bolt_url=_URL, username="neo4j", password=_SECRET)
+    healthy.run_analysis(heavy=False)
+    assert all(q.failures == [] for q in healthy.queries.values())
+    assert healthy.summary_data().as_dict() != _failed_run_marker(analyzer)
+
+    # (4) all three --fail-on policies, end to end through main().
+    for policy in ("never", "critical", "any"):
+        monkeypatch.setattr(core, "Neo4jConnection", lambda **kw: outage)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", policy, "-o", str(tmp_path)],
+        )
+        assert main.main() != 0, policy
+
+
+def _failed_run_marker(analyzer: core.BloodHoundAnalyzer) -> dict[str, object]:
+    """The summary an incomplete run *would* serialise, plus its failures.
+
+    ``ReportSummary`` has no error channel yet (``utils/findings.py`` is Wave
+    3's; §5.2 of the QA specifies the fields). Until it does, the difference
+    between the two runs lives on the query objects, and this makes the
+    comparison in the test above explicit rather than vacuous.
+    """
+    payload = analyzer.summary_data().as_dict()
+    payload["failures"] = [f for q in analyzer.queries.values() for f in q.failures]
+    return payload
+
+
+@pytest.mark.parametrize("policy", ["never", "critical", "any"])
+def test_w4_an_incomplete_run_never_exits_zero(monkeypatch, tmp_path, policy):
+    """W4: "never fail on findings" is not "never fail on blindness"."""
+    monkeypatch.setattr(
+        core, "Neo4jConnection", lambda **kw: _connection(side_effect=Neo4jNetworkError("gone"))
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", policy, "-o", str(tmp_path)],
+    )
+
+    assert main.main() != 0
+
+
+def test_w4b_a_clean_run_over_the_same_path_still_exits_zero(monkeypatch, tmp_path):
+    """The counterweight: the fix must not make every run fail."""
+    monkeypatch.setattr(core, "Neo4jConnection", lambda **kw: _connection(return_value=[]))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", "never", "-o", str(tmp_path)],
+    )
+
+    assert main.main() == 0
+
+
+# ---------------------------------------------------------------------------
+# W5 / W6 — what stays contained
+# ---------------------------------------------------------------------------
+
+
+def test_w5_a_caller_that_contains_the_error_can_still_run_the_other_queries():
+    """W5 as a *contract*: ``core._run_one`` is Wave 3's, so this pins what
+    base.py must supply for that boundary to be implementable — the exception
+    class to catch, and a per-query record of the failure."""
+    failing, _ = _probe(_connection(side_effect=Neo4jNetworkError("gone")))
+    working, working_sink = _probe(_connection(return_value=[["DA@CORP", True]]))
+
+    ran: list[str] = []
+    for query in (failing, working):
+        try:
+            query.execute()
+        except Neo4jConnectionError:
+            continue
+        ran.append(query.query_name)
+
+    assert ran == ["Probe"]  # the second query ran despite the first failing
+    assert len(working_sink.all()) == 1
+    assert failing.failures and working.failures == []
+
+
+def test_w6_a_rejected_statement_stays_contained(monkeypatch):
+    """W6/A9: one bad statement must not abort a 17-query run.
+
+    ``utils.neo4j`` converts a server-side ``Neo4jError`` into ``[]``; base.py
+    must pass that through untouched rather than escalating it to a raise.
+    """
+    from py2neo.errors import Neo4jError
+
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
+    rejected = Neo4jError("Invalid input", "Neo.ClientError.Statement.SyntaxError")
+    conn.graph.run = MagicMock(side_effect=rejected)
+
+    query, _ = _probe(conn)  # type: ignore[arg-type]
+    assert query.run_query("MATCH bad syntax") == []
+    assert query.failures == []
+
+
+def test_w6b_a_genuinely_empty_result_is_still_an_empty_list():
+    """The other half of W6: a clean domain must not start raising."""
+    query, sink = _probe(_connection(return_value=[]))
+
+    assert query.run_query("MATCH (n) RETURN n") == []
+    assert query.failures == []
+    query.execute()
+    assert sink.all() == []
+
+
+# ---------------------------------------------------------------------------
+# W7 / W8 / W9 — BaseException and the resource errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("exc_class", [KeyboardInterrupt, SystemExit])
+def test_w7_w8_base_exceptions_propagate_and_are_not_recorded_as_query_failures(exc_class):
+    """W7/W8: an operator's Ctrl-C is not a query failure, and must never be
+    caught. Asserting ``failures == []`` also kills an ``except BaseException``
+    that re-raises."""
+    query, _ = _probe(_connection(side_effect=exc_class()))
+
+    with pytest.raises(exc_class):
+        query.run_query("MATCH (n) RETURN n")
+    assert query.failures == []
+
+
+@pytest.mark.parametrize(
+    "exc_class",
+    [MemoryError, RuntimeError, AttributeError, TypeError, OSError, ValueError],
+)
+def test_w9_no_connector_error_is_ever_reported_as_zero_findings(exc_class):
+    """W9/A7/A8: a 100k-row MemoryError, or a duck-typed connection raising
+    AttributeError, both used to end as "no findings"."""
+    query, sink = _probe(_connection(side_effect=exc_class("boom")))
+
+    with pytest.raises(exc_class):
+        query.execute()
+    assert sink.all() == []
+    assert query.failures == [(exc_class.__name__, f"{exc_class.__name__}: boom")]
+
+
+# ---------------------------------------------------------------------------
+# W11 / W12
+# ---------------------------------------------------------------------------
+
+
+def test_w11_a_connection_error_from_a_row_handler_escapes_the_allowlist():
+    """W11: ``process_rows`` swallows ValueError/TypeError/IndexError only. A
+    connection dying mid-render is not a malformed row."""
+
+    class Dying(BaseQuery):
+        title = "Dying"
+
+        def execute(self) -> None:
+            self.process_rows([[1, 2], [3, 4]], self._render, min_columns=2, on_empty=None)
+
+        def _render(self, row: Sequence[Any]) -> None:
+            raise Neo4jNetworkError("connection dropped mid-render")
+
+    query = Dying(connection=_connection(return_value=[]))
+    with pytest.raises(Neo4jNetworkError):
+        query.execute()
+
+
+def test_w12_a_credentialed_failure_message_never_reaches_a_log_handler(monkeypatch, caplog):
+    """W12/A14: utils.neo4j masks its own secrets before raising; pin that the
+    masked text is what base.py logs, and that base.py adds nothing back."""
+    clear_secrets()
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
+    conn.graph.run = MagicMock(side_effect=ServiceUnavailable(f"auth {_SECRET} refused"))
+
+    query, _ = _probe(conn)  # type: ignore[arg-type]
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(Neo4jConnectionError):
+            query.run_query("MATCH (n) RETURN n")
+
+    assert _SECRET not in caplog.text
+    assert _SECRET not in "".join(f"{kind}{msg}" for kind, msg in query.failures)
+    clear_secrets()
+
+
+# ---------------------------------------------------------------------------
+# RISK-2 / B-2 — total row failure at the BaseQuery seam
+# ---------------------------------------------------------------------------
+
+
+def test_b2_a_query_whose_every_row_failed_is_marked_failed_not_empty(capsys):
+    """B-2/RISK-2, end to end at the seam the 17 queries actually use.
+
+    ``py2neo.Record`` subclasses ``tuple`` but overrides ``__getitem__``, so the
+    ``row[:N]`` every ``_render`` performs raises ``TypeError`` — which is in
+    the ``process_rows`` allow-list. All 26 live domain-admin rows were dropped
+    one at a time: zero findings, an empty report, exit 0. The allow-list is
+    correct and stays; the missing piece was a total/partial distinction.
+    """
+    from py2neo.cypher import Record
+
+    rows = [Record(["name", "enabled"], [f"DA{i}@CORP", True]) for i in range(26)]
+    query, sink = _probe(_connection(return_value=rows))
+
+    query.execute()  # the same call path core._run_one uses
+
+    out = capsys.readouterr().out
+    assert sink.all() == []
+    assert query.finding_count == 0
+    assert query.rows_seen == 26 and query.rows_failed == 26
+    # ...and none of that is silent any more:
+    assert query.failures == [("rows", "Probe row: all 26 row(s) failed to render")]
+    assert "incomplete" in out
+
+
+def test_b2b_a_partial_row_failure_is_counted_but_is_not_a_query_failure(capsys):
+    """The other side of the line: one hostile name among 25 good rows must not
+    mark the query failed, or every real run reports itself incomplete."""
+    from py2neo.cypher import Record
+
+    rows: list[Any] = [[f"DA{i}@CORP", True] for i in range(25)]
+    rows.append(Record(["name", "enabled"], ["HOSTILE@CORP", True]))
+    query, sink = _probe(_connection(return_value=rows))
+
+    query.execute()
+
+    assert len(sink.all()) == 25
+    assert (query.rows_seen, query.rows_failed) == (26, 1)
+    assert query.failures == []
+    assert "incomplete" not in capsys.readouterr().out
