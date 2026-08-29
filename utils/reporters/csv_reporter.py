@@ -67,6 +67,10 @@ def _finding_row(f: Finding) -> list[str]:
         _safe(f.domain),
         _safe(", ".join(f.flags)),
         _safe(f.detail),
+        # _safe cannot fire on today's _extra_cell — json.dumps always leads
+        # with "{" and ensure_ascii escapes every control byte — but it is one
+        # call away from mattering if that ever emits raw text, as HTML's
+        # _safe_json (ensure_ascii=False) already does. Kept deliberately.
         _safe(_extra_cell(f.extra)),
     ]
 

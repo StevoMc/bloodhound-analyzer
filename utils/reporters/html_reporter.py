@@ -34,7 +34,6 @@ from utils.findings import Finding, ReportContext, ReportSummary
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
-    group_by_query,
     json_safe,
     strip_ansi,
 )
@@ -595,22 +594,29 @@ _JS = r"""
     try { parsed = JSON.parse(dataNode.textContent); }
     catch (_) { showToast('Copy failed'); return; }
     const visibleRows = document.querySelectorAll('section.panel.query tbody tr:not(.hidden)');
-    const keys = new Set();
+    // Position in parsed.findings, emitted server-side as data-finding-index.
+    // Rebuilding a key from the payload fields silently dropped every finding
+    // whose AD data carried an escape byte: the rendered attributes are
+    // ANSI-stripped and the payload keeps the raw bytes, so they never matched.
+    const want = new Set();
     visibleRows.forEach(r => {
-      const k = r.dataset.findingKey;
-      if (k) keys.add(k);
+      const i = r.dataset.findingIndex;
+      if (i !== undefined) want.add(Number(i));
     });
     const filtered = {
       schema_version: parsed.schema_version,
       meta: parsed.meta,
-      findings: (parsed.findings || []).filter(f =>
-        keys.has(`${f.query}\x1f${f.severity}\x1f${f.title}\x1f${f.source}\x1f${f.target}`)
-      ),
+      findings: (parsed.findings || []).filter((_f, i) => want.has(i)),
     };
     const text = JSON.stringify(filtered, null, 2);
+    const got = filtered.findings.length;
     try {
       await navigator.clipboard.writeText(text);
-      showToast(`Copied ${filtered.findings.length} finding(s)`);
+      // Never report a short copy as a plain success: silent evidence loss is
+      // exactly what the key-based mapping did.
+      showToast(got === visibleRows.length
+        ? `Copied ${got} finding(s)`
+        : `Copied ${got} of ${visibleRows.length} finding(s)`);
     } catch (_) {
       showToast('Clipboard blocked');
     }
@@ -953,18 +959,25 @@ def _findings_section(findings: tuple[Finding, ...]) -> str:
     if not findings:
         return ""
     parts: list[str] = []
-    for query, items in group_by_query(findings).items():
-        sev = items[0].severity
+    # Same first-seen grouping as group_by_query, carrying each finding's
+    # position in ``findings`` — the index the "Copy JSON" button needs to map
+    # a visible row onto its entry in the #bha-data payload.
+    grouped: dict[str, list[tuple[int, Finding]]] = {}
+    for position, finding in enumerate(findings):
+        grouped.setdefault(finding.query, []).append((position, finding))
+    for query, items in grouped.items():
+        sev = items[0][1].severity
         rows: list[str] = []
-        for f in items:
+        for position, f in items:
             blob = _esc(_search_blob(f))
             target_cell = f"<code>{_esc(f.target)}</code>" if f.target else ""
-            # Composite key used by the "Copy JSON" button to map visible
-            # rows back to entries in the embedded JSON payload.
+            # Rendered identity of the row, for tooling that reads the DOM. It
+            # is ANSI-stripped like every other rendered field, so it must not
+            # be matched against the payload, which keeps the raw bytes.
             fkey = _esc("\x1f".join((f.query, f.severity, f.title, f.source, f.target)))
             rows.append(
                 f"<tr data-sev='{_esc(f.severity)}' data-search='{blob}' "
-                f"data-finding-key='{fkey}'>"
+                f"data-finding-key='{fkey}' data-finding-index='{position}'>"
                 f"<td data-label='Severity' data-sort='{_esc(f.severity)}'>"
                 f"<span class='sev {_sev_class(f.severity)}'>"
                 f"{_esc(f.severity)}</span></td>"

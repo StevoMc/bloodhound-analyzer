@@ -25,11 +25,22 @@ def _esc(cell: object) -> str:
     # rather than left raw: "GFM renders them literally" is renderer-specific
     # and false for Obsidian, mkdocs, Pandoc and python-markdown, all of which
     # pass inline HTML straight through (stored XSS via an AD description).
+    # The bracket/paren run neutralises Markdown's own link and image syntax:
+    # blocking raw <img> is not enough when "![x](https://evil/p.png)" in an AD
+    # name renders to the same element, fetching a remote asset that read-
+    # receipts the analyst who opened the deliverable (and "[go](https://...)"
+    # a phishing link). The HTML reporter guarantees no external assets; before
+    # this, Markdown did not.
     return (
         text.replace("\\", "\\\\")
         .replace("|", "\\|")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
+        .replace("!", "\\!")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("(", "\\(")
+        .replace(")", "\\)")
         .replace("\n", " ")
         .replace("\r", " ")
     )
