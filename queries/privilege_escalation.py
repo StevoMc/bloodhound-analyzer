@@ -14,6 +14,9 @@ class HighPrivilegeChainQuery(BaseQuery):
     title = "Critical: Privilege Escalation Chains"
 
     def execute(self) -> None:
+        # No Cypher ``LIMIT`` in any section: a server-side cap cannot be lifted
+        # by --no-limit and truncates the persisted report, so a critical attack
+        # path would go unreported while the tool claimed completeness.
         # Short *escalation* paths to Domain Admins.
         # Length-1 MemberOf paths are existing DA membership, not an attack
         # path -- exclude both direct DAs and trivial length-1 results.
@@ -36,19 +39,20 @@ class HighPrivilegeChainQuery(BaseQuery):
         WITH u, da, min(length(p)) AS path_length
         RETURN DISTINCT u.name, path_length, da.name AS target
         ORDER BY path_length ASC, u.name
-        LIMIT 50
         """
         self._render_chain("User to Domain Admin", self.run_query(query))
 
-        # Computers with direct admin access to other unowned computers
+        # Computers with direct admin access to other unowned computers.
+        # coalesce, not ``= FALSE``: BloodHound only writes ``owned`` when an
+        # operator marks a node, so ``owned = FALSE`` matched 0 of 34 live
+        # computers and this whole section could never return a row.
         print("\n[*] Computers with direct admin path to critical servers")
         query = f"""
         MATCH p=(c:Computer{self.domain_filter})-[r:AdminTo]->(target:Computer{self.domain_filter})
-        WHERE target.owned = FALSE
+        WHERE coalesce(target.owned, false) = false
         AND c.enabled = TRUE
         RETURN DISTINCT c.name, target.name, c.owned
         ORDER BY c.owned DESC, c.name
-        LIMIT 30
         """
         self._render_admin_to(self.run_query(query))
 
@@ -61,7 +65,6 @@ class HighPrivilegeChainQuery(BaseQuery):
         AND (target:User OR target:Computer OR target:Group)
         RETURN DISTINCT u.name, target.name, labels(target) as target_type, u.owned
         ORDER BY u.owned DESC, u.name
-        LIMIT 30
         """
         self._render_generic_all(self.run_query(query))
 
@@ -74,7 +77,6 @@ class HighPrivilegeChainQuery(BaseQuery):
         AND u.enabled = TRUE
         RETURN DISTINCT u.name, g.name, length(p) as nested_depth
         ORDER BY nested_depth ASC, u.name
-        LIMIT 50
         """
         self._render_nested(self.run_query(query))
 
@@ -84,7 +86,8 @@ class HighPrivilegeChainQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            user_name, path_length, target = row[:3]
+            # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+            user_name, path_length, target = row[0], row[1], row[2]
             if user_name is None or target is None:
                 return
             band = "CRITICAL" if path_length is not None and path_length <= 2 else "HIGH"
@@ -111,7 +114,8 @@ class HighPrivilegeChainQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            computer, target, owned = row[:3]
+            # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+            computer, target, owned = row[0], row[1], row[2]
             if computer is None or target is None:
                 return
             print_critical(
@@ -129,7 +133,8 @@ class HighPrivilegeChainQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            user, target, _target_type, owned = row[:4]
+            # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+            user, target, _target_type, owned = row[0], row[1], row[2], row[3]
             if user is None or target is None:
                 return
             print_critical(
@@ -147,7 +152,8 @@ class HighPrivilegeChainQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            user, group, depth = row[:3]
+            # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+            user, group, depth = row[0], row[1], row[2]
             if user is None or group is None:
                 return
             print_critical(

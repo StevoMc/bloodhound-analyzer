@@ -6,7 +6,26 @@ from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import DC_GROUP_SID_RE
 from utils.colors import C
-from utils.formatting import format_flags, print_status_row, status_label
+from utils.formatting import format_flags, print_finding, status_label
+
+
+def _status(enabled: bool | None) -> tuple[str, str]:
+    """``(label, name_color)`` for a row that is always a ``:User``/``:Computer``.
+
+    ``utils.formatting.status_label`` renders NULL as ``"group"`` because
+    ``domain_admins`` expands nested groups recursively, where a member really
+    can be one. Both queries in this module match ``:User`` / ``:Computer``
+    only, so NULL cannot mean "group" here — it means the collector returned no
+    ``enabled`` value at all, which is ``unknown``.
+
+    "unknown" is deliberately *not* GRAY: GRAY is the "disabled" colour, and an
+    unconstrained-delegation row whose state is unknown must not read as inert.
+    ``print_finding`` — which the user site renders through — reaches the same
+    colours from the label alone (GRAY only for "disabled"), so both sites agree.
+    """
+    if enabled is None:
+        return "unknown", C.GREEN
+    return status_label(enabled)
 
 
 @register_query("unconstrained_delegation")
@@ -63,15 +82,38 @@ class UnconstrainedDelegationQuery(BaseQuery):
 
     @staticmethod
     def _render_user(row) -> None:
-        name, enabled, admincount, owned = row[:4]
-        if name is None or enabled is None:
+        # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+        name, enabled, admincount, owned = row[0], row[1], row[2], row[3]
+        # Only ``name`` is load-bearing. ``enabled`` is a real tri-state, and
+        # dropping the row lost an unconstrained-delegation finding while
+        # ``process_rows`` still counted it. No live row exercises it on the
+        # reference graph — ``u.unconstraineddelegation = TRUE`` matches 0 of 99
+        # users, and the 3 users carrying NULL ``enabled`` carry NULL
+        # ``unconstraineddelegation`` too — so this is a data-shape guard, not a
+        # measured recovery.
+        if name is None:
             return
         flags: list[str] = []
-        if admincount is True:
+        # Truthy, not ``is True``: collectors that store ``admincount`` as an
+        # int drop the badge under an identity test. Same reading as every
+        # other flag column in ``domain_admins._render``.
+        if admincount:
             flags.append("AdminCount")
         if owned:
             flags.append("OWNED")
-        print_status_row("Unconstrained user", name, enabled=enabled, flags=flags)
+        label, _ = _status(enabled)
+        print_finding(
+            "Unconstrained user",
+            name,
+            status=label,
+            flags=flags,
+            # The tri-state verbatim: ``true`` / ``false`` / JSON ``null``.
+            # ``bool(enabled)`` wrote ``false`` for "unknown", so an analyst
+            # filtering ``extra.enabled == true`` dropped a live finding.
+            # ``print_finding`` adds ``status`` (the word) alongside it, which
+            # is what the txt/md/csv/html readers see.
+            extra={"enabled": enabled},
+        )
 
     def _render_computer(
         self,
@@ -85,10 +127,12 @@ class UnconstrainedDelegationQuery(BaseQuery):
         # The OS chunk sits between the name and any flags, so we cannot use
         # the generic helper directly; we still go through ``status_label`` /
         # ``format_flags`` for the colour/flag plumbing.
-        name, enabled, operatingsystem, owned = row[:4]
-        if name is None or enabled is None:
+        # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+        name, enabled, operatingsystem, owned = row[0], row[1], row[2], row[3]
+        # See _render_user: a NULL ``enabled`` is renderable, not a bad row.
+        if name is None:
             return
-        label, name_color = status_label(enabled)
+        label, name_color = _status(enabled)
         flags = ["OWNED"] if owned else None
         os_chunk = ""
         if operatingsystem:
@@ -101,7 +145,12 @@ class UnconstrainedDelegationQuery(BaseQuery):
         )
         # Capture into the structured sink (the print_* helpers can't be
         # used here because of the OS chunk between name and flags).
-        extra: dict[str, object] = {"enabled": bool(enabled)}
+        # The tri-state verbatim, plus the word: ``bool(enabled)`` recorded
+        # ``false`` for a DC whose ``enabled`` the collector never returned, so
+        # every report asserted "disabled" about a row the data says nothing
+        # about. ``enabled`` is ``true``/``false``/JSON ``null``; ``status`` is
+        # the human-readable half (txt renders a bare ``None`` otherwise).
+        extra: dict[str, object] = {"enabled": enabled, "status": label}
         if operatingsystem:
             extra["operating_system"] = str(operatingsystem)
         if suffix:

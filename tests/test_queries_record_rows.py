@@ -1,0 +1,305 @@
+"""Driver-shape parity for the ten row-unpack sites in the batch-D queries.
+
+``utils.neo4j.run_query`` returns two different row shapes. ``cursor.to_table()``
+yields plain tuples; the documented fallback at ``utils/neo4j.py:496``
+(``list(cursor)`` when a cursor exposes no ``to_table``) yields
+:class:`py2neo.cypher.Record`.
+
+A ``Record`` subclasses ``tuple`` but overrides ``__getitem__``, so ``len()`` and
+``row[i]`` work while ``row[i:j]`` raises ``TypeError`` — and ``TypeError`` is
+inside the pinned ``utils.row_processor`` allow-list. Every ``_render`` in these
+six modules used to unpack with ``row[:N]``, so on that code path each row failed
+on its own and the section reported nothing. Measured before the fix, with the
+rows below: **0 findings from 12 healthy rows across all six modules.**
+
+Wave 1 took four of these modules to 100% coverage without catching it, because
+every fixture in ``tests/test_domain_admins.py`` and
+``tests/test_timestamp_queries.py`` was a ``list``. These tests therefore run
+each site over **both** shapes and assert the two are indistinguishable.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from py2neo.cypher import Record
+
+from queries.base import BaseQuery
+from queries.domain_admins import DomainAdminsQuery
+from queries.krbtgt_password import KrbtgtPasswordQuery
+from queries.missing_laps import MissingLAPSQuery
+from queries.privilege_escalation import HighPrivilegeChainQuery
+from queries.stale_accounts import StaleAccountsQuery
+from queries.unconstrained_delegation import UnconstrainedDelegationQuery
+from utils.findings import Finding, FindingSink
+from utils.formatting import reset_active_query, set_active_query
+from utils.neo4j import Neo4jConnection
+
+RECENT_TS = 1700000000
+OLD_TS = 1000000000
+
+# Both shapes ``utils.neo4j.run_query`` can hand a query module.
+SHAPES = ("tuple", "record")
+
+
+def build_row(keys: list[str], values: list[Any], shape: str) -> Any:
+    """One result row in the requested driver shape."""
+    if shape == "record":
+        # Record(keys, values) — Record(zip(keys, values)) raises on this
+        # py2neo version, so the two-argument form is the only working one.
+        return Record(keys, values)
+    return tuple(values)
+
+
+def run_sections(
+    query_cls: type[BaseQuery], sections: list[list[Any]]
+) -> tuple[BaseQuery, list[Finding], str]:
+    """Execute ``query_cls`` with one canned result list per ``run_query`` call."""
+    sink = FindingSink()
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.side_effect = sections
+    query = query_cls(connection=connection, sink=sink)
+    stdout = io.StringIO()
+    token = set_active_query(query)
+    try:
+        with contextlib.redirect_stdout(stdout):
+            query.execute()
+    finally:
+        reset_active_query(token)
+    return query, sink.all(), stdout.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# The row corpus: the exact columns each section's Cypher RETURNs.
+# ---------------------------------------------------------------------------
+
+CHAIN_KEYS = ["u.name", "path_length", "target"]
+ADMIN_TO_KEYS = ["c.name", "target.name", "c.owned"]
+GENERIC_ALL_KEYS = ["u.name", "target.name", "target_type", "u.owned"]
+NESTED_KEYS = ["u.name", "g.name", "nested_depth"]
+DA_KEYS = [
+    "m.name",
+    "m.enabled",
+    "m.hasspn",
+    "m.dontreqpreauth",
+    "m.unconstraineddelegation",
+    "m.lastlogontimestamp",
+    "m.owned",
+]
+STALE_KEYS = ["m.name", "m.lastlogontimestamp", "m.enabled", "m.owned"]
+LAPS_KEYS = ["c.name", "c.operatingsystem", "c.lastlogontimestamp", "c.owned"]
+KRBTGT_KEYS = ["u.name", "u.domain", "u.pwdlastset"]
+UD_USER_KEYS = ["u.name", "u.enabled", "u.admincount", "u.owned"]
+UD_COMPUTER_KEYS = ["dc.name", "dc.enabled", "dc.operatingsystem", "dc.owned"]
+
+
+def privesc_sections(shape: str) -> list[list[Any]]:
+    return [
+        [build_row(CHAIN_KEYS, ["ALICE@CORP", 2, "DOMAIN ADMINS@CORP"], shape)],
+        [build_row(ADMIN_TO_KEYS, ["WS01.CORP", "SRV1.CORP", None], shape)],
+        [build_row(GENERIC_ALL_KEYS, ["BOB@CORP", "SRV1.CORP", ["Computer"], None], shape)],
+        [build_row(NESTED_KEYS, ["CAROL@CORP", "ADMINS@CORP", 2], shape)],
+    ]
+
+
+def stale_sections(shape: str) -> list[list[Any]]:
+    row = build_row(STALE_KEYS, ["DA@CORP", OLD_TS, True, False], shape)
+    return [[row], [row], [row]]
+
+
+def unconstrained_sections(shape: str) -> list[list[Any]]:
+    return [
+        [build_row(UD_USER_KEYS, ["USER1@CORP", True, False, None], shape)],
+        [build_row(UD_COMPUTER_KEYS, ["DC01.CORP", True, "Windows Server 2019", None], shape)],
+        [build_row(UD_COMPUTER_KEYS, ["WS01.CORP", True, "Windows 10", None], shape)],
+    ]
+
+
+# ---------------------------------------------------------------------------
+# One test per unpack site. Reverting that site to ``row[:N]`` kills its test.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_privesc_chain_site_renders_a_record_row(shape: str) -> None:
+    """``privilege_escalation._render_chain`` — site 1 of 10."""
+    query, findings, stdout = run_sections(HighPrivilegeChainQuery, privesc_sections(shape))
+    chain = [f for f in findings if f.title == "Attack path"]
+    assert [(f.source, f.target) for f in chain] == [("ALICE@CORP", "DOMAIN ADMINS@CORP")]
+    assert chain[0].extra["path_length"] == 2
+    assert chain[0].severity == "critical"
+    assert "ALICE@CORP" in stdout
+    assert query.rows_failed == 0
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_privesc_admin_to_site_renders_a_record_row(shape: str) -> None:
+    """``privilege_escalation._render_admin_to`` — site 2 of 10."""
+    _, findings, stdout = run_sections(HighPrivilegeChainQuery, privesc_sections(shape))
+    admin_to = [f for f in findings if f.title == "AdminTo relationship"]
+    assert [(f.source, f.target) for f in admin_to] == [("WS01.CORP", "SRV1.CORP")]
+    assert "SRV1.CORP" in stdout
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_privesc_generic_all_site_renders_a_record_row(shape: str) -> None:
+    """``privilege_escalation._render_generic_all`` — site 3 of 10."""
+    _, findings, _ = run_sections(HighPrivilegeChainQuery, privesc_sections(shape))
+    generic = [f for f in findings if f.title == "GenericAll privilege"]
+    assert [(f.source, f.target) for f in generic] == [("BOB@CORP", "SRV1.CORP")]
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_privesc_nested_site_renders_a_record_row(shape: str) -> None:
+    """``privilege_escalation._render_nested`` — site 4 of 10."""
+    _, findings, _ = run_sections(HighPrivilegeChainQuery, privesc_sections(shape))
+    nested = [f for f in findings if f.title == "Nested admin group"]
+    assert [(f.source, f.target) for f in nested] == [("CAROL@CORP", "ADMINS@CORP")]
+    assert nested[0].extra["nested_depth"] == 2
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_domain_admins_site_renders_a_record_row(shape: str) -> None:
+    """``domain_admins._render`` — site 5 of 10, the widest unpack (7 columns)."""
+    rows = [build_row(DA_KEYS, ["DA@CORP", True, True, False, False, RECENT_TS, False], shape)]
+    query, findings, stdout = run_sections(DomainAdminsQuery, [rows])
+    assert [f.source for f in findings] == ["DA@CORP"]
+    assert findings[0].flags == ("SPN",)
+    assert findings[0].domain == "CORP"
+    assert findings[0].extra["lastlogon_ts"] == RECENT_TS
+    assert "DA@CORP" in stdout
+    assert query.rows_failed == 0
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_stale_accounts_site_renders_a_record_row(shape: str) -> None:
+    """``stale_accounts._render`` — site 6 of 10, shared by all three sections."""
+    query, findings, stdout = run_sections(StaleAccountsQuery, stale_sections(shape))
+    assert [f.extra["account_kind"] for f in findings] == [
+        "Domain Admin",
+        "Service Account",
+        "Computer",
+    ]
+    assert all(f.extra["lastlogon_ts"] == OLD_TS for f in findings)
+    assert "Stale Domain Admin" in stdout
+    assert query.rows_failed == 0
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_missing_laps_site_renders_a_record_row(shape: str) -> None:
+    """``missing_laps`` handler — site 7 of 10."""
+    rows = [build_row(LAPS_KEYS, ["PC1.CORP", "Windows 10", RECENT_TS, False], shape)]
+    query, findings, stdout = run_sections(MissingLAPSQuery, [rows])
+    assert [f.source for f in findings] == ["PC1.CORP"]
+    assert "Windows 10" in findings[0].flags
+    assert "Missing LAPS" in stdout
+    assert query.rows_failed == 0
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_krbtgt_site_renders_a_record_row(shape: str) -> None:
+    """``krbtgt_password`` handler — site 8 of 10."""
+    rows = [build_row(KRBTGT_KEYS, ["KRBTGT@CORP", "CORP", OLD_TS], shape)]
+    query, findings, stdout = run_sections(KrbtgtPasswordQuery, [rows])
+    assert [f.title for f in findings] == ["KRBTGT password rotation overdue"]
+    assert findings[0].domain == "CORP"
+    assert "KRBTGT" in stdout
+    assert query.rows_failed == 0
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_unconstrained_user_site_renders_a_record_row(shape: str) -> None:
+    """``unconstrained_delegation._render_user`` — site 9 of 10."""
+    _, findings, stdout = run_sections(UnconstrainedDelegationQuery, unconstrained_sections(shape))
+    users = [f for f in findings if f.title == "Unconstrained user"]
+    assert [f.source for f in users] == ["USER1@CORP"]
+    assert "USER1@CORP" in stdout
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_unconstrained_computer_site_renders_a_record_row(shape: str) -> None:
+    """``unconstrained_delegation._render_computer`` — site 10 of 10 (DC + non-DC)."""
+    query, findings, stdout = run_sections(
+        UnconstrainedDelegationQuery, unconstrained_sections(shape)
+    )
+    computers = [f for f in findings if f.title == "Unconstrained computer"]
+    assert [f.source for f in computers] == ["DC01.CORP", "WS01.CORP"]
+    assert computers[0].extra["note"] == "expected"
+    assert "DC01.CORP" in stdout
+    assert query.rows_failed == 0
+
+
+# ---------------------------------------------------------------------------
+# Cross-cutting: the two shapes must be indistinguishable everywhere.
+# ---------------------------------------------------------------------------
+
+ALL_QUERIES = [
+    pytest.param(HighPrivilegeChainQuery, privesc_sections, 4, id="privilege_escalation"),
+    pytest.param(
+        DomainAdminsQuery,
+        lambda s: [
+            [build_row(DA_KEYS, ["DA@CORP", True, True, False, False, RECENT_TS, False], s)]
+        ],
+        1,
+        id="domain_admins",
+    ),
+    pytest.param(StaleAccountsQuery, stale_sections, 3, id="stale_accounts"),
+    pytest.param(
+        MissingLAPSQuery,
+        lambda s: [[build_row(LAPS_KEYS, ["PC1.CORP", "Windows 10", RECENT_TS, False], s)]],
+        1,
+        id="missing_laps",
+    ),
+    pytest.param(
+        KrbtgtPasswordQuery,
+        lambda s: [[build_row(KRBTGT_KEYS, ["KRBTGT@CORP", "CORP", OLD_TS], s)]],
+        1,
+        id="krbtgt_password",
+    ),
+    pytest.param(UnconstrainedDelegationQuery, unconstrained_sections, 3, id="unconstrained"),
+]
+
+
+@pytest.mark.parametrize(("query_cls", "sections", "expected"), ALL_QUERIES)
+def test_record_rows_produce_the_same_findings_as_tuples(
+    query_cls: type[BaseQuery],
+    sections: Any,
+    expected: int,
+) -> None:
+    """The bar: a Record-fed run is byte-identical to a tuple-fed one.
+
+    This is the assertion the whole batch exists for. Before the fix each
+    module produced ``expected`` findings from tuples and **zero** from
+    Records, with ``rows_failed == expected`` and a ``failures`` entry per
+    section — a healthy query reporting an empty domain.
+    """
+    tuple_query, tuple_findings, _ = run_sections(query_cls, sections("tuple"))
+    record_query, record_findings, _ = run_sections(query_cls, sections("record"))
+
+    assert len(tuple_findings) == expected
+    assert [f.as_dict() for f in record_findings] == [f.as_dict() for f in tuple_findings]
+    assert record_query.finding_count == tuple_query.finding_count == expected
+    assert record_query.rows_failed == tuple_query.rows_failed == 0
+    assert record_query.failures == tuple_query.failures == []
+
+
+@pytest.mark.parametrize(("query_cls", "sections", "expected"), ALL_QUERIES)
+def test_a_record_fed_run_is_never_reported_as_an_empty_domain(
+    query_cls: type[BaseQuery],
+    sections: Any,
+    expected: int,
+) -> None:
+    """RISK-2 at these call sites: healthy rows in, findings out.
+
+    Asserting ``rows_seen`` alongside the sink is what kills a "fix" that
+    swallows the rows somewhere else instead — every row that arrived has to
+    come back out as a finding.
+    """
+    query, findings, stdout = run_sections(query_cls, sections("record"))
+    assert query.rows_seen == expected
+    assert len(findings) == expected
+    assert "failed to render" not in stdout
