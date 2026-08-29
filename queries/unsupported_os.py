@@ -6,39 +6,80 @@ from datetime import datetime, timedelta
 
 from queries._registry import register_query
 from queries.base import BaseQuery
-from utils.formatting import print_critical, print_no_findings
+from utils.formatting import print_critical, print_finding, print_no_findings
 
 # Fragments naming a Windows release that can no longer receive a security
 # update on any programme. Dated 2026-08-29, last update each one could get:
 # 2000 2010-07-13, 2003 2015-07-14, 2008/R2 2023-01-10 (ESU), XP 2014-04-08,
 # Vista 2017-04-11, ME 2006-07-11, NT 2004-12-31, 7 2023-01-10 (ESU),
 # 8 2016-01-12 and 8.1 2023-01-10.
-#
-# Deliberately absent, because each is still inside an extended-security-update
-# window on that date and a critical query may not cry wolf: Server 2012/R2
-# (ESU to 2026-10-13) and Windows 10 (consumer ESU to 2026-10-13, commercial to
-# 2028-10-10, LTSC 2021 to 2032-01-13 — and ``operatingsystem`` cannot tell an
-# LTSC SKU from a consumer one). Re-date this list, do not extend it blindly.
 _EOL_FRAGMENTS = "2000|2003|2008|xp|vista|me|millennium|nt|7|8"
+
+# Product *lines* whose name is decisive on its own, because the line was
+# discontinued and every SKU ever shipped under it is past its last update. They
+# need their own branch because ``[^0-9]*`` below stops at the first digit and
+# that digit is the product year, not the NT version, so none of the fragments
+# above can reach them: Home Server 2013-01-08 and Home Server 2011 2016-04-12,
+# Small Business Server 2011 2020-01-14, MultiPoint Server 2021-07-13, POSReady
+# 2009 2019-04-09, Embedded Standard 2009 2019-01-08, Fundamentals for Legacy
+# PCs 2014-04-08, Thin PC 2021-10-12. Names, not a version list, because the
+# brands are dead: no future release can turn one of these into a false
+# positive. ``embedded standard 2009`` is the one dated entry — Embedded
+# Standard 7/8 are live product names covered by the fragments above.
+_EOL_PRODUCT_LINES = (
+    "home server|small business server|multipoint server|posready"
+    "|embedded standard 2009|fundamentals for legacy pcs|thin pc"
+)
+
+# Past mainstream support and patched *only* where somebody paid for and
+# enrolled in an extended-security-update programme — which ``operatingsystem``
+# cannot tell you. These are reported as an informational row rather than a
+# critical one or silence: Windows 10 stopped receiving updates on 2025-10-14
+# and consumer ESU is opt-in and paid, so an unenrolled host has been unpatched
+# for ten months, while an enrolled one, a commercial-ESU Enterprise SKU, or an
+# LTSC/IoT SKU (Enterprise LTSC 2021 to 2027-01-12, IoT Enterprise LTSC 2021 to
+# 2032-01-13) is fine. A critical row would cry wolf on the covered estate and
+# silence would hide the uncovered one; a row to check states exactly what is
+# known. Value is the last day *any* programme can still patch the fragment —
+# Server 2012/R2's final ESU year ends 2026-10-13, Windows 10 commercial ESU
+# runs year 1 2026-10-13, year 2 2027-10-12, year 3 2028-10-10. Past that date
+# the fragment belongs in _EOL_FRAGMENTS, and a test fails on the day.
+_ESU_DEADLINES: dict[str, str] = {"2012": "2026-10-13", "10": "2028-10-10"}
+
 
 # Cypher's ``=~`` is a *full* match (java.util.regex ``Matcher.matches``), so
 # the pattern has to span the whole property value:
-#   .*\bwindows\b  tolerates a prefix — "Microsoft Windows XP Professional";
-#   [^0-9]*        admits arbitrary product-name text between the brand and the
-#                  version ("Windows Server(R) 2008", "Windows Web Server 2008
-#                  R2", "Windows Small Business Server 2003") but stops at the
-#                  first digit, so the first number after the brand *is* the
-#                  version and "Windows Server 2019 Standard" cannot reach a
-#                  fragment further right;
-#   \b(...)\b      makes the fragment a whole token, so "Windows 7000" is not
-#                  Windows 7 and "Datacenter"/"Home" are not NT/ME.
+#   (?s)          makes ``.`` match a line terminator. Java's ``.`` excludes
+#                 \n \r U+0085 U+2028 U+2029 by default, and ``operatingSystem``
+#                 is self-writable by a machine account, so without this a
+#                 compromised end-of-life host suppresses its own detection by
+#                 appending one byte to the property.
+#   .*\bwindows\b tolerates a prefix — "Microsoft Windows XP Professional";
+#   [^0-9]*       admits arbitrary product-name text between the brand and the
+#                 version ("Windows Server(R) 2008", "Windows Web Server 2008
+#                 R2", "Windows Small Business Server 2003") but stops at the
+#                 first digit, so the first number after the brand *is* the
+#                 version and "Windows Server 2019 Standard" cannot reach a
+#                 fragment further right;
+#   \b(...)\b     makes the fragment a whole token. The leading ``\b`` is what
+#                 keeps "Windows Home Basic" off the "me" inside "Home"; the
+#                 trailing one keeps "Windows 7000" from reading as Windows 7.
 # ``[^0-9]`` and not ``\D``: Java's ``\d`` is ASCII-only where Python's is not,
 # and the offline harness has to evaluate this pattern the way the server does.
-_UNSUPPORTED_OS_PATTERN = rf"(?i).*\bwindows\b[^0-9]*\b({_EOL_FRAGMENTS})\b.*"
+def _os_pattern(fragments: str) -> str:
+    return rf"(?is).*\bwindows\b[^0-9]*\b({fragments})\b.*"
 
-# The pattern is embedded in a single-quoted Cypher string literal, which
-# consumes one level of backslash escaping before the regex engine sees it.
-_UNSUPPORTED_OS_REGEX = _UNSUPPORTED_OS_PATTERN.replace("\\", "\\\\")
+
+def _cypher_literal(pattern: str) -> str:
+    """Double every backslash: the single-quoted Cypher literal unescapes once."""
+    return pattern.replace("\\", "\\\\")
+
+
+_UNSUPPORTED_OS_PATTERN = _os_pattern(f"{_EOL_FRAGMENTS}|{_EOL_PRODUCT_LINES}")
+_ESU_ONLY_PATTERN = _os_pattern("|".join(_ESU_DEADLINES))
+
+_UNSUPPORTED_OS_REGEX = _cypher_literal(_UNSUPPORTED_OS_PATTERN)
+_ESU_ONLY_REGEX = _cypher_literal(_ESU_ONLY_PATTERN)
 
 
 @register_query("unsupported_os", critical=True)
@@ -52,9 +93,14 @@ class UnsupportedOSQuery(BaseQuery):
     def execute(self) -> None:
         cutoff = int((datetime.now() - timedelta(days=self.ACTIVE_DAYS)).timestamp())
 
+        # The tier is decided by the server, not by re-matching the value here:
+        # java.util.regex is the only engine whose answer counts.
         query = f"""
         MATCH (c:Computer{self.domain_filter})
-        WHERE c.operatingsystem =~ '{_UNSUPPORTED_OS_REGEX}'
+        WHERE (
+            c.operatingsystem =~ '{_UNSUPPORTED_OS_REGEX}'
+            OR c.operatingsystem =~ '{_ESU_ONLY_REGEX}'
+        )
         AND c.enabled = TRUE
         AND c.name IS NOT NULL
         AND c.name CONTAINS '.'
@@ -62,19 +108,20 @@ class UnsupportedOSQuery(BaseQuery):
             c.lastlogontimestamp >= {cutoff}
             OR c.lastlogon >= {cutoff}
         )
-        RETURN c.name, c.operatingsystem, c.owned
+        RETURN c.name, c.operatingsystem, c.owned,
+               c.operatingsystem =~ '{_UNSUPPORTED_OS_REGEX}' AS eol
         ORDER BY c.operatingsystem ASC
         """
         results = self.run_query(query)
         if not results:
-            print_no_findings("No active computers on unsupported OS found")
+            print_no_findings("No active computers on unsupported or ESU-only OS found")
             return
 
         def handler(row) -> None:
-            # Indexed, never sliced: ``row[:3]`` raises TypeError on a real
+            # Indexed, never sliced: ``row[:4]`` raises TypeError on a real
             # py2neo.Record and process_rows' allow-list swallows it, dropping
             # every row of a critical query without a finding to show for it.
-            name, os_name, owned = row[0], row[1], row[2]
+            name, os_name, owned, eol = row[0], row[1], row[2], row[3]
             if name is None:
                 # Unreachable from the server — ``c.name IS NOT NULL`` above
                 # removes the row — so this never lands in ``failures`` on a
@@ -87,16 +134,20 @@ class UnsupportedOSQuery(BaseQuery):
                 flags.append(str(os_name))
             if owned:
                 flags.append("OWNED")
-            print_critical(
-                "Unsupported OS",
-                source=name,
-                flags=flags or None,
-            )
+            if eol:
+                print_critical("Unsupported OS", source=name, flags=flags)
+            else:
+                print_finding(
+                    "OS out of mainstream support (ESU only)",
+                    name,
+                    flags=flags,
+                    severity="info",
+                )
 
         self.process_rows(
             results,
             handler,
-            min_columns=3,
+            min_columns=4,
             on_empty=None,
             context="unsupported-OS row",
         )
