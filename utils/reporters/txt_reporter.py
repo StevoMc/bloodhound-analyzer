@@ -98,7 +98,7 @@ class TxtReporter(Reporter):
             lines.append(f"  {'Severity':<10} {'Query':<28} {'Crit':>5} {'Info':>5} {'Total':>6}")
             for row in report.queries:
                 lines.append(
-                    f"  {row.severity:<10} {row.query:<28} "
+                    f"  {strip_ansi(row.severity):<10} {strip_ansi(row.query):<28} "
                     f"{row.critical:>5} {row.info:>5} {row.count:>6}"
                 )
         lines.append("")
@@ -106,6 +106,9 @@ class TxtReporter(Reporter):
             lines.append("Findings")
             lines.append("-" * 60)
             for query, items in group_by_query(report.findings).items():
-                lines.append(f"\n[{items[0].severity}] {query} ({len(items)} finding(s))")
+                lines.append(
+                    f"\n[{strip_ansi(items[0].severity)}] {strip_ansi(query)} "
+                    f"({len(items)} finding(s))"
+                )
                 lines.extend(_format_finding_line(f) for f in items)
         return "\n".join(lines) + "\n"
