@@ -1,6 +1,7 @@
 # Live progress
 
-**Status: Wave 0 PASSED on round 5 (of 5). Merging to `master`.**
+**Status: Wave 0 merged. Wave 1 in flight — timestamp MERGED, neo4j and
+reporters in round 2 after a CHANGES REQUIRED each.**
 
 `chore/gauntlet-wave0-gate` — 38 commits, tree clean, every gate green, and the
 round-5 blind critic returned `VERDICT: PASS` (0 Critical, 0 High, 2 Medium,
@@ -14,8 +15,8 @@ scope is `cli.py` + `main.py`.
 | `ruff check` | exit 1 (2 errors) | **exit 0** | exit 0 |
 | `ruff format --check` | not enforced | **exit 0** | exit 0 |
 | `mypy` | exit 1 (18 errors) | **exit 0** | exit 0 |
-| `pytest` | 132 passed | **499 passed**, 0 skip/xfail | all pass |
-| coverage | 65% (unenforced) | **74.27%, floor 74 enforced** | 88% enforced |
+| `pytest` | 132 passed | **1650 passed** on master, 0 skip/xfail | all pass |
+| coverage | 65% (unenforced) | **84.84% on master, floor 84 enforced** | 88% enforced |
 | `make check` | **RED** | **GREEN** | GREEN |
 | CI | none | workflow runs on every push + PR, YAML-tested | runs on every branch |
 
@@ -24,10 +25,10 @@ scope is `cli.py` + `main.py`.
 | Wave | Workstream | Branch | Rounds | Status |
 | --- | --- | --- | --- | --- |
 | 0 | Gate + CI + hygiene | `chore/gauntlet-wave0-gate` | 5 | **PASS — merged** |
-| 1 | timestamp | `test/gauntlet-timestamp` | 0 | not started |
-| 1 | neo4j connection | `test/gauntlet-neo4j` | 0 | not started |
-| 1 | reporters | `test/gauntlet-reporters` | 0 | not started |
-| 2a | query framework core | `test/gauntlet-query-core` | 0 | blocked by W1 |
+| 1 | timestamp | `test/gauntlet-timestamp` | 2 | **PASS — merged** (`ef60b82`) |
+| 1 | neo4j connection | `test/gauntlet-neo4j` | 5 | **PASS — merged** (`a39ca9e`) |
+| 1 | reporters | `test/gauntlet-reporters` | 5 | **PASS — merged** (`b8077b1`) |
+| 2a | query framework core | `test/gauntlet-query-core` | 3 | **PASS — merged** (`d091a5c`) |
 | 2b | query implementations | `test/gauntlet-queries-*` | 0 | blocked by W2a |
 | 3 | cli + main | `test/gauntlet-cli-main` | 0 | blocked by W2 |
 | 3 | core orchestration | `test/gauntlet-core` | 0 | blocked by W2 |
@@ -140,3 +141,180 @@ needed to resume is in the repo instead. Point the new session at, in order:
 this file, then `.gauntlet/rounds/wave0-round3-critic.md` as the task list, and
 `.gauntlet/templates/` for the builder/critic/QA briefs.
 
+
+
+---
+
+## Wave 1 round log
+
+| Workstream | Round | Verdict | Outcome |
+| --- | --- | --- | --- |
+| timestamp | 1 | **PASS** | 53 critic mutations (43 killed, 3 provably equivalent), 30,093 fuzz payloads, 9 timezones × 5 frozen clocks, live-graph A/B vs master: identical finding counts (26/26, 43/43, 31/31, 3/3), the only diff being removal of a contradictory `lastlogon_ts: -1` from 3 `NEVER` findings. Critic judged all 3 matrix deviations and ruled the **code right, matrix wrong** in each |
+| timestamp | 2 | cleanup | Closed the 3 Mediums; all three surviving mutants now killed (verified independently by the orchestrator: 2, 2 and 3 failures). Deleted 164 provably non-discriminating cases (1458 → 1309) |
+| neo4j | 1 | CHANGES REQUIRED | 26 mutants, 22 killed. 2 HIGH: a silent Bolt peer still hangs forever (pre-flight bounds only the TCP connect); the new raise-contract is swallowed by `queries/base.py:176` before production |
+| reporters | 1 | CHANGES REQUIRED | 100% line **and** branch on all 8 modules — and the strip-before-lead-check fix still had **no biting test** (reverting the order leaves 584/584 green while `=cmd\|' /C calc'!A1` reaches `findings.csv` unprefixed). Plus a diff-introduced 8-bit OSC pattern that lets an attacker delete spans of the transcript |
+
+## Carried into Wave 2a — CRITICAL
+
+**`queries/base.py:176` swallows every query exception.**
+`except Exception as exc: logger.error(...); return []`. The Wave 1 neo4j
+workstream made `run_query` correctly raise on a cluster outage; that raise dies
+here. Proven end to end by the neo4j critic: outage → `[]` → `finding_count=0` →
+**exit 0**. A total outage is indistinguishable from a clean domain.
+
+Not fixed in Wave 1 by orchestrator ruling: `queries/base.py` is Wave 2a scope,
+which PLAN.md requires be sequential and single-owner because all 17 query
+modules depend on it. A drive-by change to broad error handling there, while two
+Wave 1 branches were in flight, is precisely the coupled-parallel failure the
+plan exists to prevent.
+
+## Orchestration note — worktrees are mandatory for parallel waves
+
+The first Wave 1 dispatch put three parallel builders in **one** working
+directory, each told to check out its own branch. They raced on `HEAD`: the
+checkout ended on `test/gauntlet-reporters` carrying a `tests/test_timestamp.py`
+written by the *timestamp* builder. No commits were lost (a rate limit had
+stopped all three first), but the lesson stands. Every parallel workstream now
+gets its own `git worktree` under the job scratch dir with its own `.venv`.
+
+
+## Wave 1 - reporters round log (workstream complete, merged at `b8077b1`)
+
+| Round | Verdict | Outcome |
+| --- | --- | --- |
+| 1 | CHANGES REQUIRED | 100% line **and** branch on all 8 modules - and the stated strip-before-lead fix had **no biting test**: reverting two statements left 584/584 green while a DDE formula reached `findings.csv` unprefixed |
+| 2 | PASS (critic), **orchestrator override** | The ANSI-strip fix desynchronised the HTML row keys from the embedded JSON, so a finding whose AD name carried an escape byte silently vanished from "Copy JSON" (5 in, 4 matched). Evidence suppression introduced by the fix for the previous evidence-suppression bug |
+| 3 | PASS (critic), **orchestrator override** | Copy JSON fixed by mapping on position, verified in a real jsdom DOM. But `strip_ansi` still **deleted** an attacker-chosen span from 4 of 5 formats, and round 3's own test *forbade* the better fix - a wrong invariant encoded in the suite |
+| 4 | CHANGES REQUIRED | Deletion fixed, verified over 16.7M samples. Critic then found a HIGH nowhere anyone had looked: csv and md strip the **joined** flags string, so a computer's attacker-written operatingSystem ending in ESC-[ ate the OWNED marker out of three artifacts while three others kept it |
+| 5 | **PASS** | Four strip-after-join sites fixed; the builder **overruled the critic** on a fourth it had marked "safe" and was right (a field-boundary collision on the record-separator key, confirmed by the orchestrator and by the round-5 critic). 70 mutants; **50 branch-wide mutants killed, 0 survivors** |
+
+**Two nets added for the bug class itself:** a behavioural test enumerated from
+`dataclasses.fields` (so a new field is covered automatically) and an AST invariant
+refusing a sanitiser applied to a join of unstripped parts. The critic attacked the
+AST net in 11 shapes and evaded it in 7 - **every one is caught by the behavioural
+net**, so no real bug escapes; recorded as LOW.
+
+## Live verification on merged master (`b8077b1`)
+
+Full run against the real BloodHound CE graph: exit 0, **477 findings** (unchanged
+across the whole wave - no regression), credential absent from every artefact, all
+8 formats parse, and **0 raw ESC bytes** across txt/md/csv/html/summary.
+
+
+## Orchestration lesson 2 - never dispatch a builder into a worktree a critic is still using
+
+The Wave 1 neo4j round-4 critic reported that the worktree HEAD **moved underneath
+it** mid-review: the orchestrator dispatched the round-5 builder into the same
+worktree during the critic's wind-down, so two commits landed on top of the commit
+under review.
+
+The critic handled it correctly - it scoped its verdict to the assigned commit
+(`b115b3a`), disclosed the drift, ran two spot checks against the new HEAD, and
+explicitly refused to let them substitute for a round-5 verdict. No harm resulted.
+
+**But the hazard is real and the fix is cheap:** a critic should review an immutable
+snapshot, not a live worktree. Either wait for the critic to finish before
+dispatching the next builder, or give the critic its own `git worktree` pinned to
+the commit under review (`git worktree add --detach <path> <sha>`). This is the same
+class of error as the first orchestration lesson above - shared mutable state between
+concurrent agents - in a different mechanism.
+
+
+## WAVE 1 COMPLETE - all three workstreams merged
+
+| Workstream | Rounds | Verdict | Merge |
+| --- | --- | --- | --- |
+| timestamp | 2 | PASS | `ef60b82` |
+| reporters | 5 | PASS | `b8077b1` |
+| neo4j | 5 | PASS | `a39ca9e` |
+
+`master` @ `23c4b3c`: **1650 passed, 84.84%, floor raised 74 -> 84**, all gates green.
+The floor bites - verified by execution: config floor 90 exits 1, `--cov-fail-under=85`
+reports `FAIL ... 84.84%`.
+
+### Live verification on the completed wave
+Full run against the real BloodHound CE graph: exit 0, **477 findings** (identical
+to the pre-Wave-0 baseline - no finding gained or lost across the entire effort),
+credential absent from every artefact, **0 raw ESC bytes** across all five text
+formats. Both `bolt://` and `neo4j://` against a dead port now exit 1 in **3.1 s**
+with `--connect-timeout 2`.
+
+### Wave 1 neo4j round log
+
+| Round | Verdict | Outcome |
+| --- | --- | --- |
+| 1 | CHANGES REQUIRED | The module sat at **99% coverage with retry, connect-timeout and its error contract entirely DEAD** - a failed import rebound the exception names to inert sentinels and the tests imported those sentinels. Fixed; rejected on a silent Bolt peer hanging forever and the raise-contract being swallowed downstream |
+| 2 | PASS (critic), **orchestrator override** | Handshake bounded, but the budget was divided by addresses never tried and the docstring denied it |
+| 3 | CHANGES REQUIRED | **A regression**: the probe resolved AF_UNSPEC while py2neo opens one socket of one family, so it spent the budget on an address the driver would never use - a healthy IPv4 DC needing 0.04 s refused after 10 s |
+| 4 | CHANGES REQUIRED | Address-set defect genuinely closed, but routed through `ConnectionProfile` - **not the parser `Graph` builds**. Three of six CLI schemes lost the pre-flight; `neo4j://` ran past a 40 s cap with `--connect-timeout 2` doing nothing |
+| 5 | **PASS** | Switched to `ServiceProfile`. All six schemes bounded at 2.01 s. 48 mutants, 45 killed; all four prior survivors pinned, every full revert killed |
+
+**The lesson this workstream taught, four times over:** its stated contract was false
+in rounds 2, 3, 4 and (narrowly, for routing URLs) 5 - and every falsehood was written
+in good faith after reading real library source. Each was wrong because the source
+read was not the code path that runs. **A critic reading the same source would have
+agreed with the builder every time.** Only running it against the real driver exposed
+the gap. This is the strongest evidence in the whole run for the loop's core rule:
+verify by execution, never by reading.
+
+### Carried into Wave 3 from the neo4j round-5 verdict
+- **MEDIUM** - for `neo4j*` routing URLs py2neo dials **at least two** addresses, and
+  the second is chosen by the routing table, not the operator; that hop is unbounded.
+  Measured >30 s on all four module versions, so **not a regression** - but the
+  docstring's "the single address py2neo will dial" over-claims. One-sentence fix.
+- LOW - a password fragment reaches the error message and DEBUG log when py2neo
+  mis-parses a `/` password (pre-existing, CLI-unreachable).
+- LOW - `maskable`'s length floor is executed on every construction and asserted by
+  nothing; removing it leaves the suite green and blinds triage output.
+
+
+## WAVE 2a COMPLETE - merged at `d091a5c`, ratchet raised to 89
+
+`master` @ `5fd163f`: **1857 passed, 89.95%, floor 84 -> 89**, all gates green.
+
+| Round | Verdict | Outcome |
+| --- | --- | --- |
+| 1 | CHANGES REQUIRED | The CRITICAL swallow fixed - but the propagation half shipped without its containment half. `py2neo.TransientError` (deadlock, per-query OOM) is a **statement-level `Neo4jError`** that **Wave 1 had misclassified as a connection error**; one transient then aborted a run master completed with 29 findings and two report files. The new tests also *certified* that abort, which would have blocked Wave 3 - the same shape as the bug the wave was sent to fix |
+| 2 | PASS (critic), **orchestrator held** | Both halves hold. `ConnectionLimit` had no biting test at any seam, and the failure channel's capture half was in scope but skipped |
+| 3 | **PASS** | 19/19 membership mutants killed; the failure channel now carries contained faults; 22 attribution constructions and 52 credential cases clean |
+
+### The finding that matters most
+
+**Wave 1's `TransientError` misclassification survived five rounds and six critics.**
+Nothing ever drove a transient through `run_query`, so it was structurally
+undetectable for exactly as long as `queries/base.py` swallowed everything. Fixing
+the swallow made it visible.
+
+**One module's defect was invisible until a different module stopped hiding it.** No
+amount of reviewing `utils/neo4j.py` in isolation would have found it - and it is the
+clearest argument in this run for decomposing along real coupling seams rather than
+reviewing modules one at a time.
+
+### Live verification on merged master
+| check | result |
+| --- | --- |
+| `--no-limit` / `-n 5` | exit 0, **477 findings each**, identical |
+| credential in any artefact | **0 files** |
+| dead host (the CRITICAL) | **exit 1** - no longer "no findings, exit 0" |
+
+### Carried into Wave 3
+1. `core._run_one` - record-and-continue on `Neo4jConnectionError`, abort on
+   `Neo4jAuthError`. Verified applyable: the boundary leaves 1857 passing.
+2. `utils/findings.py` - `RunMeta.complete`, `ReportSummary.errors`, rendered in **all
+   five** formats. `BaseQuery.failures` now carries six kinds:
+   `network`/`auth`/`protocol`/`unknown` (propagated), **`statement`** (contained
+   server rejection), `rows`, `sink`.
+3. `main.py:97-103` - the exit-code table, **including code 3 overriding
+   `--fail-on never`**. A partial outage still exits 0 today.
+4. **Coupling Wave 3 must respect:** `core.py:130-135` `print_stats()` bypasses
+   `_run_one`, and that bypass is the **only** reason the exit-code tests still pass
+   once the S5.1 boundary lands. Exit code 3 must land in the same change or the
+   suite goes green while being wrong.
+5. `core.py:76` - `--list-domains` must be non-zero on a dead connection.
+6. `cli.py:69` - the same `re.match` bug as B-3, harmless today only because
+   `BaseQuery` re-validates.
+7. `utils/neo4j.py` `except Exception: return []` records nothing (LOW-3); the
+   thread-safety contract should name `last_statement_error` (LOW-1).
+8. A zero-match domain filter is still indistinguishable from a clean domain
+   (`-d NOSUCH.CORP`, wrong case, a real empty child domain) - needs a run-level
+   "did this filter match any Domain node?" probe in `core.py`.
