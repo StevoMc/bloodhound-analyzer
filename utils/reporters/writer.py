@@ -13,7 +13,7 @@ from pathlib import Path
 
 from utils.findings import ReportContext, ReportSummary
 from utils.reporters import REPORTERS
-from utils.reporters.base import atomic_write_text
+from utils.reporters.base import atomic_write_text, json_safe
 
 
 class OutputDirError(Exception):
@@ -34,7 +34,15 @@ def resolve_output_dir(
     unless ``force=True`` or ``require_empty=False``. Symlinks are rejected.
     """
     if output_dir:
-        target = Path(output_dir).expanduser().resolve()
+        given = Path(output_dir).expanduser()
+        # Check before resolving: .resolve() dereferences the link, which made
+        # the is_symlink() guard below dead for this branch. Every component is
+        # checked, not just the last one: a symlinked *parent* is resolved
+        # through just as silently as a symlinked leaf.
+        link = next((p for p in (given, *given.parents) if p.is_symlink()), None)
+        if link is not None:
+            raise OutputDirError(f"--output-dir must not be a symlink: {link}")
+        target = given.resolve()
     else:
         ts = (now or _dt.datetime.now(_dt.UTC)).strftime("%Y%m%dT%H%M%SZ")
         target = Path.cwd() / f"bh-report-{ts}"
@@ -71,7 +79,7 @@ def _write_meta_sidecar(report: ReportSummary, ctx: ReportContext) -> Path | Non
             "queries_with_findings": len(report.queries),
         },
     }
-    atomic_write_text(target, json.dumps(payload, indent=2, default=str) + "\n")
+    atomic_write_text(target, json.dumps(json_safe(payload), indent=2, default=str) + "\n")
     return target
 
 

@@ -2,26 +2,10 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from utils.findings import Finding, ReportContext, ReportSummary
-from utils.reporters.base import Reporter, atomic_write_text, group_by_query
-
-# CSI (colour, cursor moves, "\x1b[2J" screen clear), OSC (window-title
-# rewrites, terminated by BEL or ST) and any remaining two-character escape.
-# All three reach the terminal when an operator runs `cat report.txt`.
-_ANSI_RE = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]"
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|\x1b[@-Z\\-_]"
-    r"|\x1b."
-)
-
-
-def strip_ansi(text: str) -> str:
-    """Remove ANSI escape sequences from ``text``."""
-    return _ANSI_RE.sub("", text)
+from utils.reporters.base import Reporter, atomic_write_text, group_by_query, strip_ansi
 
 
 def _format_finding_line(f: Finding) -> str:
@@ -114,7 +98,7 @@ class TxtReporter(Reporter):
             lines.append(f"  {'Severity':<10} {'Query':<28} {'Crit':>5} {'Info':>5} {'Total':>6}")
             for row in report.queries:
                 lines.append(
-                    f"  {row.severity:<10} {row.query:<28} "
+                    f"  {strip_ansi(row.severity):<10} {strip_ansi(row.query):<28} "
                     f"{row.critical:>5} {row.info:>5} {row.count:>6}"
                 )
         lines.append("")
@@ -122,6 +106,9 @@ class TxtReporter(Reporter):
             lines.append("Findings")
             lines.append("-" * 60)
             for query, items in group_by_query(report.findings).items():
-                lines.append(f"\n[{items[0].severity}] {query} ({len(items)} finding(s))")
+                lines.append(
+                    f"\n[{strip_ansi(items[0].severity)}] {strip_ansi(query)} "
+                    f"({len(items)} finding(s))"
+                )
                 lines.extend(_format_finding_line(f) for f in items)
         return "\n".join(lines) + "\n"
