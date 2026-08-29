@@ -39,7 +39,8 @@ class KrbtgtPasswordQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            name, domain, pwdlastset = row[:3]
+            # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+            name, domain, pwdlastset = row[0], row[1], row[2]
             if name is None:
                 return
 

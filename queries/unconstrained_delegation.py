@@ -63,8 +63,12 @@ class UnconstrainedDelegationQuery(BaseQuery):
 
     @staticmethod
     def _render_user(row) -> None:
-        name, enabled, admincount, owned = row[:4]
-        if name is None or enabled is None:
+        # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+        name, enabled, admincount, owned = row[0], row[1], row[2], row[3]
+        # Only ``name`` is load-bearing. ``enabled`` is a real tri-state (3 live
+        # NETWORK SERVICE users carry NULL), and dropping the row lost an
+        # unconstrained-delegation finding while process_rows still counted it.
+        if name is None:
             return
         flags: list[str] = []
         if admincount is True:
@@ -85,8 +89,10 @@ class UnconstrainedDelegationQuery(BaseQuery):
         # The OS chunk sits between the name and any flags, so we cannot use
         # the generic helper directly; we still go through ``status_label`` /
         # ``format_flags`` for the colour/flag plumbing.
-        name, enabled, operatingsystem, owned = row[:4]
-        if name is None or enabled is None:
+        # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+        name, enabled, operatingsystem, owned = row[0], row[1], row[2], row[3]
+        # See _render_user: a NULL ``enabled`` is renderable, not a bad row.
+        if name is None:
             return
         label, name_color = status_label(enabled)
         flags = ["OWNED"] if owned else None

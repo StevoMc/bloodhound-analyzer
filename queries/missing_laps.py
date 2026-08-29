@@ -47,7 +47,8 @@ class MissingLAPSQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            name, os_name, lastlogon, owned = row[:4]
+            # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+            name, os_name, lastlogon, owned = row[0], row[1], row[2], row[3]
             if name is None:
                 return
             # 0 for anything the shared normaliser rejects (NULL, sentinels,
