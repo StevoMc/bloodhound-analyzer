@@ -359,6 +359,13 @@ class Neo4jConnection:
         self.max_retries = max_retries
         self.connect_timeout = connect_timeout
         self._closed = False
+        # The one statement fault ``run_query`` contained, or None. Cleared at
+        # the head of every call, so it always describes the call that just
+        # returned and never an earlier one. ``queries.base.BaseQuery`` reads it
+        # straight after the call: the ``[]`` a contained rejection returns has
+        # a clean domain's shape, so without this the containment leaves no
+        # trace anywhere an operator can reach.
+        self.last_statement_error: tuple[str, str] | None = None
         # Every message built below uses this form; the raw URL may embed the
         # password as userinfo and must never reach a log or an exception. Both
         # credentials this connection knows are handed over, because locating a
@@ -444,7 +451,10 @@ class Neo4jConnection:
         Returns:
             List of query results (as list of tuples/dicts from py2neo). Empty
             list for an invalid query or a server-side rejection of this one
-            statement; never a truncated result.
+            statement; never a truncated result. A rejection also sets
+            :attr:`last_statement_error`, which is cleared at the head of every
+            call, so the caller that receives the empty list can tell it from a
+            domain that genuinely holds nothing.
 
         Raises:
             Neo4jNetworkError: If the service becomes unreachable or drops the
@@ -459,6 +469,9 @@ class Neo4jConnection:
         now reaches the operator — and with it the cost of misfiling a statement
         fault as a connection failure, which is why TransientError is contained.
         """
+        # Cleared before anything else can return: a fault this call did not
+        # produce must never be attributed to it.
+        self.last_statement_error = None
         if not query or not isinstance(query, str):
             logger.error("Invalid query: must be a non-empty string")
             return []
@@ -487,11 +500,14 @@ class Neo4jConnection:
             logger.error(error_msg)
             raise _classify(e)(error_msg) from e
         except Neo4jError as e:
-            # The server rejected this statement (syntax, arithmetic, schema).
-            # One bad query must not abort a whole run.
-            logger.error(
-                f"Neo4j error [{e.code}]: {_mask(str(e), self._secrets)}\nQuery: {query[:100]}..."
-            )
+            # The server rejected this statement (syntax, arithmetic, schema,
+            # or a transient abort). One bad query must not abort a whole run —
+            # but the [] that containment returns is exactly what a clean domain
+            # returns, so the rejection is recorded for the caller instead of
+            # living only in a log the report never sees.
+            detail = _mask(str(e), self._secrets)
+            self.last_statement_error = ("statement", f"{type(e).__name__} [{e.code}]: {detail}")
+            logger.error(f"Neo4j error [{e.code}]: {detail}\nQuery: {query[:100]}...")
             return []
         except Exception as e:
             logger.error(
