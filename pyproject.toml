@@ -141,7 +141,7 @@ show_missing = true
 skip_covered = true
 # Ratchet: may only ever increase. Honoured by `pytest --cov`; override on the
 # command line with --cov-fail-under only to raise it.
-fail_under = 84
+fail_under = 89
 exclude_lines = [
     "pragma: no cover",
     "raise NotImplementedError",
