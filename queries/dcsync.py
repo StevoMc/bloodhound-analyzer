@@ -35,9 +35,26 @@ class DCSyncQuery(BaseQuery):
 
     @staticmethod
     def _render(row) -> None:
-        name, enabled, domain, owned = row[:4]
-        if name is None or enabled is None:
+        # tuple() first: a py2neo Record raises TypeError when sliced, and
+        # process_rows' allow-list swallows that into a dropped row.
+        name, enabled, domain, owned = tuple(row)[:4]
+        # An uncollected ``enabled`` used to drop the row entirely, losing a
+        # DCSync path from every report; status_label already renders tri-state.
+        if name is None:
             return
         flags = ["OWNED"] if owned is True else None
-        suffix = f" --> {C.PURPLE}{domain}{C.RESET}" if domain and domain != "null" else ""
-        print_status_row("DCSYNC", name, enabled=enabled, flags=flags, suffix=suffix)
+        # One condition for both: what the screen claims and what the report
+        # records must never disagree about the replicated domain.
+        domain_text = domain if isinstance(domain, str) and domain != "null" else ""
+        suffix = f" --> {C.PURPLE}{domain_text}{C.RESET}" if domain_text else ""
+        print_status_row(
+            "DCSYNC",
+            name,
+            enabled=enabled,
+            flags=flags,
+            suffix=suffix,
+            # The DCSync target was on screen only; a 5-domain forest needs it
+            # in the structured finding too.
+            domain=domain_text,
+            detail="" if isinstance(enabled, bool) else "enabled state unknown",
+        )
