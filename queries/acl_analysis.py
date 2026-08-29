@@ -23,12 +23,18 @@ _TARGET_EXCLUDE_CLAUSE = " AND ".join(f'NOT u.name =~ "{n}"' for n in BUILTIN_NO
 _GROUP_RIDS_RE = r"(?i).*S-1-5-.*-(4|9|15|498|512|516|517|518|519|520|521|526|527|544|548)"
 
 
-def _is_critical_edge(rel_type: str, target_name: str) -> bool:
+def _is_critical_edge(rel_type: str, target_name: object) -> bool:
     """DCSync / GetChanges* / AddAllowedToAct → always critical;
     AddMember → critical when targeting Domain Admins."""
     if rel_type in CRITICAL_ACL_EDGES:
         return True
-    return bool(rel_type == "AddMember" and target_name and "DOMAIN ADMINS@" in target_name.upper())
+    if rel_type != "AddMember" or not target_name:
+        return False
+    # ``name`` is attacker-controlled AD data of unpromised type. ``.upper()``
+    # on a non-str raised AttributeError straight out of the row handler, past
+    # the process_rows allow-list and out of ``main``: one malformed object
+    # aborted all 17 queries and wrote no report at all.
+    return "DOMAIN ADMINS@" in str(target_name).upper()
 
 
 def _render_acl_edge(
@@ -57,9 +63,12 @@ def _render_acl_edge(
         tgt_flags.append("OWNED")
     print_relationship_row(
         visual_label,
-        source,
+        # ``record()`` rejects a non-str principal, and ``_capture`` suppresses
+        # that rejection: an AD object whose ``name`` is not a string printed on
+        # screen and reached no report at all. Coerced here, as ``rbcd`` does.
+        str(source),
         rel_type,
-        target,
+        str(target),
         source_flags=src_flags,
         target_flags=tgt_flags or None,
         label_color=C.RED if critical else "",
