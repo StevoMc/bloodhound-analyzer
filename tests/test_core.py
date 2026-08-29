@@ -1,5 +1,6 @@
 """Tests for core.BloodHoundAnalyzer (orchestration via the registry)."""
 
+import contextlib
 from unittest.mock import MagicMock
 
 import pytest
@@ -139,7 +140,12 @@ def test_i1_a_full_outage_run_never_produces_a_clean_report(fake_connection):
     fake_connection.run_query.side_effect = Neo4jNetworkError("cluster gone")
     analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
 
-    with pytest.raises(Neo4jConnectionError):
+    # Today ``_run_one`` has no handler and the first failure escapes. §5.1
+    # contracts the other disposition for Wave 3 — record it and continue — so
+    # neither is pinned here; what is asserted holds under both. Requiring the
+    # raise would make the agreed boundary unimplementable without rewriting
+    # this assertion, which is exactly how the swallow it replaced survived.
+    with contextlib.suppress(Neo4jConnectionError):
         analyzer.run_analysis(heavy=False)
 
     # The failure is legible per query, which is what _run_one must read.
@@ -184,13 +190,70 @@ def test_i3_sixteen_of_seventeen_is_visible_on_the_query_objects(fake_connection
         else:
             monkeypatch.setattr(query, "execute", MagicMock())
 
-    attempted, failed = 0, 0
+    attempted = 0
+    completed: list[str] = []
+    failed: list[str] = []
     for name in names:
         attempted += 1
-        try:
+        # Either disposition of §5.1 is allowed through here; the evidence on
+        # the query objects is what the assertions read.
+        with contextlib.suppress(Neo4jConnectionError):
             analyzer._run_one(name)
-        except Neo4jConnectionError:
-            failed += 1
+        (failed if analyzer.queries[name].failures else completed).append(name)
 
-    assert (attempted, failed) == (len(names), 1)
+    assert attempted == len(names)
+    assert failed == [doomed]
+    assert len(completed) == len(names) - 1
+
+
+def test_i3b_the_section_5_1_boundary_is_implementable_from_what_base_supplies(
+    fake_connection, monkeypatch
+):
+    """§5.1, executably: *record a connection failure and continue; abort on
+    auth*. ``core._run_one`` is Wave 3's, so the boundary is implemented in this
+    test over the real analyzer, from what ``base.py`` now exposes — the
+    exception class, ``exc.kind``, and ``query.failures``. If any of those three
+    stopped being supplied, the loop below could not be written, and this fails.
+
+    It branches on the classification, never on message text: matching
+    "connection is closed" is what §5.1 exists to make unnecessary.
+    """
+    from utils.neo4j import Neo4jAuthError, Neo4jConnectionError, Neo4jNetworkError
+
+    def _boundary(analyzer, doomed, exc):
+        """One ``_run_one`` wrapper shaped exactly as §5.1 specifies."""
+        for name, query in analyzer.queries.items():
+            failing = MagicMock(spec=Neo4jConnection)
+            failing.run_query = MagicMock(side_effect=exc)
+            if name == doomed:
+                query.connection = failing
+                monkeypatch.setattr(
+                    query, "execute", lambda q=query: q.run_query("MATCH (n) RETURN n")
+                )
+            else:
+                monkeypatch.setattr(query, "execute", MagicMock())
+
+        attempted = []
+        for name in analyzer.queries:
+            attempted.append(name)
+            try:
+                analyzer._run_one(name)
+            except Neo4jAuthError:
+                break  # every remaining query will fail; retrying risks lockout
+            except Neo4jConnectionError:
+                continue  # recorded on the query object; run the other sixteen
+        return attempted
+
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    names = list(analyzer.queries)
+    doomed = names[2]
+
+    assert _boundary(analyzer, doomed, Neo4jNetworkError("deadlocked")) == names
     assert [n for n, q in analyzer.queries.items() if q.failures] == [doomed]
+    assert [kind for kind, _ in analyzer.queries[doomed].failures] == ["network"]
+
+    # ...and the auth case stops there, on the classification alone. Aborting is
+    # only observable as propagation, so this is the one disposition §5.1 fixes.
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    assert _boundary(analyzer, doomed, Neo4jAuthError("rejected")) == names[:3]
+    assert [kind for kind, _ in analyzer.queries[doomed].failures] == ["auth"]
