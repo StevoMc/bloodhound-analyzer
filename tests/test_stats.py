@@ -9,6 +9,11 @@ measured against the live BloodHound CE graph before being written down:
 * ``int(first[i] or 0)`` was unguarded, and ``core.print_stats`` runs *after*
   every other query and *before* a single report is written, so one non-numeric
   cell threw the whole run's findings away (§7).
+
+The table is read positionally, so two invariants below are structural rather
+than numeric: every count key has to sit at the index of the ``RETURN`` alias it
+is named for, and every percentage has to be a share of the population its
+numerator was counted from.
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ import pytest
 from py2neo.cypher import Record
 
 import core
-from queries.stats import StatsQuery, _as_int, _column
+from queries.stats import _STAT_SPECS, _USER_COUNT_KEYS, StatsQuery, _as_int, _column, _read_int
 from utils.neo4j import Neo4jConnection
 
 DOMAIN = "WRAITH.CORP"
@@ -80,13 +85,29 @@ def sent(connection: MagicMock) -> list[str]:
     return [call.args[0] for call in connection.run_query.call_args_list]
 
 
-def render(connection: Any, domain_filter: str = "") -> str:
-    """Run the query and return the table it printed."""
+def run(connection: Any, domain_filter: str = "") -> tuple[StatsQuery, str]:
+    """Run the query and return it alongside everything it printed."""
     query = StatsQuery(connection=connection, domain_filter=domain_filter)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         query.execute()
-    return out.getvalue()
+    return query, out.getvalue()
+
+
+def render(connection: Any, domain_filter: str = "") -> str:
+    """Run the query and return the table it printed."""
+    return run(connection, domain_filter)[1]
+
+
+def user_statement(connection: MagicMock) -> str:
+    """The batched :User statement — the one whose columns are read by index."""
+    return next(q for q in sent(connection) if "count(u) AS users_all" in q)
+
+
+def return_aliases(statement: str) -> list[str]:
+    """The RETURN clause's aliases, in the order the server emits the columns."""
+    body = statement.split("RETURN", 1)[1]
+    return re.findall(r"\bAS\s+(\w+)", body)
 
 
 def totals(text: str) -> dict[str, int]:
@@ -97,6 +118,28 @@ def totals(text: str) -> dict[str, int]:
         if len(cells) == 3 and cells[2].isdigit():
             parsed[cells[0]] = int(cells[2])
     return parsed
+
+
+def percentages(text: str) -> dict[str, str]:
+    """Parse ``label -> percentage cell`` back out of the rendered table."""
+    parsed: dict[str, str] = {}
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.split("|")[1:-1]]
+        if len(cells) == 3 and cells[2].isdigit():
+            parsed[cells[0]] = cells[1]
+    return parsed
+
+
+def label_for(count_key: str) -> str:
+    return next(spec.label for spec in _STAT_SPECS if spec.count_key == count_key)
+
+
+def spec_for(count_key: str) -> Any:
+    return next(spec for spec in _STAT_SPECS if spec.count_key == count_key)
+
+
+def stat_failures(query: StatsQuery) -> list[str]:
+    return [reason for kind, reason in query.failures if kind == "stats"]
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +187,7 @@ def test_the_counts_move_when_the_filter_is_applied() -> None:
 
 def test_the_table_names_the_population_it_counted() -> None:
     """A table headed "all domains" while counting one of five is the bug."""
+    assert StatsQuery.title == "Statistics"
     assert f"Statistics ({DOMAIN})" in render(fake_connection(), DOMAIN)
     assert "Statistics (all domains)" in render(fake_connection())
 
@@ -156,6 +200,11 @@ def test_the_scope_label_tracks_the_filter_it_was_built_from() -> None:
     assert StatsQuery(connection=fake_connection())._scope() == "all domains"
 
 
+# ---------------------------------------------------------------------------
+# Every percentage is a share of the population its numerator was counted from
+# ---------------------------------------------------------------------------
+
+
 def test_the_domain_admin_numerator_shares_the_denominator_population() -> None:
     """GHOST.CORP read 200% the moment the filter above started working."""
     connection = fake_connection()
@@ -163,16 +212,73 @@ def test_the_domain_admin_numerator_shares_the_denominator_population() -> None:
     da_query = next(q for q in sent(connection) if "MemberOf" in q)
     assert "m.enabled = TRUE" in da_query
 
-    percentages = render(
+    # The denominator itself, not merely a number that happens to be <= 100:
+    # 21 of 99 is also <= 100, and "users_all" here is the whole bug.
+    assert spec_for("users_da").denom_key == "users_enabled"
+    # 25 enabled DAs of 74 enabled users reads 33.78%; over all 99 it reads 25.25.
+    assert percentages(render(fake_connection(), DOMAIN))[label_for("users_da")] == "33.78"
+
+
+@pytest.mark.parametrize("count_key", ["users_spn", "users_asrep"])
+def test_a_roasting_numerator_counts_the_population_it_is_divided_by(count_key: str) -> None:
+    """Live GHOST.CORP printed `Users with SPN 50.0% | 1` for an exposure of 0:
+    its single SPN account is disabled. Neither Kerberoasting nor AS-REP
+    roasting works against a disabled account, and both denominators are
+    users_enabled, so both numerators are scoped to enabled users too."""
+    spec = spec_for(count_key)
+    assert spec.denom_key == "users_enabled"
+    assert "(enabled only)" in spec.label
+
+    connection = fake_connection()
+    render(connection)
+    clause = user_statement(connection).split(f"AS {count_key}")[0].rsplit("sum(CASE WHEN", 1)[1]
+    assert "u.enabled = TRUE" in clause, clause
+
+
+def test_no_percentage_can_exceed_one_hundred_percent() -> None:
+    """Every numerator's population is its denominator's, so this is arithmetic."""
+    text = render(
         fake_connection(
             user_row=(7, 2, 4, 4, 2, 1, 0, 2, 2, 0, 0), computer_row=(1, 0), da_row=(2,)
         ),
         DOMAIN,
     )
-    for line in percentages.splitlines():
-        cells = [c.strip() for c in line.split("|")[1:-1]]
-        if len(cells) == 3 and re.fullmatch(r"\d+(\.\d+)?", cells[1]):
-            assert float(cells[1]) <= 100.0, line
+    for label, cell in percentages(text).items():
+        if re.fullmatch(r"\d+(\.\d+)?", cell):
+            assert float(cell) <= 100.0, (label, cell)
+
+
+# ---------------------------------------------------------------------------
+# The positional read: a key at the wrong index is silently, plausibly wrong
+# ---------------------------------------------------------------------------
+
+
+def test_the_positional_key_list_mirrors_the_return_clause() -> None:
+    """`_first_row_as_dict` maps keys onto columns by `enumerate`, so nothing
+    but this pins the tuple against the statement it has to mirror."""
+    connection = fake_connection()
+    render(connection)
+    assert return_aliases(user_statement(connection)) == list(_USER_COUNT_KEYS)
+
+
+def test_each_user_count_arrives_under_the_alias_it_was_named_for() -> None:
+    """Swapping users_spn and users_asrep would print SPN 1 / AS-REP 5 where the
+    server sent 5 / 1 — silently wrong, and entirely plausible on screen."""
+    connection = fake_connection()
+    render(connection)
+    aliases = return_aliases(user_statement(connection))
+
+    probe = fake_connection(user_row=tuple(range(len(aliases))))
+    parsed = totals(render(probe))
+    for index, alias in enumerate(aliases):
+        assert parsed[label_for(alias)] == index, alias
+
+
+def test_the_computer_counts_are_read_in_their_return_order_too() -> None:
+    connection = fake_connection(computer_row=(0, 1))
+    parsed = totals(render(connection))
+    assert parsed["All Computers"] == 0
+    assert parsed["LAPS Computers"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -221,12 +327,55 @@ def test_a_hostile_stats_cell_does_not_discard_the_whole_run(monkeypatch) -> Non
 def test_a_short_row_fills_the_missing_columns_with_zero() -> None:
     text = render(fake_connection(user_row=(99, 74)))
     assert totals(text)["All users"] == 99
-    assert totals(text)["Users with SPN"] == 0
+    assert totals(text)[label_for("users_spn")] == 0
 
 
 def test_an_empty_result_set_is_all_zeroes() -> None:
     text = render(fake_connection(user_row=None, computer_row=None, da_row=None))
     assert set(totals(text).values()) == {0}
+
+
+# ---------------------------------------------------------------------------
+# Containment is right; silence is not
+# ---------------------------------------------------------------------------
+
+
+def test_an_unreadable_cell_is_named_rather_than_passed_off_as_a_genuine_zero() -> None:
+    """A driver or shape change otherwise renders the whole table as zeroes
+    while the run reports nothing wrong — and `0` is a real count."""
+    query, text = run(fake_connection(user_row=("banana",) * 11, computer_row=(object(), [])))
+
+    assert totals(text)["All users"] == 0
+    reported = stat_failures(query)
+    assert len(reported) == 13
+    assert "users_all: unreadable str" in reported
+    assert "computers_all: unreadable object" in reported
+    assert "computers_laps: unreadable list" in reported
+    # core reads self.failures to tell an incomplete run from a clean one, and
+    # the operator reading the table needs to see it next to the zeroes.
+    assert "13 statistic(s) could not be read" in text
+
+
+def test_a_column_the_row_never_carried_is_reported_as_missing() -> None:
+    query, _ = run(fake_connection(user_row=(99, 74)))
+    reported = stat_failures(query)
+    assert "users_disabled: missing" in reported
+    assert "users_all: missing" not in reported
+
+
+def test_a_genuine_zero_is_never_reported_as_a_failure() -> None:
+    """The whole point of the distinction: an empty domain is not a broken one."""
+    query, text = run(fake_connection(user_row=(0,) * 11, computer_row=(0, 0), da_row=(0,)))
+    assert set(totals(text).values()) == {0}
+    assert query.failures == []
+    assert "could not be read" not in text
+
+
+def test_an_empty_result_set_reports_no_per_cell_failure() -> None:
+    """`run_query` already files a rejected statement under "statement"; a second
+    entry per key would be the same fault counted fourteen times."""
+    query, _ = run(fake_connection(user_row=None, computer_row=None, da_row=None))
+    assert stat_failures(query) == []
 
 
 # ---------------------------------------------------------------------------
@@ -244,7 +393,7 @@ def test_real_py2neo_record_rows_are_read_positionally() -> None:
     parsed = totals(render(connection))
     assert parsed["All users"] == 99
     assert parsed["All Computers"] == 34
-    assert parsed["Users with 'domain admins' rights (enabled only)"] == 25
+    assert parsed[label_for("users_da")] == 25
 
 
 def test_dict_rows_are_read_by_key() -> None:
@@ -255,7 +404,7 @@ def test_dict_rows_are_read_by_key() -> None:
     )
     parsed = totals(render(connection))
     assert parsed["All users"] == 99
-    assert parsed["Users with 'domain admins' rights (enabled only)"] == 25
+    assert parsed[label_for("users_da")] == 25
 
 
 def test_a_dict_row_with_a_non_numeric_value_never_escapes_execute() -> None:
@@ -269,19 +418,21 @@ def test_a_dict_row_with_a_non_numeric_value_never_escapes_execute() -> None:
     parsed = totals(render(connection))
     assert parsed["All users"] == 0
     assert parsed["All Computers"] == 0
-    assert parsed["Users with 'domain admins' rights (enabled only)"] == 0
+    assert parsed[label_for("users_da")] == 0
 
 
 def test_a_dict_row_missing_a_key_reads_as_zero() -> None:
     connection = fake_connection(user_row={"users_all": 99}, da_row={})
-    parsed = totals(render(connection))
+    query, text = run(connection)
+    parsed = totals(text)
     assert parsed["All users"] == 99
-    assert parsed["Users with SPN"] == 0
-    assert parsed["Users with 'domain admins' rights (enabled only)"] == 0
+    assert parsed[label_for("users_spn")] == 0
+    assert parsed[label_for("users_da")] == 0
+    assert "users_spn: missing" in stat_failures(query)
 
 
 # ---------------------------------------------------------------------------
-# The two coercion helpers, directly
+# The coercion helpers, directly
 # ---------------------------------------------------------------------------
 
 
@@ -302,6 +453,22 @@ def test_a_dict_row_missing_a_key_reads_as_zero() -> None:
 )
 def test_as_int_never_raises(value: object, expected: int) -> None:
     assert _as_int(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (7, (7, None)),
+        (0, (0, None)),
+        (False, (0, None)),
+        (None, (0, "missing")),
+        ("", (0, "unreadable str")),
+        ("banana", (0, "unreadable str")),
+        ([], (0, "unreadable list")),
+    ],
+)
+def test_read_int_says_why_a_zero_is_a_zero(value: object, expected: tuple) -> None:
+    assert _read_int(value) == expected
 
 
 @pytest.mark.parametrize(
