@@ -9,16 +9,18 @@ aborted, and ages of minus a billion days.
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import io
 from unittest.mock import MagicMock
 
 import pytest
 
+from queries import krbtgt_password, stale_accounts
 from queries.base import BaseQuery
 from queries.krbtgt_password import KrbtgtPasswordQuery
 from queries.missing_laps import MissingLAPSQuery
 from queries.stale_accounts import StaleAccountsQuery
-from tests.test_timestamp import HOSTILE_LASTLOGON, case_id, ft
+from tests.test_timestamp import HOSTILE_LASTLOGON, NOW, case_id, ft
 from utils.findings import Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
@@ -99,6 +101,31 @@ def test_a3c_stale_accounts_survives_hostile_corpus(value: object) -> None:
     """M1 at the second call site: no input aborts or drops the row."""
     findings, _ = run(StaleAccountsQuery, [stale_row(value)])
     assert len(findings) == 3
+
+
+@pytest.mark.parametrize(
+    ("ago", "expected"),
+    [
+        (dt.timedelta(days=90), 90),
+        (dt.timedelta(days=127, seconds=3600), 127),
+        (dt.timedelta(days=365, seconds=86399), 365),
+    ],
+    ids=["exactly-90d", "127d-plus-an-hour", "365d-minus-a-second"],
+)
+def test_a3d_stale_accounts_days_since_logon_is_exact(
+    ago: dt.timedelta, expected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``days_since_logon`` reaches report.json, findings.csv, HTML and Markdown.
+
+    Analysts triage on the number itself, so it is pinned by value against the
+    frozen clock seam rather than merely asserted positive.
+    """
+    monkeypatch.setattr(stale_accounts, "_now", lambda: NOW)
+    epoch = int((NOW - ago).timestamp())
+    findings, _ = run(StaleAccountsQuery, [stale_row(epoch)])
+    assert findings[0].extra["days_since_logon"] == expected
+    assert findings[0].detail == f"last logon {expected} days ago"
+    assert findings[0].extra["lastlogon_ts"] == epoch
 
 
 def test_stale_accounts_reports_valid_age_and_flags() -> None:
@@ -187,6 +214,23 @@ def test_krbtgt_overdue_and_recent_rotations() -> None:
     findings, _ = run(KrbtgtPasswordQuery, [krbtgt_row(fresh)])
     assert findings[0].title == "KRBTGT password"
     assert findings[0].extra["age_days"] == 1
+
+
+def test_krbtgt_age_days_is_exact_on_both_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sibling of the stale-accounts site: ``age_days`` is persisted too."""
+    monkeypatch.setattr(krbtgt_password, "_now", lambda: NOW)
+
+    overdue = int((NOW - dt.timedelta(days=181, seconds=3600)).timestamp())
+    findings, _ = run(KrbtgtPasswordQuery, [krbtgt_row(overdue)])
+    assert findings[0].title == "KRBTGT password rotation overdue"
+    assert findings[0].extra["age_days"] == 181
+    assert findings[0].detail.startswith("181 days old (set ")
+
+    fresh = int((NOW - dt.timedelta(days=180, seconds=3600)).timestamp())
+    findings, _ = run(KrbtgtPasswordQuery, [krbtgt_row(fresh)])
+    assert findings[0].title == "KRBTGT password"
+    assert findings[0].extra["age_days"] == 180
+    assert findings[0].detail.startswith("age 180 days, set ")
 
 
 def test_krbtgt_filetime_pwdlastset_is_normalised() -> None:
