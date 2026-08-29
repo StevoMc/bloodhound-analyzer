@@ -119,8 +119,8 @@ class TestQueryResultValidation:
         """Test RBCDQuery with valid results."""
         mock_neo4j_connection.run_query.side_effect = [
             [
-                ["MACHINE1", "MACHINE2", False, True],
-                ["USER1", "ADMIN_GROUP", True, False],
+                ["MACHINE1", "MACHINE2", False, True, "S-1-5-21-1-1", "S-1-5-21-1-2"],
+                ["USER1", "ADMIN_GROUP", True, False, "S-1-5-21-1-3", "S-1-5-21-1-4"],
             ],
             [],  # Can configure results
         ]
@@ -136,9 +136,9 @@ class TestQueryResultValidation:
         """Test RBCDQuery handles incomplete results."""
         mock_neo4j_connection.run_query.side_effect = [
             [
-                ["INCOMPLETE"],  # Only 1 element, needs 4
-                ["M1", "M2", False],  # Only 3 elements, needs 4
-                ["M3", "M4", False, True],  # Valid
+                ["INCOMPLETE"],  # Only 1 element, needs 6
+                ["M1", "M2", False],  # Only 3 elements, needs 6
+                ["M3", "M4", False, True, "S-1-5-21-1-5", "S-1-5-21-1-6"],  # Valid
             ],
             [],
         ]
@@ -156,8 +156,8 @@ class TestQueryResultValidation:
         mock_neo4j_connection.run_query.side_effect = [
             [],  # No abuse results
             [
-                ["ADMIN_USER", "TARGET_COMP", False, True, "GenericAll"],
-                ["SERVICE_ACCT", "CRITICAL_SYS", True, False, "WriteDacl"],
+                ["ADMIN_USER", "TARGET_COMP", False, True, "GenericAll", "S-1-1", "S-1-2"],
+                ["SERVICE_ACCT", "CRITICAL_SYS", True, False, "WriteDacl", "S-1-3", "S-1-4"],
             ],
         ]
 
