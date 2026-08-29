@@ -199,3 +199,22 @@ net**, so no real bug escapes; recorded as LOW.
 Full run against the real BloodHound CE graph: exit 0, **477 findings** (unchanged
 across the whole wave - no regression), credential absent from every artefact, all
 8 formats parse, and **0 raw ESC bytes** across txt/md/csv/html/summary.
+
+
+## Orchestration lesson 2 - never dispatch a builder into a worktree a critic is still using
+
+The Wave 1 neo4j round-4 critic reported that the worktree HEAD **moved underneath
+it** mid-review: the orchestrator dispatched the round-5 builder into the same
+worktree during the critic's wind-down, so two commits landed on top of the commit
+under review.
+
+The critic handled it correctly - it scoped its verdict to the assigned commit
+(`b115b3a`), disclosed the drift, ran two spot checks against the new HEAD, and
+explicitly refused to let them substitute for a round-5 verdict. No harm resulted.
+
+**But the hazard is real and the fix is cheap:** a critic should review an immutable
+snapshot, not a live worktree. Either wait for the critic to finish before
+dispatching the next builder, or give the critic its own `git worktree` pinned to
+the commit under review (`git worktree add --detach <path> <sha>`). This is the same
+class of error as the first orchestration lesson above - shared mutable state between
+concurrent agents - in a different mechanism.
