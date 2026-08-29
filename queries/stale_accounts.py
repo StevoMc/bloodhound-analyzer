@@ -8,7 +8,7 @@ from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import DOMAIN_ADMIN_RIDS_RE
 from utils.formatting import print_critical, print_no_findings
-from utils.timestamp import describe_lastlogon
+from utils.timestamp import _now, describe_lastlogon
 
 
 @register_query("stale_accounts", critical=True)
@@ -90,7 +90,9 @@ class StaleAccountsQuery(BaseQuery):
             if epoch is None:
                 detail = "never logged in" if age == "NEVER" else "last logon unreadable"
             else:
-                days = int((datetime.now().timestamp() - epoch) / 86400)
+                # Through the shared clock seam: this number is persisted to
+                # every report format, so it has to be assertable.
+                days = int((_now().timestamp() - epoch) / 86400)
                 detail = f"last logon {days} days ago"
             extra: dict[str, object] = {"account_kind": obj_type}
             if days is not None:
