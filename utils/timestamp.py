@@ -89,6 +89,15 @@ def _detect_units(value: int) -> int:
 
 def _resolve_epoch(value: object) -> int | str:
     """Normalised epoch seconds, or a terminal ``NEVER``/``UNKNOWN`` token."""
+    try:
+        return _classify(value)
+    except Exception:
+        # An attacker-shaped object can raise from its own comparison or
+        # coercion; escaping here would abort the whole run, not one row.
+        return _UNKNOWN
+
+
+def _classify(value: object) -> int | str:
     if value is None:
         return _NEVER
     if isinstance(value, bool):

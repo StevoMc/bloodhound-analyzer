@@ -79,6 +79,13 @@ class ExplodingFloat:
         raise RuntimeError("hostile __float__")
 
 
+class HostileInt(int):
+    """An int subclass that raises from the sentinel comparison itself."""
+
+    def __le__(self, other: object) -> bool:
+        raise RuntimeError("hostile __le__")
+
+
 # Every input from matrix sections A-C. Floats and the 0/-1 sentinel are the
 # shapes real BloodHound CE data actually carries.
 HOSTILE_LASTLOGON: tuple[object, ...] = (
@@ -133,6 +140,7 @@ HOSTILE_LASTLOGON: tuple[object, ...] = (
     FloatLike(),
     IntOnly(),
     ExplodingFloat(),
+    HostileInt(1700000000),
     2**63 - 1,
     2**63,
     2**64 - 1,
@@ -170,7 +178,7 @@ def case_id(value: object) -> str:
     """Stable parametrisation id — ``repr(object())`` embeds a varying address."""
     if isinstance(value, str | bytes) and len(value) > 24:
         return f"{type(value).__name__}-len{len(value)}"
-    if value is None or isinstance(value, str | bytes | int | float | Decimal | list | dict):
+    if value is None or type(value) in {str, bytes, int, float, bool, Decimal, list, dict}:
         return repr(value)
     return type(value).__name__
 
@@ -295,6 +303,7 @@ def test_u4_bool_is_unknown_not_epoch(value: bool, frozen_now: None) -> None:
         object(),
         IntOnly(),
         ExplodingFloat(),
+        HostileInt(1700000000),
         "2016-12-31T23:59:60Z",
         "2024-13-01",
     ],
