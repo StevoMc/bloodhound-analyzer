@@ -82,7 +82,9 @@ class ConstrainedDelegationQuery(BaseQuery):
         # the sink separately (the same split ``domain_admins`` makes).
         print_status_row(
             f"Constrained {kind}",
-            name,
+            # ``record()`` rejects a non-str principal and ``_capture`` suppresses the
+            # rejection, so an uncoerced name printed on screen and reached no report.
+            str(name),
             enabled=enabled,
             flags=flags,
             suffix=suffix,

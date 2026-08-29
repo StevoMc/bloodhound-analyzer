@@ -65,4 +65,6 @@ class SPNPrivilegesQuery(BaseQuery):
             flags.append("AdminCount")
         if owned:
             flags.append("OWNED")
-        print_status_row(kind, name, enabled=enabled, flags=flags)
+        # ``record()`` rejects a non-str principal and ``_capture`` suppresses the
+        # rejection, so an uncoerced name printed on screen and reached no report.
+        print_status_row(kind, str(name), enabled=enabled, flags=flags)
