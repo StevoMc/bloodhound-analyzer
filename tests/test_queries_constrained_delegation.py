@@ -117,6 +117,57 @@ def test_a_row_with_no_name_records_nothing(run_query_class):
     assert [f.source for f in sink.all()] == ["REAL.CORP.LOCAL"]
 
 
+def test_a_non_string_name_still_reaches_the_reports(run_query_class, capsys):
+    """``record()`` rejects a non-str principal and ``_capture`` suppresses it.
+
+    ``queries/base.py`` raises ``TypeError`` for a non-``str`` ``source`` and
+    ``utils/formatting.py`` wraps that call in ``suppress(Exception)``, so an
+    uncoerced name printed on screen, was counted by ``process_rows`` (the
+    handler never raised) and reached **no** report in any format — breaking the
+    ``finding_count == len(sink.all())`` invariant with no signal anywhere.
+    """
+    query, sink, _ = run_query_class(
+        ConstrainedDelegationQuery, [(4242, True, None, ["cifs/DC01"], None)], []
+    )
+
+    assert [f.source for f in sink.all()] == ["4242"]
+    assert query.finding_count == len(sink.all()) == 1
+    assert query.rows_failed == 0
+    assert "4242" in capsys.readouterr().out
+
+
+def test_an_empty_name_is_reported_not_silently_dropped(run_query_class):
+    """The guard is ``is None``, deliberately, matching ``acl_analysis.py``.
+
+    A falsy-but-present ``name`` is a malformed-collector artifact on a real
+    account configured for constrained delegation. Reporting it with a blank
+    principal is visible and chaseable; treating it as absent is silent loss.
+    """
+    query, sink, _ = run_query_class(
+        ConstrainedDelegationQuery, [("", True, None, ["cifs/DC01"], None)], []
+    )
+
+    assert [f.source for f in sink.all()] == [""]
+    assert query.finding_count == len(sink.all()) == 1
+
+
+def test_a_non_string_delegation_target_does_not_lose_the_row(run_query_class):
+    """``allowedtodelegate`` is attacker-controlled data of unpromised element
+    type. ``", ".join`` over a non-``str`` element raises ``TypeError`` from
+    inside the handler, which ``process_rows`` swallows: the account *and*
+    everything it may impersonate vanish from every report."""
+    query, sink, _ = run_query_class(
+        ConstrainedDelegationQuery,
+        [("SRV.CORP.LOCAL", True, None, ["cifs/DC01", 4242], None)],
+        [],
+    )
+
+    (finding,) = sink.all()
+    assert finding.extra["allowed_to_delegate"] == ["cifs/DC01", "4242"]
+    assert finding.detail == "cifs/DC01, 4242"
+    assert query.rows_failed == 0
+
+
 def test_an_empty_delegation_list_leaves_detail_and_extra_empty(run_query_class):
     """``size(...) > 0`` filters these server-side; a stray one must not lie."""
     _, sink, _ = run_query_class(

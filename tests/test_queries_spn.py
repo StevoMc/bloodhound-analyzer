@@ -100,6 +100,38 @@ def test_a_row_with_no_name_records_nothing(run_query_class):
     assert [f.source for f in sink.all()] == ["REAL@CORP.LOCAL"]
 
 
+def test_a_non_string_name_still_reaches_the_reports(run_query_class, capsys):
+    """``record()`` rejects a non-str principal and ``_capture`` suppresses it.
+
+    ``queries/base.py`` raises ``TypeError`` for a non-``str`` ``source`` and
+    ``utils/formatting.py`` wraps that call in ``suppress(Exception)``, so an
+    uncoerced name printed on screen, was counted by ``process_rows`` (the
+    handler never raised) and reached **no** report in any format — with
+    ``rows_failed`` 0 and ``failures`` empty, there was no signal anywhere.
+    """
+    query, sink, _ = run_query_class(
+        SPNPrivilegesQuery, [(4242, True, None)], [(1234, True, None, None)]
+    )
+
+    assert [f.source for f in sink.all()] == ["4242", "1234"]
+    assert query.finding_count == len(sink.all()) == 2
+    assert query.rows_failed == 0
+    assert "4242" in capsys.readouterr().out
+
+
+def test_an_empty_name_is_reported_not_silently_dropped(run_query_class):
+    """The guard is ``is None``, deliberately, matching ``acl_analysis.py``.
+
+    A falsy-but-present ``name`` is a malformed-collector artifact on a real
+    account holding an SPN. Reporting it with a blank principal is visible and
+    chaseable; treating it as absent drops a kerberoastable account silently.
+    """
+    query, sink, _ = run_query_class(SPNPrivilegesQuery, [("", True, None)], [])
+
+    assert [f.source for f in sink.all()] == [""]
+    assert query.finding_count == len(sink.all()) == 1
+
+
 def test_short_rows_are_skipped_not_fatal(run_query_class):
     """A row shorter than ``min_columns`` never reaches the renderer."""
     query, sink, _ = run_query_class(
