@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import html as _html
 import json
+import math
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from utils.findings import Finding, ReportContext, ReportSummary
-from utils.reporters.base import Reporter, atomic_write_text, group_by_query
+from utils.reporters.base import Reporter, atomic_write_text, group_by_query, json_safe
 
 # ---------------------------------------------------------------------------
 # Inline assets
@@ -644,7 +645,7 @@ def _safe_json(payload: Any) -> str:
     literal substring ``<script>alert(1)</script>`` never appears in the
     rendered document).
     """
-    raw = json.dumps(payload, default=str, ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps(json_safe(payload), default=str, ensure_ascii=False, separators=(",", ":"))
     return (
         raw.replace("<", "\\u003c")
         .replace(">", "\\u003e")
@@ -662,13 +663,24 @@ def _flag_badges(flags: tuple[str, ...]) -> str:
     return "".join(f"<span class='badge'>{_esc(fl)}</span>" for fl in flags)
 
 
-def _extra_cell(extra: object) -> str:
+def _extra_json(extra: object) -> str:
+    """Serialise ``extra`` for display, degrading instead of raising.
+
+    A non-str key or an unserialisable value must cost one cell, not the
+    whole report; CSV and Markdown already degraded here and HTML did not.
+    """
     if not extra:
         return ""
     try:
-        text = json.dumps(extra, default=str, sort_keys=True)
+        return json.dumps(json_safe(extra), default=str, sort_keys=True)
     except (TypeError, ValueError):
-        text = str(extra)
+        return str(extra)
+
+
+def _extra_cell(extra: object) -> str:
+    text = _extra_json(extra)
+    if not text:
+        return ""
     return f"<span class='extra'>{_esc(text)}</span>"
 
 
@@ -683,7 +695,7 @@ def _search_blob(f: Finding) -> str:
         f.domain,
         f.detail,
         " ".join(f.flags),
-        json.dumps(f.extra, default=str, sort_keys=True) if f.extra else "",
+        _extra_json(f.extra),
     ]
     return " ".join(p for p in parts if p).lower()
 
@@ -755,6 +767,10 @@ def _hero(report: ReportSummary) -> str:
 
 def _fmt_duration(seconds: float) -> str:
     """Friendly duration: "850 ms", "6.34 s", "1 m 12 s", "1 h 04 m 12 s"."""
+    # int(round(nan)) raises ValueError and int(round(inf)) OverflowError,
+    # either of which aborted the whole render for one unrenderable field.
+    if not math.isfinite(seconds):
+        return "\u2014"
     if seconds < 1:
         return f"{int(round(seconds * 1000))} ms"
     if seconds < 60:
@@ -864,7 +880,7 @@ def _summary_section(report: ReportSummary) -> str:
         bar_class = "bar crit" if r.severity == "critical" else "bar"
         rows.append(
             "<tr>"
-            f"<td data-label='Severity' data-sort='{r.severity}'>"
+            f"<td data-label='Severity' data-sort='{_esc(r.severity)}'>"
             f"<span class='sev {_sev_class(r.severity)}'>{_esc(r.severity)}</span>"
             "</td>"
             f"<td data-label='Query' data-sort='{_esc(r.query)}'>"
@@ -916,9 +932,9 @@ def _findings_section(findings: tuple[Finding, ...]) -> str:
             # rows back to entries in the embedded JSON payload.
             fkey = _esc("\x1f".join((f.query, f.severity, f.title, f.source, f.target)))
             rows.append(
-                f"<tr data-sev='{f.severity}' data-search='{blob}' "
+                f"<tr data-sev='{_esc(f.severity)}' data-search='{blob}' "
                 f"data-finding-key='{fkey}'>"
-                f"<td data-label='Severity' data-sort='{f.severity}'>"
+                f"<td data-label='Severity' data-sort='{_esc(f.severity)}'>"
                 f"<span class='sev {_sev_class(f.severity)}'>"
                 f"{_esc(f.severity)}</span></td>"
                 f"<td data-label='Title' data-sort='{_esc(f.title)}'>"

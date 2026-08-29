@@ -6,7 +6,13 @@ import json
 from pathlib import Path
 
 from utils.findings import Finding, ReportContext, ReportSummary
-from utils.reporters.base import Reporter, atomic_write_text, group_by_query, strip_ansi
+from utils.reporters.base import (
+    Reporter,
+    atomic_write_text,
+    group_by_query,
+    json_safe,
+    strip_ansi,
+)
 
 
 def _esc(cell: object) -> str:
@@ -96,7 +102,7 @@ def _extra_cell(extra: object) -> str:
     if not extra:
         return ""
     try:
-        return json.dumps(extra, default=str, separators=(", ", "="))
+        return json.dumps(json_safe(extra), default=str, separators=(", ", "="))
     except (TypeError, ValueError):
         return str(extra)
 
