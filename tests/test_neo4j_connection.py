@@ -1717,7 +1717,6 @@ def test_run_query_swallows_a_real_cypher_syntax_error(conn, caplog):
         ServiceUnavailable("Failed to execute query after 3 tries"),
         ConnectionUnavailable("Connection has been closed"),
         ConnectionBroken("Wire broken after 0.1s idle"),
-        TransientError("deadlock detected", "Neo.TransientError.Transaction.DeadlockDetected"),
     ],
 )
 def test_run_query_reraises_a_real_service_failure(conn, exc):
@@ -1725,6 +1724,30 @@ def test_run_query_reraises_a_real_service_failure(conn, exc):
     conn.graph.run = MagicMock(side_effect=exc)
     with pytest.raises(Neo4jNetworkError):
         conn.run_query("MATCH (n) RETURN n")
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        TransientError("deadlock detected", "Neo.TransientError.Transaction.DeadlockDetected"),
+        TransientError("out of memory", "Neo.TransientError.General.OutOfMemoryError"),
+        TransientError("lock client stopped", "Neo.TransientError.Transaction.LockClientStopped"),
+    ],
+)
+def test_run_query_contains_a_transient_statement_fault(conn, caplog, exc):
+    """A TransientError reaching *this* method is not the service failing.
+
+    It is a Neo4jError: the server answered, over a connection that is still
+    open, and aborted this one statement. Listing it with the connection
+    failures raised Neo4jNetworkError from a healthy connection, and once
+    queries/base.py stopped swallowing that, one deadlock cost the run its other
+    sixteen queries and every report. It is retryable at *connect* time, where
+    ``test_a_transient_error_is_retried`` still holds it.
+    """
+    conn.graph.run = MagicMock(side_effect=exc)
+    with caplog.at_level(logging.ERROR, logger="utils.neo4j"):
+        assert conn.run_query("MATCH (n) RETURN n") == []
+    assert exc.code in caplog.text
 
 
 def test_run_query_service_unavailable_has_no_credentials(conn, caplog):
