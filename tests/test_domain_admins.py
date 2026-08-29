@@ -227,3 +227,19 @@ def test_name_without_domain_suffix_leaves_domain_empty() -> None:
     _, sink, _ = run_rows([row("LOCALADMIN", 1700000000)])
     (finding,) = sink.all()
     assert finding.domain == ""
+
+
+def test_domain_is_the_last_at_separated_field_not_the_first() -> None:
+    """A second ``@`` is attacker-controlled data, and it must not steer the label.
+
+    AD lets a ``userPrincipalName``-shaped ``name`` carry more than one ``@``,
+    and the value reaches the ``domain`` column of every report. ``split`` would
+    label ``EVIL@ATTACKER.CORP@WRAITH.CORP`` as ``ATTACKER.CORP@WRAITH.CORP``:
+    a domain of the row's own choosing, in the column an operator filters and
+    groups by. Only the suffix after the *last* ``@`` is the real domain.
+    (0 of 1520 live nodes carry two ``@`` today — this pins the shape, not a
+    live finding.)
+    """
+    _, sink, _ = run_rows([row("EVIL@ATTACKER.CORP@WRAITH.CORP", 1700000000)])
+    (finding,) = sink.all()
+    assert finding.domain == "WRAITH.CORP"

@@ -18,6 +18,7 @@ from py2neo.cypher import Record
 
 from queries import krbtgt_password, stale_accounts
 from queries.base import BaseQuery
+from queries.constants import MIN_VALID_LASTLOGON_TS
 from queries.krbtgt_password import KrbtgtPasswordQuery
 from queries.missing_laps import MissingLAPSQuery
 from queries.stale_accounts import StaleAccountsQuery
@@ -206,6 +207,30 @@ def test_a4c_krbtgt_bogus_timestamp_is_never_rotated(value: object) -> None:
     findings, _ = run(KrbtgtPasswordQuery, [krbtgt_row(value)])
     assert [f.title for f in findings] == ["KRBTGT password never rotated"]
     assert findings[0].detail == "no pwdlastset value"
+
+
+@pytest.mark.parametrize(
+    ("pwdlastset", "title"),
+    [
+        (MIN_VALID_LASTLOGON_TS - 1, "KRBTGT password never rotated"),
+        (MIN_VALID_LASTLOGON_TS, "KRBTGT password rotation overdue"),
+    ],
+    ids=["below-floor", "on-floor"],
+)
+def test_krbtgt_validity_floor_is_exclusive_at_the_boundary(pwdlastset: int, title: str) -> None:
+    """``ts < MIN_VALID`` — the floor itself is a real date, not "never".
+
+    2000-01-01T00:00:00Z is the oldest stamp ``utils.timestamp`` will resolve;
+    ``describe_lastlogon`` returns it as an epoch rather than ``NEVER``, so the
+    query's own comparison has to agree or the two disagree on exactly one
+    second. ``<=`` would report a KRBTGT with a genuine (26-year-old) password
+    date as "never rotated — no pwdlastset value", swapping a measurable age
+    for an absent one in every report.
+    """
+    findings, _ = run(KrbtgtPasswordQuery, [krbtgt_row(pwdlastset)])
+    assert [f.title for f in findings] == [title]
+    if title.endswith("overdue"):
+        assert findings[0].extra["set_date"] == "2000-01-01"
 
 
 @pytest.mark.parametrize("value", HOSTILE_LASTLOGON, ids=case_id)
