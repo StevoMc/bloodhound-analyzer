@@ -48,7 +48,6 @@ class WeakPasswordPolicyQuery(BaseQuery):
         AND (u.admincount = TRUE OR u.hasspn = TRUE)
         RETURN DISTINCT u.name, u.pwdneverexpires, u.owned, u.admincount
         ORDER BY u.name
-        LIMIT 50
         """
         self._render_never_expires(self.run_query(query))
 
@@ -58,9 +57,14 @@ class WeakPasswordPolicyQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            name, _enabled, owned, hasspn = row[:4]
+            # Indexed, never sliced: ``row[:4]`` raises TypeError on a real
+            # py2neo.Record, and process_rows' allow-list swallows it — every
+            # row of a critical query lost with no finding to show for it.
+            name, _enabled, owned, hasspn = row[0], row[1], row[2], row[3]
             if name is None:
-                return
+                # Raised, not returned: a silent return still counts the row as
+                # a finding in BaseQuery.process_rows.
+                raise ValueError("weak-password row with a null account name")
             flags = []
             if owned:
                 flags.append("OWNED")
@@ -86,9 +90,9 @@ class WeakPasswordPolicyQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            name, _pwdneverexpires, owned, admincount = row[:4]
+            name, _pwdneverexpires, owned, admincount = row[0], row[1], row[2], row[3]
             if name is None:
-                return
+                raise ValueError("password-never-expires row with a null account name")
             flags = []
             if owned:
                 flags.append("OWNED")
