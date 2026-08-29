@@ -504,12 +504,26 @@ def test_csv_basename_layout(tmp_path: Path, sample_summary):
 
 
 def test_csv_summary_only_when_no_findings(tmp_path: Path, empty_summary):
-    """C12 (103->125): a summary with zero findings writes exactly one file."""
+    """C12 (103->125): a summary with zero findings writes exactly one file.
+
+    The row count this used to assert (3) is now spelled out cell by cell: the
+    header, the five run_status rows a complete run states positively, then the
+    two query rows. A bare count could not tell a missing status block from a
+    missing query row, which is the failure the status block exists to prevent.
+    """
     written = CsvReporter().write(empty_summary, _ctx(tmp_path))
     assert [p.name for p in written] == ["summary.csv"]
     rows = _read_csv(tmp_path / "summary.csv")
     assert rows[0] == ["severity", "query", "count", "critical", "info"]
-    assert len(rows) == 3
+    assert rows[1:6] == [
+        ["run_status", "complete", "1", "", ""],
+        ["run_status", "truncated", "0", "", ""],
+        ["run_status", "queries_attempted", "0", "", ""],
+        ["run_status", "queries_succeeded", "0", "", ""],
+        ["run_status", "queries_failed", "0", "", ""],
+    ]
+    assert [r[1] for r in rows[6:]] == ["missing_laps", "protected_users"]
+    assert len(rows) == 8
 
 
 def test_csv_huge_cell_roundtrips_with_raised_field_limit(tmp_path: Path):
@@ -2397,3 +2411,207 @@ def test_no_reporter_strips_after_joining_unstripped_fields():
         for site in _strip_after_join_sites(module.read_text(encoding="utf-8"), module.name)
     ]
     assert offenders == [], offenders
+
+
+# ===========================================================================
+# §5.2 — a partial run must be visible in ALL FIVE formats. "A partial report
+# that looks complete in even one format defeats the fix."
+# ===========================================================================
+
+from utils.findings import QueryError  # noqa: E402  - grouped with its own section
+
+_PARTIAL_ERRORS = (
+    QueryError(query="domain_admins", kind="network", message="Neo4jNetworkError: cluster gone"),
+    QueryError(query="acl_analysis", kind="statement", message="ClientError: syntax error"),
+)
+
+
+def _partial_summary() -> ReportSummary:
+    """One critical finding survived; two queries never delivered their rows."""
+    return ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow("missing_laps", "critical", 1, critical=1),),
+        findings=(Finding(query="missing_laps", severity="critical", title="Missing LAPS"),),
+        meta=RunMeta(
+            tool_version="1.0.0",
+            queries_attempted=17,
+            queries_succeeded=15,
+            queries_failed=2,
+            complete=False,
+        ),
+        errors=_PARTIAL_ERRORS,
+    )
+
+
+def _clean_summary() -> ReportSummary:
+    """Byte-for-byte the same findings, from a run that saw everything."""
+    return ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow("missing_laps", "critical", 1, critical=1),),
+        findings=(Finding(query="missing_laps", severity="critical", title="Missing LAPS"),),
+        meta=RunMeta(
+            tool_version="1.0.0",
+            queries_attempted=17,
+            queries_succeeded=17,
+            queries_failed=0,
+            complete=True,
+        ),
+    )
+
+
+def test_json_renders_run_status_and_every_error(tmp_path: Path):
+    JsonReporter().write(_partial_summary(), _ctx(tmp_path))
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+
+    assert payload["run_status"] == {
+        "complete": False,
+        "truncated": False,
+        "queries_attempted": 17,
+        "queries_succeeded": 15,
+        "queries_failed": 2,
+    }
+    assert payload["errors"] == [
+        {"query": "domain_admins", "kind": "network", "message": "Neo4jNetworkError: cluster gone"},
+        {"query": "acl_analysis", "kind": "statement", "message": "ClientError: syntax error"},
+    ]
+    # The meta sidecar consumers read instead of the full report agrees.
+    assert payload["meta"]["complete"] is False
+    assert payload["meta"]["queries_failed"] == 2
+
+
+def test_json_states_completeness_positively_on_a_clean_run(tmp_path: Path):
+    """An absent run_status is indistinguishable from a complete one."""
+    JsonReporter().write(_clean_summary(), _ctx(tmp_path))
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["run_status"]["complete"] is True
+    assert payload["errors"] == []
+
+
+def test_md_banner_marks_a_partial_run_above_the_findings(tmp_path: Path):
+    MarkdownReporter().write(_partial_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+
+    assert "Run status: INCOMPLETE" in text
+    assert "| Failed query | Kind | Error |" in text
+    assert "| domain_admins | network |" in text
+    assert "| acl_analysis | statement |" in text
+    # Above the findings table, not appended after it.
+    assert text.index("Run status: INCOMPLETE") < text.index("## Summary")
+
+
+def test_md_banner_marks_a_clean_run_complete(tmp_path: Path):
+    MarkdownReporter().write(_clean_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "Run status: complete" in text
+    assert "INCOMPLETE" not in text
+
+
+def test_txt_header_line_marks_a_partial_run(tmp_path: Path):
+    TxtReporter().write(_partial_summary(), _ctx(tmp_path))
+    lines = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
+
+    assert lines[2].startswith("Run status: INCOMPLETE")
+    assert "15 of 17" in lines[2]
+    body = "\n".join(lines)
+    assert "  ! domain_admins [network]: Neo4jNetworkError: cluster gone" in body
+    assert "  ! acl_analysis [statement]: ClientError: syntax error" in body
+    # The error lines must not be mistakable for finding lines, which use "  - ".
+    assert not any(line.startswith("  - ") and "network" in line for line in lines)
+
+
+def test_txt_header_line_marks_a_clean_run(tmp_path: Path):
+    TxtReporter().write(_clean_summary(), _ctx(tmp_path))
+    lines = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
+    assert lines[2] == "Run status: COMPLETE - 17 of 17 attempted queries succeeded, 0 failed"
+    assert "Errors" not in "\n".join(lines)
+
+
+def test_csv_status_rows_and_errors_file(tmp_path: Path):
+    written = CsvReporter().write(_partial_summary(), _ctx(tmp_path))
+    assert (tmp_path / "errors.csv") in written
+
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert rows[1] == ["run_status", "complete", "0", "", ""]
+    assert rows[5] == ["run_status", "queries_failed", "2", "", ""]
+
+    errors = _read_csv(tmp_path / "errors.csv")
+    assert errors[0] == ["query", "kind", "message"]
+    assert errors[1] == ["domain_admins", "network", "Neo4jNetworkError: cluster gone"]
+    assert errors[2] == ["acl_analysis", "statement", "ClientError: syntax error"]
+
+
+def test_csv_writes_no_errors_file_for_a_clean_run(tmp_path: Path):
+    written = CsvReporter().write(_clean_summary(), _ctx(tmp_path))
+    assert not any(p.name.endswith("errors.csv") for p in written)
+    assert _read_csv(tmp_path / "summary.csv")[1] == ["run_status", "complete", "1", "", ""]
+
+
+def test_csv_errors_file_follows_the_basename_layout(tmp_path: Path):
+    ctx = ReportContext(out_dir=tmp_path, transcript=None, basename="scan")
+    written = CsvReporter().write(_partial_summary(), ctx)
+    assert tmp_path / "scan-errors.csv" in written
+
+
+def test_csv_error_cells_are_injection_safe(tmp_path: Path):
+    """The message is built from a server-supplied exception string."""
+    summary = dataclasses.replace(
+        _partial_summary(),
+        errors=(QueryError(query="q", kind="statement", message='=cmd|" /C calc"!A1'),),
+    )
+    CsvReporter().write(summary, _ctx(tmp_path))
+    assert _read_csv(tmp_path / "errors.csv")[1][2] == '\'=cmd|" /C calc"!A1'
+
+
+def test_html_banner_marks_a_partial_run(tmp_path: Path):
+    HtmlReporter().write(_partial_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text(encoding="utf-8")
+
+    assert "class='run-status bad'" in text
+    assert "Run status: INCOMPLETE" in text
+    assert "<code>domain_admins</code>" in text
+    assert "Neo4jNetworkError: cluster gone" in text
+    # Above the summary panel, and never mistakable for a finding row.
+    assert text.index("run-status bad") < text.index("summary-h")
+    assert "data-finding-key" not in text.split("</section>")[0]
+
+
+def test_html_banner_marks_a_clean_run(tmp_path: Path):
+    HtmlReporter().write(_clean_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "class='run-status'" in text
+    assert "run-status bad" not in text
+    assert "Run status: complete" in text
+
+
+def test_html_banner_escapes_a_hostile_error_message(tmp_path: Path):
+    """The message is server-supplied and reaches the document verbatim."""
+    summary = dataclasses.replace(
+        _partial_summary(),
+        errors=(QueryError(query="<img src=x>", kind="k", message="<script>alert(1)</script>"),),
+    )
+    HtmlReporter().write(summary, _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "<script>alert(1)</script>" not in text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text
+    assert "&lt;img src=x&gt;" in text
+
+
+def test_a_partial_run_is_never_byte_identical_to_a_clean_one_in_any_format(tmp_path: Path):
+    """§5.4(3): the observable that survives a refactor which keeps the
+    exception but forgets to write it down. Same findings, same totals, same
+    counts — only the completeness differs, and every format must show it.
+    """
+    partial_dir = tmp_path / "partial"
+    clean_dir = tmp_path / "clean"
+    for out in (partial_dir, clean_dir):
+        (out / "findings").mkdir(parents=True)
+    for reporter in (CsvReporter, JsonReporter, HtmlReporter, MarkdownReporter, TxtReporter):
+        reporter().write(_partial_summary(), _ctx(partial_dir))
+        reporter().write(_clean_summary(), _ctx(clean_dir))
+
+    for name in ("report.json", "report.md", "report.txt", "report.html", "summary.csv"):
+        assert (partial_dir / name).read_bytes() != (clean_dir / name).read_bytes(), name
+    assert (partial_dir / "errors.csv").exists()
+    assert not (clean_dir / "errors.csv").exists()

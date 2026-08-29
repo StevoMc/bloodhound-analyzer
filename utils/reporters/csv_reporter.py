@@ -38,6 +38,21 @@ _FINDING_HEADER = [
 
 _SUMMARY_HEADER = ["severity", "query", "count", "critical", "info"]
 
+_ERROR_HEADER = ["query", "kind", "message"]
+
+# Run-status rows lead ``summary.csv`` under a reserved token in the severity
+# column, so ``grep '^run_status,complete,0'`` answers "was this run partial?"
+# without parsing anything. A spreadsheet reading the file sees them as five
+# ordinary cells.
+_STATUS_SEVERITY = "run_status"
+_STATUS_KEYS = (
+    "complete",
+    "truncated",
+    "queries_attempted",
+    "queries_succeeded",
+    "queries_failed",
+)
+
 
 def _safe(cell: object) -> str:
     """Return ``cell`` stringified, ANSI-stripped and CSV-injection-safe."""
@@ -100,7 +115,13 @@ class CsvReporter(Reporter):
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
         written: list[Path] = []
 
+        status = report.run_status()
+        # int() over both shapes: the two booleans become 1/0, the three counts
+        # stay themselves, so the ``count`` column holds one numeric type.
         summary_rows = [
+            [_STATUS_SEVERITY, key, _safe(int(status[key])), "", ""] for key in _STATUS_KEYS
+        ]
+        summary_rows += [
             [_safe(r.severity), _safe(r.query), _safe(r.count), _safe(r.critical), _safe(r.info)]
             for r in report.queries
         ]
@@ -110,6 +131,23 @@ class CsvReporter(Reporter):
             summary_path = ctx.out_dir / "summary.csv"
         atomic_write_text(summary_path, _render_csv(_SUMMARY_HEADER, summary_rows))
         written.append(summary_path)
+
+        if report.errors:
+            # The status rows above say *that* the run was partial; the kind and
+            # message that json/md/html/txt all carry need their own five-column
+            # -free file to stay machine-readable.
+            if ctx.basename:
+                errors_path = ctx.out_dir / f"{ctx.basename}-errors.csv"
+            else:
+                errors_path = ctx.out_dir / "errors.csv"
+            atomic_write_text(
+                errors_path,
+                _render_csv(
+                    _ERROR_HEADER,
+                    [[_safe(e.query), _safe(e.kind), _safe(e.message)] for e in report.errors],
+                ),
+            )
+            written.append(errors_path)
 
         if report.findings:
             # Rolled-up findings file (always produced) — one row per

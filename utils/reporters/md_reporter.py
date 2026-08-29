@@ -46,6 +46,40 @@ def _esc(cell: object) -> str:
     )
 
 
+def _status_section(report: ReportSummary) -> list[str]:
+    """Banner above every table: did this run actually see the whole graph?
+
+    Rendered for a clean run too — a banner that only appears when something
+    broke is indistinguishable from a reporter that forgot to write one.
+    """
+    status = report.run_status()
+    truncated = (
+        " Display was truncated; every finding is still recorded." if status["truncated"] else ""
+    )
+    if status["complete"]:
+        out = [
+            f"> **Run status: complete.** {status['queries_succeeded']} of "
+            f"{status['queries_attempted']} attempted queries succeeded.{truncated}",
+            "",
+        ]
+    else:
+        out = [
+            "> [!WARNING]",
+            f"> **Run status: INCOMPLETE.** {status['queries_failed']} of "
+            f"{status['queries_attempted']} attempted queries could not deliver their "
+            "rows, so the totals below are a floor, not a clean-domain result."
+            f"{truncated}",
+            "",
+        ]
+    if report.errors:
+        out.extend(["| Failed query | Kind | Error |", "|---|---|---|"])
+        out.extend(
+            f"| {_esc(e.query)} | {_esc(e.kind)} | {_esc(e.message)} |" for e in report.errors
+        )
+        out.append("")
+    return out
+
+
 def _meta_section(report: ReportSummary) -> list[str]:
     if report.meta is None:
         return []
@@ -79,6 +113,7 @@ def _summary_section(report: ReportSummary) -> list[str]:
         f"- **Queries with findings:** {len(report.queries)}",
         "",
     ]
+    lines.extend(_status_section(report))
     lines.extend(_meta_section(report))
     lines.extend(
         [

@@ -6,6 +6,7 @@ analyzer and the reporters:
 * :class:`Finding` — one security finding produced by a query.
 * :class:`FindingSink` — thread-safe accumulator owned by the analyzer.
 * :class:`QuerySummaryRow` — one row in the per-query roll-up table.
+* :class:`QueryError` — one reason a query did not deliver its rows.
 * :class:`ReportSummary` — typed payload handed to every reporter.
 * :class:`RunMeta` — execution metadata (timestamps, tool version, scope).
 * :class:`ReportContext` — per-run options for reporter execution.
@@ -148,6 +149,25 @@ class QuerySummaryRow:
 
 
 @dataclass(frozen=True)
+class QueryError:
+    """One recorded reason a query did not deliver the rows it was asked for.
+
+    ``kind`` is the classification :attr:`queries.base.BaseQuery.failures`
+    carries — ``network``/``auth``/``protocol``/``unknown`` for a connector
+    fault, ``statement`` for a server-rejected statement, ``rows`` when every
+    row failed to render, ``sink`` when the finding sink refused a write.
+    Reporters branch on it; no consumer has to match message text.
+    """
+
+    query: str
+    kind: str
+    message: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {"query": self.query, "kind": self.kind, "message": self.message}
+
+
+@dataclass(frozen=True)
 class RunMeta:
     """Execution metadata recorded with every report."""
 
@@ -162,6 +182,14 @@ class RunMeta:
     limit: int | None = None
     host: str = ""
     argv: tuple[str, ...] = ()
+    # Execution record. Zero findings is not evidence of a clean domain unless
+    # every query it was asked to run actually ran, so the count of what was
+    # attempted travels with the totals into every format.
+    queries_attempted: int = 0
+    queries_succeeded: int = 0
+    queries_failed: int = 0
+    complete: bool = True
+    truncated: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -176,6 +204,11 @@ class RunMeta:
             "limit": self.limit,
             "host": self.host,
             "argv": list(self.argv),
+            "queries_attempted": self.queries_attempted,
+            "queries_succeeded": self.queries_succeeded,
+            "queries_failed": self.queries_failed,
+            "complete": self.complete,
+            "truncated": self.truncated,
         }
 
 
@@ -189,6 +222,39 @@ class ReportSummary:
     findings: tuple[Finding, ...]
     schema_version: int = SCHEMA_VERSION
     meta: RunMeta | None = None
+    errors: tuple[QueryError, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        """True only when every query ran and nothing was recorded against it.
+
+        Both channels have to agree: a refactor that keeps the exception but
+        forgets to set :attr:`RunMeta.complete` still lands here as incomplete,
+        and a run that never populated ``errors`` is still incomplete if the
+        metadata says so.
+        """
+        if self.errors:
+            return False
+        return self.meta is None or self.meta.complete
+
+    def run_status(self) -> dict[str, int]:
+        """The execution record every reporter renders alongside the totals.
+
+        ``bool`` is an ``int`` subtype, so the two flags and the three counts
+        share one annotation and every reporter can render the block uniformly;
+        JSON still serialises the flags as ``true``/``false``.
+        """
+        m = self.meta
+        return {
+            "complete": self.complete,
+            "truncated": bool(m.truncated) if m else False,
+            "queries_attempted": m.queries_attempted if m else 0,
+            "queries_succeeded": m.queries_succeeded if m else 0,
+            # Without metadata the error list is the only record of how many
+            # queries went missing; a status block claiming zero would read as
+            # a clean run.
+            "queries_failed": m.queries_failed if m else len({e.query for e in self.errors}),
+        }
 
     @classmethod
     def from_counts(
@@ -198,6 +264,7 @@ class ReportSummary:
         *,
         meta: RunMeta | None = None,
         include_empty: bool = False,
+        errors: Iterable[QueryError] = (),
     ) -> ReportSummary:
         """Build a summary from ``(query_name, default_severity, count)`` triples.
 
@@ -248,6 +315,7 @@ class ReportSummary:
             queries=tuple(query_rows),
             findings=tuple(sorted_findings),
             meta=meta,
+            errors=tuple(errors),
         )
 
     def as_dict(self, *, drop_empty: bool = True) -> dict[str, object]:
@@ -261,6 +329,10 @@ class ReportSummary:
                 "queries": [r.as_dict() for r in self.queries],
             },
             "findings": [f.as_dict(drop_empty=drop_empty) for f in self.findings],
+            # Never dropped when empty: an absent run_status would read exactly
+            # like a complete run to any consumer written against this schema.
+            "run_status": self.run_status(),
+            "errors": [e.as_dict() for e in self.errors],
         }
         # Backward-compat top-level keys (older tests/consumers may still
         # read ``critical_total`` / ``info_total`` / ``queries`` directly).
