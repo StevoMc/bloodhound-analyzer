@@ -6,7 +6,7 @@ from time import monotonic, sleep
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
-from py2neo import Graph
+from py2neo import ConnectionProfile, Graph
 from py2neo.errors import (
     ConnectionBroken,
     ConnectionLimit,
@@ -21,10 +21,6 @@ from utils.redaction import MASK, maskable, redact, sanitize_url, userinfo_passw
 
 logger = logging.getLogger(__name__)
 
-# py2neo's own default; ``bolt://host`` with no port has to reach the same place
-# the driver will, or the pre-flight probes an address nothing is listening on.
-_DEFAULT_BOLT_PORT = 7687
-
 # Every shape py2neo raises when the service, not the statement, is at fault.
 _CONNECTION_ERRORS: tuple[type[BaseException], ...] = (
     ConnectionBroken,
@@ -38,10 +34,6 @@ _CONNECTION_ERRORS: tuple[type[BaseException], ...] = (
 # and so is the pre-flight probe's own failure.
 _SERVICE_ERRORS: tuple[type[BaseException], ...] = (*_CONNECTION_ERRORS, OSError)
 
-# The schemes py2neo secures with TLS before it speaks Bolt, so the pre-flight
-# has to do the same or its handshake is read as a ClientHello.
-_SECURE_SCHEMES = frozenset({"bolt+s", "bolt+ssc", "neo4j+s", "neo4j+ssc"})
-
 # Byte for byte what py2neo 2021.2.4 puts on the wire (client/bolt.py:380-386):
 # the Bolt magic preamble followed by its four version proposals. Proposing
 # anything else risks a server refusing the probe that py2neo could talk to.
@@ -51,13 +43,6 @@ _BOLT_HANDSHAKE = (
 
 # What a Bolt server answers when it can agree none of them (client/bolt.py:388).
 _BOLT_NO_VERSION = b"\x00\x00\x00\x00"
-
-# The slice held back for each address still waiting for a turn, so one that the
-# budget has nearly run out on is still attempted rather than skipped. Small on
-# purpose: py2neo reaches a single address (wiring.py:43-66), so every address
-# after the first is this probe being more thorough than the driver it guards,
-# and must not cost the first one the time it needs.
-_MIN_TURN = 0.05
 
 # The probe is a liveness check, never the connection: its socket carries no
 # credential and is closed before py2neo opens its own, verified one. Verifying
@@ -181,19 +166,6 @@ def _remaining(deadline: float) -> float:
     return left
 
 
-def _share(deadline: float, untried: int) -> float:
-    """What one address may spend of a budget ``untried`` addresses still share.
-
-    Nearly all of what is left, holding back only ``_MIN_TURN`` for each address
-    behind it. Dividing the budget by the address count up front charged every
-    address for time the ones behind it never spent: a peer needing 1.5s was
-    refused at ``connect_timeout=5.0`` as soon as its host had four A-records,
-    and py2neo — one address, no deadline — would have reached it.
-    """
-    left = _remaining(deadline)
-    return left - min(_MIN_TURN, left / untried) * (untried - 1)
-
-
 def _bolt_handshake(sock: socket.socket, deadline: float) -> bytes:
     """Propose the Bolt versions py2neo proposes and read the 4-byte answer.
 
@@ -212,18 +184,19 @@ def _bolt_handshake(sock: socket.socket, deadline: float) -> bytes:
     return reply
 
 
-def _probe_one(info: Any, hostname: str, budget: float, *, secure: bool) -> None:
-    """Connect, secure and shake hands with one resolved address, then hang up.
+def _probe_one(address: Any, hostname: str, budget: float, *, secure: bool) -> None:
+    """Connect, secure and shake hands with ``address``, then hang up.
 
-    ``budget`` covers all three: the deadline is taken once and every later wait
-    gets only what is left of it.
+    ``address`` is py2neo's own :class:`~py2neo.addressing.Address`, so the
+    socket is opened on the family it carries and handed the same tuple
+    ``Wire.open`` hands ``connect``. ``budget`` covers all three steps: the
+    deadline is taken once and every later wait gets only what is left of it.
     """
-    family, socktype, proto, _canonical, address = info
     deadline = monotonic() + budget
-    sock = socket.socket(family, socktype, proto)
+    sock = socket.socket(address.family, socket.SOCK_STREAM)
     try:
         sock.settimeout(budget)
-        sock.connect(address)
+        sock.connect(tuple(address))
         if secure:
             sock.settimeout(_remaining(deadline))
             try:
@@ -252,55 +225,60 @@ def _probe_address(safe_url: str, timeout: float) -> None:
     after it. Doing both here first is the only point at which ``connect_timeout``
     reaches a socket at all.
 
-    ``timeout`` is the budget for the whole pre-flight, shared between the
-    addresses the host resolves to. ``socket.create_connection`` spent it on
-    *each* of them, so an AD FQDN round-robining across four DCs quietly
-    multiplied the caller's deadline by four; splitting it evenly up front was
-    the opposite mistake, refusing a reachable DC because its host had siblings
-    that were never tried. Each attempt gets what is left, less ``_MIN_TURN``
-    per address still waiting.
+    The address is not resolved here, it is asked of py2neo.
+    ``ConnectionProfile(url).address`` is what ``Wire.open`` (``wiring.py:43-66``)
+    opens ``socket(family=address.family)`` on and hands to one ``connect()``:
+    one socket, one family, one address, since ``socket.connect`` uses only the
+    first answer of the family its socket was opened with. ``getaddrinfo`` asked
+    a different question — it is AF_UNSPEC — so it offered an AAAA that a
+    ``host:port`` URL is never opened on, and the budget went to addresses the
+    driver would not use.
 
-    An address is only rejected when every one of them fails. What that is worth
-    against py2neo, exactly: py2neo hands host and port to a single
-    ``socket.connect`` (``wiring.py:43-66``) with ``timeout=None``, so it reaches
-    one address and waits on it indefinitely. This probe tries every address and
-    waits at most ``timeout``, so the only endpoint it refuses that py2neo would
-    have reached is one needing longer than ``timeout`` less the ``_MIN_TURN``
-    turns held for the host's other addresses.
+    What that is worth against py2neo, exactly: py2neo dials this same address
+    with ``timeout=None`` and waits on it indefinitely, and this probe waits at
+    most ``timeout``. The only endpoint it refuses that py2neo would have reached
+    is therefore one that needs longer than ``timeout``.
+
+    It can still pass an endpoint py2neo cannot open, which is the harmless
+    direction, and does so in three places. A URL ``ConnectionProfile`` will not
+    parse goes unprobed: every ``neo4j*`` scheme ``cli`` accepts raises
+    ``ValueError: Unknown protocol 'neo4j'``, which py2neo then raises itself on
+    the next line. So does one py2neo would speak HTTP rather than Bolt to. And
+    where py2neo's own ``netloc.partition("@")`` reads a different authority
+    than ``sanitize_url`` located — a password holding ``@`` or ``/`` — this
+    probes the host ``sanitize_url`` found.
     """
-    parts = urlsplit(safe_url)
-    host = parts.hostname
-    if not host:
+    if not urlsplit(safe_url).hostname:
         # sanitize_url withheld the URL; probing a guess is worse than not
         # probing, so hand the attempt straight to py2neo.
         return
-    infos = socket.getaddrinfo(host, parts.port or _DEFAULT_BOLT_PORT, type=socket.SOCK_STREAM)
-    secure = parts.scheme in _SECURE_SCHEMES
-    deadline = monotonic() + timeout
-    failure: BaseException | None = None
-    for index, info in enumerate(infos):
-        try:
-            _probe_one(info, host, _share(deadline, len(infos) - index), secure=secure)
-        except (OSError, ProtocolError) as error:
-            failure = error
-        else:
-            return
-    if failure is not None:
-        raise failure
+    try:
+        profile = ConnectionProfile(safe_url)
+    except ValueError:
+        # Nothing for the driver to dial, so nothing here to test.
+        return
+    if profile.protocol != "bolt":
+        # py2neo would speak HTTP to this URL (client/__init__.py:172-181), and
+        # a Bolt preamble is not the handshake whose answer that predicts.
+        return
+    _probe_one(profile.address, profile.host, timeout, secure=profile.secure)
 
 
 class Neo4jConnection:
     """A Neo4j connection with classified failures and a bounded pre-flight.
 
     ``connect_timeout`` is a real deadline, but only over the pre-flight this
-    class performs itself: one DNS resolution, then TCP connect, TLS where the
-    scheme asks for it, and the Bolt handshake, with every resolved address
-    sharing the budget. Three waits are **not** bounded, and are recorded here
+    class performs itself, against the single address py2neo will dial: TCP
+    connect, TLS where the scheme asks for it, and the Bolt handshake, all three
+    out of the one budget. Three waits are **not** bounded, and are recorded here
     rather than implied away:
 
-    * ``socket.getaddrinfo``. Nothing but the resolver's own configuration
-      limits it, and a URL whose credential span cannot be located
-      (``sanitize_url`` withholds it) skips the pre-flight altogether.
+    * The name lookup ``socket.connect`` performs inside itself, exactly as
+      py2neo's does. Nothing but the resolver's own configuration limits it, and
+      a URL whose credential span cannot be located (``sanitize_url`` withholds
+      it) skips the pre-flight altogether. The name is looked up once here and
+      again by py2neo, so an answer that changes in between still moves the
+      driver.
     * The ``Graph(...)`` connect that follows a *successful* pre-flight. py2neo
       calls ``settimeout(None)`` on its own socket and exposes no deadline, so a
       peer that goes silent between the probe and that connect can still block
@@ -333,7 +311,7 @@ class Neo4jConnection:
             password: Password for authentication
             max_retries: Number of connection attempts (default: 3, minimum: 1)
             connect_timeout: Budget in seconds (> 0) for the whole pre-flight of
-                one attempt, shared between the addresses the host resolves to.
+                one attempt, spent on the one address py2neo will dial.
             preflight: Resolve and probe the address before handing the URL to
                 py2neo (default: True). Construction therefore performs DNS and
                 a real TCP/Bolt handshake, which it did not before. A caller
