@@ -20,6 +20,7 @@ from time import monotonic, sleep
 from typing import Any
 from unittest.mock import MagicMock
 
+import py2neo
 import py2neo.errors
 import pytest
 from py2neo.errors import (
@@ -32,6 +33,7 @@ from py2neo.errors import (
 )
 
 import utils.neo4j as neo4j_mod
+from cli import _BOLT_SCHEMES as _CLI_SCHEMES
 from utils.neo4j import (
     Neo4jAuthError,
     Neo4jConnection,
@@ -81,8 +83,11 @@ class _Peer:
     free to do and no earlier peer ever did. ``trickle`` delivers it one byte at
     a time with that many seconds between them: each byte arrives well inside a
     fresh timeout, and only a read bounded by what is *left* of the budget stops
-    the four of them together from overrunning it. ``reset`` refuses on accept
-    with an RST instead of a FIN.
+    the four of them together from overrunning it. ``reset`` refuses with an RST
+    instead of a FIN, once the client has spoken: an RST sent the instant
+    ``accept`` returns reaches 1.75% of clients (7 of 400 measured) while their
+    own ``connect`` is still completing, which is a reset of the TCP handshake
+    and not of the TLS one this peer exists to refuse.
     """
 
     def __init__(
@@ -122,6 +127,12 @@ class _Peer:
             except OSError:
                 return
             if self._reset:
+                conn.settimeout(1.0)
+                try:
+                    # Refuse the client's handshake, never its connect.
+                    conn.recv(1)
+                except OSError:
+                    pass
                 # SO_LINGER with a zero timeout makes close() send an RST rather
                 # than a FIN, which is how a peer refuses without a clean close.
                 conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -484,6 +495,52 @@ def test_a_malformed_address_is_not_reported_as_a_protocol_failure(monkeypatch):
     assert slept == []
 
 
+def test_a_version_typeerror_at_the_head_of_the_chain_is_not_a_protocol_failure():
+    """The head of the chain belongs to whatever this module itself called.
+
+    py2neo never leaves a handshake TypeError uncaught: ``Bolt.open`` catches
+    ``(TypeError, WireError)`` and re-raises ``ConnectionUnavailable`` from it
+    (client/bolt.py:363-364), so a real version disagreement is always *below*
+    the head. That is the only position where the phrase can have come from
+    py2neo, and the only position it is read in. Matching the head as well would
+    let any TypeError raised on the arguments we passed claim the server's
+    protocol was at fault merely by quoting the phrase back — the same
+    misdirection the malformed-address case above exists to prevent, one frame
+    higher up.
+    """
+    assert neo4j_mod._classify(TypeError("Unable to agree supported protocol version")) is (
+        Neo4jConnectionError
+    )
+    # The identical phrase one link down is a real one, and still classifies.
+    assert neo4j_mod._classify(_not_a_bolt_server_error()) is Neo4jProtocolError
+
+
+def test_a_service_without_routing_is_not_retried_as_a_reachability_failure(monkeypatch):
+    """The failure a ``neo4j://`` URL has that a ``bolt://`` one does not.
+
+    ``refresh_routing_table`` catches only the three connection errors around
+    ``cx.route`` (client/__init__.py:1049), so the ``TypeError("Neo4j service
+    does not support routing")`` that ``_get_bolt_routing_info`` raises for a
+    ProcedureNotFound (``:356-358``) leaves ``graph.run`` unwrapped and at the
+    head. No backoff makes a service grow a routing procedure.
+    """
+    graph = MagicMock()
+    graph.return_value.run.side_effect = TypeError("Neo4j service does not support routing")
+    monkeypatch.setattr(neo4j_mod, "Graph", graph)
+    slept: list[float] = []
+    monkeypatch.setattr(neo4j_mod, "sleep", slept.append)
+
+    with pytest.raises(Neo4jConnectionError) as excinfo:
+        Neo4jConnection(
+            "neo4j://dc01.corp.local:7687", "neo4j", _SECRET, max_retries=3, preflight=False
+        )
+
+    assert type(excinfo.value) is Neo4jConnectionError
+    assert excinfo.value.kind == "unknown"
+    assert graph.call_count == 1
+    assert slept == []
+
+
 def test_a_security_error_anywhere_in_the_chain_outranks_the_head(monkeypatch):
     """Deliberate policy, and the one place this module errs on purpose. The
     head is a broken wire, which is retryable, but the server refused the
@@ -568,7 +625,7 @@ def _watch_resolution(monkeypatch, answers=()):
 
     A probe that asks this question at all is asking the wrong one: getaddrinfo
     is AF_UNSPEC and returns a list, while py2neo opens one socket on
-    ``ConnectionProfile(url).address.family`` and connects once. Every answer
+    ``ServiceProfile(url).address.family`` and connects once. Every answer
     here is therefore an address the driver will not use.
     """
     asked: list[tuple] = []
@@ -614,7 +671,7 @@ def _address_of(host, port):
 )
 def test_the_preflight_dials_the_one_address_py2neo_dials(monkeypatch, url, expected):
     """py2neo's Wire.open is ``socket(family=address.family)`` and a single
-    ``connect(address)`` on ``ConnectionProfile(url).address`` (wiring.py:57-62).
+    ``connect(address)`` on ``ServiceProfile(url).address`` (wiring.py:57-62).
 
     ``socket.getaddrinfo`` answers a different question: it is AF_UNSPEC, so for
     any ``host:port`` URL it offers an AAAA the driver's AF_INET socket can never
@@ -756,13 +813,25 @@ def test_a_server_that_can_agree_no_bolt_version_is_a_protocol_failure(monkeypat
 
 
 def test_a_peer_that_hangs_up_during_the_handshake_is_a_network_failure(monkeypatch, peer):
+    """A clean FIN mid-handshake is a closed socket, not a slow one.
+
+    ``recv`` answers ``b""`` for it and goes on answering ``b""``, so a read loop
+    that only re-checks the deadline spins on a dead socket for the whole budget
+    instead of failing the moment the peer let go — the operator waits
+    ``connect_timeout`` to be told something the kernel already knew, and the
+    suite's own runtime went 11s to 20.9s on nothing but that spin.
+    """
     server = peer(b"")
     monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
 
-    with pytest.raises(Neo4jNetworkError):
-        Neo4jConnection(
-            _peer_url(server.port), "neo4j", _SECRET, max_retries=1, connect_timeout=5.0
-        )
+    outcome = _construct_off_thread(
+        _peer_url(server.port), 20.0, max_retries=1, connect_timeout=5.0
+    )
+
+    assert outcome["returned"]
+    assert isinstance(outcome["raised"], Neo4jNetworkError), outcome["raised"]
+    assert "during the Bolt handshake" in str(outcome["raised"])
+    assert outcome["elapsed"] < 1.0, outcome["elapsed"]
 
 
 def test_the_connect_timeout_is_a_budget_for_the_whole_preflight(monkeypatch, peer):
@@ -1102,14 +1171,19 @@ def test_a_connect_whose_confirming_statement_fails_is_not_reported_as_connected
         ("bolt", []),
         ("bolt+s", ["127.0.0.1"]),
         ("bolt+ssc", ["127.0.0.1"]),
+        ("neo4j", []),
+        ("neo4j+s", ["127.0.0.1"]),
+        ("neo4j+ssc", ["127.0.0.1"]),
     ],
 )
 def test_only_a_tls_scheme_secures_the_probe_socket(monkeypatch, peer, scheme, secured):
-    """``ConnectionProfile(url).secure`` is the flag py2neo's own ``Bolt._connect``
+    """``ServiceProfile(url).secure`` is the flag py2neo's own ``Bolt._connect``
     branches on (client/bolt.py:372-374), so the pre-flight reads it there rather
     than keeping a scheme list of its own to drift out of date. Sending the
     preamble in the clear to a secured endpoint is read as a ClientHello, and
-    skipping TLS altogether leaves the read unbounded again."""
+    skipping TLS altogether leaves the read unbounded again. All six schemes are
+    listed because a scheme list of our own named four secure ones where py2neo
+    has two, and read the other three as unparseable rather than as bolt."""
     server = peer(_AGREED_4_3)
     seen: list[str | None] = []
 
@@ -1151,18 +1225,38 @@ def test_a_connect_that_spends_the_budget_leaves_none_for_the_handshake(monkeypa
         )
 
 
-@pytest.mark.parametrize("scheme", ["neo4j", "neo4j+s", "neo4j+ssc", "http", "https"])
-def test_a_url_py2neo_will_not_speak_bolt_to_is_left_unprobed(monkeypatch, scheme):
-    """Two ways py2neo declines to open a Bolt socket for a URL cli.py or a
-    library caller can produce. It raises ``ValueError: Unknown protocol
-    'neo4j'`` for every ``neo4j*`` scheme, and it routes ``http*`` to its HTTP
-    connector instead (client/__init__.py:172-181). Neither has a Bolt handshake
-    to predict: a scheme list of our own put a full TLS Bolt handshake on an
-    endpoint py2neo can never open, and named four secure schemes where only two
-    exist."""
+def test_a_budget_spent_to_the_last_tick_expires_rather_than_going_non_blocking(monkeypatch, peer):
+    """``settimeout(0)`` is not "no time left", it is non-blocking mode.
+
+    ``deadline - monotonic()`` is exactly ``0.0`` whenever the clock lands on the
+    deadline, which a coarse ``monotonic`` does on its own; handing that on turns
+    the next read into an instant ``BlockingIOError``. That is still an OSError
+    and still a network failure, so only the message separates "your deadline is
+    spent" from "the peer misbehaved" — and the operator is told the wrong one.
+    The clock is driven here because the boundary is a single tick wide.
+    """
+    silent = peer(None)
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+    first = iter([0.0])
+    # Call one fixes the deadline at 0.0 + budget; every later call lands on it.
+    monkeypatch.setattr(neo4j_mod, "monotonic", lambda: next(first, 0.75))
+
+    with pytest.raises(Neo4jNetworkError, match="connect_timeout"):
+        Neo4jConnection(
+            _peer_url(silent.port), "neo4j", _SECRET, max_retries=1, connect_timeout=0.75
+        )
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_a_url_py2neo_would_speak_http_to_is_left_unprobed(monkeypatch, scheme):
+    """py2neo routes ``http*`` to its HTTP connector (client/__init__.py:172-181),
+    and a Bolt preamble is not the handshake whose answer that predicts. ``cli``
+    accepts no such scheme, so this fail-open reaches library callers only — and
+    it costs them the connect deadline as well as the handshake, which is why it
+    is named in ``_probe_address``'s enumeration rather than implied away."""
 
     def forbidden(*args, **kwargs):
-        raise AssertionError("an endpoint py2neo cannot open must not be probed")
+        raise AssertionError("an endpoint py2neo will not speak Bolt to must not be probed")
 
     monkeypatch.setattr(neo4j_mod.socket, "getaddrinfo", forbidden)
     monkeypatch.setattr(socket.socket, "connect", forbidden)
@@ -1172,6 +1266,114 @@ def test_a_url_py2neo_will_not_speak_bolt_to_is_left_unprobed(monkeypatch, schem
     Neo4jConnection(f"{scheme}://dc01.corp.local:7687", "neo4j", _SECRET, connect_timeout=5.0)
 
     assert graph.call_count == 1
+
+
+def test_a_url_the_drivers_own_parser_rejects_is_left_unprobed(monkeypatch):
+    """The second fail-open, and the one that has to be checked rather than
+    assumed: a scheme ``ServiceProfile`` refuses has no address to probe, but
+    only because the ``Graph`` on the next line refuses it too. Round 4 claimed
+    that of ``neo4j://`` — where ``ServiceProfile`` in fact succeeds — so the
+    claim is asserted here against the real, unstubbed driver."""
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a URL py2neo's own parser rejects must not be dialled")
+
+    monkeypatch.setattr(neo4j_mod.socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+
+    with pytest.raises(Neo4jConnectionError) as excinfo:
+        Neo4jConnection("foo://dc01.corp.local:7687", "neo4j", _SECRET, max_retries=1)
+
+    assert "Unknown protocol 'foo'" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("scheme", _CLI_SCHEMES)
+def test_the_probe_dials_exactly_what_the_unstubbed_driver_dials(monkeypatch, scheme):
+    """Probe and driver read the URL through one class, or they disagree.
+
+    Round 4 read it through ``ConnectionProfile``, which ``Graph`` never builds:
+    ``GraphService.__init__`` builds a ``ServiceProfile`` (database.py:115),
+    whose ``_apply_protocol`` (__init__.py:496-501) reads ``neo4j*`` as bolt with
+    routing instead of raising. The probe returned early on a ``ValueError`` the
+    driver never sees, for three of the six schemes ``cli`` accepts.
+
+    Nothing here stubs ``Graph`` or the profile construction: py2neo is handed
+    the same URL and the address it reaches for is compared with the one the
+    pre-flight dialled. Only ``connect`` is patched, to refuse, so that neither
+    side blocks — and refusing is what makes py2neo's routing dial observable,
+    since a routing URL opens its first Bolt socket to fetch the routing table.
+    """
+    url = f"{scheme}://dc01.corp.local:7687"
+    seen: list[tuple] = []
+
+    def refuse(self, address):
+        seen.append((self.family, tuple(address)))
+        # py2neo's Wire.open leaks the socket it could not connect (wiring.py:61-64).
+        self.close()
+        raise ConnectionRefusedError(111, "Connection refused")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+
+    # bolt* refuse in the constructor, neo4j* at the routing-table fetch.
+    with pytest.raises((ConnectionUnavailable, ServiceUnavailable)):
+        py2neo.Graph(url, auth=("neo4j", _SECRET)).run("RETURN 1")
+    driver = list(seen)
+    seen.clear()
+
+    with pytest.raises(Neo4jNetworkError):
+        Neo4jConnection(url, "neo4j", _SECRET, max_retries=1, connect_timeout=5.0)
+
+    assert driver, "the driver reached no address at all, so there is nothing to compare"
+    assert seen == driver
+
+
+@pytest.mark.parametrize("scheme", _CLI_SCHEMES)
+def test_every_scheme_the_cli_accepts_is_bounded_by_connect_timeout(monkeypatch, peer, scheme):
+    """R1 HIGH 1 for all six schemes, not three of them.
+
+    Against a peer that accepts TCP and never speaks Bolt, round 4 bounded
+    ``bolt*`` at the deadline and left ``neo4j*`` running: 2.01s against a
+    ``connect_timeout`` of 2.0 for the first three, still blocked at 15s for the
+    other three, and the real CLI still running at a 40s cap. ``Graph`` is left
+    unstubbed deliberately — a stub returns instantly and would call the
+    regression bounded.
+    """
+    silent = peer(None)
+
+    outcome = _construct_off_thread(
+        _peer_url(silent.port, scheme=scheme), 20.0, max_retries=1, connect_timeout=0.75
+    )
+
+    assert outcome["returned"], f"{scheme}:// left the constructor blocked with no deadline"
+    assert isinstance(outcome["raised"], Neo4jNetworkError), outcome["raised"]
+    assert outcome["elapsed"] < 3.0, outcome["elapsed"]
+
+
+def test_a_password_holding_an_at_sign_is_probed_at_the_host_sanitize_url_found(monkeypatch):
+    """The fourth fail-open, measured rather than asserted away.
+
+    py2neo splits the netloc at the *first* ``@``, so the authority it reads out
+    of ``bolt://neo4j:pass@word@dc01.corp.local:7687`` is ``word@dc01.corp.local``
+    while ``sanitize_url`` locates the real credential span and leaves
+    ``dc01.corp.local``. The probe dials the host ``sanitize_url`` found; closing
+    the gap would mean handing py2neo's parser the raw URL, which then resolves a
+    fragment of the password and puts credential material in a resolver log.
+    """
+    url = "bolt://neo4j:pass@word@dc01.corp.local:7687"
+    seen: list[tuple] = []
+
+    def refuse(self, address):
+        seen.append(tuple(address))
+        raise ConnectionRefusedError(111, "Connection refused")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+
+    with pytest.raises(Neo4jNetworkError):
+        Neo4jConnection(url, "neo4j", _SECRET, max_retries=1, connect_timeout=5.0)
+
+    assert seen == [("dc01.corp.local", 7687)]
+    assert neo4j_mod.ServiceProfile(url).host == "word@dc01.corp.local"
 
 
 def test_construction_can_be_asked_not_to_touch_the_network(monkeypatch):
@@ -1325,14 +1527,27 @@ def test_a_bare_password_is_masked_without_a_secret_registry(monkeypatch):
     assert password in str(excinfo.value.__cause__)
 
 
-def test_a_secret_that_starts_with_another_secret_is_masked_whole(monkeypatch):
+@pytest.mark.parametrize(
+    ("in_url", "argument"),
+    [
+        ("abcdef-not-a-real-secret", "abcdef-not-a-real-secret-extra"),
+        ("abcdef-not-a-real-secret-extra", "abcdef-not-a-real-secret"),
+    ],
+    ids=["argument-longer", "url-longer"],
+)
+def test_a_secret_that_starts_with_another_secret_is_masked_whole(monkeypatch, in_url, argument):
     """The URL userinfo and the password argument need not agree, and one can be
     a prefix of the other. Masking the shorter first leaves the tail of the
-    longer one in the message: "neo4j:***-extra@..." is a partial credential."""
-    in_url = "abcdef-not-a-real-secret"
-    real = f"{in_url}-extra"
+    longer one in the message: "neo4j:***-extra@..." is a partial credential.
+
+    Both orders are listed because ``_secrets`` is built ``(argument, URL)`` and
+    which of the two is longer is the operator's typo to make. Only the length
+    sort makes the pair safe in both directions; the tuple order happens to be
+    safe in one of them and is no defence at all in the other.
+    """
+    longer = max(in_url, argument, key=len)
     leak = ValueError(
-        f"netloc 'neo4j:{real}@dc01.corp.local:7687' contains invalid "
+        f"netloc 'neo4j:{longer}@dc01.corp.local:7687' contains invalid "
         "characters under NFKC normalization"
     )
     monkeypatch.setattr(neo4j_mod, "Graph", MagicMock(side_effect=leak))
@@ -1341,13 +1556,13 @@ def test_a_secret_that_starts_with_another_secret_is_masked_whole(monkeypatch):
         Neo4jConnection(
             f"bolt://neo4j:{in_url}@dc01.corp.local:7687",
             "neo4j",
-            real,
+            argument,
             max_retries=1,
             preflight=False,
         )
 
     message = str(excinfo.value)
-    assert real not in message
+    assert argument not in message
     assert in_url not in message
     assert "-extra" not in message, "the longer secret was masked in pieces"
 
