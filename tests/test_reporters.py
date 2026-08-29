@@ -717,8 +717,11 @@ def test_html_escapes_all_text_contexts(tmp_path: Path):
         target="</body><iframe src=x></iframe>",
         domain="<svg/onload=alert(1)>",
         flags=("<object data=x></object>",),
-        detail="</td></tr><tr><td>injected",
-        extra={"<k>": "<v>"},
+        # Both payloads must yield a *forbidden* tag: the originals produced
+        # tr/td and no tag at all, so the two fields this test names were the
+        # two its structural assertion could not protect.
+        detail="</td></tr><tr><td><iframe src=x></iframe>",
+        extra={"<k>": "<embed src=x>"},
     )
     text = _html_for(_one_finding_summary(finding), tmp_path)
     for tag, _attrs in _parse_html(text).tags:
@@ -1251,3 +1254,441 @@ def test_reporters_handle_one_very_large_field(tmp_path: Path):
         csv.field_size_limit(previous)
     assert rows[1][7] == payload
     assert payload in (tmp_path / "report.txt").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Round 2 — mutation-proof coverage for behaviour that ran but was unasserted
+#
+# Every test below was written against a specific mutation of the shipped code
+# and confirmed to fail under it. 100% line-and-branch coverage executed all of
+# these paths already; none of them proved anything.
+# ---------------------------------------------------------------------------
+
+
+def test_csv_formula_lead_behind_an_ansi_prefix_is_still_prefixed(tmp_path: Path):
+    """HIGH: ``_safe`` must strip ANSI *before* testing ``_INJECTION_LEAD``.
+
+    Every other ``_safe`` test feeds a payload whose first character already is
+    the formula lead, so all of them pass with the two steps reversed. This one
+    hides the lead behind an escape sequence: with the check done first, Excel
+    receives a bare ``=cmd|' /C calc'!A1`` from an AD display name.
+    """
+    from utils.reporters.csv_reporter import _safe
+
+    assert _safe("\x1b[0m" + _INJECTION_BAIT) == "'" + _INJECTION_BAIT
+    # Every prefix here is fully removed by strip_ansi; an 8-bit CSI such as
+    # "\x9b0m" only loses its introducer byte, so its "0m" remains real data
+    # and the cell correctly no longer leads with a formula character.
+    for prefix in ("\x1b[0m", "\x1b]0;title\x07", "\x1b\n", "\x07", "\x9d0;t\x9c"):
+        for lead in ("=", "+", "-", "@", "\t", "\r", "\n"):
+            assert _safe(prefix + lead + "1+1") == "'" + lead + "1+1", (prefix, lead)
+
+    finding = Finding(query="q", severity="critical", title="t", source="\x1b[0m" + _INJECTION_BAIT)
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert rows[1][3] == "'" + _INJECTION_BAIT
+
+
+_TAG_PAYLOAD = "<img src=x onerror=alert(1)>"
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["query", "severity", "title", "source", "target", "domain", "flags", "detail", "extra"],
+)
+def test_html_no_single_field_can_inject_a_tag_or_event_handler(tmp_path: Path, field: str):
+    """MEDIUM 1: one payload, one field at a time, so no other escaped field
+    can mask an unescaped one.
+
+    ``test_html_escapes_all_text_contexts`` routes payloads through every field
+    at once and asserts only that no forbidden tag survives — its ``detail``
+    payload yields ``tr``/``td`` and its ``extra`` payload yields no tag at all,
+    so dropping ``_esc`` from either of those two sites left the suite green.
+    """
+    kwargs: dict[str, object] = {"query": "q", "severity": "info", "title": "t"}
+    if field == "flags":
+        kwargs["flags"] = (_TAG_PAYLOAD,)
+    elif field == "extra":
+        kwargs["extra"] = {"k": _TAG_PAYLOAD}
+    else:
+        kwargs[field] = _TAG_PAYLOAD
+    finding = Finding(**kwargs)  # type: ignore[arg-type]  # field types checked above
+    summary = ReportSummary(
+        critical_total=0,
+        info_total=1,
+        queries=(QuerySummaryRow(finding.query, finding.severity, 1),),
+        findings=(finding,),
+    )
+    text = _html_for(summary, tmp_path)
+    for tag, attrs in _parse_html(text).tags:
+        assert tag != "img", f"{field} produced a live <img>"
+        for name, _value in attrs:
+            assert not name.startswith("on"), f"{field} produced <{tag} {name}=...>"
+    assert "<img" not in text.lower()
+
+
+def test_txt_report_is_terminal_safe(tmp_path: Path):
+    """MEDIUM 2: the summary table and the per-query headers interpolated
+    ``severity``/``query`` raw in the one module whose whole job is stripping
+    ANSI, so ``report.txt`` still emitted a live screen-clear."""
+    esc = "\x1b[2J\x1b[H"
+    finding = Finding(
+        query=esc + "q",
+        severity=esc + "critical",
+        title=esc + "T",
+        source="\x1b\n[2JS",
+        target="\x1b]0;pwned\x07host",
+        domain=esc + "D",
+        flags=(esc + "F",),
+        detail=esc + "DET",
+        extra={esc + "k": esc + "v"},
+    )
+    summary = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow(esc + "q", esc + "critical", 1),),
+        findings=(finding,),
+        meta=RunMeta(tool_version=esc + "1.0", bolt_url="bolt://" + esc + "dc01"),
+    )
+    TxtReporter().write(summary, _ctx(tmp_path))
+    text = (tmp_path / "report.txt").read_text(encoding="utf-8")
+    assert "\x1b" not in text
+    assert "\x07" not in text
+    assert not any("\x80" <= ch <= "\x9f" for ch in text)
+    # Only the escape bytes go; the surrounding text is still readable.
+    assert "[critical] q (1 finding(s))" in text
+    assert "T" in text and "host" in text
+
+
+def test_html_report_is_terminal_safe(tmp_path: Path):
+    """MEDIUM 3: ``_esc`` was ``html.escape`` only, so ``cat report.html``
+    cleared the operator's screen and rewrote the window title from purely
+    attacker-controlled AD fields. ``cat`` is as normal a workflow for the HTML
+    artifact as for ``report.md``, whose encoder already strips ANSI."""
+    esc = "\x1b[2J\x1b[H"
+    finding = Finding(
+        query=esc + "q",
+        severity=esc + "critical",
+        title=esc + "T",
+        source="\x1b]0;pwned\x07host",
+        target="\x9b2Jtgt",
+        domain=esc + "D",
+        flags=(esc + "F",),
+        detail=esc + "DET",
+        extra={esc + "k": "\x9d0;t\x9cv"},
+    )
+    summary = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow(esc + "q", esc + "critical", 1),),
+        findings=(finding,),
+        meta=RunMeta(tool_version=esc + "1.0", bolt_url="bolt://" + esc + "dc01"),
+    )
+    text = _html_for(summary, tmp_path)
+    assert "\x1b" not in text
+    assert "\x07" not in text
+    assert not any("\x80" <= ch <= "\x9f" for ch in text)
+    assert ">T<" in text and "host" in text
+
+
+def test_html_embedded_json_keeps_escape_bytes_as_escaped_data(tmp_path: Path):
+    """MEDIUM 3, recorded decision: the rendered document is ANSI-stripped, but
+    the ``#bha-data`` payload is the machine-readable copy and keeps the bytes
+    as ``\\uXXXX`` escapes, exactly as ``report.json`` does. The file therefore
+    carries no live control byte while "Copy JSON" still yields the raw field.
+    """
+    finding = Finding(query="q", severity="info", title="\x1b[2JT", detail="\x9b2JD")
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    marker = "<script type='application/json' id='bha-data'>"
+    start = text.index(marker) + len(marker)
+    blob = text[start : text.index("</script>", start)]
+    assert "\\u001b" in blob and "\\u009b" in blob
+    payload = json.loads(blob)
+    assert payload["findings"][0]["title"] == "\x1b[2JT"
+    assert payload["findings"][0]["detail"] == "\x9b2JD"
+
+
+_VANISH = "CRITICAL FINDING THAT MUST NOT VANISH"
+
+
+@pytest.mark.parametrize("intro", ["\x9d", "\x1b]"])
+@pytest.mark.parametrize("end", ["\x9c", "\x07", "\x1b\\"])
+@pytest.mark.parametrize("middle", ["plain", "coloured"])
+def test_strip_ansi_never_deletes_a_span_between_two_osc_introducers(
+    intro: str, end: str, middle: str
+):
+    """MEDIUM 4: the OSC alternatives consumed everything up to the terminator.
+
+    Two AD objects — one name ending in the introducer, a later one starting
+    with the terminator — deleted every finding printed in between. Attacker-
+    reachable evidence suppression. A real OSC payload is a short unspaced
+    token; anything else must degrade to removing the control bytes alone.
+
+    ``middle="plain"`` is the span an *unrestricted* body swallows in either
+    form; ``middle="coloured"`` additionally carries an ESC, which the 7-bit
+    body already excluded and the 8-bit one did not.
+    """
+    inner = f"\n  - {_VANISH}\n  - second finding kept\n"
+    if middle == "coloured":
+        inner += "\x1b[31mcoloured\x1b[0m\n"
+    payload = f"objectA{intro}{inner}{end}objectB"
+    cleaned = strip_ansi(payload)
+    assert _VANISH in cleaned, (intro, end, middle)
+    assert "second finding kept" in cleaned
+    assert "objectA" in cleaned and "objectB" in cleaned
+    if middle == "coloured":
+        assert "coloured" in cleaned
+    assert "\x1b" not in cleaned and "\x07" not in cleaned
+    assert not any("\x80" <= ch <= "\x9f" for ch in cleaned)
+
+
+def test_txt_transcript_keeps_findings_between_two_c1_introducers(tmp_path: Path):
+    """MEDIUM 4 end to end: ``strip_ansi`` runs on the whole transcript, so the
+    span deletion took out real findings from ``report.transcript.txt``."""
+    transcript = f"[+] objectA\x9d\n[!] {_VANISH}\n[+] \x9cobjectB\n"
+    report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=())
+    TxtReporter().write(report, _ctx(tmp_path, transcript=transcript))
+    text = (tmp_path / "report.transcript.txt").read_text(encoding="utf-8")
+    assert _VANISH in text
+    assert not any("\x80" <= ch <= "\x9f" for ch in text)
+
+
+def test_strip_ansi_still_consumes_a_well_formed_osc_string():
+    """MEDIUM 4 [REG]: bounding the OSC body must not stop a real window-title
+    sequence from being consumed whole."""
+    assert strip_ansi("\x1b]0;pwned\x07host") == "host"
+    assert strip_ansi("\x9d0;pwned\x9ctitle") == "title"
+    assert strip_ansi("\x1b]8;;http://evil\x1b\\link") == "link"
+
+
+def test_strip_ansi_removes_a_bare_bel():
+    """MEDIUM 4: with the OSC body bounded, an unmatched BEL needs its own
+    alternative or it reaches the terminal on its own."""
+    assert strip_ansi("ding\x07dong") == "dingdong"
+    assert strip_ansi("\x1b]0;a title with spaces\x07x") == "0;a title with spacesx"
+
+
+def test_strip_ansi_leaves_no_control_byte_and_is_idempotent():
+    """MEDIUM 4 [REG]: the property the 200 000-string fuzz campaign proved —
+    zero residual ESC, BEL or C1 — must survive the bounded OSC body."""
+    import random
+
+    alphabet = [
+        "\x1b",
+        "\x9b",
+        "\x9d",
+        "\x9c",
+        "\x07",
+        "[",
+        "]",
+        "\\",
+        "0",
+        ";",
+        "2",
+        "J",
+        "H",
+        "m",
+        "?",
+        ">",
+        "P",
+        "_",
+        "^",
+        "\n",
+        "\r",
+        "\t",
+        " ",
+        "a",
+        "\x80",
+        "\x9f",
+        "c",
+    ]
+    rnd = random.Random(20260829)
+    samples = ["".join(t) for t in __import__("itertools").product(alphabet, repeat=2)]
+    samples += [
+        "".join(rnd.choice(alphabet) for _ in range(rnd.randint(3, 12))) for _ in range(20_000)
+    ]
+    for sample in samples:
+        cleaned = strip_ansi(sample)
+        assert "\x1b" not in cleaned, repr(sample)
+        assert "\x07" not in cleaned, repr(sample)
+        assert not any("\x80" <= ch <= "\x9f" for ch in cleaned), repr(sample)
+        assert strip_ansi(cleaned) == cleaned, repr(sample)
+
+
+_NON_FINITE_EXTRA: Mapping[str, object] = {"score": float("inf")}
+
+
+def test_csv_extra_cell_is_json_safe(tmp_path: Path):
+    """MEDIUM 5 (csv_reporter.py:55): a bare ``Infinity`` token in the
+    ``extra_json`` cell is not JSON any strict parser will read."""
+    finding = Finding(query="q", severity="info", title="t", extra=_NON_FINITE_EXTRA)
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    cell = _read_csv(tmp_path / "findings.csv")[1][8]
+    assert "Infinity" not in cell
+    assert json.loads(cell, parse_constant=_strict_constant) == {"score": "inf"}
+
+
+def test_md_extra_cell_is_json_safe(tmp_path: Path):
+    """MEDIUM 5 (md_reporter.py:105)."""
+    finding = Finding(query="q", severity="info", title="t", extra=_NON_FINITE_EXTRA)
+    MarkdownReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    cell = _md_findings_rows((tmp_path / "report.md").read_text(encoding="utf-8"))[0][7]
+    assert "Infinity" not in cell
+    assert "inf" in cell
+
+
+def test_html_extra_cell_and_embedded_payload_are_json_safe(tmp_path: Path):
+    """MEDIUM 5 (html_reporter.py:649 and :683): a bare ``Infinity`` inside
+    ``#bha-data`` makes the report's own "Copy JSON" button throw a
+    ``SyntaxError`` in the browser."""
+    finding = Finding(query="q", severity="info", title="t", extra=_NON_FINITE_EXTRA)
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    assert "Infinity" not in text
+    marker = "<script type='application/json' id='bha-data'>"
+    start = text.index(marker) + len(marker)
+    blob = text[start : text.index("</script>", start)]
+    payload = json.loads(blob, parse_constant=_strict_constant)
+    assert payload["findings"][0]["extra"] == {"score": "inf"}
+
+
+def test_meta_sidecar_is_json_safe(tmp_path: Path):
+    """MEDIUM 5 (writer.py:79): ``meta.json`` is the sidecar downstream tooling
+    parses instead of the full report."""
+    from utils.reporters.writer import ReportWriter
+
+    meta = RunMeta(tool_version="1.0.0", duration_seconds=float("inf"))
+    report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=meta)
+    ReportWriter(["json"]).write_all(report, tmp_path)
+    raw = (tmp_path / "meta.json").read_text(encoding="utf-8")
+    assert "Infinity" not in raw
+    payload = json.loads(raw, parse_constant=_strict_constant)
+    assert payload["meta"]["duration_seconds"] == "inf"
+
+
+def test_json_safe_keeps_both_entries_when_a_key_stringifies_onto_another():
+    """LOW (base.py:75): ``{b"a": 1, "b'a'": 2}`` collapsed to one entry.
+
+    Before the sanitiser existed these raised ``TypeError`` and CSV/MD fell
+    back to ``str(extra)``, which preserved both — a loud failure had become
+    silent data loss.
+    """
+    from utils.reporters.base import json_safe
+
+    out = json_safe({b"a": 1, "b'a'": 2})
+    assert len(out) == 2, out
+    assert sorted(out.values()) == [1, 2]
+    assert json.loads(json.dumps(out)) == out
+
+
+class _StrKey:
+    """A non-str key whose ``str()`` lands on a name a real key already uses."""
+
+    def __str__(self) -> str:
+        return "x"
+
+
+def test_json_safe_disambiguation_walks_past_an_occupied_suffix():
+    """LOW (base.py:75), second collision: the replacement name can itself be
+    taken, so the search has to keep walking or it drops the entry after all."""
+    from utils.reporters.base import json_safe
+
+    hostile = cast("Mapping[str, object]", {"x": 1, "x (2)": 2, _StrKey(): 3})
+    out = json_safe(hostile)
+    assert len(out) == 3, out
+    assert sorted(out.values()) == [1, 2, 3]
+    assert set(out) == {"x", "x (2)", "x (3)"}
+
+
+def test_csv_extra_cell_keeps_both_colliding_keys(tmp_path: Path):
+    """LOW (base.py:75) end to end: the dropped entry was a whole ``extra``
+    field, i.e. evidence, missing from the artifact."""
+    hostile = cast("Mapping[str, object]", {b"a": "first-value", "b'a'": "second-value"})
+    finding = Finding(query="q", severity="info", title="t", extra=hostile)
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    cell = _read_csv(tmp_path / "findings.csv")[1][8]
+    assert "first-value" in cell and "second-value" in cell
+
+
+@pytest.mark.parametrize(
+    ("reporter", "lost"),
+    [
+        (CsvReporter, "findings.csv"),
+        (MarkdownReporter, "report.md"),
+        (HtmlReporter, "report.html"),
+        (JsonReporter, "report.json"),
+    ],
+)
+def test_json_safe_deep_nesting_is_a_documented_boundary(tmp_path: Path, reporter: type, lost: str):
+    """LOW (base.py:62-80), ruling: recorded, not fixed.
+
+    The recursive walk raises ``RecursionError`` where the C encoder behind
+    ``json.dumps`` still succeeds, so these four reporters abort on a structure
+    master serialised. It is unreachable — Neo4j map properties hold scalars and
+    flat lists, and nothing in the call graph builds nested containers — and
+    both available fixes are worse: a top-level ``except RecursionError``
+    stringifies the *entire* report because one field is deep, and a depth cap
+    would stringify structures between the cap and 1000 that serialise fine
+    today. Recorded like the unpaired-surrogate case: what must hold is
+    per-file atomicity, no partial file and no ``.tmp-*`` residue.
+    """
+    from utils.reporters.base import json_safe
+
+    deep: dict[str, object] = {}
+    cursor = deep
+    for _ in range(1200):
+        nxt: dict[str, object] = {}
+        cursor["a"] = nxt
+        cursor = nxt
+
+    with pytest.raises(RecursionError):
+        json_safe(deep)
+    assert json.dumps(deep), "the C encoder nests deeper than the Python walk"
+
+    finding = Finding(query="q", severity="info", title="t", extra={"deep": deep})
+    with pytest.raises(RecursionError):
+        reporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    assert _temp_leftovers(tmp_path) == []
+    assert not (tmp_path / lost).exists()
+
+
+def test_txt_reporter_survives_deeply_nested_extra(tmp_path: Path):
+    """LOW ruling, other half: the TXT reporter never calls the sanitiser, so
+    it still writes its artifact — recorded so the asymmetry is a known fact."""
+    deep: dict[str, object] = {}
+    cursor = deep
+    for _ in range(1200):
+        nxt: dict[str, object] = {}
+        cursor["a"] = nxt
+        cursor = nxt
+    finding = Finding(query="q", severity="info", title="t", extra={"deep": deep})
+    TxtReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    assert (tmp_path / "report.txt").exists()
+
+
+def test_resolve_output_dir_rejects_a_symlinked_parent_component(tmp_path: Path):
+    """LOW (writer.py:40-42): the guard tested only the final component, so
+    ``--output-dir /tmp/link/sub`` was accepted and resolved straight through
+    the link."""
+    from utils.reporters.writer import OutputDirError, resolve_output_dir
+
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(OutputDirError, match="symlink"):
+        resolve_output_dir(str(link / "sub"))
+    assert not (real / "sub").exists()
+
+
+def test_atomic_write_bytes_cleans_temp_on_keyboard_interrupt(tmp_path: Path, monkeypatch):
+    """LOW (base.py:115): the ``BaseException`` widening in the byte writer was
+    never exercised — the only failure test raised ``OSError``, which the
+    narrower ``except Exception`` also caught."""
+
+    def _interrupt(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        atomic_write_bytes(tmp_path / "blob.bin", b"data")
+    assert _temp_leftovers(tmp_path) == []
