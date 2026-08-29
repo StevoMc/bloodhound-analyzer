@@ -13,6 +13,7 @@ the way out so a caller that contains it can still report the run as incomplete.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
 from collections.abc import Sequence
@@ -20,7 +21,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from py2neo.errors import ServiceUnavailable
+from py2neo.errors import ServiceUnavailable, TransientError
 
 import core
 import main
@@ -38,6 +39,12 @@ from utils.redaction import clear_secrets
 
 _SECRET = "sup3r-s3cret-pw"
 _URL = "bolt://dc01.corp.local:7687"
+
+
+def _transient() -> TransientError:
+    """One statement the server aborted; the connection behind it is fine."""
+    return TransientError("out of memory", "Neo.TransientError.General.OutOfMemoryError")
+
 
 # Every class utils.neo4j raises when the *service* is at fault, not one
 # statement. All four must escape base.run_query.
@@ -141,10 +148,15 @@ def test_a_neo4j_outage_is_never_indistinguishable_from_a_clean_domain(monkeypat
     with pytest.raises(Neo4jNetworkError):
         query.run_query("MATCH (n) RETURN n")
 
-    # (2) the analyzer cannot produce a summary at all for an outage run.
+    # (2) the analyzer cannot produce a summary an operator would read as clean.
+    # ``core._run_one`` has no handler today, so the first failure escapes;
+    # §5.1 gives Wave 3 the other lawful disposition — record it and continue.
+    # Pinning the raise here would make the contracted boundary unimplementable,
+    # which is the shape of the bug this wave exists to fix, so what is asserted
+    # is the evidence *both* dispositions leave behind.
     monkeypatch.setattr(core, "Neo4jConnection", lambda **kw: outage)
     analyzer = core.BloodHoundAnalyzer(bolt_url=_URL, username="neo4j", password=_SECRET)
-    with pytest.raises(Neo4jConnectionError):
+    with contextlib.suppress(Neo4jConnectionError):
         analyzer.run_analysis(heavy=False)
     assert analyzer.summary_data().critical_total == 0  # no findings were captured...
     # ...and the failure is legible on the query objects, which is what
@@ -250,6 +262,76 @@ def test_w6_a_rejected_statement_stays_contained(monkeypatch):
     query, _ = _probe(conn)  # type: ignore[arg-type]
     assert query.run_query("MATCH bad syntax") == []
     assert query.failures == []
+
+
+def test_h1_a_transient_statement_fault_is_contained_like_any_other_rejection(monkeypatch):
+    """HIGH-1: ``TransientError`` is a ``Neo4jError`` — a deadlock, a per-query
+    OOM, a stopped lock client. The server answered, on a connection that is
+    still healthy, and refused *this statement*. ``utils.neo4j`` listed it with
+    the connection failures, so it arrived here as ``Neo4jNetworkError``; once
+    base.py stopped swallowing, one such statement aborted the whole run and
+    discarded every report — 3 statements of 34, no artefacts, exit 1, while the
+    operator was told the connection had failed.
+    """
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
+    conn.graph.run = MagicMock(side_effect=_transient())
+
+    query, _ = _probe(conn)  # type: ignore[arg-type]
+    assert query.run_query("MATCH (n) RETURN n") == []
+    assert query.failures == []
+
+
+def test_h1b_a_lost_connection_is_still_not_contained(monkeypatch):
+    """The other half: containing the statement fault must not start containing
+    the service failure it was misfiled with."""
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
+    conn.graph.run = MagicMock(side_effect=ServiceUnavailable("Routing table is empty"))
+
+    query, _ = _probe(conn)  # type: ignore[arg-type]
+    with pytest.raises(Neo4jNetworkError):
+        query.run_query("MATCH (n) RETURN n")
+    assert [kind for kind, _ in query.failures] == ["network"]
+
+
+def test_h1c_one_transient_statement_does_not_cost_the_other_sixteen_queries(monkeypatch):
+    """16 of 17: the run completes, and only the faulted query loses its rows.
+
+    Both halves in one place — a statement fault is contained, a connection
+    failure is not — because either alone is satisfied by the wrong fix.
+    """
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
+    statements = {"n": 0}
+
+    def _run(_query: str, *_a: Any, **_kw: Any) -> MagicMock:
+        statements["n"] += 1
+        if statements["n"] == 3:
+            raise _transient()
+        cursor = MagicMock()
+        cursor.to_table.return_value = [["DA@CORP", True]]
+        return cursor
+
+    conn.graph.run = MagicMock(side_effect=_run)
+    sink = FindingSink()
+    queries = [Probe(connection=conn, sink=sink, query_name=f"q{i:02d}") for i in range(17)]
+
+    ran = []
+    for query in queries:
+        query.execute()  # a statement fault must never abort the loop
+        ran.append(query.query_name)
+
+    assert len(ran) == 17
+    assert statements["n"] == 17
+    assert len(sink.all()) == 16
+    assert [q.query_name for q in queries if q.finding_count == 0] == ["q02"]
+
+    # ...and the same loop over a connection failure stops at the first query.
+    conn.graph.run = MagicMock(side_effect=ServiceUnavailable("cluster gone"))
+    with pytest.raises(Neo4jNetworkError):
+        for query in queries:
+            query.execute()
 
 
 def test_w6b_a_genuinely_empty_result_is_still_an_empty_list():

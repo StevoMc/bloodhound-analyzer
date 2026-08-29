@@ -34,6 +34,17 @@ _CONNECTION_ERRORS: tuple[type[BaseException], ...] = (
 # and so is the pre-flight probe's own failure.
 _SERVICE_ERRORS: tuple[type[BaseException], ...] = (*_CONNECTION_ERRORS, OSError)
 
+# What ``run_query`` treats as the connection failing under an in-flight
+# statement. TransientError is excluded because it is the one member that is
+# also a Neo4jError: the server answered, over a healthy connection, and aborted
+# this one statement (deadlock, per-query OOM, LockClientStopped). Raising it
+# from here cost a 17-query run every remaining query and every report over a
+# single statement. At *connect* time it is genuinely retryable, so _classify
+# still sees it in _CONNECTION_ERRORS above.
+_LOST_CONNECTION_ERRORS: tuple[type[BaseException], ...] = tuple(
+    e for e in _CONNECTION_ERRORS if e is not TransientError
+)
+
 # Byte for byte what py2neo 2021.2.4 puts on the wire (client/bolt.py:380-386):
 # the Bolt magic preamble followed by its four version proposals. Proposing
 # anything else risks a server refusing the probe that py2neo could talk to.
@@ -436,17 +447,17 @@ class Neo4jConnection:
             statement; never a truncated result.
 
         Raises:
-            Neo4jNetworkError: If the service becomes unreachable, drops the
-                connection, or aborts the statement transiently.
+            Neo4jNetworkError: If the service becomes unreachable or drops the
+                connection. A statement the server itself aborts — including a
+                transient one — is contained like any other rejection.
             Neo4jConnectionError: If this connection has been closed.
 
         Raising is deliberate — an empty list here is indistinguishable from a
-        clean domain — but as of this writing it reaches no operator. Every
-        query goes through ``queries.base.BaseQuery.run_query``, which wraps this
-        call in ``except Exception: … return []``, so a mid-run cluster outage
-        still ends as zero findings and exit 0. That swallow is owned by
-        ``queries/base.py`` and is not this module's to remove; until it is
-        fixed, this contract binds direct callers of this class only.
+        clean domain. ``queries.base.BaseQuery.run_query`` used to wrap this call
+        in ``except Exception: … return []``, which put a mid-run cluster outage
+        back on a clean domain's footing; that swallow is gone, so this contract
+        now reaches the operator — and with it the cost of misfiling a statement
+        fault as a connection failure, which is why TransientError is contained.
         """
         if not query or not isinstance(query, str):
             logger.error("Invalid query: must be a non-empty string")
@@ -471,7 +482,7 @@ class Neo4jConnection:
             # if it were the whole result.
             results = list(cursor) if to_table is None else to_table()
             return results if results else []
-        except _CONNECTION_ERRORS as e:
+        except _LOST_CONNECTION_ERRORS as e:
             error_msg = f"Neo4j service unavailable: {_mask(str(e), self._secrets)}"
             logger.error(error_msg)
             raise _classify(e)(error_msg) from e
