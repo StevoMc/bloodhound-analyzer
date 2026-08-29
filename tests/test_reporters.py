@@ -1647,6 +1647,16 @@ def test_html_copy_json_never_matches_rows_by_payload_bytes(tmp_path: Path):
     assert "${f.query}" not in _JS
     # A short copy must never render as a plain success.
     assert "Copied ${got} of ${visibleRows.length} finding(s)" in _JS
+    # Two more source-text pins (round 4). Both mutants survive the whole suite
+    # because nothing here executes the JS, and both are silent evidence errors:
+    # dropping ":not(.hidden)" makes Copy JSON ignore the active filter and copy
+    # *more* than the analyst sees, which the shortfall toast above can never
+    # catch — visibleRows is the sole source of both `want` and that denominator,
+    # so an over-copy still reports got === visibleRows.length. And `want.add(i)`
+    # without Number() stores the dataset string, which never equals the numeric
+    # filter index, so the clipboard gets 0 findings.
+    assert "tbody tr:not(.hidden)" in _JS
+    assert "want.add(Number(i))" in _JS
 
 
 _VANISH = "CRITICAL FINDING THAT MUST NOT VANISH"
@@ -1995,7 +2005,7 @@ def test_json_safe_deep_nesting_is_a_documented_boundary(tmp_path: Path, reporte
     three of the five call sites. "A top-level ``except RecursionError``
     stringifies the *entire* report" holds only for ``json_reporter.py:24`` and
     ``writer.py:82``, which dump at document level. At ``csv_reporter.py:56``,
-    ``md_reporter.py:106`` and ``html_reporter.py:707`` the ``except
+    ``md_reporter.py:117`` and ``html_reporter.py:713`` the ``except
     (TypeError, ValueError)`` is already *per cell*, so adding
     ``RecursionError`` there would degrade exactly one cell to ``str(extra)`` —
     the same shape as the accepted ``TypeError`` path — and that fallback does
