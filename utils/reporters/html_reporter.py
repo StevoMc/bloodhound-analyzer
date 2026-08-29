@@ -14,18 +14,29 @@ Security
   ``<script>`` element.
 * No external assets, scripts or fonts are loaded; the report runs
   fully offline behind the strictest CSP.
+* ANSI/C1 escape sequences are stripped from every field, and the embedded
+  JSON payload keeps its C1 bytes ``\\u``-escaped: ``cat report.html`` is as
+  normal an operator workflow as ``cat report.md`` and must not hijack the
+  terminal.
 """
 
 from __future__ import annotations
 
 import html as _html
 import json
+import math
+import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from utils.findings import Finding, ReportContext, ReportSummary
-from utils.reporters.base import Reporter, atomic_write_text, group_by_query
+from utils.reporters.base import (
+    Reporter,
+    atomic_write_text,
+    json_safe,
+    strip_ansi,
+)
 
 # ---------------------------------------------------------------------------
 # Inline assets
@@ -583,22 +594,29 @@ _JS = r"""
     try { parsed = JSON.parse(dataNode.textContent); }
     catch (_) { showToast('Copy failed'); return; }
     const visibleRows = document.querySelectorAll('section.panel.query tbody tr:not(.hidden)');
-    const keys = new Set();
+    // Position in parsed.findings, emitted server-side as data-finding-index.
+    // Rebuilding a key from the payload fields silently dropped every finding
+    // whose AD data carried an escape byte: the rendered attributes are
+    // ANSI-stripped and the payload keeps the raw bytes, so they never matched.
+    const want = new Set();
     visibleRows.forEach(r => {
-      const k = r.dataset.findingKey;
-      if (k) keys.add(k);
+      const i = r.dataset.findingIndex;
+      if (i !== undefined) want.add(Number(i));
     });
     const filtered = {
       schema_version: parsed.schema_version,
       meta: parsed.meta,
-      findings: (parsed.findings || []).filter(f =>
-        keys.has(`${f.query}\x1f${f.severity}\x1f${f.title}\x1f${f.source}\x1f${f.target}`)
-      ),
+      findings: (parsed.findings || []).filter((_f, i) => want.has(i)),
     };
     const text = JSON.stringify(filtered, null, 2);
+    const got = filtered.findings.length;
     try {
       await navigator.clipboard.writeText(text);
-      showToast(`Copied ${filtered.findings.length} finding(s)`);
+      // Never report a short copy as a plain success: silent evidence loss is
+      // exactly what the key-based mapping did.
+      showToast(got === visibleRows.length
+        ? `Copied ${got} finding(s)`
+        : `Copied ${got} of ${visibleRows.length} finding(s)`);
     } catch (_) {
       showToast('Clipboard blocked');
     }
@@ -632,7 +650,15 @@ _JS = r"""
 
 def _esc(value: object) -> str:
     """HTML-escape ``value`` after str() with quote escaping enabled."""
-    return _html.escape("" if value is None else str(value), quote=True)
+    # ANSI first, for the same reason the Markdown encoder does it: html.escape
+    # leaves ESC/BEL/C1 untouched, so `cat report.html` on a report built from
+    # hostile AD names cleared the screen and rewrote the window title.
+    return _html.escape("" if value is None else strip_ansi(str(value)), quote=True)
+
+
+# ensure_ascii=False lets the C1 block through raw; a JSON \u escape is
+# semantically identical, so the payload survives and the file does not.
+_C1_RE = re.compile(r"[\x80-\x9f]")
 
 
 def _safe_json(payload: Any) -> str:
@@ -644,13 +670,25 @@ def _safe_json(payload: Any) -> str:
     literal substring ``<script>alert(1)</script>`` never appears in the
     rendered document).
     """
-    raw = json.dumps(payload, default=str, ensure_ascii=False, separators=(",", ":"))
-    return (
+    try:
+        raw = json.dumps(json_safe(payload), default=str, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        # R3(c): this was the one unguarded dumps in the module, so a single
+        # unencodable field cost the whole document. The visible tables are
+        # server-rendered and unaffected, so degrade the payload instead.
+        raw = json.dumps(
+            json_safe(payload), default=repr, ensure_ascii=False, separators=(",", ":")
+        )
+    # json.dumps already escapes everything below U+0020 (ESC and BEL
+    # included); ensure_ascii=False lets the C1 block through raw, and those
+    # are live control bytes when the file is cat-ed.
+    return _C1_RE.sub(
+        lambda m: f"\\u{ord(m.group()):04x}",
         raw.replace("<", "\\u003c")
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")
         .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
+        .replace("\u2029", "\\u2029"),
     )
 
 
@@ -662,18 +700,34 @@ def _flag_badges(flags: tuple[str, ...]) -> str:
     return "".join(f"<span class='badge'>{_esc(fl)}</span>" for fl in flags)
 
 
-def _extra_cell(extra: object) -> str:
+def _extra_json(extra: object) -> str:
+    """Serialise ``extra`` for display, degrading instead of raising.
+
+    A non-str key or an unserialisable value must cost one cell, not the
+    whole report; CSV and Markdown already degraded here and HTML did not.
+    """
     if not extra:
         return ""
     try:
-        text = json.dumps(extra, default=str, sort_keys=True)
+        return json.dumps(json_safe(extra), default=str, sort_keys=True)
     except (TypeError, ValueError):
-        text = str(extra)
+        return str(extra)
+
+
+def _extra_cell(extra: object) -> str:
+    text = _extra_json(extra)
+    if not text:
+        return ""
     return f"<span class='extra'>{_esc(text)}</span>"
 
 
 def _search_blob(f: Finding) -> str:
     """Lower-cased haystack used by the JS free-text filter."""
+    # Each part is stripped *before* joining: " " (0x20) is a CSI intermediate
+    # byte, so stripping the joined blob let a trailing "\x1b[" in one field eat
+    # the separator and the first character of the next. The Source cell still
+    # rendered "WS01.CORP.LOCAL" while typing "ws01" hid the row, and Copy JSON
+    # then correctly omitted a finding the analyst could see.
     parts = [
         f.query,
         f.severity,
@@ -682,10 +736,10 @@ def _search_blob(f: Finding) -> str:
         f.target,
         f.domain,
         f.detail,
-        " ".join(f.flags),
-        json.dumps(f.extra, default=str, sort_keys=True) if f.extra else "",
+        " ".join(strip_ansi(flag) for flag in f.flags),
+        _extra_json(f.extra),
     ]
-    return " ".join(p for p in parts if p).lower()
+    return " ".join(strip_ansi(p) for p in parts if p).lower()
 
 
 # ---------------------------------------------------------------------------
@@ -755,6 +809,10 @@ def _hero(report: ReportSummary) -> str:
 
 def _fmt_duration(seconds: float) -> str:
     """Friendly duration: "850 ms", "6.34 s", "1 m 12 s", "1 h 04 m 12 s"."""
+    # int(round(nan)) raises ValueError and int(round(inf)) OverflowError,
+    # either of which aborted the whole render for one unrenderable field.
+    if not math.isfinite(seconds):
+        return "\u2014"
     if seconds < 1:
         return f"{int(round(seconds * 1000))} ms"
     if seconds < 60:
@@ -864,7 +922,7 @@ def _summary_section(report: ReportSummary) -> str:
         bar_class = "bar crit" if r.severity == "critical" else "bar"
         rows.append(
             "<tr>"
-            f"<td data-label='Severity' data-sort='{r.severity}'>"
+            f"<td data-label='Severity' data-sort='{_esc(r.severity)}'>"
             f"<span class='sev {_sev_class(r.severity)}'>{_esc(r.severity)}</span>"
             "</td>"
             f"<td data-label='Query' data-sort='{_esc(r.query)}'>"
@@ -906,19 +964,33 @@ def _findings_section(findings: tuple[Finding, ...]) -> str:
     if not findings:
         return ""
     parts: list[str] = []
-    for query, items in group_by_query(findings).items():
-        sev = items[0].severity
+    # Same first-seen grouping as group_by_query, carrying each finding's
+    # position in ``findings`` — the index the "Copy JSON" button needs to map
+    # a visible row onto its entry in the #bha-data payload.
+    grouped: dict[str, list[tuple[int, Finding]]] = {}
+    for position, finding in enumerate(findings):
+        grouped.setdefault(finding.query, []).append((position, finding))
+    for query, items in grouped.items():
+        sev = items[0][1].severity
         rows: list[str] = []
-        for f in items:
+        for position, f in items:
             blob = _esc(_search_blob(f))
             target_cell = f"<code>{_esc(f.target)}</code>" if f.target else ""
-            # Composite key used by the "Copy JSON" button to map visible
-            # rows back to entries in the embedded JSON payload.
-            fkey = _esc("\x1f".join((f.query, f.severity, f.title, f.source, f.target)))
+            # Rendered identity of the row, for tooling that reads the DOM. It
+            # is ANSI-stripped like every other rendered field, so it must not
+            # be matched against the payload, which keeps the raw bytes.
+            # Stripped per component for the same reason: a field ending in a
+            # lone ESC otherwise swallowed the "\x1f" that separates it from the
+            # next, merging two fields into one ambiguous key.
+            fkey = _esc(
+                "\x1f".join(
+                    strip_ansi(v) for v in (f.query, f.severity, f.title, f.source, f.target)
+                )
+            )
             rows.append(
-                f"<tr data-sev='{f.severity}' data-search='{blob}' "
-                f"data-finding-key='{fkey}'>"
-                f"<td data-label='Severity' data-sort='{f.severity}'>"
+                f"<tr data-sev='{_esc(f.severity)}' data-search='{blob}' "
+                f"data-finding-key='{fkey}' data-finding-index='{position}'>"
+                f"<td data-label='Severity' data-sort='{_esc(f.severity)}'>"
                 f"<span class='sev {_sev_class(f.severity)}'>"
                 f"{_esc(f.severity)}</span></td>"
                 f"<td data-label='Title' data-sort='{_esc(f.title)}'>"
