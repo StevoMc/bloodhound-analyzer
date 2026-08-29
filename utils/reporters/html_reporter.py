@@ -14,6 +14,10 @@ Security
   ``<script>`` element.
 * No external assets, scripts or fonts are loaded; the report runs
   fully offline behind the strictest CSP.
+* ANSI/C1 escape sequences are stripped from every field, and the embedded
+  JSON payload keeps its C1 bytes ``\\u``-escaped: ``cat report.html`` is as
+  normal an operator workflow as ``cat report.md`` and must not hijack the
+  terminal.
 """
 
 from __future__ import annotations
@@ -21,12 +25,19 @@ from __future__ import annotations
 import html as _html
 import json
 import math
+import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from utils.findings import Finding, ReportContext, ReportSummary
-from utils.reporters.base import Reporter, atomic_write_text, group_by_query, json_safe
+from utils.reporters.base import (
+    Reporter,
+    atomic_write_text,
+    group_by_query,
+    json_safe,
+    strip_ansi,
+)
 
 # ---------------------------------------------------------------------------
 # Inline assets
@@ -633,7 +644,15 @@ _JS = r"""
 
 def _esc(value: object) -> str:
     """HTML-escape ``value`` after str() with quote escaping enabled."""
-    return _html.escape("" if value is None else str(value), quote=True)
+    # ANSI first, for the same reason the Markdown encoder does it: html.escape
+    # leaves ESC/BEL/C1 untouched, so `cat report.html` on a report built from
+    # hostile AD names cleared the screen and rewrote the window title.
+    return _html.escape("" if value is None else strip_ansi(str(value)), quote=True)
+
+
+# ensure_ascii=False lets the C1 block through raw; a JSON \u escape is
+# semantically identical, so the payload survives and the file does not.
+_C1_RE = re.compile(r"[\x80-\x9f]")
 
 
 def _safe_json(payload: Any) -> str:
@@ -654,12 +673,16 @@ def _safe_json(payload: Any) -> str:
         raw = json.dumps(
             json_safe(payload), default=repr, ensure_ascii=False, separators=(",", ":")
         )
-    return (
+    # json.dumps already escapes everything below U+0020 (ESC and BEL
+    # included); ensure_ascii=False lets the C1 block through raw, and those
+    # are live control bytes when the file is cat-ed.
+    return _C1_RE.sub(
+        lambda m: f"\\u{ord(m.group()):04x}",
         raw.replace("<", "\\u003c")
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")
         .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
+        .replace("\u2029", "\\u2029"),
     )
 
 
