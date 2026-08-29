@@ -318,3 +318,68 @@ reviewing modules one at a time.
 8. A zero-match domain filter is still indistinguishable from a clean domain
    (`-d NOSUCH.CORP`, wrong case, a real empty child domain) - needs a run-level
    "did this filter match any Domain node?" probe in `core.py`.
+
+
+---
+
+## Wave 3 - round 1 built (`test/gauntlet-cli-main` @ `01a1392`), critic dispatched
+
+Implements section 5 of `wave2a-qa.md` - the contract three earlier waves identified
+but could not implement from inside `queries/`. **42 mutants applied, 42 killed, 0
+survivors, 0 exit-4.**
+
+### The eight items carried into Wave 3 - status
+
+| # | Item | Status |
+| --- | --- | --- |
+| 1 | `_run_one` boundary, abort on auth | closed (M01/M02/M06) |
+| 2 | `RunMeta.complete`, `ReportSummary.errors`, all five formats | closed (M11-M14, M30-M35) |
+| 3 | Exit code 3 overriding `--fail-on never` | closed (M15/M16/M17) |
+| 4 | **Trap 1** - `print_stats` bypassing `_run_one` | **closed** (M03 reverts it, 6 tests fail) |
+| 5 | `--list-domains` non-zero on a dead connection | closed (M08) |
+| 6 | `cli.py:69` `re.match` -> `fullmatch` | closed (M29) |
+| 7 | `utils/neo4j.py` LOW-3 / LOW-1 | recorded, out of this branch's scope |
+| 8 | Zero-match domain filter probe (LIVE-4) | closed (M09) |
+
+### Orchestrator's independent verification (measured, not read)
+
+| Check | Result |
+| --- | --- |
+| `make check` | exit 0 - 1956 passed, 91.51%, floor 89 untouched |
+| `core.py` / `cli.py` / `main.py` | 100% / 100% / 99% (was 84 / 94 / 97) |
+| clean, `--fail-on never` / `critical` / `any` | 0 / 2 / 2 |
+| dead host | 1 |
+| stdout vs `report.json` | **209 critical, 268 informational - identical** |
+| `run_status` in `report.json` | `complete: true`, 19/19 queries |
+
+The summary divergence two independent batches measured (175 vs 195, 35 vs 41) is
+closed: `print_summary` now renders the same `ReportSummary` the reporters and
+`_exit_code_for` consume.
+
+### Two records this wave corrects
+
+- **`main.py:184` is reachable.** The wave 0 round-5 critic called it dead code; the
+  builder showed `--log-file .` yields an empty `Path.name`. Execution beats a prior
+  verdict, and the record must say so.
+- **The `row[:N]` slice bug is latent, not live-firing.** The orchestrator overstated
+  it when relaying it to batch D. Verified: `to_table()` returns `tuple` (slicing
+  works) and is always present on py2neo 2021.2.4; only the `list(cursor)` fallback
+  yields `Record`, which raises. Batch B scoped it correctly. The fix still stands.
+
+### Disclosed honestly by the builder, not hidden
+
+- **M28 initially SURVIVED** - deleting the empty-name guard still exits via a
+  downstream `ENOENT`, so only the diagnostic differed. Test strengthened, re-killed.
+- **BLOCKED: `main.py:89-94`** - `contextlib.redirect_stdout` mutates global
+  `sys.stdout`; two overlapping `main()` calls leak past `--quiet`. Pre-existing,
+  needs a per-run stream-ownership redesign. Reported as BLOCKED rather than patched
+  around, per the standing rule that a workstream never lowers the bar.
+
+### Orchestration lesson 3
+
+Five branches now exist in parallel. Before merging any of them the orchestrator
+verified, with `git merge-tree`, that all four merge cleanly against `master` and
+that their changed-file sets are disjoint (`queries/*` per batch vs
+`cli/core/main/findings/reporters`, and only batch A touches `tests/conftest.py`).
+Checking mergeability *before* the first merge, rather than discovering a conflict
+half-way through the sequence, is cheap and belongs in the loop.
