@@ -28,6 +28,32 @@ def _format_finding_line(f: Finding) -> str:
     return "  - " + " | ".join(parts)
 
 
+def _status_line(report: ReportSummary) -> str:
+    """One header line stating whether the run actually saw the whole graph."""
+    status = report.run_status()
+    state = "COMPLETE" if status["complete"] else "INCOMPLETE"
+    suffix = " (display truncated; all findings recorded)" if status["truncated"] else ""
+    return (
+        f"Run status: {state} - {status['queries_succeeded']} of "
+        f"{status['queries_attempted']} attempted queries succeeded, "
+        f"{status['queries_failed']} failed{suffix}"
+    )
+
+
+def _errors_block(report: ReportSummary) -> list[str]:
+    if not report.errors:
+        return []
+    # "  ! " and not "  - ": the finding lines use the latter, and a parser
+    # reading this file must not mistake an error for a finding.
+    out = ["Errors", "-" * 60]
+    out.extend(
+        f"  ! {strip_ansi(e.query)} [{strip_ansi(e.kind)}]: {strip_ansi(e.message)}"
+        for e in report.errors
+    )
+    out.append("")
+    return out
+
+
 def _meta_block(report: ReportSummary) -> list[str]:
     m = report.meta
     if m is None:
@@ -84,11 +110,13 @@ class TxtReporter(Reporter):
         lines: list[str] = [
             "BloodHound Analyzer Report",
             "=" * 60,
+            _status_line(report),
             f"Critical findings: {report.critical_total}",
             f"Informational findings: {report.info_total}",
             f"Queries with findings: {len(report.queries)}",
             "",
         ]
+        lines.extend(_errors_block(report))
         lines.extend(_meta_block(report))
         lines.append("Summary")
         lines.append("-" * 60)

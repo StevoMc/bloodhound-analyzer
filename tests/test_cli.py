@@ -140,11 +140,43 @@ def test_domain_filter_accepts_empty():
         "drop;table",
         "back\\slash",
         "tab\there",
+        # The `re.match` hole. "$" also matches *before* a trailing newline, so
+        # this passed the allow-list, and Neo4j 4.4 accepts a raw LF inside a
+        # string literal: verified live, the query ran and returned 0 rows with
+        # no error. Harmless today only because queries/base.py re-validates
+        # with fullmatch, which is not a defence this layer may rely on.
+        "CORP.LOCAL\n",
+        "CORP.LOCAL\r",
+        "CORP.LOCAL\r\n",
+        "CORP.LOCAL\n\n",
     ],
 )
 def test_domain_filter_rejects_invalid(value):
     with pytest.raises(argparse.ArgumentTypeError):
         cli._domain_filter(value)
+
+
+def test_domain_filter_is_anchored_at_both_ends():
+    """Kills the revert-to-``.match`` mutant directly, and the drop-``^``
+    mutant with it: neither anchor may be load-bearing alone."""
+    assert cli._DOMAIN_FILTER_RE.pattern.startswith("^")
+    assert cli._DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL")
+    assert cli._DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL\n") is None
+
+
+def test_both_allowlist_layers_agree(monkeypatch):
+    """cli.py and queries/base.py must reject the same alphabet; the second
+    was fixed in Wave 2a and the first was left one regex character behind."""
+    from queries.base import BaseQuery
+
+    for value in ("CORP.LOCAL\n", "CORP.LOCAL\r", 'EVIL"} //'):
+        with pytest.raises(argparse.ArgumentTypeError):
+            cli._domain_filter(value)
+        with pytest.raises(ValueError):
+            BaseQuery._build_domain_filter(value)
+    for value in ("CORP.LOCAL", "xn--mnchen-3ya.corp"):
+        assert cli._domain_filter(value) == value
+        assert BaseQuery._build_domain_filter(value) == f' {{domain: "{value}"}}'
 
 
 # ---------------------------------------------------------------------------
@@ -420,3 +452,84 @@ def test_writer_default_layout_when_no_basename(tmp_path):
     )
     names = sorted(p.name for p in written)
     assert names == ["report.json", "report.md", "report.txt", "summary.csv"]
+
+
+# ---------------------------------------------------------------------------
+# Validator and resolution paths the suite never reached
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["notanumber", "1.5", ""])
+def test_positive_int_rejects_a_non_integer(value):
+    with pytest.raises(argparse.ArgumentTypeError, match="expected an integer"):
+        cli._positive_int(value)
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_positive_int_rejects_zero_and_negatives(value):
+    """``--limit 0`` silenced every section while announcing "truncated at 0"."""
+    with pytest.raises(argparse.ArgumentTypeError, match="> 0"):
+        cli._positive_int(value)
+
+
+def test_format_json_warns_that_it_is_deprecated(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    with pytest.warns(DeprecationWarning, match="--format json is deprecated"):
+        cli.parse_args(["--format", "json"])
+
+
+def test_password_stdin_without_a_stream_is_a_cli_error(monkeypatch):
+    """``bhqc --password-stdin 0<&-``: the flag was given, the stream is gone.
+
+    ``stdin=None`` means "use sys.stdin", so the detached case can only be
+    reached by detaching it.
+    """
+    monkeypatch.setattr(cli.sys, "stdin", None)
+    args = argparse.Namespace(password=None, password_stdin=True)
+    with pytest.raises(cli.CliError, match="no stdin is attached"):
+        cli.resolve_password(args, env={}, prompt=False)
+
+
+def test_resolve_password_prompts_on_a_tty(monkeypatch):
+    class _Tty:
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(cli.sys, "stdin", _Tty())
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: "typed-pw")
+    args = argparse.Namespace(password=None, password_stdin=False)
+    assert cli.resolve_password(args, env={}, prompt=True) == "typed-pw"
+
+
+def test_resolve_password_does_not_prompt_when_prompting_is_off(monkeypatch):
+    """The counterweight: a non-interactive run must fail, never block."""
+
+    class _Tty:
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(cli.sys, "stdin", _Tty())
+    args = argparse.Namespace(password=None, password_stdin=False)
+    with pytest.raises(cli.CliError, match="no password supplied"):
+        cli.resolve_password(args, env={}, prompt=False)
+
+
+def test_parse_args_turns_a_cli_error_into_exit_two(monkeypatch, capsys):
+    """A missing password must be a usage error, not a traceback."""
+    monkeypatch.delenv("BLOODHOUND_PASSWORD", raising=False)
+    monkeypatch.delenv("BLOODHOUND_PASSWORD_FILE", raising=False)
+    monkeypatch.setattr(cli.sys, "stdin", None)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args([])
+    assert excinfo.value.code == 2
+    assert "no password supplied" in capsys.readouterr().err
+
+
+def test_an_empty_password_file_is_a_cli_error(tmp_path):
+    """A zero-byte $BLOODHOUND_PASSWORD_FILE must not resolve to "" and then
+    be handed to the driver as a blank password."""
+    pw_file = tmp_path / "pw"
+    pw_file.write_text("\n", encoding="utf-8")
+    args = argparse.Namespace(password=None, password_stdin=False)
+    with pytest.raises(cli.CliError, match="is empty"):
+        cli.resolve_password(args, env={"BLOODHOUND_PASSWORD_FILE": str(pw_file)}, prompt=False)

@@ -13,7 +13,8 @@ the way out so a caller that contains it can still report the run as incomplete.
 
 from __future__ import annotations
 
-import contextlib
+import argparse
+import json
 import logging
 import sys
 from collections.abc import Sequence
@@ -27,7 +28,7 @@ import core
 import main
 import utils.neo4j as neo4j_mod
 from queries.base import BaseQuery
-from utils.findings import FindingSink
+from utils.findings import FindingSink, RunMeta
 from utils.neo4j import (
     Neo4jAuthError,
     Neo4jConnection,
@@ -134,69 +135,81 @@ def test_w2_the_error_escapes_execute_without_becoming_data(exc_class):
 def test_a_neo4j_outage_is_never_indistinguishable_from_a_clean_domain(monkeypatch, tmp_path):
     """The bug survived five critic rounds by satisfying each observable alone.
 
-    1. ``run_query`` raises rather than returning ``[]``;
-    2. the outage run never reaches a summary claiming zero findings;
-    3. a caller that *contains* the failure can still tell the two runs apart —
-       the clean run's queries carry no failures, the outage run's all do;
-    4. the process exits non-zero even under ``--fail-on never``.
+    §5.4, now assertable in full because Wave 3 gave ``ReportSummary`` the
+    ``errors`` channel and ``main._exit_code_for`` the ``complete`` input:
+
+    1. ``run_query`` raises rather than returning ``[]``, for every subclass;
+    2. the run never ends ``critical_total == 0 and info_total == 0 and
+       complete is True``;
+    3. ``ReportSummary.as_dict()`` is not byte-identical to a genuinely clean
+       run's — the observable that survives a refactor which keeps the
+       exception but forgets to write it down;
+    4. ``main._exit_code_for`` is non-zero for ``fail_on="never"``.
+
+    (1)-(3) were previously asserted against the query objects because
+    ``utils/findings.py`` had no error channel; that indirection is gone.
     """
-    outage = _connection(side_effect=Neo4jNetworkError("cluster gone"))
     clean = _connection(return_value=[])
 
-    # (1)
-    query, _ = _probe(outage)
-    with pytest.raises(Neo4jNetworkError):
-        query.run_query("MATCH (n) RETURN n")
+    # (1) every Neo4jConnectionError subclass, not just the one this test needs.
+    for exc_class in _OUTAGE_CLASSES:
+        query, _ = _probe(_connection(side_effect=exc_class("service down")))
+        with pytest.raises(exc_class):
+            query.run_query("MATCH (n) RETURN n")
 
-    # (2) the analyzer cannot produce a summary an operator would read as clean.
-    # ``core._run_one`` has no handler today, so the first failure escapes;
-    # §5.1 gives Wave 3 the other lawful disposition — record it and continue.
-    # Pinning the raise here would make the contracted boundary unimplementable,
-    # which is the shape of the bug this wave exists to fix, so what is asserted
-    # is the evidence *both* dispositions leave behind.
+    outage = _connection(side_effect=Neo4jNetworkError("cluster gone"))
     monkeypatch.setattr(core, "Neo4jConnection", lambda **kw: outage)
     analyzer = core.BloodHoundAnalyzer(bolt_url=_URL, username="neo4j", password=_SECRET)
-    with contextlib.suppress(Neo4jConnectionError):
-        analyzer.run_analysis(heavy=False)
-    assert analyzer.summary_data().critical_total == 0  # no findings were captured...
-    # ...and the failure is legible on the query objects, which is what
-    # core._run_one (Wave 3) reads to mark the run incomplete.
-    assert any(q.failures for q in analyzer.queries.values())
+    analyzer.run_analysis(heavy=False)
+    analyzer.print_stats()
+    blind = analyzer.summary_data(meta=RunMeta(tool_version="1.0.0"))
 
-    # (3) the same construction over a healthy connection leaves none.
+    # (2) zero findings, and the run says so rather than implying a clean domain.
+    assert blind.critical_total == 0 and blind.info_total == 0
+    assert blind.complete is False
+    assert blind.meta is not None and blind.meta.complete is False
+    assert blind.meta.queries_failed == blind.meta.queries_attempted
+    assert {e.kind for e in blind.errors} == {"network"}
+
+    # (3) the same construction over a healthy connection, serialised.
     monkeypatch.setattr(core, "Neo4jConnection", lambda **kw: clean)
     healthy = core.BloodHoundAnalyzer(bolt_url=_URL, username="neo4j", password=_SECRET)
     healthy.run_analysis(heavy=False)
-    assert all(q.failures == [] for q in healthy.queries.values())
-    assert healthy.summary_data().as_dict() != _failed_run_marker(analyzer)
+    healthy.print_stats()
+    good = healthy.summary_data(meta=RunMeta(tool_version="1.0.0"))
 
-    # (4) all three --fail-on policies, end to end through main().
+    assert good.complete is True
+    assert good.errors == ()
+    assert good.critical_total == 0 and good.info_total == 0  # identical totals...
+    assert good.as_dict() != blind.as_dict()  # ...and still not the same report.
+    assert json.dumps(good.as_dict(), sort_keys=True, default=str) != json.dumps(
+        blind.as_dict(), sort_keys=True, default=str
+    )
+
+    # (4) the exit-code function itself, under the policy that says never fail.
+    never = argparse.Namespace(fail_on="never")
+    assert main._exit_code_for(never, good) == 0
+    assert main._exit_code_for(never, blind) == 3
+
+    # ...and end to end through main(), under all three policies.
     for policy in ("never", "critical", "any"):
         monkeypatch.setattr(core, "Neo4jConnection", lambda **kw: outage)
         monkeypatch.setattr(
             sys,
             "argv",
-            ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", policy, "-o", str(tmp_path)],
+            ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", policy, "-o", str(tmp_path / policy)],
         )
-        assert main.main() != 0, policy
-
-
-def _failed_run_marker(analyzer: core.BloodHoundAnalyzer) -> dict[str, object]:
-    """The summary an incomplete run *would* serialise, plus its failures.
-
-    ``ReportSummary`` has no error channel yet (``utils/findings.py`` is Wave
-    3's; §5.2 of the QA specifies the fields). Until it does, the difference
-    between the two runs lives on the query objects, and this makes the
-    comparison in the test above explicit rather than vacuous.
-    """
-    payload = analyzer.summary_data().as_dict()
-    payload["failures"] = [f for q in analyzer.queries.values() for f in q.failures]
-    return payload
+        assert main.main() == 3, policy
 
 
 @pytest.mark.parametrize("policy", ["never", "critical", "any"])
 def test_w4_an_incomplete_run_never_exits_zero(monkeypatch, tmp_path, policy):
-    """W4: "never fail on findings" is not "never fail on blindness"."""
+    """W4: "never fail on findings" is not "never fail on blindness".
+
+    Asserted as the exact §5.3 code, not merely "non-zero": returning 1 here
+    would also be non-zero and would mean "could not start", losing the
+    partial report the run did produce.
+    """
     monkeypatch.setattr(
         core, "Neo4jConnection", lambda **kw: _connection(side_effect=Neo4jNetworkError("gone"))
     )
@@ -206,7 +219,7 @@ def test_w4_an_incomplete_run_never_exits_zero(monkeypatch, tmp_path, policy):
         ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", policy, "-o", str(tmp_path)],
     )
 
-    assert main.main() != 0
+    assert main.main() == 3
 
 
 def test_w4b_a_clean_run_over_the_same_path_still_exits_zero(monkeypatch, tmp_path):

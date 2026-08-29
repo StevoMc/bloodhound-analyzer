@@ -83,6 +83,20 @@ Key flags:
 - `--log-file PATH`     Mirror logger output to a file
 - `--connect-timeout S` Neo4j connect timeout (default 10s)
 
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Complete run; nothing met the `--fail-on` threshold |
+| 1 | Could not start (connection refused, bad credentials, unusable `--output-dir`) |
+| 2 | Complete run; findings met the `--fail-on` threshold |
+| 3 | **Incomplete run** — one or more queries could not execute, so the totals are a floor rather than a result |
+
+Code `3` overrides `--fail-on never`: that flag says "do not fail on findings",
+not "do not fail on blindness". Every report format names the failed queries
+(`run_status` + `errors[]` in JSON, a banner in Markdown/HTML, a header line in
+text, `run_status` rows plus `errors.csv` in CSV).
+
 ### Examples
 
 ```bash

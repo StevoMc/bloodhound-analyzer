@@ -66,7 +66,11 @@ class CliError(Exception):
 def _domain_filter(value: str) -> str:
     if not value:
         return ""
-    if not _DOMAIN_FILTER_RE.match(value):
+    # fullmatch, not match: "$" also matches *before* a trailing newline, so
+    # re.match accepted "CORP.LOCAL\n" and Neo4j takes a raw LF inside a string
+    # literal. queries/base.py re-validates, but an allow-list that does not
+    # enforce its own alphabet is one refactor from being the only one left.
+    if not _DOMAIN_FILTER_RE.fullmatch(value):
         raise argparse.ArgumentTypeError(
             "must contain only letters, digits, '.', '_' or '-'",
         )
@@ -144,6 +148,14 @@ Examples:
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
   BLOODHOUND_PASSWORD_FILE
+
+Exit codes:
+  0  complete run, nothing met the --fail-on threshold
+  1  could not start (connection refused, bad credentials, unusable output dir)
+  2  complete run, findings met the --fail-on threshold
+  3  incomplete run: a query could not execute, so the totals are a floor.
+     Overrides --fail-on never - "never fail on findings" is not "never fail
+     on blindness". The reports name every failed query.
 
 A password embedded in --bolt must be percent-encoded (%2F for '/', %40 for
 '@'); an unencoded '@' after the host cannot be told from a path and is

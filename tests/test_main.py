@@ -7,6 +7,7 @@ mock so only the entry point's own logic is under test.
 import argparse
 import datetime as _dt
 import io
+import json
 import logging
 import os
 import socket
@@ -19,7 +20,7 @@ import pytest
 
 import cli
 import main
-from utils.findings import ReportSummary, RunMeta
+from utils.findings import QueryError, ReportSummary, RunMeta
 from utils.redaction import clear_secrets, register_secret
 
 _SECRET = "sup3r-s3cret-pw"
@@ -67,14 +68,24 @@ def stderr_log():
             main._console_handler.setStream(previous)
 
 
-def _report(*, critical: int = 0, info: int = 0) -> ReportSummary:
+def _report(
+    *,
+    critical: int = 0,
+    info: int = 0,
+    errors: tuple[QueryError, ...] = (),
+    meta: RunMeta | None = None,
+) -> ReportSummary:
     return ReportSummary(
         critical_total=critical,
         info_total=info,
         queries=(),
         findings=(),
-        meta=None,
+        meta=meta,
+        errors=errors,
     )
+
+
+_ONE_ERROR = (QueryError(query="domain_admins", kind="network", message="cluster gone"),)
 
 
 def _args(**overrides) -> argparse.Namespace:
@@ -462,10 +473,16 @@ def test_tee_survives_a_broken_stream():
 
 @pytest.fixture
 def stub_analyzer(monkeypatch):
-    """Replace BloodHoundAnalyzer so main() runs without a database."""
+    """Replace BloodHoundAnalyzer so main() runs without a database.
+
+    ``.ctor`` is the patched class itself, so a test can assert that main()
+    refused *before* it ever tried to connect.
+    """
     analyzer = MagicMock()
     analyzer.summary_data.return_value = _report()
-    monkeypatch.setattr(main, "BloodHoundAnalyzer", MagicMock(return_value=analyzer))
+    ctor = MagicMock(return_value=analyzer)
+    monkeypatch.setattr(main, "BloodHoundAnalyzer", ctor)
+    analyzer.ctor = ctor
     return analyzer
 
 
@@ -705,8 +722,9 @@ def _report_args(tmp_path, **overrides) -> argparse.Namespace:
 
 def test_write_reports_writes_every_requested_format(tmp_path, caplog):
     args = _report_args(tmp_path)
+    out_dir = main._resolve_report_dir(args)
     with caplog.at_level(logging.INFO, logger="main"):
-        main._write_reports(["json", "md"], _report(critical=1), None, args)
+        main._write_reports(["json", "md"], _report(critical=1), None, out_dir, args)
     written = sorted(p.name for p in (tmp_path / "out").iterdir())
     assert any(name.endswith(".json") for name in written)
     assert any(name.endswith(".md") for name in written)
@@ -715,7 +733,7 @@ def test_write_reports_writes_every_requested_format(tmp_path, caplog):
 
 def test_write_reports_honours_output_basename(tmp_path):
     args = _report_args(tmp_path, output_basename="scan-1")
-    main._write_reports(["json"], _report(), None, args)
+    main._write_reports(["json"], _report(), None, main._resolve_report_dir(args), args)
     assert (tmp_path / "out" / "scan-1.json").exists()
 
 
@@ -731,7 +749,8 @@ def test_write_reports_escapes_hostile_object_names(tmp_path):
         findings=(Finding(query="q", severity="critical", title="t", target=hostile),),
         meta=None,
     )
-    main._write_reports(["html", "csv"], report, None, _report_args(tmp_path))
+    args = _report_args(tmp_path)
+    main._write_reports(["html", "csv"], report, None, main._resolve_report_dir(args), args)
     html = (tmp_path / "out" / "report.html").read_text(encoding="utf-8")
     assert "<script>alert(1)</script>" not in html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
@@ -741,13 +760,21 @@ def test_write_reports_escapes_hostile_object_names(tmp_path):
             assert not line.startswith("="), csv_path
 
 
-def test_write_reports_maps_output_dir_error_to_system_exit(tmp_path):
-    """A non-empty target without --force must abort with a message, not a traceback."""
+def test_resolve_report_dir_maps_output_dir_error_to_system_exit(tmp_path):
+    """A non-empty target without --force must abort with a message, not a traceback.
+
+    Strictly stronger than the version this replaces: that one only proved the
+    mapping, and was satisfied by the refusal arriving *after* a full 17-query
+    run had computed and discarded every finding (LIVE-2). This one calls the
+    resolver ``main()`` runs before it connects, so the refusal is pinned to
+    argument-handling time; ``test_main_rejects_a_non_empty_output_dir_before_connecting``
+    pins the ordering end to end.
+    """
     out = tmp_path / "out"
     out.mkdir()
     (out / "existing.txt").write_text("x", encoding="utf-8")
     with pytest.raises(SystemExit) as excinfo:
-        main._write_reports(["json"], _report(), None, _report_args(tmp_path))
+        main._resolve_report_dir(_report_args(tmp_path))
     assert "not empty" in str(excinfo.value)
 
 
@@ -755,7 +782,8 @@ def test_write_reports_force_overwrites_a_non_empty_dir(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
     (out / "existing.txt").write_text("x", encoding="utf-8")
-    main._write_reports(["json"], _report(), None, _report_args(tmp_path, force=True))
+    args = _report_args(tmp_path, force=True)
+    main._write_reports(["json"], _report(), None, main._resolve_report_dir(args), args)
     assert list(out.glob("*.json"))
 
 
@@ -1196,3 +1224,283 @@ def test_attach_log_file_still_writes_through_a_deep_new_directory(tmp_path):
         handler.flush()
     assert "deep message" in log_file.read_text(encoding="utf-8")
     assert stat.S_IMODE(log_file.stat().st_mode) == 0o600
+
+
+# ===========================================================================
+# §5.3 — the exit-code table. M06 (exit map returns 0 for incomplete) and M07
+# (incomplete code only when fail_on != never) were un-runnable for three
+# rounds because ReportSummary had no incomplete shape to feed them.
+# ===========================================================================
+
+
+@pytest.mark.parametrize("fail_on", ["never", "critical", "any"])
+@pytest.mark.parametrize(("critical", "info"), [(0, 0), (0, 7), (3, 0), (3, 7)])
+def test_an_incomplete_run_is_exit_three_under_every_fail_on(fail_on, critical, info):
+    """M06/M07 both die here. The load-bearing row is ``never`` with zero
+    findings: "never fail on findings" is not "never fail on blindness"."""
+    args = _args(fail_on=fail_on)
+    report = _report(critical=critical, info=info, errors=_ONE_ERROR)
+    assert main._exit_code_for(args, report) == 3
+
+
+def test_incomplete_beats_over_threshold():
+    """Incomplete *and* over threshold: 3 wins, because a threshold applied to
+    a partial count is an answer the tool cannot stand behind."""
+    assert (
+        main._exit_code_for(_args(fail_on="critical"), _report(critical=9, errors=_ONE_ERROR)) == 3
+    )
+    assert main._exit_code_for(_args(fail_on="any"), _report(info=9, errors=_ONE_ERROR)) == 3
+
+
+def test_exit_zero_requires_complete_is_true():
+    """The same totals, the only difference being the ``complete`` flag."""
+    clean = _report(meta=RunMeta(complete=True))
+    blind = _report(meta=RunMeta(complete=False))
+    assert main._exit_code_for(_args(fail_on="never"), clean) == 0
+    assert main._exit_code_for(_args(fail_on="never"), blind) == 3
+
+
+def test_a_metaless_summary_with_no_errors_is_still_exit_zero():
+    """The counterweight: every legacy caller builds ReportSummary without a
+    meta, and none of them may start exiting 3."""
+    assert main._exit_code_for(_args(fail_on="never"), _report()) == 0
+
+
+def test_main_maps_a_partial_run_to_exit_three(monkeypatch, stub_analyzer):
+    stub_analyzer.summary_data.return_value = _report(errors=_ONE_ERROR)
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--fail-on", "never"])
+    assert main.main() == 3
+
+
+def test_main_list_domains_returns_one_when_the_listing_failed(monkeypatch, stub_analyzer):
+    """core.py:76 swallowed the failure and returned normally, so a dead
+    connection reported an empty database as a fact with exit 0."""
+    stub_analyzer.list_domains.return_value = False
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--list-domains"])
+    assert main.main() == 1
+
+
+# ===========================================================================
+# LIVE-2 / LIVE-3 — the output directory is validated before anything runs
+# ===========================================================================
+
+
+def test_main_rejects_a_non_empty_output_dir_before_connecting(
+    monkeypatch, tmp_path, stub_analyzer
+):
+    """LIVE-2: the refusal used to arrive after all 17 queries had run, and
+    every finding was discarded. 1.7 s on a lab graph; minutes on a domain."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "existing.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--report", "json", "-o", str(out)])
+
+    with pytest.raises(SystemExit) as excinfo:
+        main.main()
+
+    assert "not empty" in str(excinfo.value)
+    stub_analyzer.ctor.assert_not_called()
+    stub_analyzer.run_analysis.assert_not_called()
+
+
+def test_log_file_inside_the_output_dir_does_not_destroy_the_run(
+    monkeypatch, tmp_path, stub_analyzer
+):
+    """LIVE-3: ``--log-file <outdir>/run.log`` made the directory non-empty,
+    which tripped LIVE-2 — the natural invocation destroyed its own output."""
+    out = tmp_path / "out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bhqc",
+            "-p",
+            _SECRET,
+            "--report",
+            "json",
+            "-o",
+            str(out),
+            "--log-file",
+            str(out / "run.log"),
+        ],
+    )
+
+    assert main.main() == 0
+
+    assert (out / "run.log").exists()
+    assert (out / "report.json").exists()
+
+
+def test_an_unusable_output_dir_is_refused_before_the_password_prompt_matters(
+    tmp_path, stub_analyzer, monkeypatch
+):
+    """A target that exists and is not a directory is the same class of
+    knowable-immediately failure."""
+    target = tmp_path / "out"
+    target.write_text("i am a file", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--report", "json", "-o", str(target)])
+
+    with pytest.raises(SystemExit):
+        main.main()
+    stub_analyzer.ctor.assert_not_called()
+
+
+# ===========================================================================
+# Wave 0 residuals
+# ===========================================================================
+
+
+def test_a_bolt_token_is_not_stripped_again_by_value(monkeypatch):
+    """MEDIUM 1 (main.py:324): ``_redact_argv`` sanitised the -b token
+    structurally and then blind-replaced over the result, so a password equal
+    to the host and port blanked it in ``argv`` while ``bolt_url`` kept it —
+    one report contradicting itself.
+    """
+    url = "bolt://dc01.corp.local:7687/neo4j"
+    for password in ("dc01.corp.local:7687", "7687", "bolt", "://", "neo4j"):
+        rendered = main._redact_argv(["bhqc", "-b", url, "-p", password], [password])
+        assert rendered == ["bhqc", "-b", url, "-p", main.MASK], password
+
+
+@pytest.mark.parametrize("spelling", ["-b{url}", "-b={url}", "--bolt={url}"])
+def test_every_attached_spelling_of_bolt_is_exempt_from_the_second_pass(spelling):
+    """The exemption has to follow the option, not one way of writing it."""
+    url = "bolt://dc01.corp.local:7687/neo4j"
+    password = "dc01.corp.local:7687"
+    rendered = main._redact_argv(["bhqc", spelling.format(url=url)], [password])
+    assert rendered == ["bhqc", spelling.format(url=url)]
+
+
+def test_a_non_credential_token_still_gets_the_by_value_pass():
+    """The counterweight: exempting the -b token must not exempt anything else,
+    or a password reused as a directory name would survive into the record."""
+    password = "Summer2026"
+    rendered = main._redact_argv(["bhqc", "-o", f"/tmp/{password}", "-p", password], [password])
+    assert rendered == ["bhqc", "-o", f"/tmp/{main.MASK}", "-p", main.MASK]
+
+
+def test_run_meta_argv_keeps_the_bolt_url_a_password_collides_with(monkeypatch):
+    """The same defect at the ``_redact_meta`` layer: moving argv out of the
+    blind-replace set is what makes the fix above survive into ``RunMeta``.
+    """
+    url = "bolt://dc01.corp.local:7687/neo4j"
+    password = "dc01.corp.local:7687"
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-b", url, "-p", password])
+    meta = main._build_run_meta(_args(bolt=url, password=password), _FIXED_START)
+    assert meta.bolt_url == url
+    assert list(meta.argv) == ["bhqc", "-b", url, "-p", main.MASK]
+    assert password not in " ".join(meta.argv).replace(url, "")
+
+
+def test_is_option_like_treats_a_token_containing_a_space_as_a_value(monkeypatch):
+    """LOW 5 (main.py:231): argparse reads "-p x" (one token) as a value, so
+    the redactor must too, or the owed credential is attributed to the wrong
+    token and the real one is published."""
+    assert main._is_option_like("-p") is True
+    assert main._is_option_like("-p x") is False
+    assert main._is_option_like("-") is False
+    assert main._is_option_like("-5") is False
+    assert main._redact_argv(["bhqc", "-p", "-x y"], []) == ["bhqc", "-p", main.MASK]
+
+
+def test_a_bundled_cluster_stops_at_the_first_value_taking_option():
+    """LOW 5 (main.py:272): without the break, the "p" of a *directory name*
+    is read as -p and the rest of the name is masked away."""
+    assert main._redact_argv(["bhqc", "-obh-report"], []) == ["bhqc", "-obh-report"]
+    # ...and a real bundled credential is still masked.
+    assert main._redact_argv(["bhqc", "-vpSecret"], ["Secret"]) == ["bhqc", "-vp" + main.MASK]
+
+
+def test_main_releases_only_its_own_secret_registrations(monkeypatch, stub_analyzer):
+    """LOW 6 (main.py:513): nothing asserted that main() unregisters what it
+    registered, so a long-lived process accumulated every password it ever saw.
+    """
+    from utils.redaction import redact
+
+    outer = "outer-process-secret"
+    register_secret(outer)
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
+
+    assert main.main() == 0
+
+    # This run's credential is gone from the registry...
+    assert redact(f"pw={_SECRET}") == f"pw={_SECRET}"
+    # ...and an overlapping run's is untouched.
+    assert redact(f"pw={outer}") == f"pw={main.MASK}"
+
+
+@pytest.mark.parametrize("path", ["/", "."])
+def test_attach_log_file_refuses_a_path_with_no_filename(path):
+    """LOW 7 called main.py:184 dead because ``main.py:437`` short-circuits on a
+    falsy ``--log-file``. It is not dead: ``--log-file .`` — a plausible typo
+    for "log into this directory" — is truthy and has an empty ``Path.name``,
+    and reaches this guard. Deleting it makes the run open the *parent*
+    directory under the current directory's name.
+    """
+    with pytest.raises(SystemExit) as excinfo:
+        main._attach_log_file(path)
+    # The *diagnostic* is what the guard produces: without it the open still
+    # fails, but with ENOENT — "No such file or directory" for a path that
+    # plainly exists and is a directory, which sends the operator hunting for
+    # a missing file. Asserting the message is the only way to pin it.
+    assert "is a directory, not a file" in str(excinfo.value)
+
+
+def test_attach_log_file_refuses_a_fifo_that_already_has_a_reader(tmp_path):
+    """MEDIUM 2 (main.py:143): O_NONBLOCK refuses a *reader-less* FIFO with
+    ENXIO, which is why deleting the S_ISREG guard left 499 tests green. With a
+    reader attached the open succeeds, and only S_ISREG stands between an
+    attacker who can create a name in the log directory and the whole log
+    stream — verified by execution: without the guard, their ``cat`` received
+    "Successfully connected to Neo4j at bolt://...".
+    """
+    fifo = tmp_path / "run.log"
+    os.mkfifo(fifo)
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            main._attach_log_file(str(fifo))
+    finally:
+        os.close(reader)
+    assert "not a regular file" in str(excinfo.value)
+
+
+def test_attach_log_file_refuses_a_regular_file_owned_by_someone_else(tmp_path, monkeypatch):
+    """MEDIUM 2 (main.py:149): an ordinary regular file with one link, so
+    S_ISREG and the hardlink guard both pass and only the owner check can
+    refuse it. Creating a foreign-owned file needs root, so the *comparison* is
+    inverted instead — which is exactly what the guard tests.
+    """
+    target = tmp_path / "run.log"
+    target.write_text("", encoding="utf-8")
+    # Read before patching: main.os *is* os, so calling os.getuid() from the
+    # replacement would recurse into itself.
+    foreign = os.getuid() + 1
+    monkeypatch.setattr(main.os, "getuid", lambda: foreign)
+
+    with pytest.raises(SystemExit) as excinfo:
+        main._attach_log_file(str(target))
+    assert "owned by another user" in str(excinfo.value)
+
+
+def test_attach_log_file_accepts_our_own_regular_file(tmp_path):
+    """The counterweight for the two guards above."""
+    target = tmp_path / "run.log"
+    handler = main._attach_log_file(str(target))
+    logging.getLogger().removeHandler(handler)
+    handler.close()
+    assert target.exists()
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_main_emits_the_legacy_stdout_json(monkeypatch, capsys, stub_analyzer):
+    """``--format json`` without ``--report`` still dumps to stdout, and the
+    payload now has to carry the run status like every other format."""
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--format", "json"])
+    stub_analyzer.summary_data.return_value = _report(errors=_ONE_ERROR)
+
+    assert main.main() == 3
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["run_status"]["complete"] is False
+    assert payload["errors"][0]["query"] == "domain_admins"
