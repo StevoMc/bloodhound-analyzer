@@ -187,3 +187,37 @@ def test_the_query_carries_no_hardcoded_row_cap() -> None:
     with contextlib.redirect_stdout(io.StringIO()):
         LAPSQuery(connection=connection).execute()
     assert "LIMIT" not in connection.run_query.call_args[0][0].upper()
+
+
+def test_a_null_named_principal_never_reaches_the_result_set() -> None:
+    """18 of 1520 live nodes carry a null ``name`` and ``(g)`` is unlabelled, so
+    one of them being the only LAPS reader used to land a ``failures`` entry —
+    which core maps to a non-zero exit, overriding ``--fail-on never``, for a
+    run that is not incomplete. The row is dropped by the server instead."""
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = []
+    with contextlib.redirect_stdout(io.StringIO()):
+        LAPSQuery(connection=connection).execute()
+
+    sent = connection.run_query.call_args[0][0]
+    assert "g.name IS NOT NULL" in sent
+    assert "u.name IS NOT NULL" in sent
+    # Still the same edge set otherwise: a principal may not read its own LAPS.
+    assert "WHERE u <> g" in sent
+
+
+def test_a_row_shorter_than_the_return_clause_is_skipped_not_mis_indexed() -> None:
+    """`min_columns=6` matches the six-column RETURN; lower, the handler indexes
+    off the end of the row and the edge is filed as a render failure instead."""
+    query, findings, _ = run([tuple_row()[:5]])
+    assert findings == []
+    assert query.rows_failed == 0
+    assert query.finding_count == 0
+
+
+def test_a_total_render_failure_is_announced_under_this_query_s_own_label() -> None:
+    """Without `context` the message reads "LAPSQuery row", which is the class
+    name rather than the section an operator has to go and look at."""
+    query, _, stdout = run([tuple_row(g_name=None)])
+    assert "LAPS row: all 1 row(s) failed to render" in stdout
+    assert query.failures == [("rows", "LAPS row: all 1 row(s) failed to render")]

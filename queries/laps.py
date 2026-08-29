@@ -17,6 +17,8 @@ class LAPSQuery(BaseQuery):
         MATCH (u:Computer{self.domain_filter})
         MATCH p=allShortestPaths((g)-[r:ReadLAPSPassword*1..]->(u))
         WHERE u <> g
+        AND g.name IS NOT NULL
+        AND u.name IS NOT NULL
         UNWIND r as rr
         RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned
         """
@@ -35,9 +37,11 @@ class LAPSQuery(BaseQuery):
         g_name, u_name, rel_type = row[0], row[1], row[2]
         admincount, g_owned, u_owned = row[3], row[4], row[5]
         if g_name is None or u_name is None or rel_type is None:
-            # Raised, not returned: BaseQuery.process_rows counts every row the
-            # handler returns from, so a silent return left finding_count above
-            # what reached the sink and the reports.
+            # Unreachable from the server: the two IS NOT NULL clauses above drop
+            # the 18 live null-named nodes from the result set, so no healthy run
+            # can land a `failures` entry here and exit non-zero for it. Kept for a
+            # driver that yields a null anyway, and raised rather than returned
+            # because a silent return still runs BaseQuery.process_rows' counter.
             raise ValueError("LAPS edge with a null principal or relationship type")
         source_flags = ["OWNED"] if g_owned else None
         target_flags: list[str] = []
