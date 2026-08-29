@@ -84,7 +84,9 @@ def atomic_write_text(path: Path, data: str, *, encoding: str = "utf-8") -> None
         with os.fdopen(fd, "w", encoding=encoding, newline="") as fh:
             fh.write(data)
         os.replace(tmp_path, path)
-    except Exception:
+    except BaseException:
+        # BaseException, not Exception: a Ctrl-C mid-write must not leave a
+        # .tmp-* file behind in the operator's report directory.
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
         raise
@@ -98,7 +100,7 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
         os.replace(tmp_path, path)
-    except Exception:
+    except BaseException:  # see atomic_write_text
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
         raise

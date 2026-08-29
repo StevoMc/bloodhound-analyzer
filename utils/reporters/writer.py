@@ -34,7 +34,12 @@ def resolve_output_dir(
     unless ``force=True`` or ``require_empty=False``. Symlinks are rejected.
     """
     if output_dir:
-        target = Path(output_dir).expanduser().resolve()
+        given = Path(output_dir).expanduser()
+        # Check before resolving: .resolve() dereferences the link, which made
+        # the is_symlink() guard below dead for this branch.
+        if given.is_symlink():
+            raise OutputDirError(f"--output-dir must not be a symlink: {given}")
+        target = given.resolve()
     else:
         ts = (now or _dt.datetime.now(_dt.UTC)).strftime("%Y%m%dT%H%M%SZ")
         target = Path.cwd() / f"bh-report-{ts}"
