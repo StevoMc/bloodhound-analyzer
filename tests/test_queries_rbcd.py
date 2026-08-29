@@ -1,24 +1,43 @@
 """Tests for ``queries.rbcd``.
 
 Row shapes come from the live BloodHound CE graph, where the single
-``AllowedToAct`` edge is ``EXTCA02.WRAITH.CORP -> EXTCA01.WRAITH.CORP`` and both
-``owned`` columns arrive as ``None``.
+``AllowedToAct`` edge is ``EXTCA02.WRAITH.CORP -> EXTCA01.WRAITH.CORP``, both
+``owned`` columns arrive as ``None``, and every row ends with the two
+``objectid`` values that key the statement's ``DISTINCT``.
 """
 
 from __future__ import annotations
+
+import re
 
 import pytest
 
 from queries.rbcd import RBCDQuery
 from tests.conftest import neo4j_record
 
-ABUSE_ROW = ("EXTCA02.WRAITH.CORP", "EXTCA01.WRAITH.CORP", None, None)
+EXTCA02_SID = "S-1-5-21-3702535222-3822678775-2090119576-1169"
+EXTCA01_SID = "S-1-5-21-3702535222-3822678775-2090119576-1120"
+CERT_PUBLISHERS_SID = "S-1-5-21-2697957641-2271029196-387917394-517"
+# One name, two Tier-Zero ADCS objects, as measured live.
+MYFAKECA2_ROOTCA_ID = "FA7E9CE8-AF88-4E6B-99F6-3C2935A59655"
+MYFAKECA2_AIACA_ID = "5BD5D033-B1FC-4C50-9BEC-AFD4AF88C4D9"
+
+ABUSE_ROW = (
+    "EXTCA02.WRAITH.CORP",
+    "EXTCA01.WRAITH.CORP",
+    None,
+    None,
+    EXTCA02_SID,
+    EXTCA01_SID,
+)
 CONFIGURE_ROW = (
     "CERT PUBLISHERS@PHANTOM.CORP",
     "MYFAKECA2@PHANTOM.CORP",
     None,
     None,
     "GenericAll",
+    CERT_PUBLISHERS_SID,
+    MYFAKECA2_ROOTCA_ID,
 )
 
 
@@ -52,18 +71,66 @@ def test_record_rows_and_tuple_rows_are_indistinguishable(run_query_class):
 
 
 @pytest.mark.parametrize("section", [0, 1])
-def test_parallel_edges_are_deduplicated_by_the_statement(run_query_class, section):
-    """Two ACEs granting the same right make two edges and one finding.
+def test_the_distinct_key_carries_an_object_id_for_both_ends(run_query_class, section):
+    """``DISTINCT`` may only ever collapse a genuine parallel edge.
 
-    Measured on the live graph: the can-configure statement returned 58 rows
-    where 56 were distinct — ``CERT PUBLISHERS@PHANTOM.CORP -[GenericAll]->
-    MYFAKECA2@PHANTOM.CORP`` and ``…MYFAKECA@PHANTOM.CORP`` were each reported
-    twice, inflating ``finding_count``, the report and the ``--fail-on`` totals.
-    Every other relationship-unwinding query in the repo uses ``RETURN DISTINCT``.
+    Measured live on the can-configure statement: 58 rows, and 58 still distinct
+    on ``(id(m),id(n),type)`` — this graph has **zero** parallel edges. Keyed on
+    ``(m.name,n.name,type)`` only **56** survive, because ``name`` is not a key
+    here: 97 nodes share ``WRAITH@WRAITH.CORP``, and the two rows that
+    projection ate were four different writable Tier-Zero ADCS objects —
+    ``MYFAKECA`` and ``MYFAKECA2`` are each a ``RootCA`` *and* an ``AIACA`` of
+    the same name. With ``m.objectid,n.objectid`` in the key it is 58 again, and
+    ``finding_count`` goes back from 57 to 59.
     """
     _, _, connection = run_query_class(RBCDQuery, [], [])
 
-    assert "RETURN DISTINCT" in connection.queries[section]
+    (projection,) = re.findall(r"RETURN DISTINCT (.+)", connection.queries[section])
+    assert {"m.objectid", "n.objectid"} <= {c.strip() for c in projection.split(",")}
+
+
+def test_two_same_named_objects_are_two_findings_a_report_can_tell_apart(run_query_class):
+    """The live collision, as rows.
+
+    ``CERT PUBLISHERS@PHANTOM.CORP`` holds ``GenericAll`` over *two* Tier-Zero
+    objects both named ``MYFAKECA2@PHANTOM.CORP`` — a ``RootCA`` and an
+    ``AIACA``. Both are writable and each is its own finding. Two report rows an
+    analyst cannot tell apart are one finding plus a duplicate, so the
+    discriminator has to reach the record and not only the ``DISTINCT`` key.
+    """
+    rows = [
+        (*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, MYFAKECA2_ROOTCA_ID),
+        (*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, MYFAKECA2_AIACA_ID),
+    ]
+
+    _, sink, _ = run_query_class(RBCDQuery, [], rows)
+
+    first, second = sink.all()
+    assert (first.source, first.target) == (second.source, second.target)
+    assert [f.extra["target_objectid"] for f in (first, second)] == [
+        MYFAKECA2_ROOTCA_ID,
+        MYFAKECA2_AIACA_ID,
+    ]
+    assert first.as_dict() != second.as_dict()
+
+
+def test_a_null_object_id_is_omitted_not_written_as_the_word_none(run_query_class):
+    """One live node carries no ``objectid``. ``str(None)`` in a report column is
+    worse than an absent one — the defect ``test_queries_acl.py`` guards against
+    for ``domain``."""
+    _, sink, _ = run_query_class(RBCDQuery, [], [(*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, None)])
+
+    (finding,) = sink.all()
+    assert finding.extra == {"source_objectid": CERT_PUBLISHERS_SID}
+
+
+def test_a_non_string_object_id_still_reaches_the_reports(run_query_class):
+    """``objectid`` is attacker-controlled AD data of unpromised type, exactly
+    like ``name``; every report field is a string, so it is coerced here rather
+    than at write time."""
+    _, sink, _ = run_query_class(RBCDQuery, [], [(*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, 4242)])
+
+    assert sink.all()[0].extra["target_objectid"] == "4242"
 
 
 def test_abuse_row_records_both_ends_of_the_edge(run_query_class):
@@ -73,6 +140,10 @@ def test_abuse_row_records_both_ends_of_the_edge(run_query_class):
     (finding,) = sink.all()
     assert (finding.source, finding.target) == ("EXTCA02.WRAITH.CORP", "EXTCA01.WRAITH.CORP")
     assert finding.detail == "AllowedToAct"
+    assert (finding.extra["source_objectid"], finding.extra["target_objectid"]) == (
+        EXTCA02_SID,
+        EXTCA01_SID,
+    )
 
 
 def test_can_configure_row_records_the_relationship_type(run_query_class):
@@ -98,16 +169,26 @@ def test_can_configure_row_records_the_relationship_type(run_query_class):
 )
 def test_owned_flags_distinguish_source_from_target(run_query_class, m_owned, n_owned, expected):
     """A compromised target is a different fact from a compromised source."""
-    _, sink, _ = run_query_class(RBCDQuery, [("M", "N", m_owned, n_owned)], [])
+    _, sink, _ = run_query_class(
+        RBCDQuery, [("M", "N", m_owned, n_owned, EXTCA02_SID, EXTCA01_SID)], []
+    )
 
     assert sink.all()[0].flags == expected
 
 
+@pytest.mark.parametrize("null_end", [0, 1])
 @pytest.mark.parametrize("section", [0, 1])
-def test_a_row_with_a_null_principal_records_nothing(run_query_class, section):
-    """``n.name`` is not noise-filtered server-side and can be null."""
-    rows = [[(None, "N", None, None)], [("M", None, None, None, "WriteDacl")]]
-    batches = [rows[0], []] if section == 0 else [[], rows[1]]
+def test_a_row_with_a_null_principal_records_nothing(run_query_class, section, null_end):
+    """Neither end is name-filtered server-side, and 18 of 1520 live nodes carry
+    a null ``name``.
+
+    Both halves of both guards are load-bearing: drop either and ``str(None)``
+    writes the literal ``"None"`` into every report as a principal — the defect
+    ``test_queries_acl.py`` guards against for ``domain``.
+    """
+    row = list(ABUSE_ROW if section == 0 else CONFIGURE_ROW)
+    row[null_end] = None
+    batches = ([tuple(row)], []) if section == 0 else ([], [tuple(row)])
 
     _, sink, _ = run_query_class(RBCDQuery, *batches)
 
@@ -116,7 +197,7 @@ def test_a_row_with_a_null_principal_records_nothing(run_query_class, section):
 
 def test_short_rows_are_skipped_not_fatal(run_query_class):
     """A row shorter than ``min_columns`` never reaches the renderer."""
-    query, sink, _ = run_query_class(RBCDQuery, [("M", "N", None)], [("M", "N", None, None)])
+    query, sink, _ = run_query_class(RBCDQuery, [ABUSE_ROW[:5]], [CONFIGURE_ROW[:6]])
 
     assert sink.all() == []
     assert query.rows_failed == 0
@@ -149,9 +230,13 @@ def test_an_empty_domain_filter_adds_no_selector(run_query_class):
 
 def test_no_ad_value_is_interpolated_into_either_statement(run_query_class):
     """Cypher is built from module constants and the validated filter only."""
-    _, _, connection = run_query_class(RBCDQuery, [('EVIL" OR 1=1 //', "N", None, None)], [])
+    hostile = 'EVIL" OR 1=1 //'
 
-    assert all('EVIL" OR 1=1 //' not in statement for statement in connection.queries)
+    _, _, connection = run_query_class(
+        RBCDQuery, [(hostile, "N", None, None, hostile, EXTCA01_SID)], []
+    )
+
+    assert all(hostile not in statement for statement in connection.queries)
 
 
 def test_neither_statement_carries_a_hardcoded_row_cap(run_query_class):

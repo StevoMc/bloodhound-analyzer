@@ -20,6 +20,27 @@ _PRIV_GROUP_CLAUSE = " OR ".join(f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_N
 _NOISE_EXCLUDE_CLAUSE = " AND ".join(f'NOT m.name =~ "{n}"' for n in BUILTIN_NOISE_NAMES_RE)
 
 
+def _object_ids(source_objectid: object, target_objectid: object) -> dict[str, str] | None:
+    """Carry each end's ``objectid`` into the structured record.
+
+    ``name`` is not a key on this graph: 97 nodes share ``WRAITH@WRAITH.CORP``,
+    and ``MYFAKECA@PHANTOM.CORP`` is *two* writable Tier-Zero ADCS objects (a
+    ``RootCA`` and an ``AIACA``). The ``objectid`` that keeps them apart in the
+    statement's ``DISTINCT`` key is also the only thing that tells them apart in
+    a report; it stays out of the on-screen line, where a 36-45 character GUID or
+    SID on every row buys nothing an operator scans for.
+    """
+    ids = {
+        key: str(value)
+        for key, value in (
+            ("source_objectid", source_objectid),
+            ("target_objectid", target_objectid),
+        )
+        if value is not None
+    }
+    return ids or None
+
+
 @register_query("rbcd")
 class RBCDQuery(BaseQuery):
     title = "Resource-Based Constrained Delegation (RBCD)"
@@ -29,13 +50,13 @@ class RBCDQuery(BaseQuery):
         print("\n[*] Resource-Based Constrained Delegation abuse")
         query = f"""
         MATCH p=(m{self.domain_filter})-[r:AllowedToAct]->(n{self.domain_filter})
-        RETURN DISTINCT m.name,n.name,m.owned,n.owned
+        RETURN DISTINCT m.name,n.name,m.owned,n.owned,m.objectid,n.objectid
         ORDER BY m.name,n.name
         """
         self.process_rows(
             self.run_query(query),
             self._render_abuse,
-            min_columns=4,
+            min_columns=6,
             context="RBCD abuse row",
         )
 
@@ -51,13 +72,13 @@ class RBCDQuery(BaseQuery):
         WHERE NOT m IN exclude
         AND {_NOISE_EXCLUDE_CLAUSE}
         UNWIND r as rr
-        RETURN DISTINCT m.name,n.name,m.owned,n.owned,type(rr)
+        RETURN DISTINCT m.name,n.name,m.owned,n.owned,type(rr),m.objectid,n.objectid
         ORDER BY m.name,n.name
         """
         self.process_rows(
             self.run_query(query),
             self._render_can_configure,
-            min_columns=5,
+            min_columns=7,
             context="RBCD configure row",
         )
 
@@ -84,6 +105,7 @@ class RBCDQuery(BaseQuery):
             target=str(n_name),
             flags=flags or None,
             detail="AllowedToAct",
+            extra=_object_ids(row[4], row[5]),
             increment=False,
         )
 
@@ -107,5 +129,6 @@ class RBCDQuery(BaseQuery):
             target=str(n_name),
             flags=flags or None,
             detail=str(rel_type) if rel_type else "",
+            extra=_object_ids(row[5], row[6]),
             increment=False,
         )
