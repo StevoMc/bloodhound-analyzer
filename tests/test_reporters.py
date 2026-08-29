@@ -2,18 +2,85 @@
 
 import csv
 import json
+import re
+import sys
+from collections.abc import Mapping
+from html.parser import HTMLParser
 from pathlib import Path
+from typing import cast
 
 import pytest
 
-from utils.findings import SCHEMA_VERSION, Finding, QuerySummaryRow, ReportContext, ReportSummary
-from utils.reporters import CsvReporter, JsonReporter, MarkdownReporter, TxtReporter
-from utils.reporters.base import safe_filename
-from utils.reporters.txt_reporter import _format_finding_line, strip_ansi
+from utils.findings import (
+    SCHEMA_VERSION,
+    Finding,
+    QuerySummaryRow,
+    ReportContext,
+    ReportSummary,
+    RunMeta,
+)
+from utils.reporters import (
+    CsvReporter,
+    JsonReporter,
+    MarkdownReporter,
+    TxtReporter,
+)
+from utils.reporters.base import (
+    safe_filename,
+    strip_ansi,
+)
+from utils.reporters.txt_reporter import _format_finding_line
 
 
 def _ctx(tmp_path: Path, *, transcript: str | None = None) -> ReportContext:
     return ReportContext(out_dir=tmp_path, transcript=transcript)
+
+
+def _read_csv(path: Path) -> list[list[str]]:
+    """Parse a written CSV the way a real consumer would.
+
+    ``str.splitlines()`` also splits on U+2028/U+2029/U+0085/U+000B/U+000C,
+    every one of which can appear inside a quoted cell, so it corrupts rows
+    that ``csv.reader`` parses correctly. ``newline=""`` keeps embedded CRLF
+    intact for the parser.
+    """
+    with path.open(newline="", encoding="utf-8") as fh:
+        return list(csv.reader(fh))
+
+
+def _one_finding_summary(finding: Finding, **kwargs: object) -> ReportSummary:
+    """A one-row summary whose single finding is the payload under test."""
+    return ReportSummary(
+        critical_total=1 if finding.severity == "critical" else 0,
+        info_total=0 if finding.severity == "critical" else 1,
+        queries=(QuerySummaryRow(finding.query, finding.severity, 1),),
+        findings=(finding,),
+        **kwargs,  # type: ignore[arg-type]  # only ``meta`` is ever passed
+    )
+
+
+class _AttrCollector(HTMLParser):
+    """Collect every (tag, attrs) pair so tests can assert on structure.
+
+    stdlib only — bandit's suite uses BeautifulSoup for the same asserts but
+    bs4 is not a dependency here and must not become one.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tags: list[tuple[str, list[tuple[str, str | None]]]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.append((tag, attrs))
+
+    handle_startendtag = handle_starttag
+
+
+def _parse_html(text: str) -> _AttrCollector:
+    parser = _AttrCollector()
+    parser.feed(text)
+    parser.close()
+    return parser
 
 
 @pytest.fixture
@@ -160,9 +227,6 @@ def test_txt_meta_block_strips_ansi_from_run_metadata():
     """The bar names ANSI injection explicitly, and _meta_block wrote bolt_url
     and host raw even though strip_ansi lives in the same module.
     """
-    from utils.findings import RunMeta
-    from utils.reporters.txt_reporter import TxtReporter
-
     meta = RunMeta(
         tool_version="1.0.0",
         bolt_url="bolt://\x1b[31mdc01\x1b[0m:7687",
@@ -290,3 +354,338 @@ def test_txt_report_file_has_zero_esc_from_hostile_finding(tmp_path):
     text = (tmp_path / "report.txt").read_text(encoding="utf-8")
     assert "\x1b" not in text
     assert "\x07" not in text
+
+
+# ---------------------------------------------------------------------------
+# CSV — formula injection, framing, degradation, layout
+# ---------------------------------------------------------------------------
+
+_INJECTION_BAIT = "=cmd|' /C calc'!A1"
+
+
+def test_csv_injection_prefix_survives_csv_reader_roundtrip(tmp_path: Path):
+    """C1/C5 [REG]: the leading-quote guard must survive real CSV parsing."""
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title=_INJECTION_BAIT,
+        source='=1+1"quoted"\nsecond line',
+        target="-2+3",
+        domain="@SUM(1)",
+        detail="\tTAB",
+        flags=("+plus",),
+    )
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert rows[0] == [
+        "severity",
+        "query",
+        "title",
+        "source",
+        "target",
+        "domain",
+        "flags",
+        "detail",
+        "extra_json",
+    ]
+    assert len(rows) == 2, "the embedded quote and newline must stay inside one record"
+    row = rows[1]
+    assert len(row) == len(rows[0])
+    assert row[2].startswith("'=")
+    assert row[3].startswith("'=") and "second line" in row[3]
+    assert row[4].startswith("'-")
+    assert row[5].startswith("'@")
+    assert row[6].startswith("'+")
+    assert row[7].startswith("'\t")
+
+
+@pytest.mark.parametrize("lead", ["=", "+", "-", "@", "\t", "\r", "\n"])
+def test_csv_every_formula_lead_is_prefixed(lead: str):
+    """C2/C6 [REG + B2]: LF is an OWASP formula lead too and was missing."""
+    from utils.reporters.csv_reporter import _safe
+
+    assert _safe(lead + "1+1") == "'" + lead + "1+1"
+
+
+def test_csv_prefix_only_cell():
+    """C3 [REG]: a one-character cell must not fall off the guard."""
+    from utils.reporters.csv_reporter import _safe
+
+    assert _safe("=") == "'="
+    assert _safe("@") == "'@"
+
+
+def test_csv_none_vs_empty_vs_literal_none():
+    """C4: None must become an empty cell, never the literal string "None"."""
+    from utils.reporters.csv_reporter import _safe
+
+    assert _safe(None) == ""
+    assert _safe("") == ""
+    assert _safe("None") == "None"
+    assert _safe(0) == "0"
+
+
+def test_csv_accepted_scope_leads_are_documented_and_not_prefixed():
+    """C7: engines differ on these; we deliberately do not prefix them.
+
+    Recorded so the decision is a choice, not an oversight: bare ``|``, ``%``,
+    ``;``, a leading space before ``=`` and the fullwidth ``＝`` are out of
+    scope. Excel only evaluates a cell that *starts* with =/+/-/@.
+    """
+    from utils.reporters.csv_reporter import _safe
+
+    for payload in ("|cmd", "%x", ";=1+1", " =1+1", "＝1+1"):
+        assert not _safe(payload).startswith("'"), payload
+
+
+def test_csv_extra_cell_falls_back_to_str_on_unserialisable(tmp_path: Path):
+    """C10 (csv_reporter.py:53-54): a bad ``extra`` degrades one cell."""
+
+    class _Unserialisable:
+        def __repr__(self) -> str:
+            return "<unserialisable>"
+
+    # cast: deliberately breaks the Mapping[str, object] contract — the point
+    # is that a non-str key degrades one cell instead of aborting the report.
+    hostile = cast("Mapping[str, object]", {(1, 2): _Unserialisable()})
+    finding = Finding(query="q", severity="info", title="t", extra=hostile)
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert len(rows) == 2
+    assert "unserialisable" in rows[1][8]
+
+
+def test_csv_basename_layout(tmp_path: Path, sample_summary):
+    """C11 (csv_reporter.py:97,108,116): the ``-oA`` flattened layout."""
+    ctx = ReportContext(out_dir=tmp_path, transcript=None, basename="scan")
+    written = CsvReporter().write(sample_summary, ctx)
+    names = sorted(p.name for p in written)
+    assert names == [
+        "scan-findings.csv",
+        "scan-missing_laps.csv",
+        "scan-protected_users.csv",
+        "scan-summary.csv",
+    ]
+    assert not (tmp_path / "findings").exists(), "basename mode must stay flat"
+
+
+def test_csv_summary_only_when_no_findings(tmp_path: Path, empty_summary):
+    """C12 (103->125): a summary with zero findings writes exactly one file."""
+    written = CsvReporter().write(empty_summary, _ctx(tmp_path))
+    assert [p.name for p in written] == ["summary.csv"]
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert rows[0] == ["severity", "query", "count", "critical", "info"]
+    assert len(rows) == 3
+
+
+def test_csv_huge_cell_roundtrips_with_raised_field_limit(tmp_path: Path):
+    """C8: a 200 000-character detail must be written and parse back intact."""
+    payload = "A" * 200_000
+    finding = Finding(query="q", severity="info", title="t", detail=payload)
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    previous = csv.field_size_limit(sys.maxsize)
+    try:
+        rows = _read_csv(tmp_path / "findings.csv")
+    finally:
+        csv.field_size_limit(previous)
+    assert rows[1][7] == payload
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x0b", "\x0c"])
+def test_csv_value_with_unicode_line_separators_roundtrips(tmp_path: Path, sep: str):
+    """C9: these split under ``str.splitlines()`` but not under ``csv.reader``."""
+    finding = Finding(query="q", severity="info", title=f"before{sep}after")
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert len(rows) == 2, "csv.reader must see exactly one data record"
+    assert rows[1][2] == f"before{sep}after"
+    # The naive parse the two legacy tests use would have corrupted this row.
+    assert len((tmp_path / "findings.csv").read_text(encoding="utf-8").splitlines()) > 2
+
+
+def test_csv_nel_is_stripped_as_a_c1_control(tmp_path: Path):
+    """U+0085 also splits under ``splitlines()`` but it is a C1 line control,
+    so the ANSI guard removes it rather than round-tripping it."""
+    finding = Finding(query="q", severity="info", title="before\x85after")
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert rows[1][2] == "beforeafter"
+
+
+def test_csv_report_is_terminal_safe(tmp_path: Path):
+    """C13 / ruling section 5: ``cat findings.csv`` must not hijack the terminal."""
+    esc = "\x1b[2J\x1b[H"
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title=esc + "T",
+        source="\x1b\n[2JS",
+        target="\x1b]0;pwned\x07host",
+        domain=esc,
+        flags=(esc + "F",),
+        detail=esc + "D",
+        extra={esc + "k": esc + "v"},
+    )
+    summary = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow(esc + "q", "critical", 1),),
+        findings=(finding,),
+    )
+    CsvReporter().write(summary, _ctx(tmp_path))
+    for path in sorted(tmp_path.rglob("*.csv")):
+        text = path.read_text(encoding="utf-8")
+        assert "\x1b" not in text, path
+        assert "\x07" not in text, path
+    rows = _read_csv(tmp_path / "findings.csv")
+    # Only the escape bytes are removed; the surrounding text survives.
+    assert rows[1][2] == "T"
+    assert rows[1][3] == "[2JS"
+
+
+# ---------------------------------------------------------------------------
+# Markdown — table framing, raw HTML, degradation
+# ---------------------------------------------------------------------------
+
+
+def _md_row_cells(line: str) -> list[str]:
+    """Split one Markdown table row into cells on unescaped pipes."""
+    assert line.startswith("|") and line.rstrip().endswith("|")
+    inner = line.strip().strip("|")
+    return [c.strip() for c in re.split(r"(?<!\\)\|", inner)]
+
+
+def _md_findings_rows(text: str) -> list[list[str]]:
+    """Every data row of the per-query findings table."""
+    lines = text.splitlines()
+    start = lines.index("| Severity | Title | Source | Target | Domain | Flags | Detail | Extra |")
+    rows = []
+    for line in lines[start + 2 :]:
+        if not line.startswith("|"):
+            break
+        rows.append(_md_row_cells(line))
+    return rows
+
+
+def test_md_pipe_and_newline_escaping_keeps_table_columns(tmp_path: Path):
+    """M1/M2 [REG]: pipes escape and newlines collapse, so columns hold."""
+    finding = Finding(
+        query="q",
+        severity="info",
+        title="a|b",
+        source="line1\nline2",
+        target="cr\rhere",
+        detail="x|y|z",
+    )
+    MarkdownReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    rows = _md_findings_rows(text)
+    assert len(rows) == 1, "a newline in a field must not start a new table row"
+    assert len(rows[0]) == 8
+    assert rows[0][1] == "a\\|b"
+    assert rows[0][2] == "line1 line2"
+    assert rows[0][3] == "cr here"
+
+
+def test_md_backslash_pipe_escape_order(tmp_path: Path):
+    """M3 [REG]: the backslash must be doubled *before* the pipe is escaped."""
+    from utils.reporters.md_reporter import _esc
+
+    assert _esc("a\\|b") == "a\\\\\\|b"
+    finding = Finding(query="q", severity="info", title="a\\|b")
+    MarkdownReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _md_findings_rows((tmp_path / "report.md").read_text(encoding="utf-8"))
+    assert len(rows[0]) == 8
+
+
+def test_md_raw_html_in_description_is_neutralised(tmp_path: Path):
+    """B7/M4: `report.md` is routinely pasted into a wiki.
+
+    Obsidian, mkdocs, Pandoc and python-markdown all pass inline HTML
+    through, so the "GFM renders literally" comment was renderer-dependent
+    and an AD description is attacker-controlled.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="<img src=x onerror=alert(1)>",
+        detail="<script>alert(1)</script>",
+        source="<iframe src=javascript:alert(1)>",
+    )
+    MarkdownReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "<img" not in text
+    assert "<script" not in text
+    assert "<iframe" not in text
+    assert "&lt;img src=x onerror=alert(1)&gt;" in text
+
+
+def test_md_markdown_block_markers_are_inert_in_a_table_cell(tmp_path: Path):
+    """M5: leading #, -, 1. and fences cannot break out of a table cell."""
+    finding = Finding(
+        query="q",
+        severity="info",
+        title="# heading",
+        source="- item",
+        target="1. ordered",
+        domain="```fence",
+        detail="> quote",
+    )
+    MarkdownReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _md_findings_rows((tmp_path / "report.md").read_text(encoding="utf-8"))
+    assert len(rows) == 1
+    assert rows[0][1] == "# heading"
+    assert rows[0][2] == "- item"
+    assert rows[0][4] == "```fence"
+
+
+def test_md_meta_row_with_empty_value_is_skipped(tmp_path: Path):
+    """M6 (md_reporter.py:40): a blank metadata value renders no row."""
+    meta = RunMeta(tool_version="1.0.0", bolt_url="", host="", started_at="")
+    report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=meta)
+    MarkdownReporter().write(report, _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "| Tool version | 1.0.0 |" in text
+    assert "| Bolt URL |" not in text
+    assert "| Host |" not in text
+    assert "| Started |" not in text
+
+
+def test_md_extra_cell_degrades_on_unserialisable_extra(tmp_path: Path):
+    """M7 (md_reporter.py:89-90): a bad ``extra`` degrades one cell."""
+    bad_key = cast("Mapping[str, object]", {(1, 2): "v"})  # see the CSV twin above
+    finding = Finding(query="q", severity="info", title="t", extra=bad_key)
+    MarkdownReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _md_findings_rows((tmp_path / "report.md").read_text(encoding="utf-8"))
+    assert len(rows) == 1
+    assert "v" in rows[0][7]
+
+
+def test_md_report_is_terminal_safe(tmp_path: Path):
+    """M8 / ruling section 5: ``cat report.md`` must not hijack the terminal."""
+    esc = "\x1b[2J\x1b[H"
+    finding = Finding(
+        query=esc + "q",
+        severity="critical",
+        title=esc + "T",
+        source="\x1b\n[2JS",
+        target="\x1b]0;pwned\x07host",
+        flags=(esc + "F",),
+        detail=esc + "D",
+        extra={esc + "k": esc + "v"},
+    )
+    meta = RunMeta(tool_version=esc + "1.0", bolt_url="bolt://" + esc + "dc01")
+    summary = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow(esc + "q", "critical", 1),),
+        findings=(finding,),
+        meta=meta,
+    )
+    MarkdownReporter().write(summary, _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "\x1b" not in text
+    assert "\x07" not in text
+    rows = _md_findings_rows(text)
+    assert rows[0][1] == "T"
+    assert rows[0][2] == "[2JS"

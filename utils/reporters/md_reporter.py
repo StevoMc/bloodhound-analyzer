@@ -6,17 +6,27 @@ import json
 from pathlib import Path
 
 from utils.findings import Finding, ReportContext, ReportSummary
-from utils.reporters.base import Reporter, atomic_write_text, group_by_query
+from utils.reporters.base import Reporter, atomic_write_text, group_by_query, strip_ansi
 
 
 def _esc(cell: object) -> str:
-    """Escape pipe + newline characters for safe table cell rendering."""
-    text = "" if cell is None else str(cell)
-    # Backslash first so we don't double-escape later replacements; pipe
-    # and newline must not break the table; angle brackets are left as-is
-    # because GitHub-flavoured Markdown renders them literally inside
-    # tables.
-    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+    """Escape a value for safe rendering inside a Markdown table cell."""
+    # ANSI first: `cat report.md` is a normal operator workflow and these
+    # cells carry attacker-controlled directory data.
+    text = "" if cell is None else strip_ansi(str(cell))
+    # Backslash first so we don't double-escape later replacements; pipe and
+    # newline must not break the table. Angle brackets are entity-escaped
+    # rather than left raw: "GFM renders them literally" is renderer-specific
+    # and false for Obsidian, mkdocs, Pandoc and python-markdown, all of which
+    # pass inline HTML straight through (stored XSS via an AD description).
+    return (
+        text.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\n", " ")
+        .replace("\r", " ")
+    )
 
 
 def _meta_section(report: ReportSummary) -> list[str]:
@@ -75,8 +85,9 @@ def _toc(findings: tuple[Finding, ...]) -> list[str]:
         return []
     out = ["## Findings — table of contents", ""]
     for query, items in group_by_query(findings).items():
-        anchor = query.lower().replace("_", "-")
-        out.append(f"- [`{query}`](#{anchor}) — {len(items)} finding(s)")
+        # The heading these link to is `_esc`-ed, so the anchor must be too.
+        anchor = _esc(query.lower().replace("_", "-"))
+        out.append(f"- [`{_esc(query)}`](#{anchor}) — {len(items)} finding(s)")
     out.append("")
     return out
 

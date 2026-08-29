@@ -2,34 +2,10 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from utils.findings import Finding, ReportContext, ReportSummary
-from utils.reporters.base import Reporter, atomic_write_text, group_by_query
-
-# CSI (colour, cursor moves, "\x1b[2J" screen clear), OSC (window-title
-# rewrites, terminated by BEL or ST) and any remaining escape sequence.
-# All of them reach the terminal when an operator runs `cat report.txt`.
-# The final ESC alternative uses [\s\S]? rather than "." because "." does not
-# match a newline: a terminal in the escape state executes LF and *stays in
-# escape*, so "ESC LF [ 2J" still cleared the screen. The trailing "?" also
-# catches a lone ESC at end of input.
-# [\x80-\x9f] neutralises the 8-bit C1 equivalents (CSI 0x9b, OSC 0x9d, ...),
-# which are live on 8-bit and Latin-1 terminals.
-_ANSI_RE = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]"
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|\x1b[@-Z\\-_]"
-    r"|\x1b[\s\S]?"
-    r"|\x9d[^\x07\x9c]*(?:\x07|\x9c)"
-    r"|[\x80-\x9f]"
-)
-
-
-def strip_ansi(text: str) -> str:
-    """Remove ANSI escape sequences from ``text``."""
-    return _ANSI_RE.sub("", text)
+from utils.reporters.base import Reporter, atomic_write_text, group_by_query, strip_ansi
 
 
 def _format_finding_line(f: Finding) -> str:
