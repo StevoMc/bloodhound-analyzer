@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import Any
+
 from queries._registry import register_query
 from queries.base import BaseQuery
 from utils.colors import C
@@ -47,9 +50,18 @@ class ConstrainedDelegationQuery(BaseQuery):
         )
 
     @staticmethod
-    def _render(row, *, kind: str) -> None:
-        name, enabled, admincount, allowedtodelegate, owned = row[:5]
-        if name is None or enabled is None:
+    def _render(row: Sequence[Any], *, kind: str) -> None:
+        # Indexed, never sliced: ``utils.neo4j`` can hand back py2neo ``Record``
+        # rows, whose ``__getitem__`` rejects a slice with a TypeError that
+        # ``process_rows`` is allowed to swallow — one per row, so the whole
+        # section disappears into "no entries found".
+        name, enabled, admincount = row[0], row[1], row[2]
+        allowedtodelegate, owned = row[3], row[4]
+        # Only ``name`` is load-bearing. ``enabled`` is tri-state by design
+        # (``status_label`` renders None as "group"), and dropping the row on it
+        # lost a configured-delegation account that carries no ``enabled``
+        # property — silently, because process_rows still counts the row.
+        if name is None:
             return
         flags: list[str] = []
         if admincount is True:
@@ -57,10 +69,25 @@ class ConstrainedDelegationQuery(BaseQuery):
         if owned:
             flags.append("OWNED")
         suffix = ""
+        targets: list[str] = []
         if allowedtodelegate:
             if isinstance(allowedtodelegate, (list, tuple)):
-                target = ", ".join(str(t) for t in allowedtodelegate)
+                targets = [str(t) for t in allowedtodelegate]
             else:
-                target = str(allowedtodelegate)
-            suffix = f" -> {C.PURPLE}{target}{C.RESET}"
-        print_status_row(f"Constrained {kind}", name, enabled=enabled, flags=flags, suffix=suffix)
+                targets = [str(allowedtodelegate)]
+            suffix = f" -> {C.PURPLE}{', '.join(targets)}{C.RESET}"
+        # The delegation targets are the whole finding: without them a report
+        # says an account is configured for constrained delegation but not what
+        # it can impersonate. ``suffix`` is screen-only, so they are handed to
+        # the sink separately (the same split ``domain_admins`` makes).
+        print_status_row(
+            f"Constrained {kind}",
+            # ``record()`` rejects a non-str principal and ``_capture`` suppresses the
+            # rejection, so an uncoerced name printed on screen and reached no report.
+            str(name),
+            enabled=enabled,
+            flags=flags,
+            suffix=suffix,
+            detail=", ".join(targets),
+            extra={"allowed_to_delegate": targets} if targets else None,
+        )

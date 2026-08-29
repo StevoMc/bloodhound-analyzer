@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import Any
+
 from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import KRBTGT_RID_RE
@@ -45,12 +48,16 @@ class SPNPrivilegesQuery(BaseQuery):
         )
 
     @staticmethod
-    def _render(row, *, kind: str, with_admincount: bool) -> None:
+    def _render(row: Sequence[Any], *, kind: str, with_admincount: bool) -> None:
+        # Indexed, never sliced: ``utils.neo4j`` can hand back py2neo ``Record``
+        # rows, whose ``__getitem__`` rejects a slice with a TypeError that
+        # ``process_rows`` is allowed to swallow — one per row, so the whole
+        # section disappears into "no entries found".
+        name, enabled = row[0], row[1]
         if with_admincount:
-            name, enabled, admincount, owned = row[:4]
+            admincount, owned = row[2], row[3]
         else:
-            name, enabled, owned = row[:3]
-            admincount = False
+            admincount, owned = False, row[2]
         if name is None:
             return
         flags: list[str] = []
@@ -58,4 +65,6 @@ class SPNPrivilegesQuery(BaseQuery):
             flags.append("AdminCount")
         if owned:
             flags.append("OWNED")
-        print_status_row(kind, name, enabled=enabled, flags=flags)
+        # ``record()`` rejects a non-str principal and ``_capture`` suppresses the
+        # rejection, so an uncoerced name printed on screen and reached no report.
+        print_status_row(kind, str(name), enabled=enabled, flags=flags)
