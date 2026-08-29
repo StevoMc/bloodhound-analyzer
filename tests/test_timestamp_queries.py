@@ -1,0 +1,209 @@
+"""Timestamp handling in the three queries adjacent to ``domain_admins``.
+
+``stale_accounts``, ``missing_laps`` and ``krbtgt_password`` each open-coded
+their own ``lastlogontimestamp`` arithmetic. Scenarios A1-A4 of the Wave 1
+timestamp QA matrix pin the failures that produced: rows silently dropped, runs
+aborted, and ages of minus a billion days.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+from unittest.mock import MagicMock
+
+import pytest
+
+from queries.base import BaseQuery
+from queries.krbtgt_password import KrbtgtPasswordQuery
+from queries.missing_laps import MissingLAPSQuery
+from queries.stale_accounts import StaleAccountsQuery
+from tests.test_timestamp import HOSTILE_LASTLOGON, case_id, ft
+from utils.findings import Finding, FindingSink
+from utils.formatting import reset_active_query, set_active_query
+from utils.neo4j import Neo4jConnection
+
+RECENT_TS = 1700000000
+
+
+def run(query_cls: type[BaseQuery], rows: list[list[object]]) -> tuple[list[Finding], str]:
+    """Execute ``query_cls`` over ``rows``, returning its findings and stdout."""
+    sink = FindingSink()
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = rows
+    query = query_cls(connection=connection, sink=sink)
+    stdout = io.StringIO()
+    token = set_active_query(query)
+    try:
+        with contextlib.redirect_stdout(stdout):
+            query.execute()
+    finally:
+        reset_active_query(token)
+    return sink.all(), stdout.getvalue()
+
+
+def stale_row(lastlogon: object, name: object = "DA@CORP") -> list[object]:
+    """A stale-accounts row: name, lastlogon, enabled, owned."""
+    return [name, lastlogon, True, False]
+
+
+def laps_row(lastlogon: object, name: object = "PC1.CORP") -> list[object]:
+    """A missing-LAPS row: name, operatingsystem, lastlogon, owned."""
+    return [name, "Windows 10", lastlogon, False]
+
+
+def krbtgt_row(pwdlastset: object, name: object = "KRBTGT@CORP") -> list[object]:
+    """A krbtgt row: name, domain, pwdlastset."""
+    return [name, "CORP", pwdlastset]
+
+
+# ---------------------------------------------------------------------------
+# A1-A3 — stale_accounts
+# ---------------------------------------------------------------------------
+
+
+def test_a1_stale_accounts_string_lastlogon_does_not_skip_row() -> None:
+    """A1: ``str <= 0`` raised TypeError, which process_rows swallowed."""
+    findings, _ = run(StaleAccountsQuery, [stale_row("1700000000")])
+    assert [f.source for f in findings] == ["DA@CORP"] * 3
+    assert findings[0].extra["lastlogon_ts"] == RECENT_TS
+
+
+def test_a2_stale_accounts_inf_does_not_abort_run() -> None:
+    """A2: ``int(inf)`` raised OverflowError, which is not on the allowlist."""
+    findings, _ = run(StaleAccountsQuery, [stale_row(float("inf"))])
+    assert len(findings) == 3
+    assert findings[0].detail == "last logon unreadable"
+    assert "days_since_logon" not in findings[0].extra
+
+
+def test_a3_stale_accounts_filetime_days_not_negative_billions() -> None:
+    """A3: an unnormalised FILETIME rendered as minus 1.5 million days."""
+    findings, _ = run(StaleAccountsQuery, [stale_row(ft(RECENT_TS))])
+    days = findings[0].extra["days_since_logon"]
+    assert isinstance(days, int)
+    assert days > 0
+    assert findings[0].extra["lastlogon_ts"] == RECENT_TS
+
+
+@pytest.mark.parametrize("value", [None, 0, -1, "0", 1, 946684799], ids=case_id)
+def test_a3b_stale_accounts_sentinels_render_never_logged_in(value: object) -> None:
+    """The 0/-1 sentinel (45 real users) stays "never logged in", with no epoch."""
+    findings, _ = run(StaleAccountsQuery, [stale_row(value)])
+    assert findings[0].detail == "never logged in"
+    assert "lastlogon_ts" not in findings[0].extra
+
+
+@pytest.mark.parametrize("value", HOSTILE_LASTLOGON, ids=case_id)
+def test_a3c_stale_accounts_survives_hostile_corpus(value: object) -> None:
+    """M1 at the second call site: no input aborts or drops the row."""
+    findings, _ = run(StaleAccountsQuery, [stale_row(value)])
+    assert len(findings) == 3
+
+
+def test_stale_accounts_reports_valid_age_and_flags() -> None:
+    """REG: a real epoch still renders days, the epoch, and the OWNED badge."""
+    findings, stdout = run(StaleAccountsQuery, [[*stale_row(RECENT_TS)[:3], True]])
+    finding = findings[0]
+    assert finding.detail.startswith("last logon ")
+    assert finding.extra["lastlogon_ts"] == RECENT_TS
+    assert finding.extra["account_kind"] == "Domain Admin"
+    assert finding.flags == ("OWNED",)
+    assert "Stale Domain Admin" in stdout
+
+
+def test_stale_accounts_empty_and_nameless_rows() -> None:
+    """REG: no results prints the all-clear; a NULL name records nothing."""
+    findings, stdout = run(StaleAccountsQuery, [])
+    assert findings == []
+    assert "No stale domain admin accounts found" in stdout
+    findings, _ = run(StaleAccountsQuery, [stale_row(RECENT_TS, name=None)])
+    assert findings == []
+
+
+# ---------------------------------------------------------------------------
+# A4 — missing_laps and krbtgt_password
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [2**63 - 1, float("inf"), ft(RECENT_TS)], ids=case_id)
+def test_a4_missing_laps_bogus_timestamp_is_not_active(value: object) -> None:
+    """A4: int64-max used to flag ACTIVE; ``inf`` aborted the run outright."""
+    findings, _ = run(MissingLAPSQuery, [laps_row(value)])
+    assert len(findings) == 1
+    assert "ACTIVE" not in findings[0].flags
+
+
+@pytest.mark.parametrize("value", HOSTILE_LASTLOGON, ids=case_id)
+def test_a4b_missing_laps_survives_hostile_corpus(value: object) -> None:
+    findings, _ = run(MissingLAPSQuery, [laps_row(value)])
+    assert len(findings) == 1
+
+
+def test_missing_laps_active_recent_computer_is_flagged() -> None:
+    """REG: a computer seen inside the window still earns the ACTIVE badge."""
+    import time
+
+    recent = int(time.time()) - 3600
+    findings, stdout = run(MissingLAPSQuery, [[*laps_row(recent)[:3], True]])
+    assert set(findings[0].flags) == {"ACTIVE", "Windows 10", "OWNED"}
+    assert "Missing LAPS" in stdout
+
+
+def test_missing_laps_empty_and_nameless_rows() -> None:
+    findings, stdout = run(MissingLAPSQuery, [])
+    assert findings == []
+    assert "All enabled computers have LAPS deployed" in stdout
+    findings, _ = run(MissingLAPSQuery, [laps_row(RECENT_TS, name=None)])
+    assert findings == []
+
+
+@pytest.mark.parametrize("value", [2**63 - 1, float("inf"), 0, None, "abc"], ids=case_id)
+def test_a4c_krbtgt_bogus_timestamp_is_never_rotated(value: object) -> None:
+    """A4: int64-max raised out of ``fromtimestamp``; ``inf`` aborted the run."""
+    findings, _ = run(KrbtgtPasswordQuery, [krbtgt_row(value)])
+    assert [f.title for f in findings] == ["KRBTGT password never rotated"]
+    assert findings[0].detail == "no pwdlastset value"
+
+
+@pytest.mark.parametrize("value", HOSTILE_LASTLOGON, ids=case_id)
+def test_a4d_krbtgt_survives_hostile_corpus(value: object) -> None:
+    findings, _ = run(KrbtgtPasswordQuery, [krbtgt_row(value)])
+    assert len(findings) == 1
+
+
+def test_krbtgt_overdue_and_recent_rotations() -> None:
+    """REG: the two age branches keep their titles, details and extras."""
+    import time
+
+    findings, stdout = run(KrbtgtPasswordQuery, [krbtgt_row(RECENT_TS)])
+    assert findings[0].title == "KRBTGT password rotation overdue"
+    assert findings[0].extra["set_date"] == "2023-11-14"
+    age_days = findings[0].extra["age_days"]
+    assert isinstance(age_days, int) and age_days > 180
+    assert "KRBTGT" in stdout
+
+    fresh = int(time.time()) - 86400
+    findings, _ = run(KrbtgtPasswordQuery, [krbtgt_row(fresh)])
+    assert findings[0].title == "KRBTGT password"
+    assert findings[0].extra["age_days"] == 1
+
+
+def test_krbtgt_filetime_pwdlastset_is_normalised() -> None:
+    """S3: a FILETIME pwdlastset must read as its epoch-seconds equivalent."""
+    findings, _ = run(KrbtgtPasswordQuery, [krbtgt_row(ft(RECENT_TS))])
+    assert findings[0].extra["set_date"] == "2023-11-14"
+
+
+def test_krbtgt_empty_and_nameless_rows() -> None:
+    findings, stdout = run(KrbtgtPasswordQuery, [])
+    assert findings == []
+    assert "No KRBTGT account found" in stdout
+    findings, _ = run(KrbtgtPasswordQuery, [krbtgt_row(RECENT_TS, name=None)])
+    assert findings == []
+
+
+def test_missing_laps_row_without_operating_system() -> None:
+    """REG: a computer with no ``operatingsystem`` still renders (no OS badge)."""
+    findings, _ = run(MissingLAPSQuery, [["PC2.CORP", None, 0, False]])
+    assert findings[0].flags == ()
