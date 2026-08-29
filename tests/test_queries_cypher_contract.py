@@ -1,0 +1,430 @@
+"""Cypher-text contracts for the six batch-D query modules.
+
+These modules build their Cypher as f-strings, so the statement itself is the
+only place four decisions are recorded: whether the server is allowed to cap
+the result, whether a tri-state boolean is compared with ``= FALSE``, which side
+of a relationship the ``-d`` domain filter is applied to, and which nodes are in
+scope at all. Nothing else in the suite reads the generated statement, so a
+regression there is invisible. A fifth pairing lives here for the same reason:
+each statement's ``RETURN`` arity against the ``min_columns`` its own
+``process_rows`` call is given, which decides whether a short row is announced
+or silently dropped.
+
+All measurements quoted below come from the live BloodHound CE instance
+(1520 nodes, 5 domains including CHILD.WRAITH.CORP), 2026-08-29.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import re
+import time
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from queries.base import BaseQuery
+from queries.domain_admins import DomainAdminsQuery
+from queries.krbtgt_password import KrbtgtPasswordQuery
+from queries.missing_laps import MissingLAPSQuery
+from queries.privilege_escalation import HighPrivilegeChainQuery
+from queries.stale_accounts import StaleAccountsQuery
+from queries.unconstrained_delegation import UnconstrainedDelegationQuery
+from tests.test_queries_record_rows import run_sections
+from utils.neo4j import Neo4jConnection
+
+ALL_BATCH_D = [
+    HighPrivilegeChainQuery,
+    DomainAdminsQuery,
+    StaleAccountsQuery,
+    MissingLAPSQuery,
+    KrbtgtPasswordQuery,
+    UnconstrainedDelegationQuery,
+]
+
+
+def statements(query_cls: type[BaseQuery], domain_filter: str = "") -> list[str]:
+    """Every Cypher statement ``query_cls.execute()`` sends, in order."""
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = []
+    query = query_cls(connection=connection, domain_filter=domain_filter)
+    with contextlib.redirect_stdout(io.StringIO()):
+        query.execute()
+    return [call.args[0] for call in connection.run_query.call_args_list]
+
+
+# ---------------------------------------------------------------------------
+# No server-side row cap
+# ---------------------------------------------------------------------------
+
+_LIMIT_RE = re.compile(r"\bLIMIT\b", re.IGNORECASE)
+
+
+@pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
+def test_no_query_carries_a_hardcoded_cypher_limit(query_cls: type[BaseQuery]) -> None:
+    """A server-side cap is a false negative ``--no-limit`` cannot undo.
+
+    ``BaseQuery.process_rows`` caps *display* and still records every row, and
+    its truncation notice tells the operator to "rerun with --no-limit to print
+    them" — a promise a ``LIMIT`` inside the statement makes false, because the
+    rows never left the server. Live, ``stale_accounts``'s ``LIMIT 20`` returned
+    20 of 31 stale computer accounts: 11 findings absent from every report,
+    with the run still exiting 0.
+    """
+    offenders = [text for text in statements(query_cls) if _LIMIT_RE.search(text)]
+    assert offenders == []
+
+
+def test_privilege_escalation_sends_all_four_uncapped_sections() -> None:
+    """The four caps were 50/30/30/50 — pinned by count, not just by absence."""
+    texts = statements(HighPrivilegeChainQuery)
+    assert len(texts) == 4
+    assert not any(_LIMIT_RE.search(text) for text in texts)
+
+
+def test_stale_accounts_computer_section_is_uncapped() -> None:
+    """The one live-measured loss: 31 stale computers, 20 reported."""
+    computer_section = statements(StaleAccountsQuery)[2]
+    assert "c.lastlogontimestamp" in computer_section
+    assert not _LIMIT_RE.search(computer_section)
+
+
+# ---------------------------------------------------------------------------
+# Tri-state booleans: NULL is not FALSE
+# ---------------------------------------------------------------------------
+
+
+def test_admin_to_section_treats_an_unmarked_target_as_not_owned() -> None:
+    """``owned`` is NULL until an operator marks a node, so ``= FALSE`` is dead.
+
+    Live census: 34 of 34 computers and 99 of 99 users have ``owned IS NULL``;
+    ``MATCH (c:Computer) WHERE c.owned = FALSE`` returns 0. The section
+    "Computers with direct admin path to critical servers" could therefore
+    never return a row, on a critical-severity query.
+    """
+    admin_to = statements(HighPrivilegeChainQuery)[1]
+    assert "coalesce(target.owned, false) = false" in admin_to
+    assert "target.owned = FALSE" not in admin_to
+
+
+@pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
+def test_no_batch_d_query_compares_owned_against_false(query_cls: type[BaseQuery]) -> None:
+    """Sweep: the dead ``owned = FALSE`` predicate must not come back.
+
+    Scope, precisely: this covers the ``owned`` column only. The batch still
+    compares two other tri-states strictly —
+    ``test_the_strict_false_comparisons_are_exactly_the_documented_ones`` below
+    enumerates them with the reading of NULL that justifies each.
+    """
+    for text in statements(query_cls):
+        assert not re.search(r"\.owned\s*=\s*FALSE", text, re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Domain filter placement
+# ---------------------------------------------------------------------------
+
+DOMAIN = "WRAITH.CORP"
+SELECTOR = f' {{domain: "{DOMAIN}"}}'
+
+
+@pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
+def test_every_statement_carries_the_domain_selector_when_filtering(
+    query_cls: type[BaseQuery],
+) -> None:
+    """``-d`` must reach every section, or one section silently ignores it."""
+    for text in statements(query_cls, domain_filter=DOMAIN):
+        assert SELECTOR in text
+
+
+@pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
+def test_no_statement_carries_the_selector_when_not_filtering(
+    query_cls: type[BaseQuery],
+) -> None:
+    """The unfiltered run must not grow a property selector."""
+    for text in statements(query_cls):
+        assert "{domain:" not in text
+
+
+def test_group_membership_queries_deliberately_do_not_filter_the_member() -> None:
+    """A cross-domain admin is kept, on purpose — filtering both sides hides it.
+
+    ``domain_admins`` and ``stale_accounts`` match ``(n:Group{f})<-[:MemberOf*]-(m)``
+    with the filter on the *group* only, so ``-d WRAITH.CORP`` reports
+    ``JD@PHANTOM.CORP``. That is not an oversight to be "fixed" by filtering
+    ``m`` as well. Measured live on the same graph:
+
+    ==================  =====  ===========  ====================
+    filter              today  both sides   lost by filtering m
+    ==================  =====  ===========  ====================
+    (none)                 26           26  --
+    ``WRAITH.CORP``         6            5  ``JD@PHANTOM.CORP``
+    ``PHANTOM.CORP``       17           16  ``DU@WRAITH.CORP``
+    ==================  =====  ===========  ====================
+
+    ``DU@WRAITH.CORP`` is a WRAITH principal whose only admin membership is
+    ``ADMINISTRATORS@PHANTOM.CORP``. Filtering both sides makes it invisible
+    under ``-d WRAITH.CORP`` *and* under ``-d PHANTOM.CORP`` — a foreign-forest
+    Domain Admin that no domain-scoped run can ever surface. Losing that is a
+    worse outcome than an out-of-domain row an analyst can see and read.
+    """
+    for query_cls, index in ((DomainAdminsQuery, 0), (StaleAccountsQuery, 0)):
+        membership = statements(query_cls, domain_filter=DOMAIN)[index]
+        assert f"(n:Group{SELECTOR})<-[:MemberOf*1..]-(m" in membership
+        assert f"-(m{SELECTOR})" not in membership
+
+
+def test_subject_scoped_queries_filter_the_principal_they_report() -> None:
+    """The other four report a principal they matched under the filter."""
+    chain, admin_to, generic_all, nested = statements(HighPrivilegeChainQuery, DOMAIN)
+    assert f"(u:User{SELECTOR})" in chain
+    assert f"(c:Computer{SELECTOR})" in admin_to
+    assert f"(u:User{SELECTOR})" in generic_all
+    assert f"(u:User{SELECTOR})" in nested
+
+    assert f"(c:Computer{SELECTOR})" in statements(MissingLAPSQuery, DOMAIN)[0]
+    assert f"(u:User{SELECTOR})" in statements(KrbtgtPasswordQuery, DOMAIN)[0]
+    users, dcs, non_dcs = statements(UnconstrainedDelegationQuery, DOMAIN)
+    assert f"(u:User{SELECTOR})" in users
+    assert f"(dc:Computer{SELECTOR})" in dcs
+    assert f"(c:Computer{SELECTOR})" in non_dcs
+
+
+def test_stale_accounts_spn_and_computer_sections_filter_their_own_subject() -> None:
+    """Only the group-membership section leaves the member unfiltered."""
+    _, spn_section, computer_section = statements(StaleAccountsQuery, DOMAIN)
+    assert f"(u:User{SELECTOR})" in spn_section
+    assert f"(c:Computer{SELECTOR})" in computer_section
+
+
+@pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
+def test_a_rejected_domain_filter_never_reaches_cypher(query_cls: type[BaseQuery]) -> None:
+    """REG: the ``_DOMAIN_FILTER_RE`` allow-list still guards every module."""
+    with pytest.raises(ValueError):
+        statements(query_cls, domain_filter='EVIL"} OR 1=1 //')
+
+
+# ---------------------------------------------------------------------------
+# Timestamp handling inside the statement
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("index", [0, 1, 2], ids=["stale-da", "stale-spn", "stale-computer"])
+def test_the_cypher_cutoff_is_epoch_seconds_not_milliseconds(index: int) -> None:
+    """BloodHound stores ``lastlogontimestamp`` in seconds; so must the cutoff.
+
+    ``stale_accounts`` computes its cutoff with a bare ``datetime.now()`` rather
+    than through ``utils.timestamp`` — legitimately, because it is a server-side
+    filter and not row rendering, but that also means nothing else in the suite
+    would catch a unit or sign regression here. A millisecond cutoff is ~1000x
+    too large and selects every account; a flipped sign selects none.
+    (``missing_laps`` has no cutoff in its Cypher — it compares in Python, which
+    ``test_a4_missing_laps_bogus_timestamp_is_not_active`` covers.)
+    """
+    statement = statements(StaleAccountsQuery)[index]
+    cutoffs = [int(m) for m in re.findall(r"lastlogontimestamp < (\d+)", statement)]
+    assert len(cutoffs) == 1
+    expected = time.time() - StaleAccountsQuery.STALE_DAYS * 86400
+    assert abs(cutoffs[0] - expected) < 300
+
+
+@pytest.mark.parametrize("index", [0, 1, 2], ids=["da", "spn", "computer"])
+def test_stale_sections_treat_the_zero_and_negative_sentinel_as_stale(index: int) -> None:
+    """45 live users carry the ``0``/``-1`` "never logged on" sentinel.
+
+    Without the ``<= 0`` clause they compare below the cutoff on some
+    collectors and above it on others; the explicit clause is what makes
+    "never logged on" a stale finding rather than a coin flip.
+    """
+    statement = statements(StaleAccountsQuery)[index]
+    assert "lastlogontimestamp IS NULL" in statement
+    assert "lastlogontimestamp <= 0" in statement
+
+
+# ---------------------------------------------------------------------------
+# Domain labelling — the other half of the refusal above
+# ---------------------------------------------------------------------------
+
+
+def test_stale_accounts_labels_the_domain_of_every_at_shaped_row() -> None:
+    """The third option: label the cross-domain row instead of filtering it.
+
+    The refusal above leaves an out-of-domain principal in the output on
+    purpose. ``print_critical`` was called without ``domain=``, so live **0 of
+    54** stale findings carried one while **25 of 26** ``domain_admins``
+    findings did — the row arrived unlabelled in the column that exists for it,
+    in all five report formats. Deriving it the way ``domain_admins`` already
+    does labels 23 of those 54 (both cross-domain rows among them:
+    ``JD@PHANTOM.CORP`` under ``-d WRAITH.CORP`` and ``DU@WRAITH.CORP`` under
+    ``-d PHANTOM.CORP``). The remaining 31 are computer rows, whose FQDN names
+    carry no ``@`` — the same rows ``domain_admins`` leaves unlabelled.
+    """
+    rows = [
+        ("JD@PHANTOM.CORP", 1000000000, True, False),
+        ("WS01.WRAITH.CORP", 1000000000, True, False),
+    ]
+    _, findings, _ = run_sections(StaleAccountsQuery, [rows, [], []])
+    assert [(f.source, f.domain) for f in findings] == [
+        ("JD@PHANTOM.CORP", "PHANTOM.CORP"),
+        ("WS01.WRAITH.CORP", ""),
+    ]
+
+
+def test_stale_domain_label_uses_the_last_at_separated_field() -> None:
+    """Same attacker-controlled shape as ``domain_admins``: ``rsplit``, not ``split``."""
+    _, findings, _ = run_sections(
+        StaleAccountsQuery, [[("EVIL@ATTACKER.CORP@WRAITH.CORP", 1000000000, True, False)], [], []]
+    )
+    assert [f.domain for f in findings] == ["WRAITH.CORP"]
+
+
+# ---------------------------------------------------------------------------
+# Scope filters
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("query_cls", "index"),
+    [(StaleAccountsQuery, 2), (MissingLAPSQuery, 0)],
+    ids=["stale-computers", "missing-laps"],
+)
+def test_computer_sections_keep_the_fqdn_scope_filter(
+    query_cls: type[BaseQuery], index: int
+) -> None:
+    """``CONTAINS '.'`` is a scope decision, and ``CONTAINS ''`` is always true.
+
+    Both statements skip Computer nodes with no FQDN: uningested partial
+    records that are not actionable. Live, the filter drops the same 2 of 33
+    enabled computers from both queries — ``ADMINISTRATOR`` and
+    ``TARGETUSERD2``, each with ``lastlogontimestamp = -1`` and no dot in the
+    name — so dropping the ``'.'`` would add two never-logged-on orphans to a
+    critical-severity section in every report. Nothing else in the suite reads
+    this clause, and ``CONTAINS ''`` matches every string in Cypher.
+    """
+    statement = statements(query_cls)[index]
+    assert "c.name CONTAINS '.'" in statement
+
+
+# ---------------------------------------------------------------------------
+# Which tri-state comparisons remain strict, and why
+# ---------------------------------------------------------------------------
+
+_STRICT_FALSE_RE = re.compile(r"\b(\w+\.\w+)\s*=\s*FALSE\b", re.IGNORECASE)
+
+#: Every ``<var>.<field> = FALSE`` comparison the batch still makes. A strict
+#: ``= FALSE`` excludes NULL, so each entry is an assertion that "unknown is not
+#: false" for that field. Listing them by hand is the point: the ``.owned``
+#: sweep above only promises something about ``owned``.
+STRICT_FALSE_COMPARISONS: dict[type[BaseQuery], list[str]] = {
+    # ``admincount`` is stamped by AdminSDHolder on protected principals only,
+    # so NULL means "never stamped" = not an admin, and ``coalesce(...) = false``
+    # would be the wider reading. Measured live on the reference graph: 3 of 99
+    # users carry NULL ``admincount`` and all 3 are also NULL-``enabled``, so
+    # ``u.enabled = TRUE`` already excludes them — the GenericAll section
+    # returns 0 rows either way and the nested-group section returns 17 either
+    # way. No live finding is lost, so the statement is left as written rather
+    # than widened on a critical query.
+    HighPrivilegeChainQuery: ["u.admincount", "u.admincount"],
+    # ``haslaps`` is deliberately *not* coalesced. NULL here means the collector
+    # never emitted the property, not that LAPS is absent: on a collector that
+    # omits it, ``coalesce(c.haslaps, false) = false`` would report the entire
+    # fleet as a critical finding. Live: 0 of 34 computers have NULL
+    # ``haslaps`` (33 false, 1 true), so both readings return the same 31 rows.
+    MissingLAPSQuery: ["c.haslaps"],
+}
+
+
+@pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
+def test_the_strict_false_comparisons_are_exactly_the_documented_ones(
+    query_cls: type[BaseQuery],
+) -> None:
+    """A new ``= FALSE`` anywhere in the batch has to be argued for here first."""
+    found = [m for text in statements(query_cls) for m in _STRICT_FALSE_RE.findall(text)]
+    assert found == STRICT_FALSE_COMPARISONS.get(query_cls, [])
+
+
+# ---------------------------------------------------------------------------
+# ``min_columns`` against the arity of the statement that feeds it
+# ---------------------------------------------------------------------------
+
+#: Truthy stand-in: ``process_rows`` is stubbed out, so the row is never read,
+#: but three modules return early on an empty result set and would then send no
+#: ``min_columns`` at all.
+_SENTINEL_ROWS: list[object] = [("row",)]
+
+
+def sections(query_cls: type[BaseQuery], domain_filter: str = "") -> list[tuple[str, int]]:
+    """Every ``(statement, min_columns)`` pair one ``execute()`` produces."""
+    captured: list[int] = []
+
+    def spy(
+        self: BaseQuery, results: object, handler: object, *, min_columns: int, **kwargs: object
+    ) -> None:
+        captured.append(min_columns)
+
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = _SENTINEL_ROWS
+    query = query_cls(connection=connection, domain_filter=domain_filter)
+    with patch.object(query_cls, "process_rows", spy), contextlib.redirect_stdout(io.StringIO()):
+        query.execute()
+    texts = [call.args[0] for call in connection.run_query.call_args_list]
+    return list(zip(texts, captured, strict=True))
+
+
+def return_arity(statement: str) -> int:
+    """Number of columns the statement's ``RETURN`` clause projects."""
+    head, _, tail = statement.upper().rpartition("RETURN")
+    assert head, f"no RETURN clause in {statement!r}"
+    clause = statement[len(head) + len("RETURN") :]
+    clause = re.split(r"\bORDER\s+BY\b", clause, flags=re.IGNORECASE)[0]
+    clause = re.sub(r"^\s*DISTINCT\b", "", clause, flags=re.IGNORECASE)
+    depth = 0
+    columns = 1
+    for char in clause:
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            columns += 1
+    return columns
+
+
+def test_the_return_arity_parser_reads_a_known_clause() -> None:
+    """The helper above is only trustworthy if it counts a nested call as one."""
+    assert (
+        return_arity("MATCH (u) RETURN DISTINCT u.name, labels(u) as t, u.owned ORDER BY u.name")
+        == 3
+    )
+
+
+#: The ``min_columns`` every section of every module sends, in execution order.
+#: Pinned by value as well as by the arity check below, so a section that stops
+#: calling ``process_rows`` at all cannot pass quietly.
+EXPECTED_MIN_COLUMNS: dict[str, list[int]] = {
+    "HighPrivilegeChainQuery": [3, 3, 4, 3],  # chain, AdminTo, GenericAll, nested
+    "DomainAdminsQuery": [7],
+    "StaleAccountsQuery": [4, 4, 4],  # DA, SPN, computer
+    "MissingLAPSQuery": [4],
+    "KrbtgtPasswordQuery": [3],
+    "UnconstrainedDelegationQuery": [4, 4, 4],  # users, DCs, non-DC computers
+}
+
+
+@pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
+def test_min_columns_matches_the_arity_of_its_own_statement(query_cls: type[BaseQuery]) -> None:
+    """``min_columns`` is the one number that decides *how* a short row is lost.
+
+    Below the arity, a truncated row reaches the handler and dies on an
+    ``IndexError`` the allow-list swallows — counted as ``failed``, which raises
+    ``[!] … results are incomplete``. At or above it, the same row is
+    ``skipped``: a debug log, no banner, no finding, and a query that still
+    reports success. Set one column too high and every healthy row of a section
+    disappears in silence, which is the exact failure mode this batch exists to
+    prevent — and nothing else in the suite reads these numbers.
+    """
+    pairs = sections(query_cls)
+    assert [n for _, n in pairs] == EXPECTED_MIN_COLUMNS[query_cls.__name__]
+    for statement, min_columns in pairs:
+        assert min_columns == return_arity(statement), statement

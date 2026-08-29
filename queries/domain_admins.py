@@ -33,7 +33,16 @@ class DomainAdminsQuery(BaseQuery):
 
     @staticmethod
     def _render(row) -> None:
-        name, enabled, hasspn, dontreqpreauth, unconstrained, lastlogon, owned = row[:7]
+        # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+        name, enabled, hasspn, dontreqpreauth, unconstrained, lastlogon, owned = (
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            row[6],
+        )
         if name is None:
             return
         flags: list[str] = []
