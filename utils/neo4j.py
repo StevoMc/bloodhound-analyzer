@@ -52,6 +52,13 @@ _BOLT_HANDSHAKE = (
 # What a Bolt server answers when it can agree none of them (client/bolt.py:388).
 _BOLT_NO_VERSION = b"\x00\x00\x00\x00"
 
+# The slice held back for each address still waiting for a turn, so one that the
+# budget has nearly run out on is still attempted rather than skipped. Small on
+# purpose: py2neo reaches a single address (wiring.py:43-66), so every address
+# after the first is this probe being more thorough than the driver it guards,
+# and must not cost the first one the time it needs.
+_MIN_TURN = 0.05
+
 # The probe is a liveness check, never the connection: its socket carries no
 # credential and is closed before py2neo opens its own, verified one. Verifying
 # here would add a second, differently configured trust decision that could
@@ -174,6 +181,19 @@ def _remaining(deadline: float) -> float:
     return left
 
 
+def _share(deadline: float, untried: int) -> float:
+    """What one address may spend of a budget ``untried`` addresses still share.
+
+    Nearly all of what is left, holding back only ``_MIN_TURN`` for each address
+    behind it. Dividing the budget by the address count up front charged every
+    address for time the ones behind it never spent: a peer needing 1.5s was
+    refused at ``connect_timeout=5.0`` as soon as its host had four A-records,
+    and py2neo — one address, no deadline — would have reached it.
+    """
+    left = _remaining(deadline)
+    return left - min(_MIN_TURN, left / untried) * (untried - 1)
+
+
 def _bolt_handshake(sock: socket.socket, deadline: float) -> bytes:
     """Propose the Bolt versions py2neo proposes and read the 4-byte answer.
 
@@ -206,7 +226,14 @@ def _probe_one(info: Any, hostname: str, budget: float, *, secure: bool) -> None
         sock.connect(address)
         if secure:
             sock.settimeout(_remaining(deadline))
-            sock = _TLS_PROBE.wrap_socket(sock, server_hostname=hostname)
+            try:
+                sock = _TLS_PROBE.wrap_socket(sock, server_hostname=hostname)
+            except ConnectionError as error:
+                # A peer that refuses TLS with a reset rather than a clean FIN
+                # arrives as ConnectionResetError, never ssl.SSLError, and would
+                # be retried with backoff for a handshake that can never
+                # succeed — the classification 121998e exists to prevent.
+                raise ProtocolError("Peer refused the TLS handshake") from error
         sock.settimeout(_remaining(deadline))
         sock.sendall(_BOLT_HANDSHAKE)
         reply = _bolt_handshake(sock, deadline)
@@ -225,13 +252,21 @@ def _probe_address(safe_url: str, timeout: float) -> None:
     after it. Doing both here first is the only point at which ``connect_timeout``
     reaches a socket at all.
 
-    ``timeout`` is the budget for the whole pre-flight, shared evenly between the
+    ``timeout`` is the budget for the whole pre-flight, shared between the
     addresses the host resolves to. ``socket.create_connection`` spent it on
     *each* of them, so an AD FQDN round-robining across four DCs quietly
-    multiplied the caller's deadline by four.
+    multiplied the caller's deadline by four; splitting it evenly up front was
+    the opposite mistake, refusing a reachable DC because its host had siblings
+    that were never tried. Each attempt gets what is left, less ``_MIN_TURN``
+    per address still waiting.
 
-    An address is only rejected when every one of them fails, so the probe can
-    never refuse an endpoint py2neo would have reached.
+    An address is only rejected when every one of them fails. What that is worth
+    against py2neo, exactly: py2neo hands host and port to a single
+    ``socket.connect`` (``wiring.py:43-66``) with ``timeout=None``, so it reaches
+    one address and waits on it indefinitely. This probe tries every address and
+    waits at most ``timeout``, so the only endpoint it refuses that py2neo would
+    have reached is one needing longer than ``timeout`` less the ``_MIN_TURN``
+    turns held for the host's other addresses.
     """
     parts = urlsplit(safe_url)
     host = parts.hostname
@@ -240,12 +275,12 @@ def _probe_address(safe_url: str, timeout: float) -> None:
         # probing, so hand the attempt straight to py2neo.
         return
     infos = socket.getaddrinfo(host, parts.port or _DEFAULT_BOLT_PORT, type=socket.SOCK_STREAM)
-    budget = timeout / len(infos) if infos else timeout
     secure = parts.scheme in _SECURE_SCHEMES
+    deadline = monotonic() + timeout
     failure: BaseException | None = None
-    for info in infos:
+    for index, info in enumerate(infos):
         try:
-            _probe_one(info, host, budget, secure=secure)
+            _probe_one(info, host, _share(deadline, len(infos) - index), secure=secure)
         except (OSError, ProtocolError) as error:
             failure = error
         else:
@@ -369,14 +404,24 @@ class Neo4jConnection:
                 return
 
     def close(self) -> None:
-        """Close the pooled connection opened by the constructor. Idempotent."""
-        graph, self.graph = self.graph, None
+        """Close the pooled connection opened by the constructor. Idempotent.
+
+        The order of the two assignments is this class's own thread-safety
+        contract. Nulling ``self.graph`` first left a window in which
+        ``run_query`` read "no graph, not closed" and returned ``[]`` — the
+        outage wearing a clean domain's clothes. Dropping it last, only once the
+        connector has actually let the socket go, is what keeps the second call
+        able to retry a release that failed instead of finding nothing left to
+        release.
+        """
+        graph = self.graph
         self._closed = True
         if graph is None:
             return
         # py2neo's Graph has no close(); the eager pooled connection it opens
         # lives on the connector behind it.
         graph.service.connector.close()
+        self.graph = None
 
     def __enter__(self) -> "Neo4jConnection":
         return self

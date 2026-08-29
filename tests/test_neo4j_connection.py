@@ -477,7 +477,12 @@ def test_the_connect_timeout_reaches_the_socket(monkeypatch):
             "bolt://127.0.0.1:7687", "neo4j", _SECRET, max_retries=1, connect_timeout=5.0
         )
 
-    assert seen == [5.0]
+    # The budget is now counted down from a deadline taken before the first
+    # address, so the socket sees the caller's timeout less the microseconds
+    # spent reaching it — not None, and not a per-address multiple of it.
+    assert len(seen) == 1
+    assert seen[0] is not None, "settimeout(None) is the py2neo default this exists to replace"
+    assert 4.99 < seen[0] <= 5.0, seen
 
 
 def _resolve_to(monkeypatch, peer_port, *, copies=1):
