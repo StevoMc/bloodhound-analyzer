@@ -1,5 +1,6 @@
 import logging
 import socket
+import ssl
 from collections.abc import Iterator, Sequence
 from time import sleep
 from typing import Any, ClassVar
@@ -90,8 +91,10 @@ def _classify(exc: BaseException) -> type[Neo4jConnectionError]:
         return Neo4jAuthError
     # A Bolt version disagreement surfaces as a bare TypeError from the
     # handshake, re-raised as ConnectionUnavailable; only below the head, so a
-    # TypeError raised by our own call is never mistaken for one.
-    if any(isinstance(e, ProtocolError) for e in chain) or any(
+    # TypeError raised by our own call is never mistaken for one. A TLS mismatch
+    # reaches us as an OSError too, and would otherwise be retried three times
+    # for a handshake that can never succeed.
+    if any(isinstance(e, ProtocolError | ssl.SSLError) for e in chain) or any(
         isinstance(e, TypeError) for e in chain[1:]
     ):
         return Neo4jProtocolError
