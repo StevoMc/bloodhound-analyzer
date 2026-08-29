@@ -263,6 +263,47 @@ def test_no_section_returns_a_null_named_account(marker: str, clause: str) -> No
 
 
 @pytest.mark.parametrize(
+    ("marker", "clause"),
+    [
+        ("m.dontreqpreauth = TRUE", "AND m.enabled = TRUE"),
+        ("u.dontreqpreauth = TRUE", "AND u.enabled = TRUE"),
+        ("u.pwdneverexpires = TRUE", "AND u.enabled = TRUE"),
+    ],
+    ids=["domain-admin", "service-account", "never-expires"],
+)
+def test_no_section_reports_a_disabled_account(marker: str, clause: str) -> None:
+    """Neither AS-REP roasting nor Kerberoasting works against a disabled
+    account, so emitting one is a false positive on a critical query - the
+    failure mode batch B spent a round removing from ``guest_account``. Only the
+    never-expires section was pinned: deleting ``AND m.enabled = TRUE`` from the
+    Domain Admin section or ``AND u.enabled = TRUE`` from the SPN section left
+    all 2040 tests green, and a disabled Domain Admin with ``dontreqpreauth``
+    would have been printed as critical."""
+    connection = section_connection()
+    run(connection)
+    statement = next(q for q in sent(connection) if marker in q)
+    assert clause in statement
+
+
+@pytest.mark.parametrize(
+    ("marker", "clause"),
+    [
+        ("m.dontreqpreauth = TRUE", "ORDER BY m.name"),
+        ("u.dontreqpreauth = TRUE", "ORDER BY u.name"),
+        ("u.pwdneverexpires = TRUE", "ORDER BY u.name"),
+    ],
+    ids=["domain-admin", "service-account", "never-expires"],
+)
+def test_every_section_orders_its_rows_server_side(marker: str, clause: str) -> None:
+    """Two runs against an unchanged graph have to diff cleanly, and the server
+    is the only thing here that sorts."""
+    connection = section_connection()
+    run(connection)
+    statement = next(q for q in sent(connection) if marker in q)
+    assert clause in statement
+
+
+@pytest.mark.parametrize(
     "clause",
     [
         "u.pwdneverexpires = TRUE",
