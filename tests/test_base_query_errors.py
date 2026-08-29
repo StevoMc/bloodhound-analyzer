@@ -250,7 +250,10 @@ def test_w6_a_rejected_statement_stays_contained(monkeypatch):
     """W6/A9: one bad statement must not abort a 17-query run.
 
     ``utils.neo4j`` converts a server-side ``Neo4jError`` into ``[]``; base.py
-    must pass that through untouched rather than escalating it to a raise.
+    must pass that through untouched rather than escalating it to a raise — and
+    must write the rejection down, because the ``[]`` it passes through is the
+    value a clean domain returns. Containment without a record is how a
+    statement fault reaches the report as "this query found nothing".
     """
     from py2neo.errors import Neo4jError
 
@@ -261,7 +264,13 @@ def test_w6_a_rejected_statement_stays_contained(monkeypatch):
 
     query, _ = _probe(conn)
     assert query.run_query("MATCH bad syntax") == []
-    assert query.failures == []
+    assert query.failures == [
+        (
+            "statement",
+            "ClientError [Neo.ClientError.Statement.SyntaxError]: "
+            "[Statement.SyntaxError] Invalid input",
+        )
+    ]
 
 
 def test_h1_a_transient_statement_fault_is_contained_like_any_other_rejection(monkeypatch):
@@ -279,7 +288,15 @@ def test_h1_a_transient_statement_fault_is_contained_like_any_other_rejection(mo
 
     query, _ = _probe(conn)
     assert query.run_query("MATCH (n) RETURN n") == []
-    assert query.failures == []
+    # Contained, but not invisible: the same [] a clean domain returns, so the
+    # abort it must not cause is replaced by a record, not by silence.
+    assert query.failures == [
+        (
+            "statement",
+            "TransientError [Neo.TransientError.General.OutOfMemoryError]: "
+            "[General.OutOfMemoryError] out of memory",
+        )
+    ]
 
 
 def test_h1b_a_lost_connection_is_still_not_contained(monkeypatch):
@@ -326,12 +343,62 @@ def test_h1c_one_transient_statement_does_not_cost_the_other_sixteen_queries(mon
     assert statements["n"] == 17
     assert len(sink.all()) == 16
     assert [q.query_name for q in queries if q.finding_count == 0] == ["q02"]
+    # ...and the one query that lost its rows is the one that says so. The
+    # record lives on the connection all seventeen share, so it must land on the
+    # call that produced it and on no other.
+    assert [q.query_name for q in queries if q.failures] == ["q02"]
+    assert [kind for kind, _ in queries[2].failures] == ["statement"]
 
     # ...and the same loop over a connection failure stops at the first query.
     conn.graph.run = MagicMock(side_effect=ServiceUnavailable("cluster gone"))
     with pytest.raises(Neo4jNetworkError):
         for query in queries:
             query.execute()
+
+
+def test_h1d_a_contained_fault_is_attributed_to_the_call_that_produced_it(monkeypatch):
+    """Two queries, one connection, one fault.
+
+    ``BaseQuery`` reads the record straight after its own call returns, and
+    ``run_query`` clears it before anything else can, so a second query inherits
+    nothing and a second call by the same query does not report the first one's
+    fault again.
+    """
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
+    conn.graph.run = MagicMock(side_effect=_transient())
+    first, _ = _probe(conn, query_name="first")
+    second, _ = _probe(conn, query_name="second")
+
+    assert first.run_query("MATCH (n) RETURN n") == []
+    assert [kind for kind, _ in first.failures] == ["statement"]
+
+    cursor = MagicMock()
+    cursor.to_table.return_value = [["DA@CORP", True]]
+    conn.graph.run = MagicMock(return_value=cursor)
+
+    assert second.run_query("MATCH (n) RETURN n") == [["DA@CORP", True]]
+    assert second.failures == []
+    assert first.run_query("MATCH (n) RETURN n") == [["DA@CORP", True]]
+    assert len(first.failures) == 1
+    assert conn.last_statement_error is None
+
+
+def test_h1e_a_contained_faults_record_carries_no_credential(monkeypatch):
+    """W12 for the new channel: the rejection text is server-supplied, so it is
+    masked by the same call that masks the log."""
+    from py2neo.errors import Neo4jError
+
+    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
+    conn.graph.run = MagicMock(
+        side_effect=Neo4jError(f"rejected {_SECRET}", "Neo.ClientError.Statement.SyntaxError")
+    )
+
+    query, _ = _probe(conn)
+    assert query.run_query("MATCH (n) RETURN n") == []
+    assert [kind for kind, _ in query.failures] == ["statement"]
+    assert _SECRET not in "".join(f"{kind}{msg}" for kind, msg in query.failures)
 
 
 def test_w6b_a_genuinely_empty_result_is_still_an_empty_list():

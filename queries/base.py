@@ -240,7 +240,9 @@ class BaseQuery(ABC):
         Returns:
             List of result rows. Empty only when the server genuinely returned
             nothing, or rejected this one statement (``utils.neo4j`` contains
-            that case so one bad query cannot abort a 17-query run).
+            that case so one bad query cannot abort a 17-query run). A contained
+            rejection still lands in :attr:`failures` under the ``"statement"``
+            kind, so an empty list never has to stand for both outcomes.
 
         Raises:
             ValueError: If ``query`` is empty or not a string. A programming
@@ -260,7 +262,7 @@ class BaseQuery(ABC):
         logger.debug("Executing query: %s...", query[:100])
 
         try:
-            return self.connection.run_query(query)
+            rows = self.connection.run_query(query)
         except Exception as exc:
             # ``kind`` is set by every utils.neo4j error class (auth/network/
             # protocol) so a caller can branch without matching message text.
@@ -270,6 +272,18 @@ class BaseQuery(ABC):
             self.failures.append((kind, f"{type(exc).__name__}: {exc}"))
             logger.error("Query execution failed: %s", exc)
             raise
+        # A statement the server itself rejected is contained by utils.neo4j and
+        # comes back as ``[]`` — the same value a clean domain returns. The
+        # connection wrote the rejection down for exactly this read, which
+        # happens here and nowhere else, so the entry belongs to the call that
+        # just returned. ``getattr`` with a default because a duck-typed
+        # connection (or a ``spec``-limited double) has no such attribute, and a
+        # connection that reports nothing must not have a failure invented for
+        # it.
+        fault: tuple[str, str] | None = getattr(self.connection, "last_statement_error", None)
+        if fault is not None:
+            self.failures.append(fault)
+        return rows
 
     def process_rows(
         self,

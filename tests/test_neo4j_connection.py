@@ -1796,6 +1796,53 @@ def test_run_query_contains_a_transient_statement_fault(conn, caplog, exc):
     assert exc.code in caplog.text
 
 
+def test_run_query_records_a_contained_rejection_for_the_caller(conn):
+    """Containment returns ``[]`` — the value a clean domain returns. The
+    rejection is written onto the connection so ``queries.base`` can tell the
+    two apart; before this it survived only in a log no report ever reads, and a
+    deadlock on one query serialised as "this query found nothing"."""
+    conn.graph.run = MagicMock(
+        side_effect=ClientError('Invalid input "n"', "Neo.ClientError.Statement.SyntaxError")
+    )
+
+    assert conn.run_query("MATCH (n RETURN n") == []
+    assert conn.last_statement_error == (
+        "statement",
+        "ClientError [Neo.ClientError.Statement.SyntaxError]: "
+        '[Statement.SyntaxError] Invalid input "n"',
+    )
+
+
+def test_a_new_query_never_inherits_the_previous_statements_rejection(conn):
+    """The record lives on a connection 17 queries share, so which call it
+    belongs to has to be unambiguous: it is cleared at the head of every call,
+    before any branch of the method can return."""
+    conn.graph.run = MagicMock(
+        side_effect=ClientError("bad", "Neo.ClientError.Statement.SyntaxError")
+    )
+    assert conn.run_query("MATCH bad") == []
+    assert conn.last_statement_error is not None
+
+    conn.graph.run = MagicMock(return_value=MagicMock(to_table=lambda: [["a", 1]]))
+    assert conn.run_query("RETURN 1") == [["a", 1]]
+    assert conn.last_statement_error is None
+
+
+def test_a_service_failure_leaves_no_stale_statement_rejection_behind(conn):
+    """A raise is reported by the raise. Clearing at the *head* rather than on
+    the way out is what stops the previous statement's rejection from being
+    recorded a second time against the query that actually lost the service."""
+    conn.graph.run = MagicMock(
+        side_effect=ClientError("bad", "Neo.ClientError.Statement.SyntaxError")
+    )
+    assert conn.run_query("MATCH bad") == []
+
+    conn.graph.run = MagicMock(side_effect=ServiceUnavailable("cluster gone"))
+    with pytest.raises(Neo4jNetworkError):
+        conn.run_query("MATCH (n) RETURN n")
+    assert conn.last_statement_error is None
+
+
 def test_run_query_service_unavailable_has_no_credentials(conn, caplog):
     conn.graph.run = MagicMock(side_effect=ServiceUnavailable(f"lost {_URL}"))
     with caplog.at_level(logging.ERROR, logger="utils.neo4j"), pytest.raises(Neo4jConnectionError):
