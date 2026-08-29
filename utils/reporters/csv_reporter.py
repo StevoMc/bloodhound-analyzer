@@ -18,9 +18,10 @@ from utils.reporters.base import (
     atomic_write_text,
     group_by_query,
     safe_filename,
+    strip_ansi,
 )
 
-_INJECTION_LEAD = ("=", "+", "-", "@", "\t", "\r")
+_INJECTION_LEAD = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 _FINDING_HEADER = [
     "severity",
@@ -38,8 +39,9 @@ _SUMMARY_HEADER = ["severity", "query", "count", "critical", "info"]
 
 
 def _safe(cell: object) -> str:
-    """Return ``cell`` stringified and CSV-injection-safe."""
-    text = "" if cell is None else str(cell)
+    """Return ``cell`` stringified, ANSI-stripped and CSV-injection-safe."""
+    # Strip first: an escape prefix would otherwise hide the formula lead.
+    text = "" if cell is None else strip_ansi(str(cell))
     if text and text[0] in _INJECTION_LEAD:
         return "'" + text
     return text
