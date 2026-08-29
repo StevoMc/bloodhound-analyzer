@@ -8,6 +8,7 @@ from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import MIN_VALID_LASTLOGON_TS
 from utils.formatting import print_critical, print_finding, print_no_findings
+from utils.timestamp import describe_lastlogon
 
 
 @register_query("krbtgt_password", critical=True)
@@ -42,10 +43,9 @@ class KrbtgtPasswordQuery(BaseQuery):
             if name is None:
                 return
 
-            try:
-                ts = int(pwdlastset) if pwdlastset is not None else 0
-            except (TypeError, ValueError):
-                ts = 0
+            # 0 for anything the shared normaliser rejects, so an unreadable
+            # pwdlastset reports as "never rotated" instead of aborting the run.
+            ts = describe_lastlogon(pwdlastset)[1] or 0
 
             label = domain or name
             if ts < MIN_VALID_LASTLOGON_TS:
