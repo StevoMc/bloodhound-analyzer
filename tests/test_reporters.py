@@ -223,3 +223,70 @@ def test_txt_report_file_contains_no_escape_sequences(tmp_path):
     )
     TxtReporter().write(report, _ctx(tmp_path))
     assert "\x1b" not in (tmp_path / "report.txt").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# B1 — ESC+LF bypass in strip_ansi (HIGH, attacker-reachable)
+# ---------------------------------------------------------------------------
+
+
+def test_strip_ansi_removes_esc_lf_screen_clear():
+    """B1: the ``\\x1b.`` fallback uses ``.``, which never matches ``\\n``.
+
+    A terminal in the escape state executes LF and *stays in escape*, so
+    ``ESC LF [ 2J`` still clears the operator's screen on ``cat report.txt``.
+    """
+    assert "\x1b" not in strip_ansi("\x1b\n[2J")
+    assert "\x1b" not in strip_ansi("\x1b\n[2J\x1b[H")
+    assert "\x1b" not in strip_ansi("prefix\x1b\n[2Jsuffix")
+
+
+def test_strip_ansi_removes_a_trailing_lone_escape():
+    """A file ending in a bare ESC leaves the terminal in the escape state."""
+    assert strip_ansi("name\x1b") == "name"
+    assert "\x1b" not in strip_ansi("\x1b")
+
+
+def test_strip_ansi_c1_8bit_controls():
+    """8-bit C1 CSI/OSC introducers are live on 8-bit and Latin-1 terminals."""
+    assert "\x9b" not in strip_ansi("\x9b2J")
+    assert strip_ansi("\x9d0;pwned\x9ctitle") == "title"
+    # No C1 control byte survives, whatever follows it.
+    for payload in ("\x9b2J", "\x9d0;t\x9c", "\x84", "\x9e", "\x9f"):
+        assert not any("\x80" <= ch <= "\x9f" for ch in strip_ansi(payload)), payload
+
+
+def test_strip_ansi_dcs_apc_pm_leave_no_control_bytes():
+    """DCS / APC / PM introducers and the ST terminator are all stripped."""
+    for payload in ("\x1bP0;1|17/ab\x1b\\", "\x1b_payload\x1b\\", "\x1b^message\x1b\\"):
+        cleaned = strip_ansi(payload)
+        assert "\x1b" not in cleaned, payload
+
+
+def test_strip_ansi_csi_private_parameter_bytes():
+    """Private-parameter CSI forms (cursor hide, device attributes)."""
+    assert strip_ansi("\x1b[?25lhidden") == "hidden"
+    assert strip_ansi("\x1b[>c") == ""
+
+
+def test_txt_report_file_has_zero_esc_from_hostile_finding(tmp_path):
+    """End to end with the B1 payload in every attacker-controlled field."""
+    esc_lf = "\x1b\n[2J\x1b[H"
+    hostile = Finding(
+        query="q",
+        severity="critical",
+        title=esc_lf + "T",
+        source=esc_lf + "S",
+        target=_TITLE_SET,
+        domain=_WIPE,
+        flags=(esc_lf + "F",),
+        detail=esc_lf + "D",
+        extra={esc_lf + "k": esc_lf + "v"},
+    )
+    report = ReportSummary(
+        critical_total=1, info_total=0, queries=(), findings=(hostile,), meta=None
+    )
+    TxtReporter().write(report, _ctx(tmp_path))
+    text = (tmp_path / "report.txt").read_text(encoding="utf-8")
+    assert "\x1b" not in text
+    assert "\x07" not in text
