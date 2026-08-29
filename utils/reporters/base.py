@@ -27,15 +27,24 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 # match a newline: a terminal in the escape state executes LF and *stays in
 # escape*, so "ESC LF [ 2J" still cleared the screen. The trailing "?" also
 # catches a lone ESC at end of input.
-# [\x80-\x9f] neutralises the 8-bit C1 equivalents (CSI 0x9b, OSC 0x9d, ...),
-# which are live on 8-bit and Latin-1 terminals.
+# [\x07\x80-\x9f] neutralises a bare BEL and the 8-bit C1 equivalents (CSI
+# 0x9b, OSC 0x9d, ST 0x9c, ...), which are live on 8-bit and Latin-1 terminals.
+# _OSC_BODY deliberately excludes every control byte *and the space*: an OSC
+# alternative whose body was "anything up to the terminator" swallowed whole
+# spans of the report between an introducer in one AD object and a terminator
+# in a later one, deleting the findings printed in between. Real OSC payloads
+# (window titles, hyperlinks) are short unspaced tokens, and when the body does
+# not look like one the introducer/terminator bytes are still removed
+# individually by the alternatives below — text is never deleted to strip them.
+_OSC_BODY = r"[^\x00-\x20\x7f-\x9f]*"
+_OSC_END = r"(?:\x07|\x1b\\|\x9c)"
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    rf"|\x1b\]{_OSC_BODY}{_OSC_END}"
     r"|\x1b[@-Z\\-_]"
     r"|\x1b[\s\S]?"
-    r"|\x9d[^\x07\x9c]*(?:\x07|\x9c)"
-    r"|[\x80-\x9f]"
+    rf"|\x9d{_OSC_BODY}{_OSC_END}"
+    r"|[\x07\x80-\x9f]"
 )
 
 
