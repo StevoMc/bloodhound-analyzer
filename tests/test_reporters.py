@@ -171,7 +171,7 @@ def test_csv_reporter_writes_summary_and_per_query(tmp_path: Path, sample_summar
     assert "protected_users.csv" in paths
 
     # Summary content
-    summary_rows = list(csv.reader((tmp_path / "summary.csv").read_text().splitlines()))
+    summary_rows = _read_csv(tmp_path / "summary.csv")
     assert summary_rows[0] == ["severity", "query", "count", "critical", "info"]
     assert any(r[:3] == ["critical", "missing_laps", "2"] for r in summary_rows[1:])
 
@@ -180,7 +180,7 @@ def test_csv_reporter_guards_against_injection(tmp_path: Path, sample_summary):
     written = CsvReporter().write(sample_summary, _ctx(tmp_path))
     # Rolled-up findings file is always written when there are findings.
     assert tmp_path / "findings.csv" in written
-    rows = list(csv.reader((tmp_path / "findings" / "missing_laps.csv").read_text().splitlines()))
+    rows = _read_csv(tmp_path / "findings" / "missing_laps.csv")
     # Find the row whose source originally started with "="
     bait_rows = [r for r in rows if "cmd" in r[3]]
     assert bait_rows, "expected the injection-bait row to be present"
