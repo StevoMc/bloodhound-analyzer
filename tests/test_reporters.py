@@ -6,11 +6,12 @@ import os
 import re
 import stat
 import sys
+import tempfile
 import threading
 from collections.abc import Mapping
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -283,6 +284,30 @@ def test_txt_finding_line_strips_ansi_from_every_attacker_controlled_field():
     assert "\x07" not in line
     # The text itself survives; only the escapes are removed.
     assert "WIPED" in line and "host" in line and "RED" in line
+
+
+def test_txt_finding_line_carries_the_flags(tmp_path: Path):
+    """LOW 2: deleting the flags segment from ``_format_finding_line`` left all
+    627 tests green. ``OWNED`` / ``AdminCount`` / ``OWNED:target`` are the
+    load-bearing pentest evidence on a finding — they say the object is already
+    compromised — and ``report.txt`` was the one artifact that could lose them
+    silently. HTML, CSV, MD and JSON flag emission are all covered; the parity
+    invariant scopes to ``(query, severity, title, source, target)`` only, and
+    ``test_txt_golden_synthetic`` set a ``LAPS`` flag it never asserted.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="t",
+        source="HOST01.CORP",
+        flags=("OWNED", "AdminCount", "\x1b[31mOWNED:target"),
+    )
+    line = _format_finding_line(finding)
+    assert "flags=[OWNED, AdminCount, OWNED:target]" in line
+    TxtReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    text = (tmp_path / "report.txt").read_text(encoding="utf-8")
+    assert "flags=[OWNED, AdminCount, OWNED:target]" in text
+    assert "\x1b" not in text
 
 
 def test_txt_report_file_contains_no_escape_sequences(tmp_path):
@@ -623,7 +648,52 @@ def test_md_raw_html_in_description_is_neutralised(tmp_path: Path):
     assert "<img" not in text
     assert "<script" not in text
     assert "<iframe" not in text
-    assert "&lt;img src=x onerror=alert(1)&gt;" in text
+    assert "&lt;img src=x onerror=alert\\(1\\)&gt;" in text
+
+
+def test_md_link_and_image_syntax_is_neutralised(tmp_path: Path):
+    """MEDIUM (round 2): escaping raw HTML is not enough — Markdown has its own
+    image syntax, and ``![x](https://evil/p.png)`` in an AD name renders to the
+    same ``<img>`` the raw-HTML test blocks. An analyst opening ``report.md`` in
+    Obsidian / mkdocs / GitLab then fetches an attacker-controlled asset: a read
+    receipt with IP and timestamp on a pentest deliverable, plus a clickable
+    phishing link from ``[click me](https://evil/phish)``.
+
+    ``html_reporter.py`` guarantees "no external assets, scripts or fonts" and
+    has a test enforcing it; this is the Markdown counterpart. Verified against
+    the CommonMark renderer ``markdown-it-py`` (``html=True``) outside the
+    suite: 1 ``<img>`` and 1 external ``<a>`` before, 0 and 0 after.
+
+    Residual, deliberately not claimed away: a renderer with GFM autolinking on
+    still turns a *bare* URL in a cell into a link. That needs a click and shows
+    its full target; the silent asset fetch is what this closes.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="![beacon](https://evil.example/p.png)",
+        source="[click me](https://evil.example/phish)",
+        target="[ref][r]",
+        detail="[r]: https://evil.example/ref",
+        domain="<img src=x>",
+    )
+    MarkdownReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+
+    # Document-wide: no image syntax at all, and every link destination is an
+    # internal anchor. Both are unescaped-delimiter searches, so an escaped
+    # payload cell cannot satisfy them.
+    assert re.search(r"(?<!\\)!\[", text) is None, "an image can fetch a remote asset"
+    external = [m.group(0) for m in re.finditer(r"(?<!\\)\]\((?!#)[^)]*", text)]
+    assert external == [], external
+    assert "https://evil.example" in text, "the evidence itself must still be readable"
+
+    # Every delimiter of the syntax, not just the one that happens to be load-
+    # bearing today: each is individually sufficient to break a link, so the
+    # document-wide search above cannot tell which one is doing the work.
+    from utils.reporters.md_reporter import _esc
+
+    assert _esc("![beacon](url)") == "\\!\\[beacon\\]\\(url\\)"
 
 
 def test_md_markdown_block_markers_are_inert_in_a_table_cell(tmp_path: Path):
@@ -694,7 +764,7 @@ def test_md_report_is_terminal_safe(tmp_path: Path):
     assert "\x07" not in text
     rows = _md_findings_rows(text)
     assert rows[0][1] == "T"
-    assert rows[0][2] == "[2JS"
+    assert rows[0][2] == "\\[2JS"
 
 
 # ---------------------------------------------------------------------------
@@ -953,8 +1023,34 @@ def test_json_preserves_rtl_override_and_unicode_as_data(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
+_TEMP_FILES: list[Path] = []
+
+
+@pytest.fixture(autouse=True)
+def _track_temp_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record every temp file the writers create, for :func:`_temp_leftovers`."""
+    _TEMP_FILES.clear()
+    real = tempfile.mkstemp
+
+    def _spy(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        fd, name = real(*args, **kwargs)
+        _TEMP_FILES.append(Path(name))
+        return fd, name
+
+    monkeypatch.setattr(tempfile, "mkstemp", _spy)
+
+
 def _temp_leftovers(directory: Path) -> list[Path]:
-    return sorted(directory.glob(".tmp-*"))
+    """Temp files a writer created under ``directory`` and failed to remove.
+
+    LOW 7: globbing the ``.tmp-`` prefix coupled every residue assertion in this
+    suite to one literal in ``base.py`` — changing the prefix vacated all of
+    them at once with the whole suite still green. The paths now come from
+    ``tempfile.mkstemp`` itself, so no prefix can vacate them; the glob is kept
+    as well so a writer that stops calling ``mkstemp`` is still watched.
+    """
+    tracked = [p for p in _TEMP_FILES if p.exists() and directory in p.parents]
+    return sorted(set(tracked) | set(directory.glob(".tmp-*")))
 
 
 def test_atomic_write_cleans_temp_on_encode_error(tmp_path: Path):
@@ -984,6 +1080,49 @@ def test_atomic_write_text_is_owner_only(tmp_path: Path):
     target = tmp_path / "report.txt"
     atomic_write_text(target, "secret")
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_atomic_write_puts_the_temp_file_beside_its_target(tmp_path: Path):
+    """LOW 7: the temp file must be created in ``path.parent``.
+
+    Moving it to the system temp dir re-introduces the cross-device
+    ``os.replace`` failure the QA matrix recorded as "defended by construction"
+    — ``/tmp`` is routinely a different filesystem from an operator's report
+    directory, and ``os.replace`` raises ``OSError(EXDEV)`` across one. Nothing
+    asserted the placement, so the defence was construction only.
+
+    LOW 5, ruling: the window between ``mkstemp`` returning and the ``try`` is
+    *narrowed* by moving the call inside, not closed — CPython's
+    ``_mkstemp_inner`` does ``fd = _os.open(...)`` and only then returns the
+    name, so a signal there leaks the file whatever the caller looks like. Not
+    taken: it buys two bytecodes and costs a ``tmp_path is None`` branch on the
+    cleanup path of every write.
+    """
+    target = tmp_path / "nested" / "report.txt"
+    atomic_write_text(target, "body")
+    assert [p.parent for p in _TEMP_FILES] == [target.parent]
+    assert target.read_text(encoding="utf-8") == "body"
+    assert _temp_leftovers(tmp_path) == []
+
+
+def test_atomic_write_disables_newline_translation(tmp_path: Path, monkeypatch):
+    """LOW 7: ``newline=""`` is unobservable on POSIX — ``os.linesep`` is
+    ``"\n"``, so the written bytes are identical with or without it and only
+    the call itself can pin it. On Windows its removal turns every ``"\n"``
+    into CRLF, which breaks the CSV ``lineterminator="\n"`` guarantee, the byte
+    offsets of the golden snapshots and every embedded-CRLF cell assertion.
+    """
+    seen: list[dict[str, Any]] = []
+    real = os.fdopen
+
+    def _spy(fd: int, *args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return real(fd, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", _spy)
+    atomic_write_text(tmp_path / "report.txt", "a\nb\r\nc")
+    assert seen == [{"encoding": "utf-8", "newline": ""}]
+    assert (tmp_path / "report.txt").read_bytes() == b"a\nb\r\nc"
 
 
 def test_atomic_write_bytes_writes_0600(tmp_path: Path):
@@ -1118,11 +1257,20 @@ def test_report_writer_rejects_unknown_format():
 
 
 def test_safe_filename_defeats_traversal_and_hidden_files():
-    """P6 [REG]: query names reach a filename."""
+    """P6 [REG]: query names reach a filename.
+
+    LOW 3, ruling: confirmed dead and removed. ``.strip("._")`` on the line
+    above already removes every leading dot, so the trailing ``lstrip(".")``
+    could never fire — it was a surviving mutant precisely because deleting it
+    changes nothing. The strip set is the whole defence, so the multi-dot and
+    ``._`` cases are pinned here rather than left to the removed line.
+    """
     assert safe_filename("../../etc/passwd") == "etc_passwd"
     assert safe_filename("..") == "report"
     assert safe_filename("") == "report"
     assert safe_filename(".hidden") == "hidden"
+    assert safe_filename("...hidden") == "hidden"
+    assert safe_filename("._x") == "x"
     assert safe_filename("a\x00b") == "a_b"
     assert safe_filename("/absolute/path") == "absolute_path"
     assert "/" not in safe_filename("a/b/c") and "\\" not in safe_filename("a\\b")
@@ -1391,11 +1539,32 @@ def test_html_report_is_terminal_safe(tmp_path: Path):
     assert ">T<" in text and "host" in text
 
 
+def _bha_data(text: str) -> dict:
+    """The parsed ``#bha-data`` payload of a rendered report."""
+    marker = "<script type='application/json' id='bha-data'>"
+    start = text.index(marker) + len(marker)
+    return json.loads(text[start : text.index("</script>", start)])
+
+
+def _finding_rows(text: str) -> list[dict[str, str]]:
+    """Attributes of every ``<tr>`` that carries a finding, in document order."""
+    return [
+        {k: v for k, v in attrs if v is not None}
+        for tag, attrs in _parse_html(text).tags
+        if tag == "tr" and any(k == "data-finding-index" for k, _ in attrs)
+    ]
+
+
 def test_html_embedded_json_keeps_escape_bytes_as_escaped_data(tmp_path: Path):
     """MEDIUM 3, recorded decision: the rendered document is ANSI-stripped, but
     the ``#bha-data`` payload is the machine-readable copy and keeps the bytes
     as ``\\uXXXX`` escapes, exactly as ``report.json`` does. The file therefore
     carries no live control byte while "Copy JSON" still yields the raw field.
+
+    Round 2 recorded only this half, and that omission was the round-2 HIGH: the
+    two representations *must* differ, so nothing may map a row onto a payload
+    entry by comparing their bytes. The mapping invariant is asserted by
+    :func:`test_html_copy_json_maps_every_row_onto_its_payload_entry`.
     """
     finding = Finding(query="q", severity="info", title="\x1b[2JT", detail="\x9b2JD")
     text = _html_for(_one_finding_summary(finding), tmp_path)
@@ -1403,9 +1572,78 @@ def test_html_embedded_json_keeps_escape_bytes_as_escaped_data(tmp_path: Path):
     start = text.index(marker) + len(marker)
     blob = text[start : text.index("</script>", start)]
     assert "\\u001b" in blob and "\\u009b" in blob
-    payload = json.loads(blob)
+    payload = _bha_data(text)
     assert payload["findings"][0]["title"] == "\x1b[2JT"
     assert payload["findings"][0]["detail"] == "\x9b2JD"
+    # The rendered row for the same finding is stripped — the divergence the
+    # byte-derived key silently tripped over.
+    assert _finding_rows(text)[0]["data-finding-key"].split("\x1f")[2] == "T"
+
+
+_COPY_JSON_HOSTILE = (
+    Finding(query="q", severity="info", title="clean", source="A", target="B"),
+    Finding(query="q", severity="info", title="\x1b[2Jscreen-clear", source="A", target="B"),
+    Finding(query="q", severity="info", title="span", source="A\x9dB\x9cC", target="B"),
+    Finding(query="q", severity="info", title="bell", source="A", target="\x07B"),
+    Finding(query="q\x1b]0;t\x07", severity="info", title="osc", source="A", target="B"),
+)
+
+
+def test_html_copy_json_maps_every_row_onto_its_payload_entry(tmp_path: Path):
+    """HIGH (round 2): "Copy JSON" silently dropped attacker-marked findings.
+
+    The button reconstructed a row key from the ``#bha-data`` fields and matched
+    it against ``data-finding-key``. Round 2 made ``_esc`` strip ANSI, so the
+    attribute lost the escape bytes while ``_safe_json`` only ``\\u``-escaped
+    them and ``JSON.parse`` handed the raw bytes back: 5 rows in, 1 match out,
+    4 findings gone from the clipboard with the toast reporting success.
+
+    Any escape byte in ``query``/``severity``/``title``/``source``/``target``
+    triggers it, and all five are attacker-controlled AD data. The mapping is
+    therefore positional and carries no field bytes at all: the payload keeps
+    the raw evidence, the DOM keeps the terminal-safe rendering, and neither
+    side has to agree with the other byte for byte.
+    """
+    summary = ReportSummary(
+        critical_total=0,
+        info_total=len(_COPY_JSON_HOSTILE),
+        queries=(QuerySummaryRow("q", "info", len(_COPY_JSON_HOSTILE)),),
+        findings=_COPY_JSON_HOSTILE,
+    )
+    text = _html_for(summary, tmp_path)
+    rows = _finding_rows(text)
+    payload_findings = _bha_data(text)["findings"]
+
+    assert len(rows) == len(_COPY_JSON_HOSTILE)
+    assert len(payload_findings) == len(_COPY_JSON_HOSTILE)
+
+    # What the click handler does: collect the visible rows' indices, keep the
+    # payload entries at those positions.
+    indices = [int(r["data-finding-index"]) for r in rows]
+    assert sorted(indices) == list(range(len(_COPY_JSON_HOSTILE)))
+    copied = [f for i, f in enumerate(payload_findings) if i in set(indices)]
+    assert len(copied) == len(rows), "every visible row must copy exactly one finding"
+
+    # And each row really does address its own finding: the rendered key is the
+    # ANSI-stripped form of the payload entry it points at.
+    for row, position in zip(rows, indices, strict=True):
+        entry = payload_findings[position]
+        raw = (entry["query"], entry["severity"], entry["title"], entry["source"], entry["target"])
+        assert row["data-finding-key"] == "\x1f".join(strip_ansi(v) for v in raw)
+
+
+def test_html_copy_json_never_matches_rows_by_payload_bytes(tmp_path: Path):
+    """HIGH (round 2), the other half: the invariant above holds for the Python
+    side, so the browser side must not reintroduce a byte comparison. Pinned as
+    source text because the suite has no JS engine and must not gain one."""
+    from utils.reporters.html_reporter import _JS
+
+    assert "r.dataset.findingIndex" in _JS
+    assert "(_f, i) => want.has(i)" in _JS
+    assert "dataset.findingKey" not in _JS
+    assert "${f.query}" not in _JS
+    # A short copy must never render as a plain success.
+    assert "Copied ${got} of ${visibleRows.length} finding(s)" in _JS
 
 
 _VANISH = "CRITICAL FINDING THAT MUST NOT VANISH"
@@ -1451,6 +1689,39 @@ def test_txt_transcript_keeps_findings_between_two_c1_introducers(tmp_path: Path
     text = (tmp_path / "report.transcript.txt").read_text(encoding="utf-8")
     assert _VANISH in text
     assert not any("\x80" <= ch <= "\x9f" for ch in text)
+
+
+@pytest.mark.parametrize("intro", ["\x9d", "\x1b]"])
+@pytest.mark.parametrize("end", ["\x9c", "\x07", "\x1b\\"])
+@pytest.mark.parametrize("gap", [" ", "\n", "\t", "\r", "\x0b", "\x1b[0m"])
+def test_strip_ansi_osc_body_stops_at_a_space_or_any_control_byte(intro: str, end: str, gap: str):
+    """LOW 1: the comment claimed "text is never deleted to strip them", which is
+    false — ``strip_ansi("A\\x9dB\\x9cC") == "AC"``. The bound is narrower than
+    the claim but real, and only ever exercised with a *spaced* middle, so the
+    class ``[^\\x00-\\x20\\x7f-\\x9f]`` was free to lose a member (dropping the
+    newline is a surviving mutant today) and silently re-arm span deletion.
+
+    What actually protects the transcript is that the body may not contain a
+    space, a newline, or any other control byte, so nothing that looks like
+    report text can be swallowed however the print format strings change.
+    """
+    payload = f"objectA{intro}EVIDENCE_ONE{gap}EVIDENCE_TWO{end}objectB"
+    cleaned = strip_ansi(payload)
+    assert "EVIDENCE_ONE" in cleaned and "EVIDENCE_TWO" in cleaned, (intro, end, gap)
+    assert "objectA" in cleaned and "objectB" in cleaned
+    assert "\x1b" not in cleaned and "\x07" not in cleaned
+    assert not any("\x80" <= ch <= "\x9f" for ch in cleaned)
+
+
+@pytest.mark.parametrize("intro", ["\x9d", "\x1b]"])
+@pytest.mark.parametrize("end", ["\x9c", "\x07", "\x1b\\"])
+def test_strip_ansi_consumes_one_unspaced_run_between_a_matched_pair(intro: str, end: str):
+    """LOW 1, the residual, recorded as a decision rather than left in a comment:
+    a run with no space and no control byte *is* deleted, because that is the
+    shape of a real OSC payload. Reachability in the transcript is nil only
+    because every adjacency printed there carries a separator — which is what
+    the test above pins."""
+    assert strip_ansi(f"A{intro}payload{end}B") == "AB"
 
 
 def test_strip_ansi_still_consumes_a_well_formed_osc_string():
@@ -1624,12 +1895,27 @@ def test_json_safe_deep_nesting_is_a_documented_boundary(tmp_path: Path, reporte
     The recursive walk raises ``RecursionError`` where the C encoder behind
     ``json.dumps`` still succeeds, so these four reporters abort on a structure
     master serialised. It is unreachable — Neo4j map properties hold scalars and
-    flat lists, and nothing in the call graph builds nested containers — and
-    both available fixes are worse: a top-level ``except RecursionError``
-    stringifies the *entire* report because one field is deep, and a depth cap
-    would stringify structures between the cap and 1000 that serialise fine
-    today. Recorded like the unpaired-surrogate case: what must hold is
-    per-file atomicity, no partial file and no ``.tmp-*`` residue.
+    flat lists, and nothing in the call graph builds nested containers.
+
+    LOW 6 corrects the reasoning round 2 recorded here, which was false for
+    three of the five call sites. "A top-level ``except RecursionError``
+    stringifies the *entire* report" holds only for ``json_reporter.py:24`` and
+    ``writer.py:82``, which dump at document level. At ``csv_reporter.py:56``,
+    ``md_reporter.py:106`` and ``html_reporter.py:707`` the ``except
+    (TypeError, ValueError)`` is already *per cell*, so adding
+    ``RecursionError`` there would degrade exactly one cell to ``str(extra)`` —
+    the same shape as the accepted ``TypeError`` path — and that fallback does
+    work: measured here, ``str()`` of the 1200-deep dict returns 8402 chars,
+    because CPython 3.12 gives C-level recursion its own budget.
+
+    The ruling stands on the reasons that survive: the input cannot arrive
+    (Neo4j map properties are scalars and flat lists), so this is error
+    handling for an impossible scenario; and ``ReportWriter.write_all`` has no
+    per-reporter guard, so any run that also emits ``report.json`` — every
+    ``-r all`` run — still aborts at the document-level dump. Fixing the three
+    per-cell sites would change which files exist when the run fails, not
+    whether it fails. What must hold either way is per-file atomicity: no
+    partial file and no temp residue.
     """
     from utils.reporters.base import json_safe
 

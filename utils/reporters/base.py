@@ -33,9 +33,13 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 # alternative whose body was "anything up to the terminator" swallowed whole
 # spans of the report between an introducer in one AD object and a terminator
 # in a later one, deleting the findings printed in between. Real OSC payloads
-# (window titles, hyperlinks) are short unspaced tokens, and when the body does
-# not look like one the introducer/terminator bytes are still removed
-# individually by the alternatives below — text is never deleted to strip them.
+# (window titles, hyperlinks) are short unspaced tokens, so what a matched pair
+# can still consume is bounded to exactly that shape: a single run carrying no
+# space, no newline and no other control byte, on one line —
+# strip_ansi("A\x9dB\x9cC") is "AC". Anything wider, and every adjacency the
+# transcript pipeline prints is separated by at least a space, leaves the
+# introducer and terminator to be removed individually by the alternatives
+# below, deleting no text at all.
 _OSC_BODY = r"[^\x00-\x20\x7f-\x9f]*"
 _OSC_END = r"(?:\x07|\x1b\\|\x9c)"
 _ANSI_RE = re.compile(
@@ -100,10 +104,11 @@ def _json_safe(value: Any, path: set[int]) -> Any:
 
 def safe_filename(name: str) -> str:
     """Return ``name`` reduced to ``[A-Za-z0-9_.-]`` characters."""
-    cleaned = _SAFE_NAME_RE.sub("_", name).strip("._") or "report"
-    # Defence in depth: collapse any leading dot so we never produce a
-    # hidden file by accident, and cap length to avoid filesystem limits.
-    return cleaned.lstrip(".")[:120]
+    # .strip("._") is what stops a hidden file: it already removes *every*
+    # leading dot, so the lstrip(".") that used to follow it was unreachable
+    # and its comment credited it with a defence the strip provides. The cap
+    # is for filesystem name-length limits.
+    return (_SAFE_NAME_RE.sub("_", name).strip("._") or "report")[:120]
 
 
 def atomic_write_text(path: Path, data: str, *, encoding: str = "utf-8") -> None:

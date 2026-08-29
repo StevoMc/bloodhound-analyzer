@@ -174,8 +174,10 @@ def test_txt_golden_synthetic(tmp_path: Path, fixed_summary: ReportSummary) -> N
     # Run metadata block is rendered.
     assert "Run metadata" in text
     assert "Tool version" in text
-    # Findings detail line is present.
+    # Findings detail line is present, with the flags the fixture sets: the
+    # parity invariant scopes to identities only, so nothing else asserts them.
     assert "source=HOST01.CORP" in text
+    assert "flags=[LAPS]" in text
 
 
 def test_csv_golden_headers_and_rollup(tmp_path: Path, fixed_summary: ReportSummary) -> None:
