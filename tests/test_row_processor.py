@@ -192,6 +192,7 @@ def test_p6b_min_columns_is_validated_even_when_there_are_no_rows():
     """The check must not depend on the data, or it fires only in production."""
     with pytest.raises(TypeError, match="min_columns must be an int"):
         # Passing the wrong type IS the test; mypy is right to object.
+        # the wrong type is the test: mypy cannot reach a library caller
         process_rows([], lambda row: None, min_columns=None, on_empty=None)  # type: ignore[arg-type]
 
 
