@@ -1,6 +1,7 @@
 # Live progress
 
-**Status: Wave 0 PASSED on round 5 (of 5). Merging to `master`.**
+**Status: Wave 0 merged. Wave 1 in flight — timestamp MERGED, neo4j and
+reporters in round 2 after a CHANGES REQUIRED each.**
 
 `chore/gauntlet-wave0-gate` — 38 commits, tree clean, every gate green, and the
 round-5 blind critic returned `VERDICT: PASS` (0 Critical, 0 High, 2 Medium,
@@ -14,8 +15,8 @@ scope is `cli.py` + `main.py`.
 | `ruff check` | exit 1 (2 errors) | **exit 0** | exit 0 |
 | `ruff format --check` | not enforced | **exit 0** | exit 0 |
 | `mypy` | exit 1 (18 errors) | **exit 0** | exit 0 |
-| `pytest` | 132 passed | **499 passed**, 0 skip/xfail | all pass |
-| coverage | 65% (unenforced) | **74.27%, floor 74 enforced** | 88% enforced |
+| `pytest` | 132 passed | **1309 passed** on master, 0 skip/xfail | all pass |
+| coverage | 65% (unenforced) | **82.15% on master**, floor 74 enforced | 88% enforced |
 | `make check` | **RED** | **GREEN** | GREEN |
 | CI | none | workflow runs on every push + PR, YAML-tested | runs on every branch |
 
@@ -24,9 +25,9 @@ scope is `cli.py` + `main.py`.
 | Wave | Workstream | Branch | Rounds | Status |
 | --- | --- | --- | --- | --- |
 | 0 | Gate + CI + hygiene | `chore/gauntlet-wave0-gate` | 5 | **PASS — merged** |
-| 1 | timestamp | `test/gauntlet-timestamp` | 0 | not started |
-| 1 | neo4j connection | `test/gauntlet-neo4j` | 0 | not started |
-| 1 | reporters | `test/gauntlet-reporters` | 0 | not started |
+| 1 | timestamp | `test/gauntlet-timestamp` | 2 | **PASS — merged** (`ef60b82`) |
+| 1 | neo4j connection | `test/gauntlet-neo4j` | 1+ | CHANGES REQUIRED — 2 HIGH, round 2 running |
+| 1 | reporters | `test/gauntlet-reporters` | 1+ | CHANGES REQUIRED — 1 HIGH, round 2 running |
 | 2a | query framework core | `test/gauntlet-query-core` | 0 | blocked by W1 |
 | 2b | query implementations | `test/gauntlet-queries-*` | 0 | blocked by W2a |
 | 3 | cli + main | `test/gauntlet-cli-main` | 0 | blocked by W2 |
@@ -140,3 +141,38 @@ needed to resume is in the repo instead. Point the new session at, in order:
 this file, then `.gauntlet/rounds/wave0-round3-critic.md` as the task list, and
 `.gauntlet/templates/` for the builder/critic/QA briefs.
 
+
+
+---
+
+## Wave 1 round log
+
+| Workstream | Round | Verdict | Outcome |
+| --- | --- | --- | --- |
+| timestamp | 1 | **PASS** | 53 critic mutations (43 killed, 3 provably equivalent), 30,093 fuzz payloads, 9 timezones × 5 frozen clocks, live-graph A/B vs master: identical finding counts (26/26, 43/43, 31/31, 3/3), the only diff being removal of a contradictory `lastlogon_ts: -1` from 3 `NEVER` findings. Critic judged all 3 matrix deviations and ruled the **code right, matrix wrong** in each |
+| timestamp | 2 | cleanup | Closed the 3 Mediums; all three surviving mutants now killed (verified independently by the orchestrator: 2, 2 and 3 failures). Deleted 164 provably non-discriminating cases (1458 → 1309) |
+| neo4j | 1 | CHANGES REQUIRED | 26 mutants, 22 killed. 2 HIGH: a silent Bolt peer still hangs forever (pre-flight bounds only the TCP connect); the new raise-contract is swallowed by `queries/base.py:176` before production |
+| reporters | 1 | CHANGES REQUIRED | 100% line **and** branch on all 8 modules — and the strip-before-lead-check fix still had **no biting test** (reverting the order leaves 584/584 green while `=cmd\|' /C calc'!A1` reaches `findings.csv` unprefixed). Plus a diff-introduced 8-bit OSC pattern that lets an attacker delete spans of the transcript |
+
+## Carried into Wave 2a — CRITICAL
+
+**`queries/base.py:176` swallows every query exception.**
+`except Exception as exc: logger.error(...); return []`. The Wave 1 neo4j
+workstream made `run_query` correctly raise on a cluster outage; that raise dies
+here. Proven end to end by the neo4j critic: outage → `[]` → `finding_count=0` →
+**exit 0**. A total outage is indistinguishable from a clean domain.
+
+Not fixed in Wave 1 by orchestrator ruling: `queries/base.py` is Wave 2a scope,
+which PLAN.md requires be sequential and single-owner because all 17 query
+modules depend on it. A drive-by change to broad error handling there, while two
+Wave 1 branches were in flight, is precisely the coupled-parallel failure the
+plan exists to prevent.
+
+## Orchestration note — worktrees are mandatory for parallel waves
+
+The first Wave 1 dispatch put three parallel builders in **one** working
+directory, each told to check out its own branch. They raced on `HEAD`: the
+checkout ended on `test/gauntlet-reporters` carrying a `tests/test_timestamp.py`
+written by the *timestamp* builder. No commits were lost (a rate limit had
+stopped all three first), but the lesson stands. Every parallel workstream now
+gets its own `git worktree` under the job scratch dir with its own `.venv`.
