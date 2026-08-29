@@ -37,9 +37,29 @@ def register_query(
             it runs first.
         heavy: Mark the query as expensive; it only runs when ``--heavy`` is
             passed on the command line.
+
+    Raises:
+        TypeError: If the decorated object is not a ``BaseQuery`` subclass.
+            ``core`` instantiates every registered class in a dict
+            comprehension, so one bad entry loses all nineteen queries.
+        ValueError: On a duplicate ``name``, a missing class-level ``title``,
+            or ``critical`` and ``heavy`` together.
     """
 
-    def decorator(cls):
+    def decorator(cls: type[BaseQuery]) -> type[BaseQuery]:
+        # Imported inside the decorator: ``queries.base`` is pulled in by every
+        # query module, which also imports this one, so a module-level import
+        # would close the cycle during package initialisation.
+        from queries.base import BaseQuery as _BaseQuery
+
+        if not isinstance(cls, type) or not issubclass(cls, _BaseQuery):
+            raise TypeError(f"register_query({name!r}) expects a BaseQuery subclass, got {cls!r}")
+        if not getattr(cls, "title", "") or cls.title == _BaseQuery.title:
+            raise ValueError(f"Query {name!r} must define a class-level title")
+        if critical and heavy:
+            # core runs every critical query before the --heavy gate is
+            # consulted, so a query flagged both would ignore --heavy entirely.
+            raise ValueError(f"Query {name!r} cannot be both critical and heavy")
         if name in _REGISTRY:
             raise ValueError(f"Duplicate query registration: {name!r}")
         _REGISTRY[name] = cls
