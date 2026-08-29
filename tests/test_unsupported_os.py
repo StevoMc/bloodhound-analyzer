@@ -7,9 +7,10 @@ threat model, so this module's first job is an offline stand-in that answers the
 way the live server answers — and that refuses to answer where it cannot.
 
 **A bare ``re.fullmatch`` is not that engine**, and the round-2 stand-in was one.
-Brute-forcing ASCII, Latin-1, U+0100–03FF, U+0590–05FF, U+2000–21FF, U+20D0–20FF
-and U+FE00–FEFF in five positions against Neo4j 4.4.42 found 415 divergences in
-three families. :func:`server_matches` closes all three:
+The sweep below — ASCII, Latin-1, U+0100–03FF, U+0590–05FF, U+2000–21FF,
+U+20D0–20FF, U+FE00–FEFF and two supplementary blocks, each code point in five
+positions, 10240 probes — caught it out 519 times in three families.
+:func:`server_matches` closes all three:
 
 * ``(?i)`` folds ASCII only in Java and the whole Unicode table in Python:
   ``"WİNDOWS XP"`` (U+0130) is ``False`` on the server and ``True`` for
@@ -27,8 +28,10 @@ three families. :func:`server_matches` closes all three:
   Python's own ``\\b`` then lands where Java's does.
 
 Measured 2026-08-29 against ``bolt://127.0.0.1:7687`` (Neo4j 4.4.42, OpenJDK
-11.0.27) with both sides bound as parameters — ``RETURN $v =~ $r`` — over 10240
-probes per pattern: **one** divergence remains, and it is not closable offline.
+11.0.27) with both sides bound as parameters — ``RETURN $v =~ $r`` — over the same
+10240 probes against each of the two patterns this module imports: the
+informational one diverges nowhere, and the critical one at exactly one code
+point, U+05EF, in three of the five positions. That one is not closable offline.
 The server's JRE carries Unicode 10.0 and CPython 3.12 carries 15.1, so every
 letter assigned since Unicode 10 (U+05EF, U+0560, U+0870, U+08B5, U+0EAC,
 U+1CFA, U+A7C0 …) is a word character here and a non-word character there.
