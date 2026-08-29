@@ -82,7 +82,7 @@ def _connection(**kwargs: Any) -> MagicMock:
     return conn
 
 
-def _probe(conn: MagicMock, **kwargs: Any) -> tuple[Probe, FindingSink]:
+def _probe(conn: Any, **kwargs: Any) -> tuple[Probe, FindingSink]:
     sink = FindingSink()
     return Probe(connection=conn, sink=sink, **kwargs), sink
 
@@ -259,7 +259,7 @@ def test_w6_a_rejected_statement_stays_contained(monkeypatch):
     rejected = Neo4jError("Invalid input", "Neo.ClientError.Statement.SyntaxError")
     conn.graph.run = MagicMock(side_effect=rejected)
 
-    query, _ = _probe(conn)  # type: ignore[arg-type]
+    query, _ = _probe(conn)
     assert query.run_query("MATCH bad syntax") == []
     assert query.failures == []
 
@@ -277,7 +277,7 @@ def test_h1_a_transient_statement_fault_is_contained_like_any_other_rejection(mo
     conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
     conn.graph.run = MagicMock(side_effect=_transient())
 
-    query, _ = _probe(conn)  # type: ignore[arg-type]
+    query, _ = _probe(conn)
     assert query.run_query("MATCH (n) RETURN n") == []
     assert query.failures == []
 
@@ -289,7 +289,7 @@ def test_h1b_a_lost_connection_is_still_not_contained(monkeypatch):
     conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
     conn.graph.run = MagicMock(side_effect=ServiceUnavailable("Routing table is empty"))
 
-    query, _ = _probe(conn)  # type: ignore[arg-type]
+    query, _ = _probe(conn)
     with pytest.raises(Neo4jNetworkError):
         query.run_query("MATCH (n) RETURN n")
     assert [kind for kind, _ in query.failures] == ["network"]
@@ -407,7 +407,7 @@ def test_w12_a_credentialed_failure_message_never_reaches_a_log_handler(monkeypa
     conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
     conn.graph.run = MagicMock(side_effect=ServiceUnavailable(f"auth {_SECRET} refused"))
 
-    query, _ = _probe(conn)  # type: ignore[arg-type]
+    query, _ = _probe(conn)
     with caplog.at_level(logging.DEBUG):
         with pytest.raises(Neo4jConnectionError):
             query.run_query("MATCH (n) RETURN n")
