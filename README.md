@@ -87,15 +87,17 @@ Key flags:
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Complete run; nothing met the `--fail-on` threshold |
+| 0 | Complete run, in scope; nothing met the `--fail-on` threshold |
 | 1 | Could not start (connection refused, bad credentials, unusable `--output-dir`) |
-| 2 | Complete run; findings met the `--fail-on` threshold |
-| 3 | **Incomplete run** — one or more queries could not execute, so the totals are a floor rather than a result |
+| 2 | Complete run, in scope; findings met the `--fail-on` threshold |
+| 3 | **The totals are not an answer** — a query could not execute, or `--domain` matched no domain in this database so the run looked at an empty slice |
 
 Code `3` overrides `--fail-on never`: that flag says "do not fail on findings",
 not "do not fail on blindness". Every report format names the failed queries
 (`run_status` + `errors[]` in JSON, a banner in Markdown/HTML, a header line in
-text, `run_status` rows plus `errors.csv` in CSV).
+text, `run_status` rows plus `errors.csv` in CSV) and any unmatched `--domain`
+filter (`meta.domain_filter_matched` in JSON, a banner in Markdown/HTML, a
+header line in text, a `run_scope` row in `summary.csv`).
 
 ### Examples
 

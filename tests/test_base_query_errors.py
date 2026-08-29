@@ -182,6 +182,17 @@ def test_a_neo4j_outage_is_never_indistinguishable_from_a_clean_domain(monkeypat
     assert good.errors == ()
     assert good.critical_total == 0 and good.info_total == 0  # identical totals...
     assert good.as_dict() != blind.as_dict()  # ...and still not the same report.
+    # Named keys, because ``!=`` alone was satisfied by the ``meta`` block:
+    # dropping ``run_status`` and ``errors`` from ``as_dict`` left this clause
+    # green while removing the two fields it exists to pin. The clause the bug
+    # would have to satisfy is now the clause that is asserted.
+    good_dict: dict[str, Any] = good.as_dict()
+    blind_dict: dict[str, Any] = blind.as_dict()
+    assert blind_dict["run_status"] != good_dict["run_status"]
+    assert good_dict["run_status"]["complete"] is True
+    assert blind_dict["run_status"]["complete"] is False
+    assert good_dict["errors"] == []
+    assert [e["kind"] for e in blind_dict["errors"]] == ["network"] * len(blind.errors)
     assert json.dumps(good.as_dict(), sort_keys=True, default=str) != json.dumps(
         blind.as_dict(), sort_keys=True, default=str
     )

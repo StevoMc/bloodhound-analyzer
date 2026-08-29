@@ -45,6 +45,12 @@ _ERROR_HEADER = ["query", "kind", "message"]
 # without parsing anything. A spreadsheet reading the file sees them as five
 # ordinary cells.
 _STATUS_SEVERITY = "run_status"
+# Same reserved-token pattern for the scope record. This file carries no run
+# metadata, so without the filter *value* in a cell two different unmatched
+# filters ("NOSUCH.CORP" and a wrong-case real domain) render identically here
+# while every other format tells them apart. Emitted only when a filter was
+# given, and stated positively when it matched.
+_SCOPE_SEVERITY = "run_scope"
 _STATUS_KEYS = (
     "complete",
     "truncated",
@@ -121,6 +127,16 @@ class CsvReporter(Reporter):
         summary_rows = [
             [_STATUS_SEVERITY, key, _safe(int(status[key])), "", ""] for key in _STATUS_KEYS
         ]
+        if report.meta is not None and report.meta.domain_filter:
+            summary_rows.append(
+                [
+                    _SCOPE_SEVERITY,
+                    _safe(report.meta.domain_filter),
+                    _safe(int(report.meta.domain_filter_matched)),
+                    "",
+                    "",
+                ]
+            )
         summary_rows += [
             [_safe(r.severity), _safe(r.query), _safe(r.count), _safe(r.critical), _safe(r.info)]
             for r in report.queries

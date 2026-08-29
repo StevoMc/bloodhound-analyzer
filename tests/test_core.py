@@ -376,7 +376,26 @@ def test_a_query_registered_but_not_instantiated_is_recorded_as_missing(
     analyzer._run_one("never_registered")
 
     assert [(e.query, e.kind) for e in analyzer.errors()] == [("never_registered", "missing")]
-    assert analyzer.attempted == []
+    # Attempted, and failed. Excluding it from ``attempted`` while still
+    # counting it in ``queries_failed`` produced the incoherent status line
+    # "17 of 17 attempted queries succeeded, 1 failed".
+    assert analyzer.attempted == ["never_registered"]
+
+
+def test_the_counts_of_a_run_with_a_missing_query_add_up(fake_connection, monkeypatch):
+    """One attempt, one failure, no successes — arithmetic a reader can follow."""
+    from utils.findings import RunMeta
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+
+    analyzer._run_one("never_registered")
+    meta = analyzer.summary_data(meta=RunMeta()).meta
+
+    assert meta is not None
+    assert meta.queries_attempted == 1
+    assert meta.queries_failed == 1
+    assert meta.queries_succeeded == meta.queries_attempted - meta.queries_failed
 
 
 def test_summary_data_stamps_the_execution_record_into_the_meta(fake_connection, monkeypatch):
@@ -806,3 +825,175 @@ def test_base_exceptions_are_never_contained(fake_connection, monkeypatch, exc_c
     with pytest.raises(exc_class):
         analyzer.run_analysis(heavy=False)
     assert analyzer.errors() == []
+
+
+# ---------------------------------------------------------------------------
+# Wave 3 MEDIUM 2 — the probe's answer must reach the report, not only stdout
+# ---------------------------------------------------------------------------
+
+
+def test_run_analysis_stamps_an_unmatched_domain_filter_into_the_meta(fake_connection, monkeypatch):
+    """Pins the *call site*, not the method: deleting ``check_domain_scope()``
+    from ``run_analysis`` left all 1956 tests green, and the warning it prints
+    is swallowed by ``--quiet`` and by ``-r json`` alike.
+    """
+    from utils.findings import RunMeta
+
+    fake_connection.run_query.return_value = [["WRAITH.CORP"]]
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="NOSUCH.CORP"
+    )
+    _stub_executes(analyzer, monkeypatch)
+
+    analyzer.run_analysis(heavy=False)
+    report = analyzer.summary_data(meta=RunMeta())
+
+    assert analyzer.domain_filter_matched is False
+    assert report.meta is not None and report.meta.domain_filter_matched is False
+    assert report.scope_matched is False
+    # ...and nothing failed, so the run is still complete. Two facts, two flags.
+    assert report.complete is True
+    assert report.errors == ()
+
+
+def test_run_analysis_stamps_a_matched_domain_filter_into_the_meta(fake_connection, monkeypatch):
+    """The counterweight: a real domain must not be reported as an empty scope."""
+    from utils.findings import RunMeta
+
+    fake_connection.run_query.return_value = [["WRAITH.CORP"]]
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+    _stub_executes(analyzer, monkeypatch)
+
+    analyzer.run_analysis(heavy=False)
+    report = analyzer.summary_data(meta=RunMeta())
+
+    assert analyzer.domain_filter_matched is True
+    assert report.meta is not None and report.meta.domain_filter_matched is True
+    assert report.scope_matched is True
+
+
+def test_a_whole_graph_run_is_always_in_scope(fake_connection, monkeypatch):
+    from utils.findings import RunMeta
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+
+    analyzer.run_analysis(heavy=False)
+
+    assert analyzer.summary_data(meta=RunMeta()).scope_matched is True
+
+
+def test_print_summary_repeats_the_empty_scope_beside_the_totals(
+    fake_connection, monkeypatch, capsys
+):
+    """ "[+] No findings recorded." is the sentence the operator acts on, and
+    the probe's warning is seventeen query sections above it."""
+    fake_connection.run_query.return_value = [["WRAITH.CORP"]]
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="NOSUCH.CORP"
+    )
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis(heavy=False)
+    capsys.readouterr()
+
+    analyzer.print_summary()
+
+    out = capsys.readouterr().out
+    assert "EMPTY SCOPE" in out
+    assert "NOSUCH.CORP" in out
+    assert out.index("EMPTY SCOPE") < out.index("No findings recorded")
+
+
+def test_print_summary_of_a_matched_scope_says_nothing_about_it(
+    fake_connection, monkeypatch, capsys
+):
+    fake_connection.run_query.return_value = [["WRAITH.CORP"]]
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis(heavy=False)
+    capsys.readouterr()
+
+    analyzer.print_summary()
+
+    assert "EMPTY SCOPE" not in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Wave 3 LOW — core.py:213/234 redact() survived deletion
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["neo4j-connection-error", "any-other-exception"])
+def test_a_recorded_query_fault_never_quotes_the_credential(fake_connection, monkeypatch, kind):
+    """Defence in depth on both §5.1 dispositions: utils.neo4j sanitises today,
+    but this seam writes an arbitrary exception string into ``errors[]``, which
+    Wave 3 routed into all five report formats.
+    """
+    from utils.neo4j import Neo4jNetworkError
+    from utils.redaction import MASK, register_secret, unregister_secret
+
+    secret = "Summer2026!"
+    message = f"auth rejected for pw={secret}"
+    exc = Neo4jNetworkError(message) if kind == "neo4j-connection-error" else RuntimeError(message)
+    register_secret(secret)
+    try:
+        analyzer = _analyzer()
+        _stub_executes(analyzer, monkeypatch)
+        doomed = next(iter(analyzer.queries))
+        monkeypatch.setattr(analyzer.queries[doomed], "execute", MagicMock(side_effect=exc))
+
+        analyzer._run_one(doomed)
+    finally:
+        unregister_secret(secret)
+
+    (recorded,) = analyzer.errors()
+    assert secret not in recorded.message
+    assert MASK in recorded.message
+
+
+def test_a_second_distinct_fault_is_attributed_even_after_a_contained_one(
+    fake_connection, monkeypatch
+):
+    """core.py:208 counted failures instead of matching them, so a query that
+    contained one fault and then raised a different one lost the escaping
+    cause entirely: ``errors()`` named only the first. Exit code 3 was right;
+    the attribution an operator triages on was not.
+    """
+    from utils.neo4j import Neo4jNetworkError
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    doomed = next(iter(analyzer.queries))
+    query = analyzer.queries[doomed]
+
+    def _two_faults() -> None:
+        query.failures.append(("statement", "ClientError: a contained rejection"))
+        raise Neo4jNetworkError("THE REAL CAUSE")
+
+    monkeypatch.setattr(query, "execute", _two_faults)
+
+    analyzer._run_one(doomed)
+
+    recorded = [(e.kind, e.message) for e in analyzer.errors()]
+    assert ("statement", "ClientError: a contained rejection") in recorded
+    assert ("network", "Neo4jNetworkError: THE REAL CAUSE") in recorded
+
+
+def test_the_fault_run_query_already_recorded_is_not_recorded_twice(fake_connection, monkeypatch):
+    """The counterweight: the ordinary path must stay one error, one entry."""
+    from utils.neo4j import Neo4jNetworkError
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    doomed = next(iter(analyzer.queries))
+    _fail_query(analyzer, doomed, Neo4jNetworkError("gone"), monkeypatch)
+
+    analyzer._run_one(doomed)
+
+    assert [(e.query, e.kind, e.message) for e in analyzer.errors()] == [
+        (doomed, "network", "Neo4jNetworkError: gone")
+    ]

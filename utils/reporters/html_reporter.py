@@ -856,6 +856,38 @@ def _status_banner(report: ReportSummary) -> str:
         f"role='status' aria-label='Run status'>"
         f"<strong>{_esc(headline)}</strong> <span>{_esc(detail)}</span>{errors}"
         "</section>"
+    ) + _scope_banner(report)
+
+
+def _scope_banner(report: ReportSummary) -> str:
+    """Second banner: what ``--domain`` actually selected.
+
+    Its own section rather than a clause of the run-status one, because the two
+    facts are independent — every query can succeed against a filter that
+    matched no domain at all. Reuses the run-status classes so a scope miss is
+    as loud as an outage, and carries no ``data-finding-key``/``<tr>`` so the
+    filter and Copy-JSON machinery never mistakes it for a finding.
+    """
+    m = report.meta
+    if m is None or not m.domain_filter:
+        return ""
+    if m.domain_filter_matched:
+        headline = "Domain scope: matched"
+        detail = f"--domain {m.domain_filter} matched a domain in this database."
+        bad = ""
+    else:
+        headline = "Domain scope: NO MATCH"
+        detail = (
+            f"--domain {m.domain_filter} matched no domain in this database, so the "
+            "totals below describe an empty scope, not a clean domain. Names are "
+            "case-sensitive; run --list-domains to see them."
+        )
+        bad = " bad"
+    return (
+        f"<section class='run-status run-scope{bad}' "
+        f"role='status' aria-label='Domain scope'>"
+        f"<strong>{_esc(headline)}</strong> <span>{_esc(detail)}</span>"
+        "</section>"
     )
 
 

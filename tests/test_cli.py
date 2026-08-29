@@ -2,7 +2,9 @@
 
 import argparse
 import io
+import re
 import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -533,3 +535,74 @@ def test_an_empty_password_file_is_a_cli_error(tmp_path):
     args = argparse.Namespace(password=None, password_stdin=False)
     with pytest.raises(cli.CliError, match="is empty"):
         cli.resolve_password(args, env={"BLOODHOUND_PASSWORD_FILE": str(pw_file)}, prompt=False)
+
+
+# ---------------------------------------------------------------------------
+# The exit-code tables are documentation of behaviour, and nothing read them
+# ---------------------------------------------------------------------------
+
+# The codes ``main()`` can actually return, and a phrase each must document.
+# Both tables below could be rewritten to nonsense — "0 everything is always
+# fine", "| 3 |" renumbered to "| 7 |" — with the whole suite green: the epilog
+# is rendered by every ``--help`` in this file and nothing asserted its content.
+_EXIT_CODE_PHRASES = {
+    "0": ["nothing met the --fail-on threshold"],
+    "1": ["could not start"],
+    "2": ["findings met the --fail-on threshold"],
+    "3": [
+        "a query could not execute",
+        "--domain matched no domain in this database",
+    ],
+}
+
+
+def _normalise(text: str) -> str:
+    """Compare wording, not Markdown decoration."""
+    return text.replace("`", "").replace("*", "").replace("—", "-").lower()
+
+
+def _epilog_exit_codes(help_text: str) -> dict[str, str]:
+    """Parse the ``Exit codes:`` block of ``--help`` into {code: description}."""
+    block = help_text.split("Exit codes:", 1)[1].split("\n\n", 1)[0]
+    parsed: dict[str, str] = {}
+    code: str | None = None
+    for raw in block.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        head, _, rest = line.partition(" ")
+        if head.isdigit():
+            code = head
+            parsed[code] = rest.strip()
+        elif code is not None:
+            parsed[code] += " " + line
+    return parsed
+
+
+def test_help_documents_every_exit_code_main_can_return(monkeypatch, capsys):
+    monkeypatch.delenv("BLOODHOUND_PASSWORD", raising=False)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(["--help"])
+    assert excinfo.value.code == 0
+
+    documented = _epilog_exit_codes(capsys.readouterr().out)
+    assert set(documented) == set(_EXIT_CODE_PHRASES)
+    for code, phrases in _EXIT_CODE_PHRASES.items():
+        for phrase in phrases:
+            assert phrase in _normalise(documented[code]), (code, phrase)
+    # Code 3 must keep saying that it outranks the one flag an operator would
+    # reach for to silence it.
+    assert "overrides --fail-on never" in _normalise(documented["3"])
+
+
+def test_the_readme_exit_code_table_agrees_with_the_help_epilog():
+    """Two documents, one contract. A reader following either must land in the
+    same place, and only one of them is ever rendered by a test."""
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    table = re.findall(r"^\| (\d+) \| (.+?) \|$", readme, re.MULTILINE)
+    documented = dict(table)
+
+    assert set(documented) == set(_EXIT_CODE_PHRASES)
+    for code, phrases in _EXIT_CODE_PHRASES.items():
+        for phrase in phrases:
+            assert phrase in _normalise(documented[code]), (code, phrase)

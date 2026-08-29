@@ -7,23 +7,39 @@ from pathlib import Path
 from utils.findings import Finding, ReportContext, ReportSummary
 from utils.reporters.base import Reporter, atomic_write_text, group_by_query, strip_ansi
 
+# Every code point ``str.splitlines()`` treats as a line boundary, plus the CR
+# that universal-newline file iteration turns into one. This file's whole
+# structure is line-prefix based ("  - " findings, "  ! " errors), so a value
+# carrying any of these forges a record: an exception message of
+# "boom\n  - FORGED@EVIL.CORP | forged finding | CRITICAL" put a line in
+# report.txt byte-identical in shape to _format_finding_line's output, and
+# utils/neo4j.py already appends "\nQuery: ..." to the messages it raises. md
+# collapses newlines, CSV quotes them and html/json escape them; txt alone did
+# not. One record is one line, so no field may introduce another.
+_LINE_BREAK_MAP = str.maketrans(dict.fromkeys("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029", " "))
+
+
+def _one_line(text: str) -> str:
+    """ANSI-strip ``text`` and flatten every line boundary it could introduce."""
+    return strip_ansi(text).translate(_LINE_BREAK_MAP)
+
 
 def _format_finding_line(f: Finding) -> str:
     """Render one finding. Every field here is attacker-controlled AD data."""
-    parts = [strip_ansi(f.title)]
+    parts = [_one_line(f.title)]
     if f.source:
-        parts.append(f"source={strip_ansi(f.source)}")
+        parts.append(f"source={_one_line(f.source)}")
     if f.target:
-        parts.append(f"target={strip_ansi(f.target)}")
+        parts.append(f"target={_one_line(f.target)}")
     if f.domain:
-        parts.append(f"domain={strip_ansi(f.domain)}")
+        parts.append(f"domain={_one_line(f.domain)}")
     if f.flags:
-        parts.append(f"flags=[{', '.join(strip_ansi(flag) for flag in f.flags)}]")
+        parts.append(f"flags=[{', '.join(_one_line(flag) for flag in f.flags)}]")
     if f.detail:
-        parts.append(strip_ansi(f.detail))
+        parts.append(_one_line(f.detail))
     if f.extra:
         # Compact key=value listing — extra is a dict of scalars.
-        kv = ", ".join(f"{strip_ansi(str(k))}={strip_ansi(str(v))}" for k, v in f.extra.items())
+        kv = ", ".join(f"{_one_line(str(k))}={_one_line(str(v))}" for k, v in f.extra.items())
         parts.append(f"extra={{{kv}}}")
     return "  - " + " | ".join(parts)
 
@@ -40,6 +56,27 @@ def _status_line(report: ReportSummary) -> str:
     )
 
 
+def _scope_line(report: ReportSummary) -> list[str]:
+    """One header line stating what ``--domain`` actually selected.
+
+    Stated positively when it matched, for the same reason the run-status line
+    is: a line that only appears when something is wrong cannot be told from a
+    reporter that forgot to write one. Omitted entirely when no filter was
+    given — the whole graph was in scope and the metadata block already says so.
+    """
+    m = report.meta
+    if m is None or not m.domain_filter:
+        return []
+    scope = _one_line(m.domain_filter)
+    if m.domain_filter_matched:
+        return [f"Domain scope: --domain {scope} matched a domain in this database"]
+    return [
+        f"Domain scope: NO MATCH - --domain {scope} matched no domain in this "
+        "database, so these totals describe an empty scope, not a clean domain. "
+        "Names are case-sensitive; run --list-domains to see them."
+    ]
+
+
 def _errors_block(report: ReportSummary) -> list[str]:
     if not report.errors:
         return []
@@ -47,7 +84,7 @@ def _errors_block(report: ReportSummary) -> list[str]:
     # reading this file must not mistake an error for a finding.
     out = ["Errors", "-" * 60]
     out.extend(
-        f"  ! {strip_ansi(e.query)} [{strip_ansi(e.kind)}]: {strip_ansi(e.message)}"
+        f"  ! {_one_line(e.query)} [{_one_line(e.kind)}]: {_one_line(e.message)}"
         for e in report.errors
     )
     out.append("")
@@ -73,7 +110,7 @@ def _meta_block(report: ReportSummary) -> list[str]:
     for label, value in rows:
         if value in ("", None):
             continue
-        out.append(f"  {label:<14} {strip_ansi(str(value))}")
+        out.append(f"  {label:<14} {_one_line(str(value))}")
     out.append("")
     return out
 
@@ -111,6 +148,7 @@ class TxtReporter(Reporter):
             "BloodHound Analyzer Report",
             "=" * 60,
             _status_line(report),
+            *_scope_line(report),
             f"Critical findings: {report.critical_total}",
             f"Informational findings: {report.info_total}",
             f"Queries with findings: {len(report.queries)}",
@@ -126,7 +164,7 @@ class TxtReporter(Reporter):
             lines.append(f"  {'Severity':<10} {'Query':<28} {'Crit':>5} {'Info':>5} {'Total':>6}")
             for row in report.queries:
                 lines.append(
-                    f"  {strip_ansi(row.severity):<10} {strip_ansi(row.query):<28} "
+                    f"  {_one_line(row.severity):<10} {_one_line(row.query):<28} "
                     f"{row.critical:>5} {row.info:>5} {row.count:>6}"
                 )
         lines.append("")
@@ -135,7 +173,7 @@ class TxtReporter(Reporter):
             lines.append("-" * 60)
             for query, items in group_by_query(report.findings).items():
                 lines.append(
-                    f"\n[{strip_ansi(items[0].severity)}] {strip_ansi(query)} "
+                    f"\n[{_one_line(items[0].severity)}] {_one_line(query)} "
                     f"({len(items)} finding(s))"
                 )
                 lines.extend(_format_finding_line(f) for f in items)
