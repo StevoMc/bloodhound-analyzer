@@ -8,7 +8,7 @@ from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import MIN_VALID_LASTLOGON_TS
 from utils.formatting import print_critical, print_finding, print_no_findings
-from utils.timestamp import describe_lastlogon
+from utils.timestamp import _now, describe_lastlogon
 
 
 @register_query("krbtgt_password", critical=True)
@@ -58,7 +58,7 @@ class KrbtgtPasswordQuery(BaseQuery):
                 return
 
             last_set = datetime.fromtimestamp(ts, tz=UTC)
-            age_days = (datetime.now(tz=UTC) - last_set).days
+            age_days = (_now() - last_set).days
             stamp = last_set.strftime("%Y-%m-%d")
 
             if age_days > self.WARN_DAYS:
