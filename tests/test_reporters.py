@@ -2,8 +2,11 @@
 
 import csv
 import json
+import os
 import re
+import stat
 import sys
+import threading
 from collections.abc import Mapping
 from html.parser import HTMLParser
 from pathlib import Path
@@ -27,6 +30,8 @@ from utils.reporters import (
     TxtReporter,
 )
 from utils.reporters.base import (
+    atomic_write_bytes,
+    atomic_write_text,
     safe_filename,
     strip_ansi,
 )
@@ -938,3 +943,192 @@ def test_json_preserves_rtl_override_and_unicode_as_data(tmp_path: Path):
     first = loaded["findings"][0]  # type: ignore[index]  # asserted dict shape
     assert first["title"] == payload
     assert len(first["source"]) == 256
+
+
+# ---------------------------------------------------------------------------
+# Atomic writes — temp hygiene, permissions, symlinks, races
+# ---------------------------------------------------------------------------
+
+
+def _temp_leftovers(directory: Path) -> list[Path]:
+    return sorted(directory.glob(".tmp-*"))
+
+
+def test_atomic_write_cleans_temp_on_encode_error(tmp_path: Path):
+    """A1 (base.py:37-40): an unencodable field must not leave a temp file."""
+    target = tmp_path / "report.txt"
+    with pytest.raises(UnicodeEncodeError):
+        atomic_write_text(target, "lone surrogate: \udcff")
+    assert not target.exists()
+    assert _temp_leftovers(tmp_path) == []
+
+
+def test_atomic_write_cleans_temp_on_keyboard_interrupt(tmp_path: Path, monkeypatch):
+    """B6/A6 (base.py:37): ``except Exception`` never saw a ``BaseException``,
+    so Ctrl-C mid-write left a ``.tmp-*`` file in the operator's report dir."""
+
+    def _interrupt(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        atomic_write_text(tmp_path / "report.txt", "payload")
+    assert _temp_leftovers(tmp_path) == []
+
+
+def test_atomic_write_text_is_owner_only(tmp_path: Path):
+    """[REG] mkstemp+os.replace must keep the 0600 mode of the temp file."""
+    target = tmp_path / "report.txt"
+    atomic_write_text(target, "secret")
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_atomic_write_bytes_writes_0600(tmp_path: Path):
+    """A2 (base.py:45-54). NOTE: ``atomic_write_bytes`` has zero callers today
+    — kept per AGENTS.md ("mention pre-existing dead code, do not delete")."""
+    target = tmp_path / "blob.bin"
+    atomic_write_bytes(target, b"\x00\xff binary")
+    assert target.read_bytes() == b"\x00\xff binary"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert _temp_leftovers(tmp_path) == []
+
+
+def test_atomic_write_bytes_cleans_temp_on_failure(tmp_path: Path, monkeypatch):
+    """A2, failure half: the byte writer needs the same temp hygiene."""
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", _boom)
+    with pytest.raises(OSError, match="replace failed"):
+        atomic_write_bytes(tmp_path / "blob.bin", b"data")
+    assert _temp_leftovers(tmp_path) == []
+
+
+def test_atomic_write_replaces_symlink_without_following(tmp_path: Path):
+    """A3 [REG]: a planted symlink must not become a write-through to a secret."""
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SECRET", encoding="utf-8")
+    target = tmp_path / "report.txt"
+    target.symlink_to(secret)
+
+    atomic_write_text(target, "report body")
+
+    assert secret.read_text(encoding="utf-8") == "SECRET"
+    assert not target.is_symlink()
+    assert target.read_text(encoding="utf-8") == "report body"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_atomic_write_is_atomic_under_thread_race(tmp_path: Path):
+    """A4 [REG]: concurrent writers leave exactly one complete payload."""
+    target = tmp_path / "report.txt"
+    payloads = [f"payload-{i}-" + "x" * 20_000 for i in range(8)]
+    barrier = threading.Barrier(len(payloads))
+
+    def _write(body: str) -> None:
+        barrier.wait()
+        atomic_write_text(target, body)
+
+    threads = [threading.Thread(target=_write, args=(body,)) for body in payloads]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert target.read_text(encoding="utf-8") in payloads
+    assert _temp_leftovers(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# Output-directory resolution and filename safety
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_output_dir_default_creates_timestamped_dir(tmp_path: Path, monkeypatch):
+    """P1 (writer.py:39-40): the ``--output-dir``-less branch."""
+    import datetime as dt
+
+    from utils.reporters.writer import resolve_output_dir
+
+    monkeypatch.chdir(tmp_path)
+    fixed = dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.UTC)
+    created = resolve_output_dir(None, now=fixed)
+    assert created == tmp_path / "bh-report-20260102T030405Z"
+    assert created.is_dir()
+
+
+def test_resolve_output_dir_rejects_file_target(tmp_path: Path):
+    """P2 (writer.py:44): an existing non-directory must be refused."""
+    from utils.reporters.writer import OutputDirError, resolve_output_dir
+
+    target = tmp_path / "not-a-dir"
+    target.write_text("x", encoding="utf-8")
+    with pytest.raises(OutputDirError, match="not a directory"):
+        resolve_output_dir(str(target))
+
+
+def test_resolve_output_dir_rejects_symlink_default_name(tmp_path: Path, monkeypatch):
+    """P3 (writer.py:46): a symlink planted at the auto-timestamp name."""
+    import datetime as dt
+
+    from utils.reporters.writer import OutputDirError, resolve_output_dir
+
+    monkeypatch.chdir(tmp_path)
+    real = tmp_path / "real"
+    real.mkdir()
+    fixed = dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.UTC)
+    (tmp_path / "bh-report-20260102T030405Z").symlink_to(real, target_is_directory=True)
+    with pytest.raises(OutputDirError, match="must not be a symlink"):
+        resolve_output_dir(None, now=fixed)
+
+
+def test_resolve_output_dir_rejects_explicit_symlink_dir(tmp_path: Path):
+    """B8/P4 (writer.py:37 vs 45-46): ``.resolve()`` dereferenced the symlink
+    *before* the ``is_symlink()`` guard ran, so the guard was dead for the
+    explicit ``--output-dir`` branch the docstring promises to protect."""
+    from utils.reporters.writer import OutputDirError, resolve_output_dir
+
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(OutputDirError, match="must not be a symlink"):
+        resolve_output_dir(str(link))
+
+
+def test_resolve_output_dir_accepts_an_empty_real_dir(tmp_path: Path):
+    """The guards above must not reject the ordinary case."""
+    from utils.reporters.writer import resolve_output_dir
+
+    target = tmp_path / "out"
+    target.mkdir()
+    assert resolve_output_dir(str(target)) == target.resolve()
+
+
+def test_report_writer_rejects_unknown_format():
+    """P5 (writer.py:85)."""
+    from utils.reporters.writer import ReportWriter
+
+    with pytest.raises(ValueError, match="Unknown report format"):
+        ReportWriter(["bogus"])
+
+
+def test_safe_filename_defeats_traversal_and_hidden_files():
+    """P6 [REG]: query names reach a filename."""
+    assert safe_filename("../../etc/passwd") == "etc_passwd"
+    assert safe_filename("..") == "report"
+    assert safe_filename("") == "report"
+    assert safe_filename(".hidden") == "hidden"
+    assert safe_filename("a\x00b") == "a_b"
+    assert safe_filename("/absolute/path") == "absolute_path"
+    assert "/" not in safe_filename("a/b/c") and "\\" not in safe_filename("a\\b")
+
+
+def test_safe_filename_truncation_can_collide_on_long_prefixes():
+    """P7: names are capped at 120 chars, so two queries sharing a long prefix
+    would overwrite each other's CSV. Theoretical only — registry names are
+    short and unique — recorded so the cap is a known trade-off."""
+    prefix = "q" * 120
+    assert safe_filename(prefix + "_alpha") == safe_filename(prefix + "_beta")
+    assert len(safe_filename(prefix + "_alpha")) == 120
