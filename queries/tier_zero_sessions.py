@@ -24,6 +24,7 @@ class TierZeroSessionsQuery(BaseQuery):
         query = f"""
         MATCH (c:Computer{self.domain_filter})-[:HasSession]->(u:User{self.domain_filter})
         WHERE coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'
+        AND NOT coalesce(c.system_tags, '') CONTAINS 'admin_tier_0'
         RETURN DISTINCT u.name, c.name, c.operatingsystem, u.owned, c.owned
         ORDER BY u.name ASC, c.name ASC
         """
@@ -33,7 +34,9 @@ class TierZeroSessionsQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            user_name, comp_name, os_name, u_owned, c_owned = row[:5]
+            # tuple() first: a py2neo Record raises TypeError when sliced, and
+            # process_rows' allow-list swallows that into a dropped row.
+            user_name, comp_name, os_name, u_owned, c_owned = tuple(row)[:5]
             if user_name is None or comp_name is None:
                 return
             # ``flags`` is reserved for badges/markers (OWNED, ADMIN, ...);

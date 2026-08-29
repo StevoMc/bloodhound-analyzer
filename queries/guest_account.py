@@ -31,20 +31,37 @@ class GuestAccountQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            name, domain, enabled, owned = row[:4]
+            # tuple() first: a py2neo Record raises TypeError when sliced, and
+            # process_rows' allow-list swallows that into a dropped row.
+            name, domain, enabled, owned = tuple(row)[:4]
             if name is None:
                 return
-            label = f"{name} (domain {domain})" if domain else name
+            # The domain belongs in the structured field, not glued into the
+            # principal name, so reports can correlate on ``source``.
+            domain_text = domain if isinstance(domain, str) else ""
             # Neo4j returns Python booleans here; bhqc.py's original
             # ``== "TRUE"`` check was wrong and always reported "disabled".
             if enabled is True:
                 print_critical(
                     "Guest account is ENABLED",
-                    source=label,
+                    source=name,
+                    domain=domain_text,
                     flags=["OWNED"] if owned else None,
                 )
             else:
-                print_finding("Guest account", label, status="disabled")
+                # An uncollected ``enabled`` is not evidence the account is
+                # disabled; claiming so on a critical check is a false assurance.
+                status = "disabled" if enabled is False else "unknown"
+                # Explicit tier: the query is registered critical, so without
+                # this a correctly disabled Guest counted toward critical_total
+                # and tripped ``--fail-on critical`` on a hardened domain.
+                print_finding(
+                    "Guest account",
+                    name,
+                    status=status,
+                    severity="info",
+                    domain=domain_text,
+                )
 
         self.process_rows(
             results,
