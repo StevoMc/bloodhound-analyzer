@@ -11,8 +11,11 @@ instead of N separate transactions.
 
 from __future__ import annotations
 
+import logging
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 
 from prettytable import PrettyTable
 
@@ -20,8 +23,23 @@ from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import DOMAIN_ADMIN_RIDS_RE
 
+logger = logging.getLogger(__name__)
+
 _SECS_PER_DAY = 86400
 _PWD_AGE_BUCKET_YEARS = (1, 2, 5, 10)
+
+# ``BaseQuery`` keeps only the Cypher selector it built, never the raw --domain
+# value, and the table has to name the population it counted. The shape is
+# fixed by ``BaseQuery._build_domain_filter`` and the value inside it has
+# already passed the ``[A-Za-z0-9._-]`` allow-list.
+_DOMAIN_VALUE_RE = re.compile(r'\{domain: "([^"]+)"\}')
+
+# ``kind`` under which an unreadable aggregate is filed in BaseQuery.failures.
+# Nothing on this branch reads that record: the only thing an operator sees is
+# the line execute() prints below, and main.py captures the transcript carrying
+# it only when "txt" is among --report, so ``--quiet -r json`` exits 0 with a
+# table of zeroes. Wave 3 adds the consumer that turns it into an exit code.
+_STAT_FAILURE = "stats"
 
 
 @dataclass(frozen=True)
@@ -41,20 +59,70 @@ def _pwd_key(years: int) -> str:
     return f"pwd_gt_{years}y"
 
 
+# Column order of the batched :User statement below. ``_first_row_as_dict``
+# maps keys onto a non-dict row by ``enumerate``, so this tuple has to mirror
+# that statement's RETURN aliases exactly; swapping two entries would print
+# one count under the other's label with nothing to show for it.
+_USER_COUNT_KEYS: tuple[str, ...] = (
+    "users_all",
+    "users_enabled",
+    "users_disabled",
+    "stale_all",
+    "stale_enabled",
+    "users_spn",
+    "users_asrep",
+    *(_pwd_key(y) for y in _PWD_AGE_BUCKET_YEARS),
+)
+
+
 # Declarative table layout. Adding/removing rows requires no other changes.
 _STAT_SPECS: tuple = (
     _StatRow("All users", "users_all"),
     _StatRow("All users (enabled)", "users_enabled", "users_all"),
     _StatRow("All users (disabled)", "users_disabled", "users_all"),
-    _StatRow("Users with 'domain admins' rights", "users_da", "users_enabled"),
+    _StatRow("Users with 'domain admins' rights (enabled only)", "users_da", "users_enabled"),
     _StatRow("Not logged (all) since 6 months", "stale_all", "users_all"),
     _StatRow("Not logged (enabled) since 6 months", "stale_enabled", "users_enabled"),
     *(_StatRow(_pwd_label(y), _pwd_key(y), "users_enabled") for y in _PWD_AGE_BUCKET_YEARS),
-    _StatRow("Users with SPN", "users_spn", "users_enabled"),
-    _StatRow("Users with AS REP ROAST", "users_asrep", "users_enabled"),
+    # Enabled-only on purpose: the denominator is users_enabled, and neither
+    # Kerberoasting nor AS-REP roasting works against a disabled account, so a
+    # disabled SPN holder is neither in the population nor a finding. Counting
+    # every user against users_enabled printed GHOST.CORP at 50% for an
+    # exposure of 0, and reaches >100% as soon as most users are disabled.
+    _StatRow("Users with SPN (enabled only)", "users_spn", "users_enabled"),
+    _StatRow("Users with AS REP ROAST (enabled only)", "users_asrep", "users_enabled"),
     _StatRow("All Computers", "computers_all"),
     _StatRow("LAPS Computers", "computers_laps", "computers_all"),
 )
+
+
+def _column(row: Any, index: int) -> Any:
+    """Positional read that survives a row shape without that column.
+
+    A bare ``row[i]`` (and the ``len(row)`` guarding it) raised straight out of
+    ``execute()`` for any row that is not a sized sequence.
+    """
+    try:
+        return row[index]
+    except (TypeError, IndexError, KeyError):
+        return None
+
+
+def _read_int(value: Any) -> tuple[int, str | None]:
+    """Coerce one Cypher aggregate, and say why when it could not be read.
+
+    ``core.print_stats`` runs after every other query and before a single
+    report is written, so the unguarded ``int(...)`` this replaces threw the
+    whole run's findings away over one unexpected cell. Containment is right,
+    but ``0`` is indistinguishable from a genuine zero, so the reason travels
+    with the value instead of being dropped on the floor.
+    """
+    if value is None:
+        return 0, "missing"
+    try:
+        return int(value), None
+    except (TypeError, ValueError):
+        return 0, f"unreadable {type(value).__name__}"
 
 
 def _format_pct(part: int, total: int) -> float | str:
@@ -65,11 +133,24 @@ def _format_pct(part: int, total: int) -> float | str:
 
 @register_query("stats")
 class StatsQuery(BaseQuery):
-    title = "Statistics (all domains)"
+    title = "Statistics"
 
     def execute(self) -> None:
         counts = self._gather_counts()
-        print(self._build_table(counts))
+        print(self._build_table(counts, self._scope()))
+        # A table of zeroes and a clean run is the failure mode this reports:
+        # every cell that could not be read is named here and in self.failures.
+        unreadable = [reason for kind, reason in self.failures if kind == _STAT_FAILURE]
+        if unreadable:
+            print(
+                f"[!] {len(unreadable)} statistic(s) could not be read; "
+                f"the table above is incomplete: " + ", ".join(unreadable)
+            )
+
+    def _scope(self) -> str:
+        """Name the population these counts cover."""
+        match = _DOMAIN_VALUE_RE.search(self.domain_filter)
+        return match.group(1) if match else "all domains"
 
     # ----- data gathering -------------------------------------------------
 
@@ -77,10 +158,19 @@ class StatsQuery(BaseQuery):
         counts: dict[str, int] = {}
         counts.update(self._gather_user_counts())
         counts.update(self._gather_computer_counts())
+        # The member carries the filter, not the group: every other row counts
+        # users *of* the filtered domain, and a domain's own users hold DA in a
+        # parent domain across a trust. Scoping the group instead would put a
+        # numerator from one population over a denominator from another.
+        # ``enabled`` on the numerator too: the denominator is users_enabled, and
+        # counting disabled DAs against it put GHOST.CORP at 200% the moment the
+        # filter above started working.
         counts["users_da"] = self._scalar(
-            f"MATCH (n:Group)<-[:MemberOf*1..]-(m:User) "
+            f"MATCH (n:Group)<-[:MemberOf*1..]-(m:User{self.domain_filter}) "
             f'WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}" '
-            f"RETURN count(DISTINCT m)"
+            f"AND m.enabled = TRUE "
+            f"RETURN count(DISTINCT m)",
+            "users_da",
         )
         return counts
 
@@ -93,19 +183,9 @@ class StatsQuery(BaseQuery):
             f"THEN 1 ELSE 0 END) AS {_pwd_key(y)}"
             for y in _PWD_AGE_BUCKET_YEARS
         )
-        keys: list[str] = [
-            "users_all",
-            "users_enabled",
-            "users_disabled",
-            "stale_all",
-            "stale_enabled",
-            "users_spn",
-            "users_asrep",
-            *(_pwd_key(y) for y in _PWD_AGE_BUCKET_YEARS),
-        ]
         query = f"""
         WITH datetime().epochseconds AS now
-        MATCH (u:User)
+        MATCH (u:User{self.domain_filter})
         RETURN count(u) AS users_all,
              sum(CASE WHEN u.enabled = TRUE THEN 1 ELSE 0 END) AS users_enabled,
              sum(CASE WHEN u.enabled = FALSE THEN 1 ELSE 0 END) AS users_disabled,
@@ -116,15 +196,19 @@ class StatsQuery(BaseQuery):
                        AND NOT u.lastlogon IN [-1.0, 0.0]
                        AND u.lastlogon < (now - (180 * {_SECS_PER_DAY}))
                       THEN 1 ELSE 0 END) AS stale_enabled,
-             sum(CASE WHEN u.hasspn = TRUE THEN 1 ELSE 0 END) AS users_spn,
-             sum(CASE WHEN u.dontreqpreauth = TRUE THEN 1 ELSE 0 END) AS users_asrep,
+             sum(CASE WHEN u.enabled = TRUE
+                       AND u.hasspn = TRUE
+                      THEN 1 ELSE 0 END) AS users_spn,
+             sum(CASE WHEN u.enabled = TRUE
+                       AND u.dontreqpreauth = TRUE
+                      THEN 1 ELSE 0 END) AS users_asrep,
              {pwd_buckets}
         """
-        return self._first_row_as_dict(query, keys)
+        return self._first_row_as_dict(query, _USER_COUNT_KEYS)
 
     def _gather_computer_counts(self) -> dict[str, int]:
-        query = """
-        MATCH (c:Computer)
+        query = f"""
+        MATCH (c:Computer{self.domain_filter})
         RETURN count(c) AS computers_all,
                sum(CASE WHEN c.haslaps = TRUE THEN 1 ELSE 0 END) AS computers_laps
         """
@@ -133,8 +217,9 @@ class StatsQuery(BaseQuery):
     # ----- rendering ------------------------------------------------------
 
     @staticmethod
-    def _build_table(counts: dict[str, int]) -> PrettyTable:
+    def _build_table(counts: dict[str, int], scope: str) -> PrettyTable:
         table = PrettyTable()
+        table.title = f"Statistics ({scope})"
         table.field_names = ["Description", "Percentage", "Total"]
         for spec in _STAT_SPECS:
             value = counts.get(spec.count_key, 0)
@@ -148,22 +233,22 @@ class StatsQuery(BaseQuery):
 
     # ----- low-level helpers ---------------------------------------------
 
-    def _scalar(self, query: str) -> int:
+    def _int_cell(self, key: str, value: Any) -> int:
+        """Coerce one aggregate, recording the loss instead of swallowing it."""
+        count, reason = _read_int(value)
+        if reason is not None:
+            self.failures.append((_STAT_FAILURE, f"{key}: {reason}"))
+            logger.warning("Statistic %s could not be read: %s", key, reason)
+        return count
+
+    def _scalar(self, query: str, key: str) -> int:
         rows = self.run_query(query)
         if not rows:
             return 0
         first = rows[0]
         if isinstance(first, dict):
-            value = next(iter(first.values()), 0)
-        else:
-            try:
-                value = first[0]
-            except (TypeError, IndexError):
-                return 0
-        try:
-            return int(value or 0)
-        except (TypeError, ValueError):
-            return 0
+            return self._int_cell(key, next(iter(first.values()), None))
+        return self._int_cell(key, _column(first, 0))
 
     def _first_row_as_dict(self, query: str, keys: Iterable[str]) -> dict[str, int]:
         key_list = list(keys)
@@ -172,5 +257,5 @@ class StatsQuery(BaseQuery):
             return dict.fromkeys(key_list, 0)
         first = rows[0]
         if isinstance(first, dict):
-            return {k: int(first.get(k, 0) or 0) for k in key_list}
-        return {k: int(first[i] or 0) if i < len(first) else 0 for i, k in enumerate(key_list)}
+            return {k: self._int_cell(k, first.get(k)) for k in key_list}
+        return {k: self._int_cell(k, _column(first, i)) for i, k in enumerate(key_list)}
