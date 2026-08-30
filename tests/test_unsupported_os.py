@@ -59,7 +59,7 @@ probes it with a ``\\b`` pattern of its own rather than with production's.
 **Round 5 closes the fourth evasion and keeps that property.** Round 4's text
 said a code point one position *inside* a token could not be closed by any
 pattern over the raw attribute. Half of that was true — see the two numbered
-paragraphs above :data:`RESIDUE_NOT_CLOSABLE_BY_A_PATTERN` — and half of it was
+paragraphs above :data:`RESIDUE_THE_SHIPPED_PATTERN_LEAVES` — and half of it was
 measurably false, and the suite certified both halves by asserting the ZWSP case
 ``False``. The false half is now closed by ``[^\\x20-\\x7E]*`` between the
 characters of the brand and of every fragment: measured 2026-08-30 against the
@@ -67,7 +67,8 @@ live server with all 286719 assigned non-surrogate code points inserted inside
 the brand and inside the version token, 573438 probes, the class leaves 95
 hiding where nothing left 286719 and ``[\\p{M}\\p{Cf}]*`` leaves 284391 — and
 those 95 are exactly the printable ASCII characters, each of which draws a
-glyph. It is spelled in ASCII rather than as a property class for the same
+glyph *on its own* — which round 6 had to qualify, below. It is spelled in
+ASCII rather than as a property class for the same
 reason the boundaries are: a property class reads the JRE's table, and that
 table calls 294 of this CPython's 2620 marks and format characters unassigned
 while calling two of its non-marks marks. So
@@ -77,8 +78,10 @@ patterns, and the calibration still does not matter.
 The agreement sweep was re-run against the interleaved patterns and widened:
 every assigned non-surrogate code point in every plane, in six positions of
 "Windows XP Professional", 1720314 probes against each of the two shipped
-patterns and 3440628 in all, plus all 119 corpus values in this module — 0
-divergences from the live server.
+patterns and 3440628 in all, plus every corpus value in this module — 0
+divergences from the live server. Re-run against the round-6 patterns on
+2026-08-30: the same 3440628 probes plus all 135 distinct corpus values, 0
+divergences.
 
 Three round-5 corrections to the machinery above. :func:`_java_word_view`'s
 stand-ins are printable ASCII, which nothing could observe until this class
@@ -87,6 +90,35 @@ carries a ``\\b``. :func:`_as_python_pattern` refuses an inline flag it was
 never taught instead of dropping it — ``(?isx)``, ``(?ism)`` and ``(?ius)`` all
 translated as ``(?is)``. And a character class is re-emitted item by item
 rather than byte by byte, so ``\\x7E`` no longer becomes ``\\x7Ee``.
+
+**Round 6 closes a fifth, corrects two numbers, and rejects the fix it was
+handed.** Round 5's residue paragraph 2 called the surviving 95 "every one of
+which draws a glyph". That is true of one code point inserted alone and false
+of a *run*: ``Windo\\x1b[0mws XP Professional`` answered ``False`` while
+rendering as "Windows XP Professional" on any VT-capable console, because ESC
+is absorbed and the printable-ASCII ``[0m`` behind it breaks the literal.
+ANSI-as-invisible is live in this repo — ``txt_reporter`` strips SGR — so the
+interleave now absorbs a whole CSI sequence as well.
+
+The alternation it was handed to do that with,
+``(?:\\x1b\\[[0-9;]*[A-Za-z]|[^\\x20-\\x7E])*``, is **wrong**, and adopting it
+unmeasured would have been this round's worst outcome. Java compiles a
+single-class ``*`` to an iterative loop and an alternation ``*`` to a recursive
+one: on the live server that spelling raises ``StackOverFlowError`` on every
+trial at a run of 3000 absorbed code points and above — needing no ESC at all —
+and the error is raised for the *statement*, so one hostile ``operatingsystem``
+value would drop every genuine end-of-life host in the domain. The shipped spelling is possessive,
+which is stack-safe at 64000 and — because giving the group back a repetition
+can only leave an ESC or a non-printable-ASCII code point where a
+printable-ASCII literal must match — cannot change any answer. Re-measured
+against the live server over all 286719 assigned non-surrogate code points at
+all 24 insertion indices: 913 flips before and 913 after, the same set, none of
+them non-ASCII.
+
+The two corrected numbers are the confusable surface (823, not 625) and what
+Cypher does with ``\\xHH`` — see
+:func:`test_the_confusable_surface_is_the_size_this_module_says_it_is` and
+:func:`test_the_cypher_literal_doubles_every_backslash`.
 """
 
 from __future__ import annotations
@@ -104,6 +136,8 @@ import pytest
 from py2neo.cypher import Record
 
 from queries.unsupported_os import (
+    _EOL_FRAGMENTS,
+    _EOL_PRODUCT_LINES,
     _ESU_DEADLINES,
     _ESU_ONLY_PATTERN,
     _ESU_ONLY_REGEX,
@@ -455,7 +489,7 @@ INVISIBLE_MARK_CASES: tuple[tuple[str, str, bool], ...] = (
 # "NDOWS XP" still sitting, asserted ``False``, described only as a statement
 # about ``(?i)``. It is that too — but it is first a value the server does not
 # flag, so it now sits with the other substitutions in
-# :data:`RESIDUE_NOT_CLOSABLE_BY_A_PATTERN`, where the miss is the heading. The
+# :data:`RESIDUE_THE_SHIPPED_PATTERN_LEAVES`, where the miss is the heading. The
 # ``(?i)``-fidelity half it was doing double duty for is pinned on its own by
 # :func:`test_the_stand_in_folds_case_the_way_java_does_and_re_fullmatch_does_not`.
 WORD_BOUNDARY_CASES: tuple[tuple[str, str, bool], ...] = (
@@ -831,6 +865,43 @@ def test_the_guard_stands_down_for_a_pattern_that_cannot_read_that_table() -> No
         assert esu_matches(value) is False, value
 
 
+# Written out here rather than read off :data:`_JRE_TABLE_SENSITIVE`, because a
+# test parametrised over that tuple loses a case when an entry is deleted
+# instead of failing on it: deleting ``\p{`` left all 2211 tests of round 5
+# green, and the round-4 assurance that "re-introduce one and the guard re-arms
+# on its own" rested on that entry. Each pattern below is a construct whose
+# answer comes out of the engine's Unicode table rather than out of the pattern
+# text, so each must re-arm :class:`UnmeasuredCodePoint` and ``MEASURED_NON_ASCII``.
+TABLE_READING_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"(?is).*\bwindows\b.*", "word boundary"),
+    (r"(?is).*\Bwindows.*", "non-boundary"),
+    (r"(?is).*\w+windows.*", "word character"),
+    (r"(?is).*\W+windows.*", "non-word character"),
+    (r"(?is).*\d+windows.*", "digit"),
+    (r"(?is).*\D+windows.*", "non-digit"),
+    (r"(?is).*\s+windows.*", "whitespace"),
+    (r"(?is).*\S+windows.*", "non-whitespace"),
+    (r"(?is).*[\p{M}\p{Cf}]*windows.*", "property class"),
+    (r"(?ius).*windows.*", "UNICODE_CASE, a flag rather than a token"),
+)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [pattern for pattern, _label in TABLE_READING_PATTERNS],
+    ids=[label for _pattern, label in TABLE_READING_PATTERNS],
+)
+def test_every_construct_that_reads_the_jre_table_re_arms_the_guard(pattern: str) -> None:
+    """The calibration is dormant, not deleted, and this is what wakes it.
+
+    Both shipped patterns answer ``False`` to
+    :func:`reads_the_jre_unicode_table`, which is why no measurement is demanded
+    of them. That is only safe while the predicate still recognises every way
+    back in.
+    """
+    assert reads_the_jre_unicode_table(pattern), pattern
+
+
 def test_no_corpus_sample_carries_an_unmeasured_code_point() -> None:
     """The measured region is the whole of ASCII plus a named list, so this is
     what stops the next sample being added on a guess."""
@@ -843,7 +914,7 @@ def test_no_corpus_sample_carries_an_unmeasured_code_point() -> None:
         *(value for _label, value, _expected in WORD_BOUNDARY_CASES),
         *(value for _label, value, _expected in INVISIBLE_MARK_CASES),
         *(value for _label, value, _expected in INSIDE_TOKEN_CASES),
-        *(value for _label, value, _expected in RESIDUE_NOT_CLOSABLE_BY_A_PATTERN),
+        *(value for _label, value, _expected in RESIDUE_THE_SHIPPED_PATTERN_LEAVES),
     ]
     for value in corpora:
         assert not _unmeasured(value), (value, sorted(_unmeasured(value)))
@@ -966,7 +1037,11 @@ def test_the_boundaries_are_an_ascii_class_and_not_a_word_boundary() -> None:
 
 
 def test_the_absorbed_class_is_the_complement_of_printable_ascii() -> None:
-    """Which is what makes the inside-token fix complete instead of partial.
+    """The second of the interleave's two branches, and the one that carries it.
+
+    Single code points are all this branch sees — the CSI branch beside it needs
+    three characters before it matches anything — so this test is about the
+    class alone.
 
     ``[\\p{M}\\p{Cf}]`` is the obvious class and it is the wrong one twice
     over: it absorbs only what the server's Unicode 10 table already
@@ -1008,6 +1083,71 @@ def test_the_class_between_the_characters_is_load_bearing(value: str) -> None:
     assert not _matches(without, value), value
 
 
+def test_the_interleave_repeats_rather_than_admitting_one_code_point() -> None:
+    """MEDIUM 1: ``*`` -> ``?`` survived all 2211 tests of round 5.
+
+    Every inside-token row round 5 wrote inserts exactly one code point, and its
+    only two-code-point row sits on a *supported* value expecting ``False``
+    either way, so the quantifier itself was never pinned — only the class was.
+    Under ``?`` a value carrying two invisible code points in one gap goes
+    straight back to hiding. Measured server-side on 2026-08-30 in both
+    directions: ``True`` under the shipped quantifier, ``False`` under ``?``.
+    """
+    assert _INVISIBLE.endswith("*+"), _INVISIBLE
+    once = _UNSUPPORTED_OS_PATTERN.replace(_INVISIBLE, _INVISIBLE[:-2] + "?")
+    assert once != _UNSUPPORTED_OS_PATTERN, "the mutant is not the shipped pattern"
+    assert _matches(once, "Windows XP Professional"), "the mutant is still a working pattern"
+    assert _matches(once, "Windo\u200bws XP Professional"), "and still absorbs one code point"
+    for value in (
+        "Windo\u200b\u0300ws XP Professional",
+        "Windows X\u200b\u0300P Professional",
+        "Windows Server 20\u200b\u030003",
+    ):
+        assert server_matches(value), value
+        assert not _matches(once, value), value
+
+
+def test_the_interleave_is_possessive_and_that_changes_no_answer() -> None:
+    """MEDIUM 2's fix, corrected. The greedy spelling kills the whole statement.
+
+    Java compiles a single-class ``*`` to an iterative loop and an alternation
+    ``*`` to a recursive one, so ``(?:\\x1b\\[[0-9;]*[A-Za-z]|[^\\x20-\\x7E])*``
+    — the spelling this round was handed — raises ``StackOverFlowError`` on the
+    live server, and needs no ESC to do it: every trial at a run of 3000
+    zero-width spaces failed and none at 2000 did, the boundary moving with
+    whatever stack the query thread has left. The error is raised for the
+    *statement*, not the row, so one hostile ``operatingsystem`` value would
+    drop every genuine end-of-life host in the domain — strictly worse than the
+    evasion the branch closes. The possessive spelling answers the same value at
+    64000 code points in under 0.004s.
+
+    It is free, and this is why: giving the group back a repetition can only
+    leave the next input character an ESC or a code point outside printable
+    ASCII, and every gap is followed by a printable-ASCII literal, so a shorter
+    match can never succeed where the longest one failed. Measured rather than
+    argued: on the live server the two spellings answer identically over all
+    286719 assigned non-surrogate code points at two insertion sites, over runs
+    of 2 to 8 of them, and over every corpus value here — 573589 probes, 0
+    divergences. Asserted below over every value in this module.
+    """
+    assert _INVISIBLE.endswith(")*+"), _INVISIBLE
+    greedy = _UNSUPPORTED_OS_PATTERN.replace(_INVISIBLE, _INVISIBLE[:-1])
+    assert greedy != _UNSUPPORTED_OS_PATTERN, "the mutant is not the shipped pattern"
+    values = [
+        *END_OF_LIFE,
+        *(value for value, _eol in END_OF_LIFE_BY_PRODUCT_NAME),
+        *SUPPORTED,
+        *ESU_ONLY,
+        *(value for _label, value, _expected in LINE_TERMINATOR_CASES),
+        *(value for _label, value, _expected in INVISIBLE_MARK_CASES),
+        *(value for _label, value, _expected in WORD_BOUNDARY_CASES),
+        *(value for _label, value, _expected in INSIDE_TOKEN_CASES),
+        *(value for _label, value, _expected in RESIDUE_THE_SHIPPED_PATTERN_LEAVES),
+    ]
+    for value in values:
+        assert _matches(greedy, value) is _matches(_UNSUPPORTED_OS_PATTERN, value), value
+
+
 # HIGH 3 — an invisible code point one position *inside* a token.
 #
 # Round 4 filed this as impossible: "no pattern over the raw attribute can close
@@ -1029,6 +1169,16 @@ def test_the_class_between_the_characters_is_load_bearing(value: str) -> None:
 # format characters that JRE calls 294 unassigned, and it calls two of CPython's
 # non-marks (U+1CF2, U+1CF3) marks. The skew runs both ways, which is why the
 # shipped class is spelled in ASCII and reads no Unicode table at all.
+#
+# Round 6 adds the two things round 5's rows could not see. Every row round 5
+# wrote inserts exactly *one* code point, so the quantifier was pinned only as
+# far as "at least one": mutating it to ``?`` survived all 2211 tests while a
+# two-code-point run went straight back to hiding. And ESC is absorbed but the
+# printable-ASCII bytes behind it are not, so an SGR sequence hid a host that a
+# VT-capable console still draws as "Windows XP Professional" — which this repo
+# treats as live, not hypothetical, since ``txt_reporter`` strips SGR before it
+# writes. Both families are rows below, and both were measured against the live
+# server on 2026-08-30 with the value and the pattern bound as parameters.
 INSIDE_TOKEN_CASES: tuple[tuple[str, str, bool], ...] = (
     ("a mark splitting the brand", "Windo\u0300ws XP Professional", True),
     ("a zero-width space inside the brand", "Windo\u200bws XP Professional", True),
@@ -1042,10 +1192,28 @@ INSIDE_TOKEN_CASES: tuple[tuple[str, str, bool], ...] = (
     ("a mark inside a product line", "Windows Home Se\u0300rver 2011", True),
     ("an ASCII control inside the brand", "Windo\x0bws XP Professional", True),
     ("a tag character inside the brand", "Windo\U000e0055ws XP Professional", True),
+    # MEDIUM 1. Every row above inserts exactly one code point, and so does not
+    # distinguish ``*`` from ``?``: with the quantifier mutated to ``?`` all
+    # 2211 tests passed and a *two*-code-point run went back to hiding. These
+    # three are what pin the repetition. Measured server-side 2026-08-30:
+    # ``True`` under the shipped quantifier, ``False`` under ``?``.
+    ("a two-code-point run inside the brand", "Windo\u200b\u0300ws XP Professional", True),
+    ("a two-code-point run inside the version", "Windows X\u200b\u0300P Professional", True),
+    ("a two-code-point run in a multi-digit version", "Windows Server 20\u200b\u030003", True),
+    # MEDIUM 2. ESC alone was always absorbed; the ``[0m`` behind it is
+    # printable ASCII and broke the literal, so these three were ``False`` while
+    # rendering as the release they name on any VT-capable console. The CSI
+    # branch of the interleave is what closes them.
+    ("an SGR sequence inside the brand", "Windo\x1b[0mws XP Professional", True),
+    ("an SGR sequence inside the version", "Windows X\x1b[0mP Professional", True),
+    ("an SGR sequence inside a product line", "Windows Home Se\x1b[0mrver 2011", True),
+    ("a cursor-movement CSI inside the brand", "Windo\x1b[1Cws XP Professional", True),
     # The class absorbs; it does not conjure. A supported release stays
     # supported however many invisible code points are pushed into it.
     ("no invisible run conjures a release", "Windo\u200b\u0300ws 11 Pro", False),
     ("nor one inside a supported version", "Windows Server 20\u200b19 Standard", False),
+    ("nor an SGR sequence inside a supported brand", "Windo\x1b[0mws 11 Pro", False),
+    ("nor one inside a supported version token", "Windows Server 20\x1b[0m19 Standard", False),
 )
 
 
@@ -1069,32 +1237,56 @@ def test_an_invisible_code_point_inside_a_token_cannot_hide_an_end_of_life_host(
 
 # What is genuinely left, stated so the next round can act on it rather than be
 # foreclosed by it. A residue note is a claim, and the claims here have now been
-# wrong twice, so each one carries what was measured, when, against which
-# engine, and what would have to change for it to become closable.
+# wrong in three consecutive rounds, so each one carries what was measured,
+# when, against which engine, and what would have to change for it to become
+# closable. The name is no longer "not closable by a pattern": that heading was
+# literally false for two rows below — ``(?ius)`` flips both — and a heading
+# outliving its paragraph is exactly the round-3 and round-4 failure mode this
+# table was rewritten twice to avoid.
 #
 # 1. SUBSTITUTION, not insertion. A regex over the raw attribute matches code
 #    points, and a confusable *is* a different code point: the brand literal is
 #    gone before any class can absorb anything. Measured 2026-08-30 against
-#    OpenJDK 11.0.27: 625 non-ASCII code points NFKC-fold to a single letter or
-#    digit of this pattern — fullwidth forms, superscripts, math alphanumerics —
-#    and the visually confusable set that folds to nothing at all (U+043E
-#    CYRILLIC SMALL LETTER O, U+03BF GREEK SMALL LETTER OMICRON, Cherokee,
-#    Deseret) is larger again and has no algorithmic definition.
+#    OpenJDK 11.0.27: 823 non-ASCII code points NFKC-normalise and casefold to a
+#    single alphanumeric of this pattern — fullwidth forms, superscripts, math
+#    alphanumerics — and the visually confusable set that folds to nothing at
+#    all (U+043E CYRILLIC SMALL LETTER O, U+03BF GREEK SMALL LETTER OMICRON,
+#    Cherokee, Deseret) is larger again and has no algorithmic definition. Round
+#    5 wrote 625 here, which no reading of the question produces, understating
+#    the surface by about a quarter; the reading that gives 823 is pinned by
+#    :func:`test_the_confusable_surface_is_the_size_this_module_says_it_is`.
 #    WHAT WOULD CLOSE IT: the value normalised — NFKC plus a confusables
 #    mapping — *before* it is matched. That is a step in front of the regex and
 #    not a property of it, so it belongs in the collector or in one shared
 #    helper every query calls; a round that adds one deletes this paragraph
-#    rather than restating it. ``(?ius)`` is not that step: measured over all 15
-#    distinct letters of this pattern it closes exactly three of the 625
-#    (U+0130, U+0131, U+017F — the first two are rows below) and buys them
-#    by making every case decision in this pattern read that table again — the dependency round 4
-#    removed and this round kept removed.
-# 2. INSERTION of a printable ASCII character: 95 code points, every one of
-#    which draws a glyph, so "Windo.ws XP" is not a value that reads as Windows
-#    XP to anybody. WHAT WOULD CHANGE IT: nothing in Unicode — only a renderer
-#    that hides a printable ASCII character, at which point the class widens to
-#    match whatever that renderer drops.
-RESIDUE_NOT_CLOSABLE_BY_A_PATTERN: tuple[tuple[str, str, bool], ...] = (
+#    rather than restating it. ``(?ius)`` is not that step: swept over all 29
+#    alphanumerics of the two shipped patterns it closes exactly three of the
+#    823 (U+0130, U+0131, U+017F — the first two are rows below) and buys them
+#    by making every case decision in this pattern read that table again, the
+#    dependency round 4 removed and every round since has kept removed.
+# 2. INSERTION of printable ASCII. 95 code points, and each of them inserted
+#    *alone* draws a glyph: "Windo.ws XP" is not a value that reads as Windows
+#    XP to anybody. Round 5 wrote that as a fact about renderers, which it is
+#    not — a *run* of printable ASCII behind an absorbed ESC is deleted by every
+#    VT-capable console — and the interleave now absorbs a whole CSI sequence
+#    for that reason. Three things are left of this half, and they are not the
+#    same kind of thing:
+#    (a) a CSI sequence that CONCEALS A PAYLOAD (``\x1b[8mZ\x1b[28m``). Not
+#        closable by any pattern: the concealed character is real text sitting
+#        between the literal's characters and nothing in the value tells it
+#        apart from a substitution. Measured 2026-08-30: ``False`` both before
+#        and after the CSI branch.
+#    (b) an ESC sequence of ANOTHER SHAPE — an OSC hyperlink
+#        (``\x1b]8;;…\x07``), a charset designator (``\x1b(B``), a CSI carrying
+#        an intermediate byte (``\x1b[0 q``). Closable, by widening the branch
+#        to the ECMA-48 grammar and adding the other introducers. Deliberately
+#        not done here: each addition is a new absorbing branch over an
+#        attacker-controlled value, and the one branch this round did add had to
+#        be re-measured for a JVM stack overflow before it was safe to ship.
+#    (c) a printable ASCII character inserted alone, where the original sentence
+#        was right. WHAT WOULD CHANGE IT: nothing in Unicode — only a renderer
+#        that hides a printable ASCII character.
+RESIDUE_THE_SHIPPED_PATTERN_LEAVES: tuple[tuple[str, str, bool], ...] = (
     ("a homoglyph inside the brand", "Wind\u043ews XP Professional", False),
     ("a fullwidth brand", "\uff37\uff49\uff4e\uff44\uff4f\uff57\uff53 XP", False),
     # Both halves of what round 4 filed only as a ``(?i)`` fidelity fact: the
@@ -1103,6 +1295,13 @@ RESIDUE_NOT_CLOSABLE_BY_A_PATTERN: tuple[tuple[str, str, bool], ...] = (
     ("a Turkish dotted I substituted for I", "W\u0130NDOWS XP", False),
     ("a Turkish dotless i substituted for i", "W\u0131ndows XP", False),
     ("a printable ASCII character inside the brand", "Windo.ws XP Professional", False),
+    # 2(a) and 2(b): what the CSI branch does not reach. Every one renders as
+    # "Windows XP Professional" on a VT-capable console and every one measured
+    # ``False`` on the live server on 2026-08-30, before and after the branch.
+    ("an SGR sequence concealing a payload", "Windo\x1b[8mZ\x1b[28mws XP Professional", False),
+    ("an OSC hyperlink inside the brand", "Windo\x1b]8;;x\x07ws XP Professional", False),
+    ("a charset designator inside the brand", "Windo\x1b(Bws XP Professional", False),
+    ("a CSI carrying an intermediate byte", "Windo\x1b[0 qws XP Professional", False),
     # Not hiding but forging: an insertion *beside* a token satisfies the ASCII
     # lookaround and rejoins two words into one the pattern reads. Pre-existing
     # and untouched by the interleave — under ``\b`` the 744 supplementary-plane
@@ -1126,27 +1325,79 @@ RESIDUE_NOT_CLOSABLE_BY_A_PATTERN: tuple[tuple[str, str, bool], ...] = (
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(value, expected) for _label, value, expected in RESIDUE_NOT_CLOSABLE_BY_A_PATTERN],
-    ids=[label for label, _value, _expected in RESIDUE_NOT_CLOSABLE_BY_A_PATTERN],
+    [(value, expected) for _label, value, expected in RESIDUE_THE_SHIPPED_PATTERN_LEAVES],
+    ids=[label for label, _value, _expected in RESIDUE_THE_SHIPPED_PATTERN_LEAVES],
 )
-def test_the_residue_a_pattern_cannot_close_is_stated_rather_than_implied(
+def test_the_residue_the_shipped_pattern_leaves_is_stated_rather_than_implied(
     value: str, expected: bool
 ) -> None:
     """Pinned so that "the evasion is closed" is never read as "completely".
 
-    The five ``True`` rows are the false-positive half of the trade, and it is
-    the right way round: a false positive is one loud, visibly malformed row on
-    a value somebody chose to write, and a false negative is silence on a
+    The ``True`` rows are the false-positive half of the trade, and it is the
+    right way round: a false positive is one loud, visibly malformed row on a
+    value somebody chose to write, and a false negative is silence on a
     compromised host. ``operatingSystem`` is writable by the host's own machine
     account *and* by anyone holding WriteProperty/GenericWrite/GenericAll over
     the computer object, so a third party can make a supported host shout —
     which is what makes this a trade rather than a self-inflicted wound.
 
-    The three ``False`` rows are a structural limit and not an oversight: the
-    two numbered paragraphs above :data:`RESIDUE_NOT_CLOSABLE_BY_A_PATTERN` say
-    what was measured for each and what would have to change to close it.
+    The ``False`` rows are not one kind of thing and the table above says which
+    is which: a substitution no pattern reaches, a concealed payload no pattern
+    can tell from a substitution, an ESC shape this round chose not to add, and
+    a printable ASCII character that draws a glyph. Two of them — U+0130 and
+    U+0131 — *are* closable, by ``(?ius)``, which is why this table is no
+    longer called "not closable by a pattern".
     """
     assert server_matches(value) is expected
+
+
+def test_the_confusable_surface_is_the_size_this_module_says_it_is() -> None:
+    """Paragraph 1 above said 625 until round 6. No reading produces 625.
+
+    The question paragraph 1 asks is: how many non-ASCII code points can stand
+    in for one character of this pattern *without a confusables table* — that
+    is, how many NFKC-normalise to a single code point that casefolds to a
+    letter or digit the pattern spells. Casefold and not exact match, because
+    ``(?i)`` already folds the 52 ASCII letters, so ``Ｗ`` substitutes for the
+    brand's ``w`` exactly as ``ｗ`` does.
+
+    The answer is 823 over the end-of-life pattern's 28 alphanumerics and 833
+    once the ESU pattern's ``1`` joins them. 625 is not the answer to this
+    question under any variation of it — case-sensitive gives 442/452,
+    restricting to the BMP gives 212 — and it understated the residual surface
+    by about a quarter for two rounds with nothing asserting it.
+    """
+    eol_alphanumerics = frozenset("windows") | frozenset(
+        char for char in _EOL_FRAGMENTS + _EOL_PRODUCT_LINES if char.isalnum()
+    )
+    all_alphanumerics = eol_alphanumerics | frozenset(
+        char for char in "".join(_ESU_DEADLINES) if char.isalnum()
+    )
+    assert (len(eol_alphanumerics), len(all_alphanumerics)) == (28, 29)
+
+    folded_eol = folded_all = exact_eol = bmp_eol = 0
+    for code_point in range(0x110000):
+        if 0xD800 <= code_point <= 0xDFFF:
+            continue
+        char = chr(code_point)
+        if char.isascii() or unicodedata.category(char) == "Cn":
+            continue
+        normalised = unicodedata.normalize("NFKC", char)
+        if len(normalised) != 1:
+            continue
+        exact_eol += normalised in eol_alphanumerics
+        folded = normalised.casefold()
+        if len(folded) != 1:
+            continue
+        folded_all += folded in all_alphanumerics
+        if folded in eol_alphanumerics:
+            folded_eol += 1
+            bmp_eol += code_point <= 0xFFFF
+
+    assert (folded_eol, folded_all) == (823, 833)
+    # The readings that were checked for 625 and do not produce it either.
+    assert (exact_eol, bmp_eol) == (442, 212)
+    assert 625 not in {folded_eol, folded_all, exact_eol, bmp_eol}
 
 
 # ---------------------------------------------------------------------------
@@ -1290,24 +1541,36 @@ def test_the_pattern_is_anchored_at_both_ends_by_the_server() -> None:
 def test_the_cypher_literal_doubles_every_backslash() -> None:
     """The pattern sits in a single-quoted Cypher literal, which unescapes once.
 
-    Round 4 dropped the last ``\\b`` and left both patterns backslash-free, so
-    this was pinned on a synthetic pattern and noted as dormant. Round 5 puts it
-    straight back in the load-bearing path: ``[^\\x20-\\x7E]`` carries two
-    backslashes per gap and 274 across the pattern, and Cypher's string literal
-    knows ``\\uXXXX`` but not ``\\xHH`` — undoubled, the server would see the
-    ``\\x`` as a bad escape rather than as regex text. Asserted here as a
-    round trip through Cypher's own unescaping and not only as text.
+    Round 5 called this "load-bearing again" on the grounds that "Cypher's
+    string literal knows ``\\uXXXX`` but not ``\\xHH``". The second half is
+    **false on the target engine**. Measured 2026-08-30 against Neo4j 4.4.42: an
+    unrecognised escape is left untouched, so ``'a\\x20b'`` and ``'a\\\\x20b'``
+    both produce the same six characters ``a \\ x 2 0 b``, and the two spellings
+    of the whole pattern detect identically — baseline, the inside-token ZWSP
+    case and a supported release alike. On the escapes the shipped patterns
+    actually carry the doubling is a **no-op**.
+
+    It stays because it is correct and because the escapes it is load-bearing
+    for are one edit away: ``\\u005C``, ``\\n``, ``\\t`` and ``\\\\`` are all
+    consumed by Cypher's own unescaping, and ``\\'`` closes the literal outright
+    — which is the half that never stopped mattering and is asserted below.
     """
     for pattern, literal in (
         (_UNSUPPORTED_OS_PATTERN, _UNSUPPORTED_OS_REGEX),
         (_ESU_ONLY_PATTERN, _ESU_ONLY_REGEX),
     ):
         assert literal == pattern.replace("\\", "\\\\")
-        assert pattern.count("\\") == 2 * pattern.count(r"[^\x20-\x7E]") > 0
+        assert pattern.count("\\") == 4 * pattern.count(_INVISIBLE) > 0
         assert literal.replace("\\\\", "\\") == pattern, "Cypher unescapes the literal once"
         # The half that never stops mattering: nothing may close the literal.
         assert "'" not in literal
     assert _cypher_literal(r"(?is).*\bwindows\b.*") == r"(?is).*\\bwindows\\b.*"
+    # Every escape Cypher *does* recognise, none of which the shipped patterns
+    # carry today and any of which the next fragment might.
+    for recognised in ("\\u005C", "\\n", "\\t", "\\\\", "\\'"):
+        doubled = _cypher_literal(recognised)
+        assert doubled != recognised, recognised
+        assert doubled.replace("\\\\", "\\") == recognised, recognised
 
 
 def test_both_escaped_literals_reach_cypher() -> None:
@@ -1412,6 +1675,20 @@ def test_the_two_tiers_are_reported_from_one_pass() -> None:
 def test_a_row_without_an_os_or_ownership_records_no_flags() -> None:
     _, findings, _ = run([tuple_row(os_name=None, owned=False)])
     assert findings[0].flags == ()
+
+
+@pytest.mark.parametrize("owned", ["False", "yes", 1, [], None], ids=repr)
+def test_ownership_is_flagged_only_when_it_is_exactly_true(owned: object) -> None:
+    """``if owned:`` -> ``if owned is True:`` survived all 2211 tests.
+
+    ``laps.py`` had the identical defect corrected in round 5, with a test, and
+    this critical query was left reading truthiness. BloodHound writes ``owned``
+    as a bool; a driver that answers the string ``"False"`` — every non-empty
+    string is truthy — stamps OWNED on a host nobody has compromised, on the
+    only query in this module that reports at the critical tier.
+    """
+    _, findings, _ = run([tuple_row(owned=owned)])
+    assert list(findings[0].flags) == ["Windows XP Professional"]
 
 
 @pytest.mark.parametrize("os_value", ["", 0, False], ids=["empty string", "zero", "false"])

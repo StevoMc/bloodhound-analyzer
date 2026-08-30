@@ -52,20 +52,51 @@ _ESU_DEADLINES: dict[str, str] = {"2012": "2026-10-13", "10": "2028-10-10"}
 # one code point *inside* a token breaks a literal exactly as thoroughly as one
 # beside a token broke ``\b``: "Windo" + U+200B + "ws XP Professional" still
 # reads as "Windows XP Professional" in BloodHound, in AD and in every report.
-# The class is the complement of printable ASCII and not a Unicode property,
-# because every code point that renders as nothing lies outside U+0020..U+007E:
-# absorbing the whole complement absorbs every invisible insertion there can
-# ever be, including one assigned after the server's JRE shipped, where a
-# property class absorbs only what that JRE's own Unicode table already knows.
-# Measured 2026-08-30 against OpenJDK 11.0.27 (Neo4j 4.4.42), all 286719
-# assigned non-surrogate code points inserted one position inside the brand and
-# inside the version token: with nothing absorbed all 286719 hid the host;
-# ``[\p{M}\p{Cf}]*`` left 284391 hiding, because that JRE's Unicode 10 table
-# calls 294 of CPython's 2620 marks and format characters unassigned; this class
-# leaves 95 — exactly the printable ASCII characters, every one of which draws a
-# glyph. It is also the only one of the two whose meaning is fixed by the
-# pattern text rather than read out of a Unicode table.
-_INVISIBLE = r"[^\x20-\x7E]*"
+#
+# The second branch is the complement of printable ASCII and not a Unicode
+# property, because every code point that renders as nothing lies outside
+# U+0020..U+007E: absorbing the whole complement absorbs every invisible
+# insertion there can ever be, including one assigned after the server's JRE
+# shipped, where a property class absorbs only what that JRE's own Unicode table
+# already knows. Measured 2026-08-30 against OpenJDK 11.0.27 (Neo4j 4.4.42), all
+# 286719 assigned non-surrogate code points inserted one position inside the
+# brand and inside the version token: with nothing absorbed all 286719 hid the
+# host; ``[\p{M}\p{Cf}]*`` left 284391 hiding, because that JRE's Unicode 10
+# table calls 294 of CPython's 2620 marks and format characters unassigned; this
+# branch leaves 95 — exactly the printable ASCII characters. It is also the only
+# one of the two whose meaning is fixed by the pattern text rather than read out
+# of a Unicode table.
+#
+# The first branch is there because "every one of those 95 draws a glyph" is a
+# fact about a *single* insertion and was written as if it were a fact about
+# renderers. ESC is outside printable ASCII and so already absorbed, but the
+# ``[0m`` behind it is printable ASCII and breaks the literal, so
+# "Windo\x1b[0mws XP Professional" went undetected while rendering as "Windows
+# XP Professional" on any VT-capable console — and ANSI-as-invisible is live in
+# this repo, not hypothetical: ``txt_reporter`` strips SGR before writing.
+# Absorbing the whole CSI sequence closes that. It does not close a sequence
+# that *conceals a payload* (``\x1b[8mZ\x1b[28m``), because the concealed
+# character is real text sitting between the literal's characters and no pattern
+# can tell it from a substitution; nor an ESC sequence of another shape (an OSC
+# hyperlink, a charset designator, a CSI carrying an intermediate byte).
+#
+# ``*+`` and not ``*``. Java compiles a single-class ``*`` to an iterative loop
+# and an alternation ``*`` to a recursive one, so the greedy spelling of this
+# group overflows the server's JVM stack. Measured on the live server: every
+# trial at a run of 3000 absorbed code points and above raised
+# StackOverFlowError, none at 2000 did, and the boundary moves with whatever
+# stack the query thread has left. It needs no ESC at all — 3000 zero-width
+# spaces do it — and the error is raised for the *statement*, so one hostile
+# ``operatingsystem`` value would take every genuine end-of-life host in the
+# domain down with it, which is a worse evasion than the one this branch closes.
+# Possessive costs nothing here: giving the group back a repetition can only
+# leave the next input character an ESC or a code point outside printable ASCII,
+# and the literal that follows every gap is printable ASCII, so a shorter match
+# can never succeed where the longest one failed. Measured over all 286719
+# assigned non-surrogate code points at all 24 insertion indices of "Windows XP
+# Professional", the possessive interleave hides exactly what the bare class
+# hid: 913 flips, all printable ASCII, none non-ASCII.
+_INVISIBLE = r"(?:[\x1b]\[[0-9;]*[A-Za-z]|[^\x20-\x7E])*+"
 
 
 def _tokens(literal: str) -> str:
@@ -110,16 +141,20 @@ def _tokens(literal: str) -> str:
 # where the regex-over-the-raw-attribute approach reaches a structural limit
 # rather than merely a gap: "Wind" + U+043E + "ws XP" replaces the brand's "o"
 # with a Cyrillic homoglyph and Ｗｉｎｄｏｗｓ replaces every letter with its
-# fullwidth form. Measured 2026-08-30: 625 non-ASCII code points NFKC-fold to a
-# single letter or digit of this pattern, and the visually confusable set that
-# folds to nothing at all (U+043E, U+03BF, Cherokee, Deseret) is larger again. A
-# pattern can only close that by carrying a confusables table interleaved into
-# every literal, which is a normalisation of the value and not a property of the
-# regex — so it belongs before the match, in the collector or in a shared
-# normalise-then-compare helper, and a round that adds one closes this line.
-# ``(?u)`` is not that fix: it would close exactly 3 of the 625 (U+0130, U+0131,
-# U+017F, measured over all 15 distinct letters here) and would buy them by
-# making every case decision in this pattern read the JRE's Unicode table again.
+# fullwidth form. Measured 2026-08-30: 823 non-ASCII code points NFKC-normalise
+# and casefold to a single alphanumeric of this pattern (833 counting the ESU
+# pattern's "1"), and the visually confusable set that folds to nothing at all
+# (U+043E, U+03BF, Cherokee, Deseret) is larger again. The figure this line
+# carried until round 6 was 625, which no reading of the question produces —
+# case-sensitive, casefold, BMP-only or including unassigned — and it
+# understated the surface by about a quarter. A pattern can only close that by
+# carrying a confusables table interleaved into every literal, which is a
+# normalisation of the value and not a property of the regex — so it belongs
+# before the match, in the collector or in a shared normalise-then-compare
+# helper, and a round that adds one closes this line. ``(?u)`` is not that fix:
+# swept over all 29 alphanumerics of the two shipped patterns it closes exactly
+# 3 of the 823 (U+0130, U+0131, U+017F) and buys them by making every case
+# decision in this pattern read the JRE's Unicode table again.
 def _os_pattern(fragments: str) -> str:
     group = "|".join(_tokens(fragment) for fragment in fragments.split("|"))
     return (
@@ -206,7 +241,10 @@ class UnsupportedOSQuery(BaseQuery):
             flags = []
             if os_name:
                 flags.append(str(os_name).translate(_ONE_LINE))
-            if owned:
+            # ``is True`` and not truthiness, for the reason laps.py gives:
+            # BloodHound writes ``owned`` as a bool, and a driver handing back
+            # the string "False" flags an un-owned host as OWNED.
+            if owned is True:
                 flags.append("OWNED")
             if eol:
                 print_critical("Unsupported OS", source=name, flags=flags)
