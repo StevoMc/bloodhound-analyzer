@@ -836,3 +836,92 @@ because reviews are the direction nobody audits:
 Every one was caught by the *next* party measuring independently rather than adopting.
 The last would have been a denial of service on a critical detection, shipped as a
 security fix.
+
+
+---
+
+# GAUNTLET LOOP COMPLETE — `master @ fcca55c`
+
+**2824 passed · 99.80% coverage · floor 97 · all seven gates exit 0.**
+Started at 65% coverage, unenforced, with 1857 tests and no CI.
+
+| Wave | Scope | Rounds | Merge |
+| --- | --- | --- | --- |
+| 0 | preflight, CI, credential path | 5 | earlier |
+| 1 | `neo4j`, `timestamp`, reporters | 5 | earlier |
+| 2a | query framework core | 3 | earlier |
+| 2b B | tier_zero, guest, dcsync, protected, asrep | 1 | `46e0524` |
+| 2b A | acl, constrained_deleg, rbcd, spn | 2 | `ef57398` |
+| 2b D | privesc, DAs, stale, krbtgt, laps, unconstrained | 2 | `59f1ce2` |
+| 2b C | unsupported_os, stats, laps, weak_pwd | 6 | `434a833` |
+| 3 | cli, main, core, findings, reporters | 6 | `57efd20` |
+| 4 | the three convergent defects | 1 | `25a69f3` |
+| smoothing | one rule for reading an AD boolean | 1 | `fcca55c` |
+
+## Final acceptance, live
+
+```
+clean --fail-on never/critical/any   0 / 2 / 2
+dead host                            1
+-d CHILD.WRAITH.CORP (trust stub)    3
+-d NOSUCH.CORP                       3
+full run                             0
+stdout      206 critical, 100 informational
+report.json 206 critical, 100 informational
+24 artefacts · 0 credential leaks · 0 raw ESC bytes · --help works on cp437
+```
+
+## What was actually wrong at the start
+
+| Defect | Effect |
+| --- | --- |
+| `queries/base.py` broad swallow | a total Neo4j outage was indistinguishable from a clean domain, **exit 0** |
+| `unsupported_os` Cypher `=~` | a critical EOL detection that **had never once fired** |
+| `privilege_escalation` `owned = FALSE` | matched **0 of 34** computers - a section structurally incapable of returning a row |
+| `-n/--limit` | the default config **dropped 105 of 477 findings** from the written report |
+| `utils/neo4j.py` retry/timeout/error contract | **entirely dead** at 99% coverage |
+| `strip_ansi` | an attacker could **delete their own AD name** from 4 of 5 formats |
+| `stale_accounts` `LIMIT 20` | 11 of 31 stale machines absent from every report, run exits 0 |
+| `stats.py` | ignored `--domain`; an unguarded `int()` **discarded the whole run** |
+| `tier_zero_sessions` | 3 of 28 rows were compliant admin sessions raised CRITICAL |
+| `guest_account` | a **correctly disabled** Guest made `--fail-on critical` exit 2 |
+| `rbcd` `DISTINCT` on name | **two Tier-Zero ADCS objects collapsed into one** |
+| `core.print_summary` | stdout said 175 critical where `report.json` said 195 |
+
+## The five lessons this run actually taught
+
+1. **Coverage is not evidence.** Proven seven times. Four modules sat at 100% with a
+   row-handling bug because every fixture used the wrong type; `utils/neo4j.py` was at
+   99% with its entire error contract dead.
+2. **Each round's fix becomes the next round's defect.** Wave 3 did it four times
+   running, each in the seam the previous round had just touched. Every fix was correct
+   about its target and wrong about the seam it opened.
+3. **A suite can certify a vulnerability as correct.** Batch C wrote a live evasion into
+   its tests twice - once as "stand-in fidelity", once as "impossible" - and both
+   sentences were what stopped the following round from looking.
+4. **Reviewers propose broken fixes at the same rate builders ship them**, and reviews
+   are the direction nobody audits. Five were wrong here, including two from the
+   orchestrator; one was a **denial of service** that would have shipped as a security
+   fix.
+5. **Convergence across blind agents is the strongest signal available.** Every
+   cross-cutting defect in Wave 4 was found independently by two or three agents that
+   could not see each other's work, each of which correctly declined to fix it.
+
+## What is deliberately left open
+
+All recorded in `baseline.md` under **Accepted residuals**, with measurements and prices
+rather than impossibility claims:
+
+- **`-oA <prefix>`** puts the prefix in 24 filenames - settled by the user, contents clean.
+- **`findings.csv`** does not flatten a raw LF inside a quoted field - `csv.reader` sees
+  one record, `grep` sees two; flattening would weaken a merged `[REG]` pin for no gain.
+- **`\x1b[0m` at a token edge** still hides an EOL host at 3 of 34 indices. The fix works
+  and costs **28.9s on one 64,000-character value versus 0.004s** - a quadratic cliff of
+  exactly the kind that made a reviewer's earlier proposal a DoS.
+- **Conceal-with-payload is closable** in 0.002s over 20,000 code points. Not done in a
+  closing round; the source no longer claims it is impossible.
+- **`main.py:89-94`** - `contextlib.redirect_stdout` mutates global `sys.stdout`; two
+  overlapping `main()` calls leak past `--quiet`. Needs a per-run stream-ownership
+  redesign.
+
+**181 commits are local. Nothing has been pushed;** `origin/master` remains at `1f2e168`.
