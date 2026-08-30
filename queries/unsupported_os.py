@@ -47,13 +47,40 @@ _EOL_PRODUCT_LINES = (
 _ESU_DEADLINES: dict[str, str] = {"2012": "2026-10-13", "10": "2028-10-10"}
 
 
+# Absorbed between the characters of every literal below. A full match over the
+# raw attribute is the only thing between an end-of-life host and silence, and
+# one code point *inside* a token breaks a literal exactly as thoroughly as one
+# beside a token broke ``\b``: "Windo" + U+200B + "ws XP Professional" still
+# reads as "Windows XP Professional" in BloodHound, in AD and in every report.
+# The class is the complement of printable ASCII and not a Unicode property,
+# because every code point that renders as nothing lies outside U+0020..U+007E:
+# absorbing the whole complement absorbs every invisible insertion there can
+# ever be, including one assigned after the server's JRE shipped, where a
+# property class absorbs only what that JRE's own Unicode table already knows.
+# Measured 2026-08-30 against OpenJDK 11.0.27 (Neo4j 4.4.42), all 286719
+# assigned non-surrogate code points inserted one position inside the brand and
+# inside the version token: with nothing absorbed all 286719 hid the host;
+# ``[\p{M}\p{Cf}]*`` left 284391 hiding, because that JRE's Unicode 10 table
+# calls 294 of CPython's 2620 marks and format characters unassigned; this class
+# leaves 95 — exactly the printable ASCII characters, every one of which draws a
+# glyph. It is also the only one of the two whose meaning is fixed by the
+# pattern text rather than read out of a Unicode table.
+_INVISIBLE = r"[^\x20-\x7E]*"
+
+
+def _tokens(literal: str) -> str:
+    """One literal, with the invisible-insertion class between every character."""
+    return _INVISIBLE.join(literal)
+
+
 # Cypher's ``=~`` is a *full* match (java.util.regex ``Matcher.matches``), so
 # the pattern has to span the whole property value:
 #   (?s)          makes ``.`` match a line terminator. Java's ``.`` excludes
 #                 \n \r U+0085 U+2028 U+2029 by default, and ``operatingSystem``
-#                 is self-writable by a machine account, so without this a
-#                 compromised end-of-life host suppresses its own detection by
-#                 appending one byte to the property.
+#                 is writable by the host's own machine account *and* by anyone
+#                 holding WriteProperty/GenericWrite/GenericAll over the computer
+#                 object, so without this a compromised end-of-life host — or a
+#                 third party — suppresses its detection with one byte.
 #   .*            tolerates a prefix — "Microsoft Windows XP Professional";
 #   [^0-9]*       admits arbitrary product-name text between the brand and the
 #                 version ("Windows Server(R) 2008", "Windows Web Server 2008
@@ -79,15 +106,25 @@ _ESU_DEADLINES: dict[str, str] = {"2012": "2026-10-13", "10": "2028-10-10"}
 # ``[^0-9]`` and not ``\D``: Java's ``\d`` is ASCII-only where Python's is not,
 # and the offline harness has to evaluate this pattern the way the server does.
 #
-# Still open, because no pattern over the raw attribute can close it: a mark
-# *inside* a token rather than beside one. "Windo◌̀ws" and a Cyrillic "о" break
-# the brand literal, and "Windows 7◌̀000" splits a number into a token that reads
-# as Windows 7. Closing those needs the value normalised before it is matched,
-# which is a property of the collector, not of this regex.
+# What is left after the interleave is *substitution*, not insertion, and it is
+# where the regex-over-the-raw-attribute approach reaches a structural limit
+# rather than merely a gap: "Wind" + U+043E + "ws XP" replaces the brand's "o"
+# with a Cyrillic homoglyph and Ｗｉｎｄｏｗｓ replaces every letter with its
+# fullwidth form. Measured 2026-08-30: 625 non-ASCII code points NFKC-fold to a
+# single letter or digit of this pattern, and the visually confusable set that
+# folds to nothing at all (U+043E, U+03BF, Cherokee, Deseret) is larger again. A
+# pattern can only close that by carrying a confusables table interleaved into
+# every literal, which is a normalisation of the value and not a property of the
+# regex — so it belongs before the match, in the collector or in a shared
+# normalise-then-compare helper, and a round that adds one closes this line.
+# ``(?u)`` is not that fix: it would close exactly 3 of the 625 (U+0130, U+0131,
+# U+017F, measured over all 15 distinct letters here) and would buy them by
+# making every case decision in this pattern read the JRE's Unicode table again.
 def _os_pattern(fragments: str) -> str:
+    group = "|".join(_tokens(fragment) for fragment in fragments.split("|"))
     return (
-        r"(?is).*(?<![0-9A-Za-z])windows(?![0-9A-Za-z])[^0-9]*"
-        rf"(?<![0-9A-Za-z])({fragments})(?![0-9A-Za-z]).*"
+        rf"(?is).*(?<![0-9A-Za-z]){_tokens('windows')}(?![0-9A-Za-z])[^0-9]*"
+        rf"(?<![0-9A-Za-z])({group})(?![0-9A-Za-z]).*"
     )
 
 
@@ -96,14 +133,21 @@ def _cypher_literal(pattern: str) -> str:
     return pattern.replace("\\", "\\\\")
 
 
-# ``(?s)`` above is what first lets a value carrying a raw line terminator match,
-# so this is the first release in which one can reach a report. Driven through
-# the real ReportWriter, "Windows XP Professional\n[!] CRITICAL - ..." puts a
-# forged finding header at column 0 of report.txt for a host that does not
-# exist, and the CR variant overwrites the real line on a terminal. The general
-# defence belongs where every field is written; this collapses the terminators
-# on the one field an attacker writes directly, on the query that reads it.
-_ONE_LINE = str.maketrans(dict.fromkeys("\n\r\u0085\u2028\u2029", " "))
+# ``(?s)`` above is what first lets a value carrying one of Java's five line
+# terminators match, so this is the first release in which one can reach a
+# report. Driven through the real ReportWriter, "Windows XP Professional\n[!]
+# CRITICAL - ..." puts a forged finding header at column 0 of report.txt for a
+# host that does not exist, and the CR variant overwrites the real line on a
+# terminal. The table is Python's, not Java's: the five Java refuses without
+# ``(?s)`` are the newly *reachable* ones, but ``str.splitlines`` — which every
+# reporter's line handling ultimately rests on — breaks on ten, and \x0b \x0c
+# \x1c \x1d \x1e were forging the same header before this query ever matched
+# them, because Java's ``.`` accepts all five without needing ``(?s)`` at all.
+# The general defence belongs where every field is written: this collapses the
+# terminators on ``operatingsystem`` only, and ``c.name`` on the same row is
+# just as attacker-influenced — a principal holding GenericWrite over the
+# computer object writes both — so the reporters still owe the field-agnostic fix.
+_ONE_LINE = str.maketrans(dict.fromkeys("\n\r\v\f\x1c\x1d\x1e\u0085\u2028\u2029", " "))
 
 _UNSUPPORTED_OS_PATTERN = _os_pattern(f"{_EOL_FRAGMENTS}|{_EOL_PRODUCT_LINES}")
 _ESU_ONLY_PATTERN = _os_pattern("|".join(_ESU_DEADLINES))

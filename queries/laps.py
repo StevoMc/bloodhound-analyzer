@@ -43,7 +43,10 @@ class LAPSQuery(BaseQuery):
             # driver that yields a null anyway, and raised rather than returned
             # because a silent return still runs BaseQuery.process_rows' counter.
             raise ValueError("LAPS edge with a null principal or relationship type")
-        source_flags = ["OWNED"] if g_owned else None
+        # ``is True`` and not truthiness, to match the two target-side reads
+        # below: BloodHound writes ``owned`` as a bool, and a driver that hands
+        # back the string "False" made the reader OWNED and the target not.
+        source_flags = ["OWNED"] if g_owned is True else None
         target_flags: list[str] = []
         if admincount is True:
             target_flags.append("AdminCount")

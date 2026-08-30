@@ -288,34 +288,59 @@ def test_no_section_returns_a_null_named_account(marker: str, clause: str) -> No
 
 
 @pytest.mark.parametrize(
-    ("marker", "columns"),
+    ("marker", "binding", "columns"),
     [
-        ("m.dontreqpreauth = TRUE", WEAK_COLUMNS),
-        ("u.dontreqpreauth = TRUE", WEAK_COLUMNS),
-        ("u.pwdneverexpires = TRUE", EXPIRY_COLUMNS),
+        ("m.dontreqpreauth = TRUE", "m", WEAK_COLUMNS),
+        ("u.dontreqpreauth = TRUE", "u", WEAK_COLUMNS),
+        ("u.pwdneverexpires = TRUE", "u", EXPIRY_COLUMNS),
     ],
     ids=["domain-admin", "service-account", "never-expires"],
 )
 def test_each_sections_fixture_columns_mirror_its_return_clause(
-    marker: str, columns: list[str]
+    marker: str, binding: str, columns: list[str]
 ) -> None:
     """All three handlers read `row[0]`..`row[3]` positionally.
 
     Both column lists are hardcoded literals that nothing cross-checked, so
     swapping `m.owned` with `m.hasspn` — or `u.owned` with `u.admincount` in the
     expiry section — moved OWNED onto an unrelated attribute on every critical
-    row, and all 2103 tests stayed green. Round 1 shipped this exact class of
-    bug in `stats`; `stats` has had the guard since, and now so does this.
+    row, and all 2103 tests stayed green.
+
+    Round 4 compared `column.split(".")[-1]` and so pinned the property order
+    while discarding the binding it hangs off. The Domain Admin section matches
+    two nodes — `n`, the privileged *group*, and `m`, the member — so
+    `RETURN DISTINCT n.name, m.enabled, m.owned, m.hasspn` kept the same four
+    property names, survived all 2157 tests, and would have named
+    `DOMAIN ADMINS@CORP.LOCAL` as the source of every finding in a critical
+    section while still taking the OWNED and SPN flags from the member: one
+    wrong principal, repeated on every row. The binding is half the contract,
+    so the expected prefix is a parameter and the whole expression is compared.
     """
     connection = section_connection()
     run(connection)
     statement = next(q for q in sent(connection) if marker in q)
-    # The Cypher binding differs by section (`m` for the Domain Admin path, `u`
-    # for the other two) while the fixture lists carry one prefix, so the
-    # contract that has to hold is the order of the *properties* behind them.
-    assert [column.split(".")[-1] for column in return_columns(statement)] == [
-        column.split(".")[-1] for column in columns
-    ]
+    assert return_columns(statement) == [f"{binding}.{column.split('.')[-1]}" for column in columns]
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["m.dontreqpreauth = TRUE", "u.dontreqpreauth = TRUE", "u.pwdneverexpires = TRUE"],
+    ids=["domain-admin", "service-account", "never-expires"],
+)
+def test_every_section_deduplicates_server_side(marker: str) -> None:
+    """Dropping `DISTINCT` survived, and the Domain Admin section is a path match.
+
+    `(n:Group)<-[:MemberOf*1..]-(m:User)` reaches the same account once per
+    path, so in an estate with nested privileged groups — the normal shape — one
+    Domain Admin arrives two or three times. Every copy is printed as its own
+    critical finding and counted in `finding_count`, so the headline number
+    grows with the group topology rather than with the number of exposed
+    accounts, and the report says "3 findings" about one user.
+    """
+    connection = section_connection()
+    run(connection)
+    statement = next(q for q in sent(connection) if marker in q)
+    assert "RETURN DISTINCT" in statement, statement
 
 
 @pytest.mark.parametrize(
