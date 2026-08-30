@@ -195,6 +195,55 @@ def test_admincount_only_counts_when_it_is_exactly_true() -> None:
     assert findings[0].extra["target_admincount"] is True
 
 
+@pytest.mark.parametrize("owned", ["False", "yes", 1, [], None], ids=repr)
+def test_ownership_counts_on_both_ends_only_when_it_is_exactly_true(owned: object) -> None:
+    """The reader's side read truthiness while both target reads read identity.
+
+    A driver that answers the string ``"False"`` — every non-empty string is
+    truthy — flagged the principal that can read the LAPS password as OWNED and
+    left the computer it reads unflagged, from the same shape of cell on the
+    same row. Asymmetry is the defect: whichever way a driver deviates, the two
+    ends now deviate together and a reviewer sees one story.
+    """
+    _, findings, _ = run([tuple_row(g_owned=owned, u_owned=owned, admincount=owned)])
+    assert findings[0].flags == ()
+
+
+def test_the_finding_carries_the_title_severity_and_relationship_it_was_given() -> None:
+    """Executed on every finding this query produces and asserted by nothing.
+
+    `title`, `severity` and `detail` are what a reader sees in report.txt,
+    report.md and report.html; retitling the finding, dropping it to `info`, or
+    replacing `detail=str(rel_type)` with the empty string left all 2157 tests
+    green while changing every row of every report.
+    """
+    _, findings, _ = run([tuple_row(rel="ReadLAPSPassword")])
+    assert findings[0].title == "LAPS ACL"
+    assert findings[0].severity == "info"
+    assert findings[0].detail == "ReadLAPSPassword"
+    assert findings[0].source == "IT-ADMINS@CORP.LOCAL"
+    assert findings[0].target == "PC1.CORP.LOCAL"
+
+
+def test_the_relationship_detail_is_a_string_whatever_the_driver_returns() -> None:
+    """`detail=str(rel_type)` and `detail=""` agree on a `str` and only there.
+
+    `print_relationship_row` captures `detail=detail or rel`, so dropping the
+    `str()` is invisible while the driver answers a string — and `utils.neo4j`'s
+    documented `list(cursor)` fallback can answer with a py2neo type object
+    instead, which then reaches `Finding.detail` unconverted and lands in
+    findings.csv and report.json as whatever `json`/`csv` makes of an object.
+    """
+
+    class RelType:
+        def __str__(self) -> str:
+            return "ReadLAPSPassword"
+
+    _, findings, _ = run([tuple_row(rel=RelType())])
+    assert isinstance(findings[0].detail, str)
+    assert findings[0].detail == "ReadLAPSPassword"
+
+
 def test_a_null_admincount_records_false_rather_than_none() -> None:
     _, findings, _ = run([tuple_row(admincount=None)])
     assert findings[0].extra["target_admincount"] is False

@@ -118,24 +118,44 @@ def return_aliases(statement: str) -> list[str]:
     return re.findall(r"\bAS\s+(\w+)", body)
 
 
+HEADER_ROW = ["Description", "Percentage", "Total"]
+
+
+def table_rows(text: str) -> list[list[str]]:
+    """Every ``|``-delimited row of the rendered PrettyTable, cells stripped."""
+    return [
+        [cell.strip() for cell in line.split("|")[1:-1]]
+        for line in text.splitlines()
+        if len(line.split("|")) == 5
+    ]
+
+
+def _table_column(text: str, header: str) -> dict[str, str]:
+    """``label -> cell`` for one column, located by the header the table printed.
+
+    Round 4 read cell 1 and cell 2 by index, so the header row was never
+    asserted by anything: ``["Description", "Total", "Percentage"]`` and
+    ``["Desc", "Pct", "Tot"]`` both survived the whole suite. ``add_row`` is
+    positional, so swapping the two field names puts the percentage under a
+    column headed "Total" and the count under one headed "Percentage" on every
+    row of every report — the round-1 positional-column bug on the render side
+    of the module that got the guard on the Cypher side.
+    """
+    rows = table_rows(text)
+    assert rows, text
+    assert rows[0] == HEADER_ROW, rows[0]
+    index = HEADER_ROW.index(header)
+    return {row[0]: row[index] for row in rows[1:] if row[HEADER_ROW.index("Total")].isdigit()}
+
+
 def totals(text: str) -> dict[str, int]:
     """Parse ``label -> total`` back out of the rendered PrettyTable."""
-    parsed: dict[str, int] = {}
-    for line in text.splitlines():
-        cells = [c.strip() for c in line.split("|")[1:-1]]
-        if len(cells) == 3 and cells[2].isdigit():
-            parsed[cells[0]] = int(cells[2])
-    return parsed
+    return {label: int(cell) for label, cell in _table_column(text, "Total").items()}
 
 
 def percentages(text: str) -> dict[str, str]:
     """Parse ``label -> percentage cell`` back out of the rendered table."""
-    parsed: dict[str, str] = {}
-    for line in text.splitlines():
-        cells = [c.strip() for c in line.split("|")[1:-1]]
-        if len(cells) == 3 and cells[2].isdigit():
-            parsed[cells[0]] = cells[1]
-    return parsed
+    return _table_column(text, "Percentage")
 
 
 def label_for(count_key: str) -> str:
@@ -826,6 +846,35 @@ def test_a_numerator_over_users_enabled_is_itself_scoped_to_enabled_users(count_
     render(connection)
     clause = user_statement(connection).split(f"AS {count_key}")[0].rsplit("sum(CASE WHEN", 1)[1]
     assert "u.enabled = TRUE" in clause, clause
+
+
+def test_the_rendered_header_names_the_column_under_it() -> None:
+    """`add_row([spec.label, pct, value])` is positional and the header was not
+    asserted anywhere, so `["Description", "Total", "Percentage"]` survived the
+    whole suite: every row of every report would then print the percentage under
+    a column headed "Total" and the count under one headed "Percentage".
+    `["Desc", "Pct", "Tot"]` survived too. The parsers above now locate their
+    column by this row, so a rename or a swap fails them as well as this."""
+    rows = table_rows(render(graph_connection()))
+    assert rows[0] == HEADER_ROW
+    body = {row[0]: row for row in rows[1:]}
+    laps = body["LAPS Computers"]
+    assert laps[HEADER_ROW.index("Percentage")] == "2.94"
+    assert laps[HEADER_ROW.index("Total")] == "1"
+
+
+def test_a_missing_count_renders_as_zero_rather_than_raising() -> None:
+    """The two `counts.get(..., 0)` defaults run on every render and nothing
+    asserted them: a `KeyError` here loses the whole table, and a default of
+    anything but 0 invents a statistic. A gather that failed hands back a dict
+    with the key missing, which is the shape this covers."""
+    table = StatsQuery._build_table({}, "example.com").get_string()
+    rows = table_rows(table)
+    assert rows[0] == HEADER_ROW
+    assert {row[HEADER_ROW.index("Total")] for row in rows[1:]} == {"0"}
+    # denom_key missing means a zero denominator, which is "N/A" and not 0%.
+    assert {row[HEADER_ROW.index("Percentage")] for row in rows[1:]} == {"N/A"}
+    assert len(rows) - 1 == len(_STAT_SPECS)
 
 
 def test_laps_coverage_counts_the_computers_that_have_laps() -> None:
