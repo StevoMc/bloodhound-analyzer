@@ -502,13 +502,20 @@ class TestASRepRoast:
         assert query.finding_count == 2
         assert "DA@P.CORP" in stdout and "USER@P.CORP" in stdout
 
-    def test_admincount_flag_only_on_a_true(self) -> None:
+    def test_admincount_flag_tracks_the_value_not_its_truthiness(self) -> None:
+        """``adminCount`` is an LDAP Integer, so ``1`` is a badge and ``0`` is
+        not; a *string* is a driver-shape change and never evidence."""
         _, findings, _ = run(
             ASRepRoastQuery,
             [],
-            [["A@P.CORP", True, 1, None], ["B@P.CORP", True, False, None]],
+            [
+                ["A@P.CORP", True, 1, None],
+                ["B@P.CORP", True, False, None],
+                ["C@P.CORP", True, 0, None],
+                ["D@P.CORP", True, "False", None],
+            ],
         )
-        assert [f.flags for f in findings] == [(), ()]
+        assert [f.flags for f in findings] == [("AdminCount",), (), (), ()]
 
     def test_owned_is_flagged_in_both_sections(self) -> None:
         _, findings, _ = run(

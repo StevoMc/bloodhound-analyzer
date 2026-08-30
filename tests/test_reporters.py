@@ -752,6 +752,31 @@ def test_md_meta_row_with_empty_value_is_skipped(tmp_path: Path):
     assert "| Started |" not in text
 
 
+def test_md_extra_cell_pipes_are_escaped_like_every_other_cell(tmp_path: Path):
+    """``_esc`` around ``_extra_cell`` is the only pipe defence ``extra`` has.
+
+    ``json.dumps`` does not escape ``|``, and both the keys and the values of
+    ``extra`` carry attacker-authored AD data — ``relation``, ``status``,
+    ``operating_system``, ``allowed_to_delegate``. ``{"a|b": "c|d"}`` renders as
+    ``{"a|b"="c|d"}``, which a Markdown reader parses as three further columns:
+    the row grows past the header and every cell after it is read under the
+    wrong heading. Dropping the ``_esc`` survived all 2382 tests.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="t",
+        source="SVC@CORP.LOCAL",
+        extra={"a|b": "c|d"},
+    )
+    MarkdownReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _md_findings_rows((tmp_path / "report.md").read_text(encoding="utf-8"))
+
+    assert len(rows) == 1
+    assert len(rows[0]) == 8, "an unescaped pipe in extra adds columns to the row"
+    assert rows[0][-1] == '{"a\\|b"="c\\|d"}'
+
+
 def test_md_extra_cell_degrades_on_unserialisable_extra(tmp_path: Path):
     """M7 (md_reporter.py:89-90): a bad ``extra`` degrades one cell."""
     bad_key = cast("Mapping[str, object]", {(1, 2): "v"})  # see the CSV twin above

@@ -110,15 +110,23 @@ def test_admin_to_records_the_edge() -> None:
     assert "SRV1.CORP" in stdout
 
 
-@pytest.mark.parametrize("owned", [True, 1, "yes"], ids=["true", "truthy-int", "truthy-str"])
+@pytest.mark.parametrize("owned", [True, 1, 2], ids=["true", "int-1", "int-2"])
 def test_admin_to_marks_an_owned_source(owned: object) -> None:
     _, findings, _ = run(admin_to=[("WS01.CORP", "SRV1.CORP", owned)])
     assert findings[0].flags == ("OWNED",)
 
 
-@pytest.mark.parametrize("owned", [None, False, 0], ids=["null", "false", "zero"])
+@pytest.mark.parametrize(
+    "owned",
+    [None, False, 0, "False", "0", "yes"],
+    ids=["null", "false", "zero", "str-False", "str-0", "str-yes"],
+)
 def test_admin_to_leaves_an_unmarked_source_unflagged(owned: object) -> None:
-    """``owned`` is NULL on all 34 live computers; NULL must not read as OWNED."""
+    """``owned`` is NULL on all 34 live computers; NULL must not read as OWNED.
+
+    Nor may a string: ``"False"`` is truthy, and stamping OWNED off it claims
+    the source host is already compromised on a critical-severity finding.
+    """
     _, findings, _ = run(admin_to=[("WS01.CORP", "SRV1.CORP", owned)])
     assert findings[0].flags == ()
 

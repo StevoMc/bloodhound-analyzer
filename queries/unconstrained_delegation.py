@@ -6,7 +6,7 @@ from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import DC_GROUP_SID_RE
 from utils.colors import C
-from utils.formatting import format_flags, print_finding, status_label
+from utils.formatting import flag_is_set, format_flags, print_finding, status_label
 
 
 def _status(enabled: bool | None) -> tuple[str, str]:
@@ -94,12 +94,9 @@ class UnconstrainedDelegationQuery(BaseQuery):
         if name is None:
             return
         flags: list[str] = []
-        # Truthy, not ``is True``: collectors that store ``admincount`` as an
-        # int drop the badge under an identity test. Same reading as every
-        # other flag column in ``domain_admins._render``.
-        if admincount:
+        if flag_is_set(admincount):
             flags.append("AdminCount")
-        if owned:
+        if flag_is_set(owned):
             flags.append("OWNED")
         label, _ = _status(enabled)
         print_finding(
@@ -133,7 +130,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
         if name is None:
             return
         label, name_color = _status(enabled)
-        flags = ["OWNED"] if owned else None
+        flags = ["OWNED"] if flag_is_set(owned) else None
         os_chunk = ""
         if operatingsystem:
             os_text = f"[{operatingsystem}]" if os_brackets else operatingsystem

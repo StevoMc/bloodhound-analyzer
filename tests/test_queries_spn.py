@@ -75,12 +75,22 @@ def test_all_spn_section_reads_admincount_then_owned(run_query_class):
     assert finding.flags == ("AdminCount", "OWNED")
 
 
-def test_admincount_badge_requires_a_true_not_a_truthy_value(run_query_class):
-    """BloodHound stores ``admincount`` as 0/1/None; only ``True`` is a badge."""
-    _, sink, _ = run_query_class(SPNPrivilegesQuery, [], [("SVC@CORP.LOCAL", True, 1, None)])
+def test_admincount_badge_reads_the_value_not_its_truthiness(run_query_class):
+    """This file read ``admincount`` by identity and ``owned`` by truthiness on
+    adjacent lines. ``adminCount`` is an LDAP Integer, so ``1`` earns the badge;
+    a string never does, whichever column it lands in.
+    """
+    _, sink, _ = run_query_class(
+        SPNPrivilegesQuery,
+        [],
+        [
+            ("SVC@CORP.LOCAL", True, 1, None),
+            ("SVC2@CORP.LOCAL", True, 0, "False"),
+            ("SVC3@CORP.LOCAL", True, "1", "yes"),
+        ],
+    )
 
-    (finding,) = sink.all()
-    assert finding.flags == ()
+    assert [f.flags for f in sink.all()] == [("AdminCount",), (), ()]
 
 
 def test_disabled_account_is_labelled_disabled(run_query_class):

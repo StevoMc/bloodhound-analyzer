@@ -62,7 +62,10 @@ def strip_ansi(text: str) -> str:
 # line-delimited somewhere (``report.txt``'s "  - " prefixes, a Markdown table
 # row, a CSV record), and a forged record is worse than a missing one because it
 # is trusted, so one record stays one line and no field may introduce another.
-_LINE_BREAK_MAP = str.maketrans(dict.fromkeys("\n\r\v\f\x1c\x1d\x1e\x85  ", " "))
+# All ten spelled as escapes: when this constant moved here from ``txt_reporter``
+# the last two came across as raw UTF-8, which reads as nothing at all in an
+# editor and is why the move was reported as byte-identical when it was not.
+_LINE_BREAK_MAP = str.maketrans(dict.fromkeys("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029", " "))
 
 
 def flatten_line_breaks(text: str) -> str:

@@ -7,6 +7,7 @@ block-sequence spelling, restores the exact defect a substring check was written
 to catch while still passing it.
 """
 
+import ast
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,69 @@ import yaml
 
 _ROOT = Path(__file__).resolve().parent.parent
 
-# The ratchet recorded in .gauntlet/BAR.md. A workstream may raise it, never lower it.
-_RATCHET_FLOOR = 74
+# The floor pyproject.toml enforces today. A workstream may raise it, never lower
+# it — asserted here so the gate cannot be relaxed by editing the config alone.
+_RATCHET_FLOOR = 97
+
+# AD boolean attributes that decide a *badge* on a finding. ``enabled`` is
+# deliberately absent — it is a rendered tri-state owned by ``status_label``,
+# where ``None`` means "not collected" rather than "false" — and so is
+# ``protected``, which in ``protected_users`` is a ``count(g)`` and not a bool.
+_FLAG_ATTRS = frozenset(
+    {
+        "owned",
+        "admincount",
+        "hasspn",
+        "dontreqpreauth",
+        "pwdneverexpires",
+        "unconstrained",
+        "unconstraineddelegation",
+        "haslaps",
+        "sensitive",
+        "trustedtoauth",
+        "highvalue",
+    }
+)
+
+# A call-site switch for which columns the row carries, not a value read out of
+# one; only its suffix collides with an attribute name.
+_NOT_A_ROW_VALUE = frozenset({"with_admincount"})
+
+
+def _is_flag_attr(name: str) -> bool:
+    """``owned``, ``g_owned``, ``source_owned`` — the suffix names the attribute."""
+    return name not in _NOT_A_ROW_VALUE and name.rsplit("_", 1)[-1] in _FLAG_ATTRS
+
+
+def _undecided(test: ast.expr) -> list[str]:
+    """Flag attributes deciding this branch without going through ``flag_is_set``."""
+    out: list[str] = []
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.Call):
+            return  # ``flag_is_set(owned)`` — the call decides, not the name
+        if isinstance(node, ast.Compare) and all(
+            isinstance(c, ast.Constant) and c.value is None for c in node.comparators
+        ):
+            return  # ``owned is None`` asks whether it was collected, not whether it is set
+        if isinstance(node, ast.Name) and _is_flag_attr(node.id):
+            out.append(node.id)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    visit(test)
+    return out
+
+
+def _bare_flag_branches(source: str, label: str) -> list[str]:
+    tree = ast.parse(source)
+    return [
+        f"{label}:{node.lineno} branches on {name!r}"
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.If, ast.IfExp))
+        for name in _undecided(node.test)
+    ]
 
 
 def _pyproject() -> dict:
@@ -96,3 +158,48 @@ def test_ci_runs_the_gate_of_record():
     runs = [str(s.get("run", "")) for s in _workflow()["jobs"]["check"]["steps"]]
     assert "make check" in runs
     assert "uv sync --locked" in runs
+
+
+def test_the_bare_flag_detector_actually_detects():
+    """Assert the construction before trusting its verdict.
+
+    A scanner that matches nothing passes over any tree, so it is run against a
+    source that *does* drift first. Both spellings the tree used to disagree on
+    have to be reported, and neither correct spelling may be.
+    """
+    drifted = _bare_flag_branches(
+        "if owned:\n    pass\nif u_admincount is True:\n    pass\nx = 1 if g_owned else 2\n",
+        "<drifted>",
+    )
+    assert [line.rsplit(" ", 1)[-1] for line in drifted] == [
+        "'owned'",
+        "'u_admincount'",
+        "'g_owned'",
+    ]
+
+    clean = _bare_flag_branches(
+        "if flag_is_set(owned):\n    pass\n"
+        "if owned is None:\n    pass\n"
+        "if with_admincount:\n    pass\n",
+        "<clean>",
+    )
+    assert clean == []
+
+
+def test_no_query_badges_a_finding_on_a_bare_ad_boolean():
+    """One reading of ``owned``/``admincount``/``hasspn`` across every query.
+
+    Four batches independently picked ``if owned:`` or ``if owned is True:``,
+    and ``spn_privileges`` used both in one file. The two are not stylistic:
+    under truthiness a driver returning the *string* ``"False"`` stamps OWNED /
+    SPN / ADMIN on a critical-severity finding, and under an identity test a
+    collector storing ``adminCount`` as the LDAP integer ``1`` loses the badge.
+    ``utils.formatting.flag_is_set`` is the single reading that answers both;
+    this fails if any module goes back to deciding on its own.
+    """
+    violations = [
+        line
+        for path in sorted((_ROOT / "queries").glob("*.py"))
+        for line in _bare_flag_branches(path.read_text(encoding="utf-8"), path.name)
+    ]
+    assert violations == []

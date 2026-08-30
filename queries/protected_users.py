@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery
-from utils.formatting import print_critical, print_finding, print_no_findings
+from utils.formatting import flag_is_set, print_critical, print_finding, print_no_findings
 
 
 @register_query("protected_users")
@@ -54,14 +54,14 @@ class ProtectedUsersQuery(BaseQuery):
                     "Protected Users member",
                     name,
                     status="enabled",
-                    flags=["OWNED"] if owned else None,
+                    flags=["OWNED"] if flag_is_set(owned) else None,
                 )
             else:
                 out_count += 1
                 print_critical(
                     "Tier Zero user NOT in Protected Users",
                     source=name,
-                    flags=["OWNED"] if owned else None,
+                    flags=["OWNED"] if flag_is_set(owned) else None,
                 )
 
         self.process_rows(

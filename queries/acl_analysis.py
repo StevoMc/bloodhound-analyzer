@@ -12,7 +12,7 @@ from queries.constants import (
     WELL_KNOWN_SIDS_RE,
 )
 from utils.colors import C
-from utils.formatting import print_relationship_row
+from utils.formatting import flag_is_set, print_relationship_row
 
 _PRIV_GROUP_CLAUSE = " OR ".join(f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE)
 _GROUP_EXCLUDE_NAMES = (
@@ -55,11 +55,11 @@ def _render_acl_edge(
     # title and moves the relation type into ``detail`` / ``extra``.
     visual_label = "[!] CRITICAL ACL" if critical else "[+] ACL"
     structured_label = "ACL abuse path" if critical else "ACL exposure"
-    src_flags = ["OWNED"] if source_owned is True else None
+    src_flags = ["OWNED"] if flag_is_set(source_owned) else None
     tgt_flags: list[str] = []
-    if admincount is True:
+    if flag_is_set(admincount):
         tgt_flags.append("AdminCount")
-    if target_owned is True:
+    if flag_is_set(target_owned):
         tgt_flags.append("OWNED")
     print_relationship_row(
         visual_label,
@@ -78,7 +78,7 @@ def _render_acl_edge(
         extra={
             "relation": str(rel_type),
             "label": structured_label,
-            "target_admincount": bool(admincount) if admincount is not None else False,
+            "target_admincount": flag_is_set(admincount),
         },
     )
 

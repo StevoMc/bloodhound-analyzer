@@ -244,8 +244,18 @@ def _class_body_end(body: str, start: int) -> int:
 def _as_python_pattern(java_pattern: str) -> str:
     """Rewrite a java.util.regex pattern into the Python one that means it.
 
-    Handles the two inline flags this module's patterns carry and nothing else:
-    an unteachable construct raises rather than being silently mistranslated.
+    Handles the two inline flags this module's patterns carry and nothing else.
+    An unteachable construct *inside a character class* raises
+    ``UnsupportedPattern``; at top level it does not. ``(?i)\\p{L}+`` and
+    ``(?i)\\Gabc`` pass straight through and ``re.compile`` rejects the result
+    with ``re.error``, and ``(?i)\\d+`` and ``(?i)\\w+`` pass through and compile
+    with Python's Unicode meaning where Java's is ASCII-only — a silent
+    mistranslation, which is why the shipped patterns spell that class
+    ``[^0-9]``. Neither shipped pattern carries any of the four, and
+    :func:`test_no_corpus_sample_carries_an_unmeasured_code_point` plus the
+    server-side sweep quoted at the head of this module are what stand behind
+    the emulation's answers — not this function's exception behaviour, which is
+    what the sentence here used to promise.
     """
     match = _INLINE_FLAGS_RE.match(java_pattern)
     flags = match.group(1) if match else ""
@@ -1208,11 +1218,21 @@ INSIDE_TOKEN_CASES: tuple[tuple[str, str, bool], ...] = (
     ("an SGR sequence inside the version", "Windows X\x1b[0mP Professional", True),
     ("an SGR sequence inside a product line", "Windows Home Se\x1b[0mrver 2011", True),
     ("a cursor-movement CSI inside the brand", "Windo\x1b[1Cws XP Professional", True),
+    # Every ANSI row above carries at least one parameter byte, so none of them
+    # distinguishes ``[0-9;]*`` from ``[0-9;]+``: with the quantifier mutated
+    # the whole suite passed and the *commonest* sequence of all — a bare SGR
+    # reset, which every terminal library emits to end a colour run and which
+    # ``txt_reporter`` strips today — went back to hiding. Measured server-side
+    # 2026-08-30: ``True`` under the shipped class, ``False`` under ``[0-9;]+``.
+    ("a bare SGR reset inside the brand", "Windo\x1b[mws XP Professional", True),
+    ("a bare SGR reset inside the version", "Windows X\x1b[mP Professional", True),
+    ("a bare SGR reset inside a product line", "Windows Home Se\x1b[mrver 2011", True),
     # The class absorbs; it does not conjure. A supported release stays
     # supported however many invisible code points are pushed into it.
     ("no invisible run conjures a release", "Windo\u200b\u0300ws 11 Pro", False),
     ("nor one inside a supported version", "Windows Server 20\u200b19 Standard", False),
     ("nor an SGR sequence inside a supported brand", "Windo\x1b[0mws 11 Pro", False),
+    ("nor a bare SGR reset inside a supported brand", "Windo\x1b[mws 11 Pro", False),
     ("nor one inside a supported version token", "Windows Server 20\x1b[0m19 Standard", False),
 )
 
@@ -1271,11 +1291,18 @@ def test_an_invisible_code_point_inside_a_token_cannot_hide_an_end_of_life_host(
 #    VT-capable console — and the interleave now absorbs a whole CSI sequence
 #    for that reason. Three things are left of this half, and they are not the
 #    same kind of thing:
-#    (a) a CSI sequence that CONCEALS A PAYLOAD (``\x1b[8mZ\x1b[28m``). Not
-#        closable by any pattern: the concealed character is real text sitting
-#        between the literal's characters and nothing in the value tells it
-#        apart from a substitution. Measured 2026-08-30: ``False`` both before
-#        and after the CSI branch.
+#    (a) a CSI sequence that CONCEALS A PAYLOAD (``\x1b[8mZ\x1b[28m``).
+#        ``False`` both before and after the CSI branch — but **closable**, and
+#        the "no pattern can tell it from a substitution" this line carried
+#        until now was wrong: the concealed run is delimited at both ends, so an
+#        alternative absorbing the whole conceal-to-reveal region reaches it.
+#        Measured 2026-08-30 against the live server with that branch added:
+#        both concealed-payload values go False -> True, "Windo\x1b[8mZ\x1b[28mws
+#        11 Pro" stays False, and a run of 20000 absorbed code points answers in
+#        0.002s rather than overflowing the JVM stack. WHAT WOULD CLOSE IT: that
+#        branch, in a round that owns it — a new absorbing branch over an
+#        attacker-controlled value is the thing this module has twice had to
+#        re-measure before shipping.
 #    (b) an ESC sequence of ANOTHER SHAPE — an OSC hyperlink
 #        (``\x1b]8;;…\x07``), a charset designator (``\x1b(B``), a CSI carrying
 #        an intermediate byte (``\x1b[0 q``). Closable, by widening the branch
@@ -1302,6 +1329,20 @@ RESIDUE_THE_SHIPPED_PATTERN_LEAVES: tuple[tuple[str, str, bool], ...] = (
     ("an OSC hyperlink inside the brand", "Windo\x1b]8;;x\x07ws XP Professional", False),
     ("a charset designator inside the brand", "Windo\x1b(Bws XP Professional", False),
     ("a CSI carrying an intermediate byte", "Windo\x1b[0 qws XP Professional", False),
+    # 2(d): an ESC sequence at a token *edge* rather than inside one. The
+    # interleave sits between the characters of each literal, and these three
+    # positions are outside every literal — before the brand, after it, and
+    # before the version. Measured 2026-08-30 by inserting "\x1b[0m" at all 34
+    # indices of "Microsoft Windows XP Professional": exactly 10, 17 and 18 flip
+    # to False, and each renders as the release it names on any VT-capable
+    # console. Closable and measured, and deliberately not closed here: the fix
+    # puts a leading interleave beside the pattern's own ``.*``, which is
+    # quadratic — 28.9s on one 64000-character value against 0.004s shipped —
+    # and a performance cliff on an attacker-controlled value is what made the
+    # round-5 proposal a denial of service. It needs its own measured round.
+    ("an SGR sequence before the brand", "Microsoft \x1b[0mWindows XP Professional", False),
+    ("an SGR sequence after the brand", "Microsoft Windows\x1b[0m XP Professional", False),
+    ("an SGR sequence before the version", "Microsoft Windows \x1b[0mXP Professional", False),
     # Not hiding but forging: an insertion *beside* a token satisfies the ASCII
     # lookaround and rejoins two words into one the pattern reads. Pre-existing
     # and untouched by the interleave — under ``\b`` the 744 supplementary-plane
@@ -1342,11 +1383,13 @@ def test_the_residue_the_shipped_pattern_leaves_is_stated_rather_than_implied(
     which is what makes this a trade rather than a self-inflicted wound.
 
     The ``False`` rows are not one kind of thing and the table above says which
-    is which: a substitution no pattern reaches, a concealed payload no pattern
-    can tell from a substitution, an ESC shape this round chose not to add, and
-    a printable ASCII character that draws a glyph. Two of them — U+0130 and
-    U+0131 — *are* closable, by ``(?ius)``, which is why this table is no
-    longer called "not closable by a pattern".
+    is which: a substitution no pattern reaches, and four that a pattern *can*
+    reach but this module has not spent a round on — a concealed payload, two
+    ESC shapes, an ESC at a token edge — plus a printable ASCII character that
+    draws a glyph. Two more — U+0130 and U+0131 — are closable by ``(?ius)``.
+    Only the first row and the last are properties of the approach; everything
+    between them is a costed deferral, which is why this table is no longer
+    called "not closable by a pattern".
     """
     assert server_matches(value) is expected
 
@@ -1677,8 +1720,8 @@ def test_a_row_without_an_os_or_ownership_records_no_flags() -> None:
     assert findings[0].flags == ()
 
 
-@pytest.mark.parametrize("owned", ["False", "yes", 1, [], None], ids=repr)
-def test_ownership_is_flagged_only_when_it_is_exactly_true(owned: object) -> None:
+@pytest.mark.parametrize("owned", ["False", "yes", "0", [], None, 0, False], ids=repr)
+def test_ownership_is_not_flagged_for_a_value_that_is_not_set(owned: object) -> None:
     """``if owned:`` -> ``if owned is True:`` survived all 2211 tests.
 
     ``laps.py`` had the identical defect corrected in round 5, with a test, and
@@ -1689,6 +1732,14 @@ def test_ownership_is_flagged_only_when_it_is_exactly_true(owned: object) -> Non
     """
     _, findings, _ = run([tuple_row(owned=owned)])
     assert list(findings[0].flags) == ["Windows XP Professional"]
+
+
+@pytest.mark.parametrize("owned", [True, 1, 2], ids=repr)
+def test_ownership_is_flagged_for_any_set_value(owned: object) -> None:
+    """A non-bool int is set: an identity test dropped OWNED off a collector
+    that stores the attribute the way LDAP does."""
+    _, findings, _ = run([tuple_row(owned=owned)])
+    assert list(findings[0].flags) == ["Windows XP Professional", "OWNED"]
 
 
 @pytest.mark.parametrize("os_value", ["", 0, False], ids=["empty string", "zero", "false"])

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 
 from queries._registry import register_query
 from queries.base import BaseQuery
-from utils.formatting import print_critical, print_finding, print_no_findings
+from utils.formatting import flag_is_set, print_critical, print_finding, print_no_findings
 
 # Fragments naming a Windows release that can no longer receive a security
 # update on any programme. Dated 2026-08-29, last update each one could get:
@@ -74,11 +74,19 @@ _ESU_DEADLINES: dict[str, str] = {"2012": "2026-10-13", "10": "2028-10-10"}
 # "Windo\x1b[0mws XP Professional" went undetected while rendering as "Windows
 # XP Professional" on any VT-capable console — and ANSI-as-invisible is live in
 # this repo, not hypothetical: ``txt_reporter`` strips SGR before writing.
-# Absorbing the whole CSI sequence closes that. It does not close a sequence
-# that *conceals a payload* (``\x1b[8mZ\x1b[28m``), because the concealed
-# character is real text sitting between the literal's characters and no pattern
-# can tell it from a substitution; nor an ESC sequence of another shape (an OSC
-# hyperlink, a charset designator, a CSI carrying an intermediate byte).
+# Absorbing the whole CSI sequence closes that. Two ANSI shapes are left, and
+# both are closable rather than impossible — the word this file used to use.
+# A sequence that *conceals a payload* (``\x1b[8mZ\x1b[28m``) is delimited at
+# both ends, so one further alternative absorbing the whole conceal-to-reveal
+# region closes it: measured 2026-08-30 against the live server, that branch
+# takes the two concealed-payload values from False to True, leaves a supported
+# brand False, and answers in 0.002s on a run of 20000 absorbed code points —
+# no stack overflow, the failure mode that made the round-5 proposal a denial of
+# service. An ESC sequence of another shape (an OSC hyperlink, a charset
+# designator, a CSI carrying an intermediate byte) closes the same way, one
+# introducer at a time. Neither is done here: each addition is a new absorbing
+# branch over an attacker-controlled value, and every such branch this module
+# has shipped needed its own measured round before it was safe.
 #
 # ``*+`` and not ``*``. Java compiles a single-class ``*`` to an iterative loop
 # and an alternation ``*`` to a recursive one, so the greedy spelling of this
@@ -241,10 +249,7 @@ class UnsupportedOSQuery(BaseQuery):
             flags = []
             if os_name:
                 flags.append(str(os_name).translate(_ONE_LINE))
-            # ``is True`` and not truthiness, for the reason laps.py gives:
-            # BloodHound writes ``owned`` as a bool, and a driver handing back
-            # the string "False" flags an un-owned host as OWNED.
-            if owned is True:
+            if flag_is_set(owned):
                 flags.append("OWNED")
             if eol:
                 print_critical("Unsupported OS", source=name, flags=flags)
