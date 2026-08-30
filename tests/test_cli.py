@@ -91,6 +91,59 @@ def test_resolve_password_from_file(tmp_path):
     assert out == "filepw"
 
 
+@pytest.mark.parametrize(
+    "sep",
+    ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"],
+    ids=["vt", "ff", "fs", "gs", "rs", "nel", "ls", "ps"],
+)
+def test_a_password_file_line_ends_at_a_newline_and_nowhere_else(tmp_path, sep):
+    """``splitlines()[0]`` silently truncated the secret at eight more places.
+
+    Every one of these is legal in a Neo4j password. The truncated stub is what
+    ``main._resolved_secrets()`` registers, so ``redact()`` then masked a prefix
+    and let the tail of the real password through a driver error verbatim —
+    measured at 4 of 12 characters surviving. The sibling ``--password-stdin``
+    path has always been ``rstrip("\r\n")``; this is the same rule for a file.
+    """
+    secret = f"PwSecret{sep}42!"
+    assert len(secret) == 12
+    pw_file = tmp_path / "pw"
+    pw_file.write_text(secret + "\n", encoding="utf-8")
+
+    out = cli.resolve_password(
+        _ns(), env={"BLOODHOUND_PASSWORD_FILE": str(pw_file)}, stdin=io.StringIO("")
+    )
+
+    assert out == secret
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("  Sp@ce Both  \n", "  Sp@ce Both  "),
+        ("first\nsecond\n", "first"),
+        ("only-line", "only-line"),
+        ("crlf-pw\r\n", "crlf-pw"),
+        ("cr-pw\rnext", "cr-pw"),
+    ],
+    ids=["surrounding-spaces", "two-lines", "no-trailing-newline", "crlf", "bare-cr"],
+)
+def test_a_password_file_keeps_the_first_line_byte_for_byte(tmp_path, written, expected):
+    """Kills ``content.strip()`` (eats the spaces a password may legitimately
+    end with, and the registered secret then never matches the real one) and
+    ``content.rstrip("\r\n")`` (returns both lines of a two-line file). The CR
+    rows pin that ``read_text`` folds CR and CRLF into LF *before* the split, so
+    dropping universal newlines would be visible here too."""
+    pw_file = tmp_path / "pw"
+    pw_file.write_text(written, encoding="utf-8")
+
+    out = cli.resolve_password(
+        _ns(), env={"BLOODHOUND_PASSWORD_FILE": str(pw_file)}, stdin=io.StringIO("")
+    )
+
+    assert out == expected
+
+
 def test_resolve_password_file_missing_raises(tmp_path):
     with pytest.raises(cli.CliError, match="unreadable"):
         cli.resolve_password(

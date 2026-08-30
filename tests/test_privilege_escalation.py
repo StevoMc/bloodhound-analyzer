@@ -13,15 +13,18 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
 from queries.privilege_escalation import HighPrivilegeChainQuery
-from utils.findings import Finding, FindingSink
+from utils.findings import Finding, FindingSink, ReportSummary
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
+from utils.reporters.writer import ReportWriter
 
 EMPTY: list[Any] = []
 
@@ -227,18 +230,50 @@ def test_every_finding_from_this_query_is_critical() -> None:
     assert len(findings) == 4
 
 
-def test_a_null_endpoint_row_still_counts_toward_finding_count() -> None:
-    """Documented divergence, not a desired contract.
+def test_a_null_endpoint_row_is_declined_and_not_counted() -> None:
+    """Wave 2b batch D pinned the divergence here by value; wave 4 closes it.
 
-    ``BaseQuery.process_rows`` increments ``finding_count`` once per handler
-    call, so a row the handler declines still counts, and ``core.py:145``
-    reports it in the per-query summary while the sink (and therefore every
-    report file) holds one fewer finding. Closing it needs a way for a handler
-    to decline a row, which lives in ``queries/base.py`` — out of scope for this
-    batch. Pinned by value so the gap cannot widen or close unnoticed.
+    ``BaseQuery.process_rows`` used to increment ``finding_count`` once per
+    handler *call*, so a row the handler declines still counted, and the
+    per-query summary reported one more finding than the sink — and therefore
+    than every report file — actually held. It now counts findings captured, so
+    a decline contributes nothing while the row is still *seen* and is not a
+    *failure*. All four numbers together: two of them alone were satisfied by
+    the broken version.
     """
     query, findings, _ = run(chain=[(None, 2, "DA@CORP"), ("BOB@CORP", 3, "DA@CORP")])
     assert len(findings) == 1
-    assert query.finding_count == 2
+    assert query.finding_count == 1
     assert query.rows_seen == 2
     assert query.rows_failed == 0
+    assert query.failures == []
+
+
+def test_a_declined_row_does_not_reach_the_persisted_artefacts(tmp_path: Path) -> None:
+    """The consequence batch D's critic measured, asserted where it landed.
+
+    ``report.txt`` said ``critical privilege_escalation 1 0 2``, ``summary.csv``
+    said ``critical,privilege_escalation,2,1,0`` and ``report.json`` carried
+    ``"count": 2`` beside a single finding. A self-contradicting row in three
+    persisted files is the whole reason the counter changed, so the assertion
+    lives at the artefacts and not only on the attribute.
+    """
+    query, findings, _ = run(chain=[(None, 2, "DA@CORP"), ("BOB@CORP", 3, "DA@CORP")])
+    name = query.query_name
+    report = ReportSummary.from_counts(
+        [(name, "critical", query.finding_count)], findings, meta=None, errors=()
+    )
+    ReportWriter(["txt", "csv", "json"]).write_all(report, tmp_path)
+
+    (row,) = [
+        line.split()
+        for line in (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
+        if line.startswith(f"  critical   {name}")
+    ]
+    # severity, query, critical, info, total — total is the last column.
+    assert row[2:] == ["1", "0", "1"]
+    assert f"critical,{name},1,1,0" in (tmp_path / "summary.csv").read_text(encoding="utf-8")
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    (summary_row,) = payload["queries"]
+    assert summary_row["count"] == summary_row["critical"] + summary_row["info"]
+    assert summary_row["count"] == len(payload["findings"]) == 1
