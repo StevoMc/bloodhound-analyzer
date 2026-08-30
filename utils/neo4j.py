@@ -456,8 +456,10 @@ class Neo4jConnection:
             the head of every call, so the caller that receives the empty list
             can tell it from a domain that genuinely holds nothing. The lone
             exception is the argument check below, which is the caller's own
-            programming error and which ``queries.base.BaseQuery.run_query``
-            raises on before it ever reaches here.
+            programming error. ``queries.base.BaseQuery.run_query`` raises on it
+            before it ever reaches here; ``core.BloodHoundAnalyzer._domain_values``
+            is the other caller and does not pre-validate, but every statement it
+            sends is a module constant, so no run reaches that branch either way.
 
         Raises:
             Neo4jNetworkError: If the service becomes unreachable or drops the

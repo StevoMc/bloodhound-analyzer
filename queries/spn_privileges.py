@@ -8,7 +8,7 @@ from typing import Any
 from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import KRBTGT_RID_RE
-from utils.formatting import print_status_row
+from utils.formatting import flag_is_set, print_status_row
 
 
 @register_query("spn_privileges")
@@ -61,9 +61,9 @@ class SPNPrivilegesQuery(BaseQuery):
         if name is None:
             return
         flags: list[str] = []
-        if admincount is True:
+        if flag_is_set(admincount):
             flags.append("AdminCount")
-        if owned:
+        if flag_is_set(owned):
             flags.append("OWNED")
         # ``record()`` rejects a non-str principal and ``_capture`` suppresses the
         # rejection, so an uncoerced name printed on screen and reached no report.

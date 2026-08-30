@@ -6,7 +6,7 @@ from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import PRIVILEGED_GROUP_NAMES_RE, PRIVILEGED_RIDS_RE
 from utils.colors import C
-from utils.formatting import print_status_row
+from utils.formatting import flag_is_set, print_status_row
 
 _PRIV_GROUP_CLAUSE = " OR ".join(f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE)
 
@@ -42,7 +42,7 @@ class DCSyncQuery(BaseQuery):
         # DCSync path from every report; status_label already renders tri-state.
         if name is None:
             return
-        flags = ["OWNED"] if owned is True else None
+        flags = ["OWNED"] if flag_is_set(owned) else None
         # One condition for both: what the screen claims and what the report
         # records must never disagree about the replicated domain.
         domain_text = domain if isinstance(domain, str) and domain != "null" else ""

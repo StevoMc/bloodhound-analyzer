@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import DOMAIN_ADMIN_RIDS_RE
-from utils.formatting import print_critical, print_no_findings
+from utils.formatting import flag_is_set, print_critical, print_no_findings
 from utils.timestamp import _now, describe_lastlogon
 
 
@@ -115,7 +115,7 @@ class StaleAccountsQuery(BaseQuery):
             print_critical(
                 f"Stale {obj_type}",
                 source=name,
-                flags=["OWNED"] if owned else None,
+                flags=["OWNED"] if flag_is_set(owned) else None,
                 detail=detail,
                 domain=domain,
                 extra=extra,

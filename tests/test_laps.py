@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -56,6 +57,24 @@ def statement() -> str:
     with contextlib.redirect_stdout(io.StringIO()):
         LAPSQuery(connection=connection).execute()
     return str(connection.run_query.call_args[0][0])
+
+
+def test_the_statement_asks_for_every_shortest_delegation_chain() -> None:
+    """``allShortestPaths`` and not ``shortestPath``: the plural is the finding.
+
+    ``shortestPath`` returns **one** path per (source, target) pair, so where
+    two equally-short delegation chains reach the same computer only one is
+    unwound and the other's ``ReadLAPSPassword`` edge is never reported. The
+    substitution is not a no-op on the reference server: measured 2026-08-30
+    against ``bolt://127.0.0.1:7687`` (Neo4j 4.4.42), 5 principal pairs return
+    up to 12 equal-length paths under ``allShortestPaths`` and exactly 1 under
+    ``shortestPath``. The graph carries a single ``ReadLAPSPassword`` edge, so
+    no row count can catch this — the statement text is the only witness.
+    """
+    match = re.search(r"MATCH p=(\w+)\(", statement())
+
+    assert match is not None, "the LAPS statement no longer binds a path"
+    assert match.group(1) == "allShortestPaths"
 
 
 def test_the_fixture_column_list_mirrors_the_return_clause() -> None:
@@ -188,15 +207,20 @@ def test_flags_are_derived_from_the_ownership_and_admincount_columns() -> None:
     assert findings[0].extra["relation"] == "ReadLAPSPassword"
 
 
-def test_admincount_only_counts_when_it_is_exactly_true() -> None:
-    """BloodHound writes this as a bool; a truthy string is a shape change."""
+def test_a_truthy_string_badges_neither_the_flag_nor_the_extra_field() -> None:
+    """The badge and the ``extra`` field are the same claim about one cell.
+
+    ``bool("yes")`` wrote ``target_admincount: true`` into every report beside
+    an empty flag list read off the very same column, so the two halves of one
+    finding disagreed. Both now go through ``flag_is_set``.
+    """
     _, findings, _ = run([tuple_row(admincount="yes", u_owned="yes")])
     assert findings[0].flags == ()
-    assert findings[0].extra["target_admincount"] is True
+    assert findings[0].extra["target_admincount"] is False
 
 
-@pytest.mark.parametrize("owned", ["False", "yes", 1, [], None], ids=repr)
-def test_ownership_counts_on_both_ends_only_when_it_is_exactly_true(owned: object) -> None:
+@pytest.mark.parametrize("owned", ["False", "yes", "0", [], None, 0, False], ids=repr)
+def test_ownership_counts_on_both_ends_only_when_the_value_is_set(owned: object) -> None:
     """The reader's side read truthiness while both target reads read identity.
 
     A driver that answers the string ``"False"`` — every non-empty string is
@@ -207,6 +231,15 @@ def test_ownership_counts_on_both_ends_only_when_it_is_exactly_true(owned: objec
     """
     _, findings, _ = run([tuple_row(g_owned=owned, u_owned=owned, admincount=owned)])
     assert findings[0].flags == ()
+
+
+@pytest.mark.parametrize("value", [True, 1, 2, -1], ids=repr)
+def test_an_ldap_integer_still_earns_both_badges(value: object) -> None:
+    """``adminCount`` is an LDAP Integer and a collector may store it raw; the
+    identity test this file used to run dropped the badge on every such row."""
+    _, findings, _ = run([tuple_row(g_owned=value, u_owned=value, admincount=value)])
+    assert set(findings[0].flags) == {"OWNED", "AdminCount"}
+    assert findings[0].extra["target_admincount"] is True
 
 
 def test_the_finding_carries_the_title_severity_and_relationship_it_was_given() -> None:
