@@ -85,8 +85,10 @@ class BaseQuery(ABC):
         self.rows_shown = 0
         self.rows_failed = 0
         # True while a counted row handler is running, so a ``record()`` call
-        # from inside a handler does not double-count the row.
+        # from inside a handler is tallied against that row instead of counted
+        # on its own; ``_row_findings`` is that tally.
         self._recording_row = False
+        self._row_findings = 0
         # Stable identifier under which findings are recorded. Defaults to
         # the class name so ad-hoc instantiation in tests still works; the
         # registry passes the registered name.
@@ -165,9 +167,10 @@ class BaseQuery(ABC):
                 Set ``False`` from auto-capture wrappers (e.g. the
                 formatting helpers) where ``process_rows`` already owns
                 the counter to avoid double-counting. Ignored while a
-                :meth:`process_rows` handler is running — that loop already
-                counts the row, so a direct ``record()`` from a handler cannot
-                double-count.
+                :meth:`process_rows` handler is running — there the finding is
+                tallied against the row being rendered, once per captured
+                finding and whichever helper captured it, so a handler that
+                declines the row contributes nothing to the count.
 
         Raises:
             TypeError: If a text field is not a ``str``, or ``flags`` is a bare
@@ -188,29 +191,33 @@ class BaseQuery(ABC):
             if value is not None and not isinstance(value, str):
                 raise TypeError(f"record() {name} must be a str, got {type(value).__name__}")
 
-        if increment and not self._recording_row:
+        if self.sink is not None:
+            finding = Finding(
+                query=self.query_name,
+                severity=tier,
+                title=title,
+                source=source or "",
+                target=target or "",
+                domain=domain or "",
+                flags=flag_tuple,
+                detail=detail or "",
+                extra=dict(extra) if extra else {},
+            )
+            try:
+                self.sink.record(finding)
+            except Exception as exc:
+                # utils.formatting._capture wraps this call in a suppressing
+                # handler, so a raising sink loses the finding. Recording the
+                # loss here survives that suppression.
+                self.failures.append(("sink", f"{type(exc).__name__}: {exc}"))
+                raise
+        # Counted last, and only for a finding that was actually captured: every
+        # return path above is a finding that reached no report, and a count the
+        # report files cannot account for is the divergence this ordering fixes.
+        if self._recording_row:
+            self._row_findings += 1
+        elif increment:
             self.finding_count += 1
-        if self.sink is None:
-            return
-        finding = Finding(
-            query=self.query_name,
-            severity=tier,
-            title=title,
-            source=source or "",
-            target=target or "",
-            domain=domain or "",
-            flags=flag_tuple,
-            detail=detail or "",
-            extra=dict(extra) if extra else {},
-        )
-        try:
-            self.sink.record(finding)
-        except Exception as exc:
-            # utils.formatting._capture wraps this call in suppress(Exception),
-            # so a raising sink loses the finding while the row stays counted.
-            # Recording the loss here survives that suppression.
-            self.failures.append(("sink", f"{type(exc).__name__}: {exc}"))
-            raise
 
     def _normalise_severity(self, severity: str | None) -> str:
         """Resolve and validate the tier for one finding."""
@@ -313,6 +320,7 @@ class BaseQuery(ABC):
         def counting_handler(row: Sequence[Any]) -> None:
             nonlocal shown, truncated
             self._recording_row = True
+            self._row_findings = 0
             try:
                 if self.limit is not None and shown >= self.limit:
                     truncated = True
@@ -323,7 +331,12 @@ class BaseQuery(ABC):
                 else:
                     handler(row)
                     shown += 1
-                self.finding_count += 1
+                # What the row actually captured, not that it was offered: a
+                # handler may legitimately decline a row (a NULL principal) or
+                # lose one to a suppressed record(), and counting the call made
+                # the per-query summary report more findings than any report
+                # file holds.
+                self.finding_count += self._row_findings
             finally:
                 self._recording_row = False
 

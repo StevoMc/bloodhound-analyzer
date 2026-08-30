@@ -1855,6 +1855,63 @@ def test_run_query_generic_error_has_no_credentials(conn, caplog):
     with caplog.at_level(logging.ERROR, logger="utils.neo4j"):
         assert conn.run_query("RETURN 1") == []
     assert _SECRET not in caplog.text
+    assert _SECRET not in str(conn.last_statement_error)
+
+
+@pytest.mark.parametrize(
+    "boom",
+    [
+        ProtocolError("bolt chunk boundary violated mid-cursor"),
+        RuntimeError("cursor materialisation failed"),
+        ValueError("py2neo hydration error"),
+    ],
+    ids=["protocol", "runtime", "value"],
+)
+def test_the_generic_clause_records_the_fault_it_contains(conn, boom):
+    """The door every fault with no class of its own comes through.
+
+    ``ProtocolError`` is imported by this module but deliberately absent from
+    ``_CONNECTION_ERRORS`` — mid-statement it is not a lost connection — so it
+    lands here, as does anything the driver raises materialising the cursor.
+    The clause above it has recorded its rejection since wave 1 for exactly one
+    reason: the ``[]`` containment returns is byte for byte what a clean domain
+    returns. This one returned the same ``[]`` and wrote nothing down.
+    """
+    conn.graph.run = MagicMock(side_effect=boom)
+
+    assert conn.run_query("MATCH (n) RETURN n") == []
+    assert conn.last_statement_error == ("statement", f"{type(boom).__name__}: {boom}")
+
+
+def test_a_missing_graph_is_recorded_rather_than_read_as_a_clean_domain(conn):
+    """The second door ``baseline.md`` names. Not reachable through ``close()``
+    — it sets ``_closed`` before nulling ``graph``, and the closed check raises
+    first — but a library caller or a subclass can still present one, and an
+    unrecorded ``[]`` is a clean domain's answer whoever produced it."""
+    conn.graph = None
+
+    assert conn.run_query("RETURN 1") == []
+    assert conn.last_statement_error == ("statement", "no Neo4j graph instance is available")
+
+
+def test_a_contained_generic_fault_reaches_the_query_that_asked(conn):
+    """The consumer half, unchanged by this fix and load-bearing because of it:
+    ``queries.base.BaseQuery.run_query`` reads the record straight after the
+    call, so the fault becomes a ``failures`` entry, a ``QueryError`` and an
+    incomplete run instead of a domain that looks clean."""
+    from queries.base import BaseQuery
+
+    class _Q(BaseQuery):
+        title = "T"
+
+        def execute(self) -> None:  # pragma: no cover - not called here
+            raise NotImplementedError
+
+    conn.graph.run = MagicMock(side_effect=ProtocolError("mid-cursor"))
+    query = _Q(connection=conn)
+
+    assert query.run_query("MATCH (n) RETURN n") == []
+    assert query.failures == [("statement", "ProtocolError: mid-cursor")]
 
 
 # ---------------------------------------------------------------------------
