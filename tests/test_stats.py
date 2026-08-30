@@ -29,7 +29,14 @@ import pytest
 from py2neo.cypher import Record
 
 import core
-from queries.stats import _STAT_SPECS, _USER_COUNT_KEYS, StatsQuery, _column, _read_int
+from queries.stats import (
+    _STAT_SPECS,
+    _USER_COUNT_KEYS,
+    StatsQuery,
+    _column,
+    _format_pct,
+    _read_int,
+)
 from utils.neo4j import Neo4jConnection
 
 DOMAIN = "WRAITH.CORP"
@@ -766,6 +773,32 @@ def test_the_percentage_column_is_pinned_against_that_population() -> None:
         "All Computers": "N/A",
         "LAPS Computers": "2.94",
     }
+
+
+@pytest.mark.parametrize(
+    ("part", "total", "expected"),
+    [(0, 0, "N/A"), (5, 0, "N/A"), (5, -1, "N/A"), (0, 10, 0.0), (1, 3, 33.33)],
+    ids=["empty over empty", "count over empty", "negative total", "zero share", "rounding"],
+)
+def test_a_percentage_of_an_empty_population_reads_as_unknown(
+    part: int, total: int, expected: float | str
+) -> None:
+    """An empty population is not 0% and not a crash.
+
+    This branch ran on every table — "All users" and "All Computers" have no
+    denominator — but nothing asserted what it produced, so returning 0.0, or
+    raising ZeroDivisionError on a domain filter that matches nothing, would
+    have gone unnoticed.
+    """
+    assert _format_pct(part, total) == expected
+
+
+def test_a_domain_with_no_users_renders_the_table_instead_of_dividing_by_zero() -> None:
+    """The end of the same story: `--domain` naming an empty domain is a
+    plausible typo, and it reaches every percentage row at once."""
+    text = render(fake_connection(user_row=(0,) * 11, computer_row=(0, 0), da_row=(0,)))
+    assert set(percentages(text).values()) == {"N/A"}
+    assert set(totals(text).values()) == {0}
 
 
 def test_no_percentage_can_exceed_one_hundred_percent() -> None:

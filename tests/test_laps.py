@@ -25,6 +25,51 @@ from utils.neo4j import Neo4jConnection
 COLUMNS = ["g.name", "u.name", "type(rr)", "u.admincount", "g.owned", "u.owned"]
 
 
+def return_columns(statement: str) -> list[str]:
+    """The RETURN clause's columns, in the order the server emits them.
+
+    Named by their ``AS`` alias where they have one and by their expression text
+    where they do not, which is exactly how a positional read has to name them.
+    Commas inside a quoted Cypher literal do not separate columns.
+    """
+    body = statement.split("RETURN", 1)[1].split("ORDER BY")[0]
+    if body.lstrip().startswith("DISTINCT"):
+        body = body.lstrip()[len("DISTINCT") :]
+    columns: list[str] = []
+    current: list[str] = []
+    quoted = False
+    for char in body:
+        if char == "'":
+            quoted = not quoted
+        if char == "," and not quoted:
+            columns.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    columns.append("".join(current))
+    return [(column.split(" AS ")[1] if " AS " in column else column).strip() for column in columns]
+
+
+def statement() -> str:
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = []
+    with contextlib.redirect_stdout(io.StringIO()):
+        LAPSQuery(connection=connection).execute()
+    return str(connection.run_query.call_args[0][0])
+
+
+def test_the_fixture_column_list_mirrors_the_return_clause() -> None:
+    """`_render` reads `row[0]`..`row[5]`, so the column order is the contract.
+
+    `COLUMNS` is a hardcoded literal that nothing cross-checked: swapping
+    `g.owned` and `u.owned` in the RETURN silently moved the OWNED flag from the
+    reader to the computer it can read — a real finding pointed at the wrong
+    principal — and the whole suite stayed green. Round 1 shipped this exact
+    class of bug in `stats`.
+    """
+    assert return_columns(statement()) == COLUMNS
+
+
 def tuple_row(
     g_name: object = "IT-ADMINS@CORP.LOCAL",
     u_name: object = "PC1.CORP.LOCAL",
@@ -165,6 +210,25 @@ def test_an_empty_result_records_nothing() -> None:
 # ---------------------------------------------------------------------------
 # Cypher construction
 # ---------------------------------------------------------------------------
+
+
+def test_an_unflagged_target_renders_no_bracket_and_carries_no_flags() -> None:
+    """The observable half of `target_flags or None` at laps.py:58.
+
+    Disclosed equivalent mutant: replacing `target_flags or None` with
+    `target_flags` survives this and every other test, and it survives because
+    it is genuinely equivalent, not because the suite is weak. Both consumers
+    normalise a falsy value identically — `utils.formatting.format_flags`
+    returns `""` under `if not flags`, and `print_relationship_row` captures
+    `flags=combined_flags or None` — so `[]` and `None` are indistinguishable at
+    every point either one can be observed from. What *is* assertable is the
+    behaviour below, and that is what this pins; `utils/` is out of this batch's
+    scope, so the redundant `or None` is reported rather than removed.
+    """
+    _, findings, stdout = run([tuple_row(admincount=False, u_owned=False)])
+    assert findings[0].flags == ()
+    assert "[]" not in stdout
+    assert "()" not in stdout
 
 
 def test_the_domain_filter_scopes_both_ends_of_the_edge() -> None:
