@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from utils.findings import Finding, ReportContext, ReportSummary
+from utils.findings import SCOPE_MATCHED, Finding, ReportContext, ReportSummary, scope_prose
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -46,6 +46,63 @@ def _esc(cell: object) -> str:
     )
 
 
+def _status_section(report: ReportSummary) -> list[str]:
+    """Banner above every table: did this run actually see the whole graph?
+
+    Rendered for a clean run too — a banner that only appears when something
+    broke is indistinguishable from a reporter that forgot to write one.
+    """
+    status = report.run_status()
+    truncated = (
+        " Display was truncated; every finding is still recorded." if status["truncated"] else ""
+    )
+    if status["complete"]:
+        out = [
+            f"> **Run status: complete.** {status['queries_succeeded']} of "
+            f"{status['queries_attempted']} attempted queries succeeded.{truncated}",
+            "",
+        ]
+    else:
+        out = [
+            "> [!WARNING]",
+            f"> **Run status: INCOMPLETE.** {status['queries_failed']} of "
+            f"{status['queries_attempted']} attempted queries could not deliver their "
+            "rows, so the totals below are a floor, not a clean-domain result."
+            f"{truncated}",
+            "",
+        ]
+    out.extend(_scope_block(report))
+    if report.errors:
+        out.extend(["| Failed query | Kind | Error |", "|---|---|---|"])
+        out.extend(
+            f"| {_esc(e.query)} | {_esc(e.kind)} | {_esc(e.message)} |" for e in report.errors
+        )
+        out.append("")
+    return out
+
+
+def _scope_block(report: ReportSummary) -> list[str]:
+    """What ``--domain`` actually selected, stated whichever way it went.
+
+    A run whose filter matched nothing is complete — every query ran — and
+    still has no answer about the domain the operator meant, so this is its
+    own banner rather than a clause bolted onto the run-status one.
+    """
+    m = report.meta
+    if m is None or not m.domain_filter:
+        return []
+    # ``_esc`` before interpolation, not after: the wording is a constant and the
+    # filter is the only attacker-influenced part of the sentence. Escaping is
+    # stronger than the backtick span this used to lean on — a backtick in an AD
+    # name closes it, ``_esc`` neutralises the pipes, brackets and angle brackets
+    # that a closed span would then expose.
+    headline, detail = scope_prose(report.scope_state, _esc(m.domain_filter))
+    banner = f"> **Domain scope: {headline}.** {detail}"
+    if report.scope_state == SCOPE_MATCHED:
+        return [banner, ""]
+    return ["> [!WARNING]", banner, ""]
+
+
 def _meta_section(report: ReportSummary) -> list[str]:
     if report.meta is None:
         return []
@@ -79,6 +136,7 @@ def _summary_section(report: ReportSummary) -> list[str]:
         f"- **Queries with findings:** {len(report.queries)}",
         "",
     ]
+    lines.extend(_status_section(report))
     lines.extend(_meta_section(report))
     lines.extend(
         [

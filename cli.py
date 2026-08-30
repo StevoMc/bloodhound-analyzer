@@ -66,7 +66,11 @@ class CliError(Exception):
 def _domain_filter(value: str) -> str:
     if not value:
         return ""
-    if not _DOMAIN_FILTER_RE.match(value):
+    # fullmatch, not match: "$" also matches *before* a trailing newline, so
+    # re.match accepted "CORP.LOCAL\n" and Neo4j takes a raw LF inside a string
+    # literal. queries/base.py re-validates, but an allow-list that does not
+    # enforce its own alphabet is one refactor from being the only one left.
+    if not _DOMAIN_FILTER_RE.fullmatch(value):
         raise argparse.ArgumentTypeError(
             "must contain only letters, digits, '.', '_' or '-'",
         )
@@ -138,12 +142,24 @@ Password resolution (first hit wins):
 
 Examples:
   bhqc -u neo4j --password-stdin <<< "$PW"
-  bhqc -d corp.local --heavy --report all
-  bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,…csv}
+  bhqc -d CORP.LOCAL --heavy --report all
+  bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,...csv}
 
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
   BLOODHOUND_PASSWORD_FILE
+
+Exit codes:
+  0  complete run, in scope, nothing met the --fail-on threshold
+  1  could not start (connection refused, bad credentials, unusable output dir)
+  2  complete run, in scope, findings met the --fail-on threshold
+  3  the totals are not an answer: a query could not execute, or --domain
+     matched no domain in this database - or named one this database holds no
+     collected objects for - and the run looked at an empty slice, or the
+     scope could not be verified at all.
+     Overrides --fail-on never - "never fail on findings" is not "never fail
+     on blindness". The reports name every failed query and any unmatched
+     --domain filter.
 
 A password embedded in --bolt must be percent-encoded (%2F for '/', %40 for
 '@'); an unencoded '@' after the host cannot be told from a path and is
@@ -225,7 +241,7 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         type=_domain_filter,
         default="",
         metavar="FQDN",
-        help="restrict analysis to one AD domain (e.g. corp.local)",
+        help="restrict analysis to one AD domain, case-sensitive (e.g. CORP.LOCAL)",
     )
     scope.add_argument(
         "-H",

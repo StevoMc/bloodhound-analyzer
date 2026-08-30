@@ -30,7 +30,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from utils.findings import Finding, ReportContext, ReportSummary
+from utils.findings import SCOPE_MATCHED, Finding, ReportContext, ReportSummary, scope_prose
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -249,6 +249,18 @@ details.query-block[open] > summary > header::before { transform: rotate(90deg);
 .pill.no  { background: var(--bg-alt); color: var(--fg-muted);
             border-color: var(--border); }
 .pill.schema { background: var(--bg-elev); color: var(--fg-muted); }
+.run-status {
+  margin: 0 0 20px; padding: .7rem 1rem; border-radius: var(--radius);
+  border: 1px solid var(--border); background: var(--bg-alt);
+  color: var(--fg-muted); font-size: .92rem;
+}
+.run-status strong { color: var(--fg); }
+.run-status.bad {
+  border-color: var(--crit); background: var(--crit-bg); color: var(--fg);
+}
+.run-status.bad strong { color: var(--crit); }
+.run-errors { margin: .55rem 0 0; padding-left: 1.2rem; }
+.run-errors li { margin: .2rem 0; }
 .hero-stat {
   display: inline-flex; align-items: baseline; gap: .35rem;
   margin-left: auto; padding: .15rem .65rem;
@@ -807,6 +819,71 @@ def _hero(report: ReportSummary) -> str:
     )
 
 
+def _status_banner(report: ReportSummary) -> str:
+    """Banner above every table: did this run actually see the whole graph?
+
+    Rendered for a clean run too — a banner that only appears when something
+    broke is indistinguishable from a reporter that forgot to write one. It
+    carries no ``data-finding-key``/``data-sev`` attribute and no ``<tr>``, so
+    the filter and Copy-JSON machinery never mistakes it for a finding.
+    """
+    status = report.run_status()
+    complete = bool(status["complete"])
+    truncated = (
+        " Display was truncated; every finding is still recorded." if status["truncated"] else ""
+    )
+    if complete:
+        headline = "Run status: complete"
+        detail = (
+            f"{status['queries_succeeded']} of {status['queries_attempted']} "
+            f"attempted queries succeeded.{truncated}"
+        )
+    else:
+        headline = "Run status: INCOMPLETE"
+        detail = (
+            f"{status['queries_failed']} of {status['queries_attempted']} attempted "
+            "queries could not deliver their rows, so the totals below are a floor, "
+            f"not a clean-domain result.{truncated}"
+        )
+    items = "".join(
+        f"<li><code>{_esc(e.query)}</code> "
+        f"<span class='badge'>{_esc(e.kind)}</span> {_esc(e.message)}</li>"
+        for e in report.errors
+    )
+    errors = f"<ul class='run-errors'>{items}</ul>" if items else ""
+    return (
+        f"<section class='run-status{'' if complete else ' bad'}' "
+        f"role='status' aria-label='Run status'>"
+        f"<strong>{_esc(headline)}</strong> <span>{_esc(detail)}</span>{errors}"
+        "</section>"
+    ) + _scope_banner(report)
+
+
+def _scope_banner(report: ReportSummary) -> str:
+    """Second banner: what ``--domain`` actually selected.
+
+    Its own section rather than a clause of the run-status one, because the two
+    facts are independent — every query can succeed against a filter that
+    matched no domain at all. Reuses the run-status classes so a scope miss is
+    as loud as an outage, and carries no ``data-finding-key``/``<tr>`` so the
+    filter and Copy-JSON machinery never mistakes it for a finding.
+    """
+    m = report.meta
+    if m is None or not m.domain_filter:
+        return ""
+    # ``_esc`` before interpolation, not after: the wording is a constant of this
+    # process and the filter is the only value in the sentence an attacker — or a
+    # library caller bypassing the CLI allow-list — can influence.
+    headline, detail = scope_prose(report.scope_state, _esc(m.domain_filter))
+    bad = "" if report.scope_state == SCOPE_MATCHED else " bad"
+    return (
+        f"<section class='run-status run-scope{bad}' "
+        f"role='status' aria-label='Domain scope'>"
+        f"<strong>Domain scope: {headline}</strong> <span>{detail}</span>"
+        "</section>"
+    )
+
+
 def _fmt_duration(seconds: float) -> str:
     """Friendly duration: "850 ms", "6.34 s", "1 m 12 s", "1 h 04 m 12 s"."""
     # int(round(nan)) raises ValueError and int(round(inf)) OverflowError,
@@ -1077,6 +1154,7 @@ def _render(report: ReportSummary) -> str:
         "theme switching are unavailable, but every finding is fully "
         "rendered below.</div></noscript>"
         f"{_hero(report)}"
+        f"{_status_banner(report)}"
         f"{_meta_section(report)}"
         f"{_summary_section(report)}"
         f"{_findings_section(report.findings)}"
