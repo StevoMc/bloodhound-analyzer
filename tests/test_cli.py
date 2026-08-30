@@ -108,6 +108,36 @@ def test_resolve_password_no_tty_raises():
         cli.resolve_password(_ns(), env={}, stdin=fake)
 
 
+def test_password_stdin_keeps_the_whitespace_that_is_part_of_the_password():
+    """Only the line terminator comes off. ``line.strip()`` survived the whole
+    suite and silently returns a *different* credential for any password with a
+    leading or trailing space — and that mangled value is the one
+    ``main._resolved_secrets`` hands to ``register_secret()``, so the real
+    password would go unmasked everywhere a driver error echoes it back, on the
+    one input path this wave added precisely to keep it out of ``argv``.
+    """
+    padded = "  Sp@ce Both  "
+    args = _ns(password_stdin=True)
+    assert cli.resolve_password(args, env={}, stdin=io.StringIO(padded + "\r\n")) == padded
+
+    tabbed = "\tTabbed\t"
+    assert (
+        cli.resolve_password(_ns(password_stdin=True), env={}, stdin=io.StringIO(tabbed)) == tabbed
+    )
+
+
+def test_the_password_env_var_outranks_the_password_file():
+    """The epilog documents ``$BLOODHOUND_PASSWORD`` above
+    ``$BLOODHOUND_PASSWORD_FILE``; swapping the two blocks survived the suite.
+    """
+    out = cli.resolve_password(
+        _ns(),
+        env={"BLOODHOUND_PASSWORD": "from-env", "BLOODHOUND_PASSWORD_FILE": "/nonexistent/pw"},
+        stdin=io.StringIO(""),
+    )
+    assert out == "from-env"
+
+
 def test_password_stdin_via_parse_args(monkeypatch):
     monkeypatch.delenv("BLOODHOUND_PASSWORD", raising=False)
     monkeypatch.delenv("BLOODHOUND_PASSWORD_FILE", raising=False)
@@ -613,7 +643,7 @@ Password resolution (first hit wins):
 Examples:
   bhqc -u neo4j --password-stdin <<< "$PW"
   bhqc -d CORP.LOCAL --heavy --report all
-  bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,…csv}
+  bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,...csv}
 
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
@@ -639,6 +669,23 @@ rejected. Prefer --password-stdin, which keeps the credential out of the URL.
 
 def test_the_help_epilog_is_pinned_whole():
     assert cli._EPILOG == _EPILOG_GOLDEN
+
+
+@pytest.mark.parametrize("code_page", ["cp437", "cp850", "cp1252"])
+def test_the_tool_can_print_its_own_help_on_a_windows_console(code_page):
+    """``bhqc --help`` exited 1 with **zero bytes of stdout** under cp437 and
+    cp850, on a traceback, because the epilog carried a ``…``: argparse writes
+    the help inside ``parse_args``, long before ``main``'s tee — the one thing
+    that escapes what a code page cannot encode — exists. Nothing downstream can
+    rescue this, so the help text itself has to stay inside every console
+    encoding the tool claims to run on. Byte-identical on ``master``, so it was
+    never a regression; it was simply never asserted.
+    """
+    parser = cli._build_parser(env={})
+    parser.format_help().encode(code_page)
+    parser.format_usage().encode(code_page)
+    # --help must also still exist: ``add_help=False`` deletes the flag outright.
+    assert "--help" in parser.format_help()
 
 
 def test_the_epilog_password_order_is_the_order_resolve_password_uses():

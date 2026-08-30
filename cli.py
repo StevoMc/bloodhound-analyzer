@@ -143,7 +143,7 @@ Password resolution (first hit wins):
 Examples:
   bhqc -u neo4j --password-stdin <<< "$PW"
   bhqc -d CORP.LOCAL --heavy --report all
-  bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,…csv}
+  bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,...csv}
 
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,

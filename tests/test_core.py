@@ -41,6 +41,29 @@ def test_analyzer_instantiates_every_registered_query(fake_connection):
     assert set(analyzer.queries) == set(all_queries())
 
 
+def test_every_query_carries_the_severity_its_registry_tier_declares(fake_connection):
+    """The registry tier and the finding severity are one mapping, and nothing
+    asserted it: inverting ``"critical" if name in critical_set else "info"``
+    left all 2045 tests green. Live, that inversion moves
+    ``critical_total``/``info_total`` from 201/97 to 295/3, flips the severity
+    column of every report, and on an info-only database turns
+    ``--fail-on critical`` from exit 0 into exit 2 — the tool answering the
+    wrong question about whether a domain is safe.
+    """
+    from queries import all_queries, critical_queries
+
+    critical = set(critical_queries())
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+
+    # Both sides have members, so neither a constant "critical" nor a constant
+    # "info" can satisfy the loop below.
+    assert critical
+    assert set(all_queries()) - critical
+
+    for name, query in analyzer.queries.items():
+        assert query.severity == ("critical" if name in critical else "info"), name
+
+
 def test_run_analysis_runs_critical_first(fake_connection, monkeypatch):
     analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
     call_order = []

@@ -55,24 +55,35 @@ def _write_degrading(stream, text: str) -> None:
     """Write ``text``, escaping only what ``stream``'s code page cannot encode.
 
     Reachable on any non-UTF-8 stdout, which in practice means a Windows
-    console. Four things printed here are non-ASCII: ``print_banner``'s box
-    drawing (absent from cp1252), ``queries/base.py``'s ``[…] display
-    truncated`` and ``core.py``'s ``INCOMPLETE RUN —`` (both absent from
-    cp437/cp850), and whatever homoglyph an attacker put in a principal name.
-    Measured against the reference database, cp850 loses six lines and cp1252
-    loses the whole banner. Dropping them is not an option — each one is a
-    sentence saying the output is not what it appears to be — and neither is
-    aborting a run that has already found 41 criticals. Escaping keeps the line,
-    and renders the homoglyph as ``\\u0410``: more visible than the letter it
-    imitates, not less.
+    console. An AST scan of every non-docstring literal finds seven that reach
+    stdout non-ASCII, in four messages: ``utils/formatting.py``'s four banner
+    box-drawing lines (absent from cp1252), ``queries/base.py``'s ``[…] display
+    truncated``, ``utils/row_processor.py``'s ``failed to render —`` and
+    ``core.py``'s ``INCOMPLETE RUN —`` (all three absent from cp437/cp850) —
+    plus whatever homoglyph an attacker put in a principal name. Measured against
+    the reference database, cp850 loses six lines and cp1252 loses the whole
+    banner. Dropping them is not an option — each one is a sentence saying the
+    output is not what it appears to be — and neither is aborting a run that has
+    already found 41 criticals. Escaping keeps the line, and renders the
+    homoglyph as ``\\u0410``: more visible than the letter it imitates, not less.
+
+    The one printed literal this cannot reach is ``cli._EPILOG``, which argparse
+    writes before any of this exists; ``tests/test_cli.py`` keeps that ASCII.
     """
     try:
         stream.write(text)
     except UnicodeEncodeError as exc:
-        # ``exc.encoding`` rather than ``stream.encoding``: it is the codec that
-        # actually refused, and re-decoding with it cannot fail on bytes it just
-        # produced. A second refusal is left to propagate — loud beats silent.
-        stream.write(text.encode(exc.encoding, "backslashreplace").decode(exc.encoding))
+        # ``stream.encoding``, not ``exc.encoding``: on every DOS code page the
+        # latter is the string "charmap" — the shared implementation that
+        # refused, not the code page — and ``str.encode("charmap")`` is Latin-1.
+        # Escaping against Latin-1 left untouched all 75 characters cp437 lacks
+        # and Latin-1 has (Ø, Á, Ê, and the C1 controls LDAP attributes carry),
+        # so the retry raised a second UnicodeEncodeError — a ValueError, which
+        # utils/row_processor.py reads as a malformed row. The finding vanished
+        # from report.json, report.txt and the transcript while the run still
+        # called itself complete, recorded no error and exited 0.
+        codec = getattr(stream, "encoding", None) or exc.encoding
+        stream.write(text.encode(codec, "backslashreplace").decode(codec))
 
 
 class _TeeStdout(io.TextIOBase):
@@ -99,10 +110,22 @@ class _TeeStdout(io.TextIOBase):
         # transcript both kept, with no exception and no gap. ``OSError`` alone
         # keeps the one swallow that is owed — EPIPE from ``bhqc | head``.
         scrubbed = redact(data)
+        # Both streams get their turn before anything is re-raised. Raising from
+        # inside the loop let a terminal fault deny the *transcript* the same
+        # line, so an unclassified stdout error emptied the artefact that exists
+        # precisely to outlive the screen.
+        failure: Exception | None = None
         for stream in (self._primary, self._secondary):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    _write_degrading(stream, scrubbed)
+            if stream is None:
+                continue
+            try:
+                _write_degrading(stream, scrubbed)
+            except OSError:
+                continue
+            except Exception as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise failure
         return len(data)
 
     def flush(self):
