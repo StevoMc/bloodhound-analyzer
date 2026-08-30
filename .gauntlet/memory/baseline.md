@@ -153,3 +153,26 @@ self-contradicting prose and an unrecorded cause, not a silent pass.
 from `core.py`, which would have required a post-hoc contradiction check
 restructuring `run_analysis` and `summary_data`. **Queued for the wave 4 workstream**
 alongside `queries/base.py`'s declined-row counting.
+
+
+### `findings.csv` does not flatten line terminators inside a quoted field
+
+`utils/reporters/csv_reporter.py`. A `name` or `description` carrying a raw LF is quoted
+by `csv.writer`, so **`csv.reader` returns exactly one record** - a CSV-aware consumer is
+correct. A line-oriented consumer is not: `grep -c '^critical,' findings.csv` answers
+**2** for one such finding. Measured across all ten `str.splitlines()` boundaries, the
+residual is **LF-only**; the other nine add no `\n`-delimited line.
+
+**Decision: not flattened.** `tests/test_reporters.py:551` is an already-merged decision
+that pins the opposite - it deliberately asserts `len(text.splitlines()) > 2` for
+`\u2028 \u2029 \x0b \x0c`, none of which a line-oriented consumer can even see, so
+flattening them would weaken a `[REG]` round-trip pin **for zero gain**. Flattening LF
+itself would trade away fidelity for a genuinely multi-line AD `description`, which is a
+contract decision about what `findings.csv` promises - not an implementation gap.
+
+This differs from `md_reporter._esc`, which **was** widened in wave 4, because Markdown
+has no quoting: a row ends where the line ends, so there the flatten is the only defence.
+
+Wave 4's builder implemented the flatten, measured it, reverted it (file verified
+SHA-256-identical), and escalated. Wave 4's critic independently judged the reasoning
+sound and recommended recording it here rather than leaving it to be rediscovered.
