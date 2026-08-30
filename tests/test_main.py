@@ -13,6 +13,7 @@ import logging
 import os
 import socket
 import stat
+import subprocess
 import sys
 import threading
 from unittest.mock import MagicMock
@@ -138,6 +139,28 @@ def test_exit_code_default_policy_is_never():
     args = parse_args(["-p", _SECRET])
     assert args.fail_on == "never"
     assert main._exit_code_for(args, _report(critical=99, info=99)) == 0
+
+
+def test_every_fail_on_value_the_parser_accepts_has_an_exit_code_branch():
+    """``cli.py``'s ``choices`` and ``_exit_code_for``'s ladder are one contract
+    and nothing joined them. A fourth choice parses, falls off the end of the
+    ladder and returns 0 — a threshold flag silently honouring a value it does
+    not implement. Both files report 100% coverage; the contract *between* them
+    is what nothing tested.
+
+    Each policy is pinned on two reports that no other policy answers the same
+    way, so a new choice cannot pass by aliasing one that already exists.
+    """
+    # argparse exposes no public accessor for an action's ``choices``.
+    accepted = next(a.choices for a in cli._build_parser()._actions if a.dest == "fail_on")
+    implemented = {"never": (0, 0), "critical": (2, 0), "any": (2, 2)}
+
+    assert accepted is not None, "--fail-on no longer constrains its values at all"
+    assert set(accepted) == set(implemented)
+    for policy, (on_critical, on_info) in implemented.items():
+        args = _args(fail_on=policy)
+        assert main._exit_code_for(args, _report(critical=1, info=0)) == on_critical, policy
+        assert main._exit_code_for(args, _report(critical=0, info=1)) == on_info, policy
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +536,94 @@ def test_tee_survives_a_broken_stream():
     assert good.getvalue() == "data"
 
 
+def _cp850_terminal() -> tuple[io.TextIOWrapper, io.BytesIO]:
+    """A stock ``cmd.exe`` console: a code page with no em dash and no Cyrillic."""
+    raw = io.BytesIO()
+    return io.TextIOWrapper(raw, encoding="cp850", errors="strict", write_through=True), raw
+
+
+def test_the_tee_never_silently_drops_a_line_the_terminal_cannot_encode():
+    """cp437/cp850 encode neither the em dash in ``core.py``'s INCOMPLETE RUN
+    warning, nor the ellipsis in ``queries/base.py``'s display-truncation
+    notice, nor a Cyrillic homoglyph an attacker put in a principal name.
+    Routing passthrough through the tee wrapped the *terminal* in
+    ``suppress(Exception)`` for the first time, and ``print()`` writes the text
+    and the newline as two calls: the text was swallowed, the newline succeeded,
+    and the screen lost a finding, the warning that the totals are not a
+    clean-domain result, and every notice that a printed list is partial — all
+    three of which the UTF-8 log file and the transcript still held. No
+    exception, no gap, exit code unchanged. Measured against the reference
+    database, a cp850 run drops six lines this way.
+
+    Only reachable off a UTF-8 stdout, i.e. in practice on a Windows console.
+    """
+    terminal, raw = _cp850_terminal()
+    capture = io.StringIO()
+    tee = main._TeeStdout(terminal, capture)
+
+    lines = (
+        "[+] ascii before",
+        "Аdministrator@WRAITH.CORP",
+        "  [!] INCOMPLETE RUN — 1 of 19 attempted quer(y/ies) failed",
+        "[…] display truncated: 5 of 20 rows printed.",
+        "[+] ascii after",
+    )
+    for line in lines:
+        tee.write(line)
+        tee.write("\n")
+
+    screen = raw.getvalue().decode("cp850")
+    assert "[+] ascii before" in screen and "[+] ascii after" in screen
+    # Escaped, not dropped, and the escape names the character it stood in for.
+    assert "\\u0410dministrator@WRAITH.CORP" in screen
+    assert "INCOMPLETE RUN \\u2014 1 of 19 attempted" in screen
+    assert "[\\u2026] display truncated: 5 of 20" in screen
+    # The transcript keeps the true characters, so the two channels still agree
+    # about which lines exist — which is what silently dropping one destroyed.
+    assert all(line in capture.getvalue() for line in lines)
+
+
+def test_the_tee_swallows_a_broken_pipe_and_nothing_else():
+    """``bhqc | head`` closes the pipe mid-run, and EPIPE must not take the run
+    down — but that is the *only* fault the terminal is owed. Anything the tee
+    cannot classify belongs in ``main()``'s handler as a loud exit 1, because a
+    blanket suppression here is indistinguishable from having printed the line.
+    """
+    good = io.StringIO()
+    epipe = MagicMock()
+    epipe.write.side_effect = BrokenPipeError("broken pipe")
+    assert main._TeeStdout(epipe, good).write("data") == 4
+    assert good.getvalue() == "data"
+
+    unclassified = MagicMock()
+    unclassified.write.side_effect = ValueError("I/O operation on closed file")
+    with pytest.raises(ValueError):
+        main._TeeStdout(unclassified, io.StringIO()).write("data")
+
+
+def test_a_credential_is_masked_before_the_terminal_escape_can_render_it():
+    """Two defences share this one line and their order is load-bearing: the
+    escape runs on already-redacted text, so a password carrying a character the
+    console cannot encode cannot reach the screen re-spelled as ``\\uXXXX``.
+    """
+    secret = "Аdmin-2026"
+    terminal, raw = _cp850_terminal()
+    capture = io.StringIO()
+    register_secret(secret)
+    try:
+        tee = main._TeeStdout(terminal, capture)
+        line = f'query: MATCH (n) WHERE n.domain = "{secret}" RETURN n\n'
+        assert tee.write(line) == len(line)
+    finally:
+        unregister_secret(secret)
+
+    screen = raw.getvalue().decode("cp850")
+    for name, text in (("terminal", screen), ("capture", capture.getvalue())):
+        assert secret not in text, name
+        assert "***" in text, name
+    assert "\\u0410" not in screen
+
+
 # ---------------------------------------------------------------------------
 # main() wiring
 # ---------------------------------------------------------------------------
@@ -717,6 +828,46 @@ def test_main_unexpected_error_is_not_written_to_the_log_file(monkeypatch, tmp_p
 # ---------------------------------------------------------------------------
 # --log-file handling
 # ---------------------------------------------------------------------------
+
+
+def test_the_process_default_log_level_is_info_not_debug():
+    """A module-level default the whole suite runs green without. ``DEBUG`` as
+    the process default makes ``--debug``'s echo of the generated Cypher — which
+    embeds ``--domain``'s value verbatim — the unconditional behaviour of every
+    run: the redactor covers the value, but the volume is a policy nobody chose.
+
+    In a subprocess because this is process-global state that ``main()`` itself
+    raises to DEBUG under ``--debug`` and never lowers again, so reading it in
+    process would answer for whichever test happened to run last.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    probe = subprocess.run(
+        [sys.executable, "-c", "import logging, main; print(logging.getLogger().level)"],
+        capture_output=True,
+        text=True,
+        cwd=root,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.strip() == str(logging.INFO)
+
+
+def test_the_log_format_carries_the_level_and_the_logger_name(tmp_path):
+    """The point of ``--log-file`` is triage, and a format that drops either
+    field leaves an operator unable to tell a WARNING in ``core`` from one in
+    ``utils.neo4j`` — or an error from the line of INFO above it.
+    """
+    log_file = tmp_path / "run.log"
+    handler = main._attach_log_file(str(log_file))
+    try:
+        logging.getLogger("utils.neo4j").warning("statement rejected")
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+    line = log_file.read_text(encoding="utf-8")
+    assert "WARNING" in line
+    assert "utils.neo4j" in line
+    assert "statement rejected" in line
 
 
 def test_attach_log_file_creates_a_private_file(tmp_path):
@@ -952,6 +1103,19 @@ def test_emit_legacy_json_writes_to_stdout(capsys):
     main._emit_legacy_json(_report(critical=2, info=1))
     out = capsys.readouterr().out
     assert '"critical_total": 2' in out
+
+
+def test_emit_legacy_json_keeps_insertion_order_rather_than_sorting_keys(capsys):
+    """Its own docstring calls the absence of ``sort_keys`` the contract, and
+    ``sort_keys=True`` survives the suite — silently reordering every key of the
+    one stream that exists purely for callers predating the report writer.
+    """
+    report = _report(critical=2, info=1)
+    main._emit_legacy_json(report)
+    emitted = list(json.loads(capsys.readouterr().out))
+
+    assert emitted == list(report.as_dict())
+    assert emitted != sorted(emitted)
 
 
 def test_run_meta_roundtrips_through_report_summary():

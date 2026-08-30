@@ -51,6 +51,30 @@ logging.getLogger().setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+def _write_degrading(stream, text: str) -> None:
+    """Write ``text``, escaping only what ``stream``'s code page cannot encode.
+
+    Reachable on any non-UTF-8 stdout, which in practice means a Windows
+    console. Four things printed here are non-ASCII: ``print_banner``'s box
+    drawing (absent from cp1252), ``queries/base.py``'s ``[…] display
+    truncated`` and ``core.py``'s ``INCOMPLETE RUN —`` (both absent from
+    cp437/cp850), and whatever homoglyph an attacker put in a principal name.
+    Measured against the reference database, cp850 loses six lines and cp1252
+    loses the whole banner. Dropping them is not an option — each one is a
+    sentence saying the output is not what it appears to be — and neither is
+    aborting a run that has already found 41 criticals. Escaping keeps the line,
+    and renders the homoglyph as ``\\u0410``: more visible than the letter it
+    imitates, not less.
+    """
+    try:
+        stream.write(text)
+    except UnicodeEncodeError as exc:
+        # ``exc.encoding`` rather than ``stream.encoding``: it is the codec that
+        # actually refused, and re-decoding with it cannot fail on bytes it just
+        # produced. A second refusal is left to propagate — loud beats silent.
+        stream.write(text.encode(exc.encoding, "backslashreplace").decode(exc.encoding))
+
+
 class _TeeStdout(io.TextIOBase):
     """Write-only tee that redacts once, then fans output to two text streams."""
 
@@ -65,14 +89,27 @@ class _TeeStdout(io.TextIOBase):
         # ``-d "$PW" --debug`` printed the credential in cleartext while the
         # capture, the log file and every report were clean. ``tee``, ``script``
         # and every CI runner turn that stream into a file.
+        #
+        # Closing that hole routed the *terminal* through this suppression for
+        # the first time — passthrough used to be a ``nullcontext()`` and wrote
+        # to it directly — and ``suppress(Exception)`` then swallowed the
+        # ``UnicodeEncodeError`` a cp850 console raises. ``print()`` emits text
+        # and newline as two writes, so the text vanished while the newline
+        # succeeded: the screen lost a finding that the UTF-8 log file and the
+        # transcript both kept, with no exception and no gap. ``OSError`` alone
+        # keeps the one swallow that is owed — EPIPE from ``bhqc | head``.
         scrubbed = redact(data)
         for stream in (self._primary, self._secondary):
             if stream is not None:
-                with contextlib.suppress(Exception):
-                    stream.write(scrubbed)
+                with contextlib.suppress(OSError):
+                    _write_degrading(stream, scrubbed)
         return len(data)
 
     def flush(self):
+        # Still blanket, unlike ``write``: nothing in the run calls this, so it
+        # is reached only from ``IOBase.close()``/``__del__`` at teardown, where
+        # the terminal may already be closed and a ``ValueError`` would be noise
+        # over output that ``write`` has already delivered or already lost.
         for s in (self._primary, self._secondary):
             if s is not None:
                 with contextlib.suppress(Exception):

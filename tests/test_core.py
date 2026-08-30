@@ -832,6 +832,102 @@ def test_the_domain_probe_interpolates_nothing_into_cypher(fake_connection):
         assert "WRAITH" not in sent
 
 
+def test_both_probe_statements_are_what_the_run_needs_them_to_be():
+    """These two strings are executed on every filtered run and asserted nowhere;
+    three separate edits to them survive the whole suite.
+
+    * a label on ``(n)`` narrows the probe to a different node set than the one
+      ``queries/base.py``'s ``{domain: "<value>"}`` filter selects from, which is
+      round 2's HIGH verbatim;
+    * without ``DISTINCT`` the run's own self-described heaviest unbounded
+      statement returns one row per node instead of one per domain — the BAR's
+      "resource exhaustion from unbounded result sets on large domains";
+    * ``d.name`` is the only column of the second statement that ``--domain``
+      can ever be spelled as.
+
+    Structural, because ``DISTINCT`` and the label are the *server's* semantics
+    and nothing in this process can observe them. The column each statement
+    returns is pinned behaviourally by the test below.
+    """
+    collected = core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY
+    named = core.BloodHoundAnalyzer._DOMAIN_NAME_QUERY
+
+    assert collected.startswith("MATCH (n) ")
+    assert "RETURN DISTINCT n.domain" in collected
+    assert named.startswith("MATCH (d:Domain) ")
+    assert "RETURN d.name" in named
+
+
+def test_each_probe_reads_the_column_its_own_statement_returns(fake_connection):
+    """The ``RETURN`` alias and the key handed to ``_domain_values`` are one
+    join. Changing the second statement to ``RETURN d.objectid`` while the key
+    stays ``d.name`` makes every row fall back to itself, so a :Domain node the
+    collector never visited stops being ``uncollected`` and becomes ``unknown``
+    — the two halves of the empty scope swap, and the operator is told to check
+    a spelling that was right. The fake answers with whatever column the
+    statement asks for, so the two cannot drift apart unnoticed.
+    """
+
+    def alias(statement: str) -> str:
+        returned = statement.split("RETURN ", 1)[1].split(" ORDER BY", 1)[0]
+        return returned.removeprefix("DISTINCT ")
+
+    def only(match: str):
+        def answer(query: str, *_a, **_kw):
+            return [{alias(query): "WRAITH.CORP"}] if query == match else []
+
+        return answer
+
+    def analyzer():
+        return core.BloodHoundAnalyzer(
+            bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+        )
+
+    fake_connection.run_query.side_effect = only(core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY)
+    assert analyzer().check_domain_scope() == findings.SCOPE_MATCHED
+
+    fake_connection.run_query.side_effect = only(core.BloodHoundAnalyzer._DOMAIN_NAME_QUERY)
+    assert analyzer().check_domain_scope() == findings.SCOPE_UNCOLLECTED
+
+
+def test_the_probe_names_a_statement_no_registered_query_answers_for():
+    """``_SCOPE_PROBE``'s value is the join key between ``attempted``,
+    ``errors[].query`` and ``queries_failed`` — the identity that made this
+    round's 19 attempted / 18 succeeded / 1 failed add up. Reusing a registered
+    query's name points an operator's triage at a statement that ran fine, and
+    ``"stats"`` is the near miss: it is the one name ``_plan`` deliberately
+    skips, so nothing else would notice the collision.
+    """
+    from queries import all_queries
+
+    assert core._SCOPE_PROBE not in all_queries()
+    assert core._SCOPE_PROBE != core._STATS_QUERY
+
+
+def test_the_probe_error_message_is_redacted_before_any_report_carries_it(fake_connection):
+    """Defence in depth over ``utils/neo4j.py``'s own masking: this message is
+    built from the *exception*, and it travels into ``errors[]`` and from there
+    into all five formats and the transcript. A Neo4j password is legal under
+    the ``--domain`` allow-list, so the server can be echoing it back.
+    """
+    from utils.redaction import MASK, register_secret, unregister_secret
+
+    secret = "Correcthorsebatterystaple"
+    register_secret(secret)
+    try:
+        fake_connection.run_query.side_effect = RuntimeError(f"rejected filter {secret}")
+        analyzer = core.BloodHoundAnalyzer(
+            bolt_url="bolt://x", username="u", password=secret, domain_filter=secret
+        )
+        assert analyzer.check_domain_scope() == findings.SCOPE_UNVERIFIED
+    finally:
+        unregister_secret(secret)
+
+    message = analyzer.errors()[0].message
+    assert secret not in message
+    assert MASK in message
+
+
 def test_the_probe_reads_mapping_shaped_driver_rows(fake_connection, capsys):
     """Wave 3 LOW. py2neo's ``to_table()`` yields tuples but a raw cursor yields
     mappings, and ``_domain_name``'s mapping branch was executed by nothing that
@@ -866,6 +962,38 @@ def test_list_domains_skips_a_row_it_cannot_read(fake_connection, capsys):
 
     assert _analyzer().list_domains() is True
     assert "CORP.LOCAL" in capsys.readouterr().out
+
+
+def test_a_row_fault_outside_the_allowlist_is_not_contained(fake_connection, capsys):
+    """§5.1: the allowlist stays as it is; it does not widen to
+    ``except Exception``. ``IndexError``/``TypeError``/``AttributeError`` are the
+    shapes a *malformed row* takes, and skipping one costs a line. Anything else
+    reaching this loop is the run failing, and continuing past it prints a
+    partial listing that reads as the whole database.
+    """
+
+    class _Exploding:
+        def get(self, *_args):
+            raise RuntimeError("driver exploded")
+
+    fake_connection.run_query.return_value = [_Exploding(), ["CORP.LOCAL"]]
+
+    assert _analyzer().list_domains() is False
+    assert "CORP.LOCAL" not in capsys.readouterr().out
+
+
+def test_a_database_with_domain_values_but_no_domain_nodes_still_lists(fake_connection, capsys):
+    """The namespace asymmetry this round exists to handle, in the direction the
+    listing must not lose. ``if not named`` prints "No domains found" over a
+    database whose principals all carry a ``domain`` property — and this listing
+    is precisely where the ``unknown`` banner has just sent the operator.
+    """
+    fake_connection.run_query.side_effect = _two_namespaces(collected=["wraith.corp"], named=[])
+
+    assert _analyzer().list_domains() is True
+    out = capsys.readouterr().out
+    assert "wraith.corp" in out
+    assert "No domains found" not in out
 
 
 def test_list_domains_skips_a_row_with_an_empty_name(fake_connection, capsys):
