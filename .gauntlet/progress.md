@@ -742,3 +742,40 @@ see what fixtures cannot express, a harness that cannot see what it models wrong
 suite that certifies a vulnerability as correct, and a critic proposing a fix that its
 own sampling could not falsify. **The orchestrator is not outside that pattern; it is
 the fifth instance of it.**
+
+
+---
+
+## Wave 3 merged - `master @ 57efd20`, 2348 passed, 97.11%
+
+Six rounds. The contract in `wave2a-qa.md` section 5 is implemented and verified live:
+exit codes 0/2/2 clean and 1 on a dead host; five scope states of which only `unfiltered`
+and `matched` can exit 0; stdout and `report.json` agreeing at 206/100; 0 credential
+occurrences in any artefact; `--help` working on every code page an operator plausibly
+has.
+
+### The wave's own defining fact
+
+**Four of the six rounds introduced a HIGH in the seam the previous round had just
+touched** - a credential in the transcript, a probe reading a contained fault as data, a
+tee dropping lines from the screen, and the same tee dropping findings from the
+artefacts. Each fix was correct about its target and wrong about the seam it opened.
+
+Round 6 was the first to break the pattern, and the difference was method: it enumerated
+**what its fix did not handle** rather than what it did, swept all 110 stdlib codecs
+before committing, and in doing so **disproved two of its own claims** - its first draft
+broke on cp864, and its 12-line helper turned out byte-identical to the one-line fix, so
+it deleted its own work.
+
+### Orchestration lesson 11 - the reviewer's fix is not exempt
+
+Three times in this run a proposed fix was adopted from a review and turned out wrong:
+the orchestrator's `\p{M}\p{Cf}` endorsement (left 284,391 of 286,719 code points
+hiding), the round-4 critic's `suppress(OSError)`-alone suggestion (traded a silent drop
+for a loud truncation that lost more), and the round-6 builder's `iso2022_jp` refutation
+(the corruption does reproduce; its sample self-healed because it began with a space).
+
+Every one was caught by the *next* party measuring it independently rather than adopting
+it. A fix that arrives with a measurement attached still needs its own measurement -
+**especially** when it arrives from the reviewer, because that is the direction nobody
+audits.
