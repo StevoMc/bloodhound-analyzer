@@ -64,6 +64,31 @@ def section_connection(answers: dict[str, Any] | None = None) -> MagicMock:
     return connection
 
 
+def return_columns(statement: str) -> list[str]:
+    """The RETURN clause's columns, in the order the server emits them.
+
+    Named by their ``AS`` alias where they have one and by their expression text
+    where they do not, which is exactly how a positional read has to name them.
+    Commas inside a quoted Cypher literal do not separate columns.
+    """
+    body = statement.split("RETURN", 1)[1].split("ORDER BY")[0]
+    if body.lstrip().startswith("DISTINCT"):
+        body = body.lstrip()[len("DISTINCT") :]
+    columns: list[str] = []
+    current: list[str] = []
+    quoted = False
+    for char in body:
+        if char == "'":
+            quoted = not quoted
+        if char == "," and not quoted:
+            columns.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    columns.append("".join(current))
+    return [(column.split(" AS ")[1] if " AS " in column else column).strip() for column in columns]
+
+
 def sent(connection: MagicMock) -> list[str]:
     """Every Cypher statement the query handed to the connection."""
     return [call.args[0] for call in connection.run_query.call_args_list]
@@ -260,6 +285,37 @@ def test_no_section_returns_a_null_named_account(marker: str, clause: str) -> No
     run(connection)
     statement = next(q for q in sent(connection) if marker in q)
     assert clause in statement
+
+
+@pytest.mark.parametrize(
+    ("marker", "columns"),
+    [
+        ("m.dontreqpreauth = TRUE", WEAK_COLUMNS),
+        ("u.dontreqpreauth = TRUE", WEAK_COLUMNS),
+        ("u.pwdneverexpires = TRUE", EXPIRY_COLUMNS),
+    ],
+    ids=["domain-admin", "service-account", "never-expires"],
+)
+def test_each_sections_fixture_columns_mirror_its_return_clause(
+    marker: str, columns: list[str]
+) -> None:
+    """All three handlers read `row[0]`..`row[3]` positionally.
+
+    Both column lists are hardcoded literals that nothing cross-checked, so
+    swapping `m.owned` with `m.hasspn` — or `u.owned` with `u.admincount` in the
+    expiry section — moved OWNED onto an unrelated attribute on every critical
+    row, and all 2103 tests stayed green. Round 1 shipped this exact class of
+    bug in `stats`; `stats` has had the guard since, and now so does this.
+    """
+    connection = section_connection()
+    run(connection)
+    statement = next(q for q in sent(connection) if marker in q)
+    # The Cypher binding differs by section (`m` for the Domain Admin path, `u`
+    # for the other two) while the fixture lists carry one prefix, so the
+    # contract that has to hold is the order of the *properties* behind them.
+    assert [column.split(".")[-1] for column in return_columns(statement)] == [
+        column.split(".")[-1] for column in columns
+    ]
 
 
 @pytest.mark.parametrize(

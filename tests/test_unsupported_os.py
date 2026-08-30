@@ -27,17 +27,36 @@ positions, 10240 probes — caught it out 519 times in three families.
   character of the *input* to one whose Python word-ness matches Java's, so
   Python's own ``\\b`` then lands where Java's does.
 
-Measured 2026-08-29 against ``bolt://127.0.0.1:7687`` (Neo4j 4.4.42, OpenJDK
-11.0.27) with both sides bound as parameters — ``RETURN $v =~ $r`` — over the same
-10240 probes against each of the two patterns this module imports: the
-informational one diverges nowhere, and the critical one at exactly one code
-point, U+05EF, in three of the five positions. That one is not closable offline.
-The server's JRE carries Unicode 10.0 and CPython 3.12 carries 15.1, so every
-letter assigned since Unicode 10 (U+05EF, U+0560, U+0870, U+08B5, U+0EAC,
-U+1CFA, U+A7C0 …) is a word character here and a non-word character there.
-:func:`server_matches` therefore raises :class:`UnmeasuredCodePoint` outside the
-region it has been measured over, instead of guessing — see
-:func:`test_a_code_point_the_server_and_cpython_disagree_about_is_refused`.
+Measured 2026-08-30 against ``bolt://127.0.0.1:7687`` (Neo4j 4.4.42, OpenJDK
+11.0.27) with both sides bound as parameters — ``RETURN $v =~ $r`` — over every
+assigned code point in the BMP in five positions, 310170 probes against each of
+the two patterns this module imports.
+
+**Round 4 makes that calibration stop mattering.** The round-3 patterns spelled
+their token boundaries ``\\b``, and ``\\b`` reads the JRE's Unicode table: with
+the guard bypassed the raw engine diverged from the server on 848 of those
+310170 probes, over 236 code points — not, as the round-3 text here claimed,
+"exactly one code point, U+05EF, in three of the five positions". (The other
+number in that sentence was wrong too: ``unicodedata.unidata_version`` on this
+CPython 3.12 measures **15.0.0**, not 15.1.) Round 4 replaced the four ``\\b``
+with ASCII-alnum lookarounds, and the same sweep now diverges on **0** probes
+for both patterns — because no construct left in either one takes its meaning
+from a Unicode table: ``(?i)`` is expanded into ASCII-only classes, ``.`` into
+an explicit class, and ``[0-9A-Za-z]`` and ``[^0-9]`` are ASCII by construction.
+
+That is the whole answer to "this calibration is not machine-checkable". It is
+not a documented assumption plus a runtime guard: it is the removal of the
+dependency. Neo4j 5 on JDK 17 or 21 ships a different Unicode table, and these
+two patterns cannot see it. :func:`reads_the_jre_unicode_table` is what keeps
+that true — :func:`_matches` demands a measurement only while the pattern it is
+given carries one of the sensitive constructs, so re-introducing ``\\b`` re-arms
+:class:`UnmeasuredCodePoint` and ``MEASURED_NON_ASCII`` automatically instead of
+leaving a stale calibration quietly in force. The machinery stays exercised by
+:func:`test_the_word_view_is_what_makes_a_b_carrying_pattern_faithful`, which
+probes it with a ``\\b`` pattern of its own rather than with production's.
+
+What no pattern over the raw attribute can fix is a mark *inside* a token rather
+than beside one — see :data:`RESIDUE_NOT_CLOSABLE_BY_A_PATTERN`.
 """
 
 from __future__ import annotations
@@ -45,6 +64,7 @@ from __future__ import annotations
 import contextlib
 import io
 import re
+import string
 import unicodedata
 from datetime import date
 from typing import Any
@@ -60,6 +80,7 @@ from queries.unsupported_os import (
     _UNSUPPORTED_OS_PATTERN,
     _UNSUPPORTED_OS_REGEX,
     UnsupportedOSQuery,
+    _cypher_literal,
 )
 from utils.findings import Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
@@ -81,6 +102,51 @@ class UnmeasuredCodePoint(AssertionError):
     """The value carries a character the live server was never asked about."""
 
 
+def _fold_class_ascii(body: str) -> str:
+    """Case-fold a character class the way Java's ``(?i)`` does: ASCII, both cases.
+
+    ``CASE_INSENSITIVE`` without ``UNICODE_CASE`` folds only the 52 ASCII
+    letters, inside a class as well as outside it, so ``[a-z]`` also admits
+    ``A-Z``. A mixed-case range is refused rather than guessed at.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(body):
+        if body[index] == "\\":
+            out.append(body[index : index + 2])
+            index += 2
+            continue
+        if index + 2 < len(body) and body[index + 1] == "-" and body[index + 2] != "]":
+            low, high = body[index], body[index + 2]
+            out.append(f"{low}-{high}")
+            if low.isascii() and low.isalpha() and high.isascii() and high.isalpha():
+                if low.isupper() != high.isupper():
+                    raise UnsupportedPattern(f"mixed-case range in a class: {low}-{high}")
+                out.append(f"{low.swapcase()}-{high.swapcase()}")
+            index += 3
+            continue
+        char = body[index]
+        out.append(char)
+        if char.isascii() and char.isalpha():
+            out.append(char.swapcase())
+        index += 1
+    return "".join(out)
+
+
+def _class_body_end(body: str, start: int) -> int:
+    """Index of the ``]`` closing the class that opens at ``start``."""
+    index = start + 1
+    if index < len(body) and body[index] == "^":
+        index += 1
+    if index < len(body) and body[index] == "]":
+        index += 1
+    while index < len(body) and body[index] != "]":
+        index += 2 if body[index] == "\\" else 1
+    if index >= len(body):
+        raise UnsupportedPattern(f"unterminated character class: {body[start:]!r}")
+    return index
+
+
 def _as_python_pattern(java_pattern: str) -> str:
     """Rewrite a java.util.regex pattern into the Python one that means it.
 
@@ -93,7 +159,6 @@ def _as_python_pattern(java_pattern: str) -> str:
     dot = "." if "s" in flags else _JAVA_LINE_TERMINATORS
     out: list[str] = []
     index = 0
-    in_class = False
     while index < len(body):
         char = body[index]
         if char == "\\":
@@ -101,14 +166,14 @@ def _as_python_pattern(java_pattern: str) -> str:
             index += 2
             continue
         if char == "[":
-            in_class = True
-        elif char == "]":
-            in_class = False
-        if in_class:
-            if char == "." or (char.isascii() and char.isalpha() and "i" in flags):
-                raise UnsupportedPattern(f"unhandled construct in a character class: {char!r}")
-            out.append(char)
-        elif char == ".":
+            end = _class_body_end(body, index)
+            inner = body[index + 1 : end]
+            if "." in inner:
+                raise UnsupportedPattern(f"unhandled construct in a character class: {inner!r}")
+            out.append("[" + (_fold_class_ascii(inner) if "i" in flags else inner) + "]")
+            index = end + 1
+            continue
+        if char == ".":
             out.append(dot)
         elif "i" in flags and char.isascii() and char.isalpha():
             out.append(f"[{char.upper()}{char.lower()}]")
@@ -174,6 +239,11 @@ MEASURED_NON_ASCII = frozenset(
     "½"  # ½ VULGAR FRACTION ONE HALF, category No
     "İ"  # İ LATIN CAPITAL LETTER I WITH DOT ABOVE
     "\u0300"  # combining grave accent, category Mn
+    "\u034f"  # COMBINING GRAPHEME JOINER, category Mn
+    "\u043e"  # CYRILLIC SMALL LETTER O, a homoglyph for ASCII "o", category Ll
+    "\u00ad"  # SOFT HYPHEN, category Cf
+    "\u200b"  # ZERO WIDTH SPACE, category Cf
+    "\u2060"  # WORD JOINER, category Cf
     "\u2028"  # LINE SEPARATOR
     "\u2029"  # PARAGRAPH SEPARATOR
     "™"  # ™ in "Windows Vista™ Business"
@@ -185,6 +255,23 @@ MEASURED_NON_ASCII = frozenset(
 
 def _unmeasured(value: str) -> set[str]:
     return {char for char in value if not char.isascii()} - MEASURED_NON_ASCII
+
+
+# The constructs whose meaning is read out of the engine's Unicode table rather
+# than fixed by the pattern text. While a pattern carries none of them the
+# translation above is exact for every code point in every plane — ``(?i)`` is
+# expanded into ASCII-only classes and ``.`` into an explicit one — so no
+# measurement is needed and none is demanded. The round-3 patterns carried
+# ``\b`` and so needed both; the round-4 patterns carry none of these, which is
+# what makes the calibration below stop mattering. Re-introduce one and the
+# guard re-arms on its own, rather than going quiet on a JRE it was never run
+# against.
+_JRE_TABLE_SENSITIVE = (r"\b", r"\B", r"\w", r"\W", r"\d", r"\D", r"\s", r"\S", r"\p{")
+
+
+def reads_the_jre_unicode_table(pattern: str) -> bool:
+    """Does this pattern's answer depend on which Unicode version the JRE ships?"""
+    return any(construct in pattern for construct in _JRE_TABLE_SENSITIVE)
 
 
 def server_matches(value: str) -> bool:
@@ -204,7 +291,7 @@ def esu_matches(value: str) -> bool:
 
 
 def _matches(pattern: str, value: str) -> bool:
-    unmeasured = _unmeasured(value)
+    unmeasured = _unmeasured(value) if reads_the_jre_unicode_table(pattern) else set()
     if unmeasured:
         raise UnmeasuredCodePoint(
             f"{value!r} carries {sorted(hex(ord(c)) for c in unmeasured)}, which no "
@@ -236,13 +323,45 @@ LINE_TERMINATOR_CASES: tuple[tuple[str, str, bool], ...] = (
     ("supported release, LF prefixed", "\nWindows 11 Pro", False),
 )
 
-# HIGH 2. The two ``\b`` families the round-2 stand-in got wrong, in both
-# directions. Measured the same way, on the same day.
+# HIGH 2. An invisible code point must not hide an end-of-life host either.
+#
+# The first three of these were asserted ``False`` in round 3 and filed as a
+# *fidelity* fact about the stand-in, one block above the line-terminator test
+# that states the identical threat — so the suite certified the vulnerability as
+# correct behaviour. They are not a fidelity fact. They are HIGH 1 with a
+# different byte: ``operatingSystem`` is self-writable by the machine account it
+# describes, Java counts a non-spacing mark that has a base character as a *word*
+# character, so one appended mark made ``\bwindows\b`` and ``\b(xp)\b`` stop
+# matching while the value still rendered as "Windows XP" in BloodHound, in AD
+# and in every report.
+#
+# The class is 1763 code points wide, not three: every assigned code point in
+# every plane was put through ``RETURN $v =~ $r`` at both boundaries of
+# "Windows XP Professional", and 1763 of the invisible ones hid the host — 1762
+# Mn, plus U+1734, which this CPython calls Mc and the server's JRE calls Mn.
+# Zero-width *format* characters do not hide anything: they are non-word to
+# Java, so the boundary held and ``[^0-9]*`` absorbed them. Both families are
+# below, because the fix must leave the second alone while closing the first.
+INVISIBLE_MARK_CASES: tuple[tuple[str, str, bool], ...] = (
+    ("combining grave after the fragment", "Windows XP\u0300", True),
+    ("variation selector after the fragment", "Windows XP\ufe00", True),
+    ("combining mark for symbols after the fragment", "Windows XP\u20d0", True),
+    ("grapheme joiner after the fragment", "Windows XP\u034f", True),
+    ("combining grave after the brand", "Windows\u0300 XP", True),
+    ("variation selector after the brand", "Windows\ufe00 XP", True),
+    ("grapheme joiner after the brand", "Windows\u034f XP", True),
+    ("zero-width space after the brand", "Windows\u200b XP", True),
+    ("word joiner after the brand", "Windows\u2060 XP", True),
+    ("soft hyphen after the brand", "Windows\u00ad XP", True),
+    ("a mark cannot conjure a supported release", "Windows\u0300 11 Pro", False),
+    ("nor can one after its version", "Windows 11\u0300 Pro", False),
+)
+
+# The remaining ``\b`` families the round-2 stand-in got wrong, in both
+# directions. These stay fidelity facts: unlike a mark, each of these values
+# changes what a human reads, so a host hiding behind one is not hiding.
 WORD_BOUNDARY_CASES: tuple[tuple[str, str, bool], ...] = (
-    ("Mn with a base is a word char to Java", "Windows XP\u0300", False),
-    ("variation selector likewise", "Windows XP\ufe00", False),
-    ("combining mark for symbols likewise", "Windows XP\u20d0", False),
-    ("Mn with no base is not", "\u0300Windows XP", True),
+    ("Mn with no base is not a word char", "\u0300Windows XP", True),
     ("Nl is not a Java digit", "Windows XPⅠ", True),
     ("No is not a Java digit", "Windows XP²", True),
     ("a vulgar fraction is not either", "Windows XP½", True),
@@ -334,6 +453,11 @@ SUPPORTED = [
     # left over reads as Windows ME.
     "Windows Home Basic",
     "Windows Home Premium",
+    # The brand's own boundaries, which nothing pinned until round 4: deleting
+    # both `(?<![0-9A-Za-z])`/`(?![0-9A-Za-z])` around `windows` survived all
+    # 2103 tests while admitting these two and closing three evasions at once.
+    "MyWindows XP",
+    "WindowsX XP",
 ]
 
 # Past mainstream support, and patched only where an extended-security-update
@@ -422,9 +546,51 @@ def test_java_and_python_agree_on_word_ness_for_every_ascii_code_point() -> None
 def test_the_translator_refuses_a_construct_it_was_never_taught() -> None:
     """Silent mistranslation is the failure this harness exists to stop."""
     with pytest.raises(UnsupportedPattern):
-        _as_python_pattern("(?i)[a-z]+")
-    with pytest.raises(UnsupportedPattern):
         _as_python_pattern("(?i)[.]")
+    with pytest.raises(UnsupportedPattern):
+        _as_python_pattern("(?i)[A-z]")
+    with pytest.raises(UnsupportedPattern):
+        _as_python_pattern("(?i)[abc")
+
+
+@pytest.mark.parametrize(
+    ("java", "python"),
+    [
+        ("(?i)[a-z]+", "[a-zA-Z]+"),
+        ("(?i)[A-Z]+", "[A-Za-z]+"),
+        ("(?i)[0-9A-Za-z]", "[0-9A-Za-za-zA-Z]"),
+        ("(?i)[^0-9]", "[^0-9]"),
+        ("[a-z]+", "[a-z]+"),
+    ],
+    ids=["lower range", "upper range", "the shipped class", "digits only", "no (?i)"],
+)
+def test_the_translator_folds_a_character_class_the_way_java_does(java: str, python: str) -> None:
+    """Java's ``(?i)`` folds inside a class too, and only over ASCII.
+
+    The shipped boundary class needed this: round 3's translator refused any
+    ASCII letter in a class outright, which is safe but would have blocked the
+    fix. Folding a class that already holds both cases is a no-op on the set it
+    matches, which is why the redundant-looking third row is correct.
+    """
+    assert _as_python_pattern(java) == python
+
+
+@pytest.mark.parametrize("java", ["(?i)[0-9A-Za-z]", "(?i)[a-z]", "(?i)[^0-9]"])
+def test_a_folded_class_matches_the_set_java_matches(java: str) -> None:
+    """The text above is one spelling of the fold; this is the set it means.
+
+    Java folds ASCII and nothing else, so every non-ASCII code point must answer
+    the same before and after the rewrite — which is the property that lets the
+    shipped patterns drop their Unicode calibration entirely.
+    """
+    translated = re.compile(_as_python_pattern(java))
+    every_ascii = {chr(code) for code in range(0x80)}
+    expected = {
+        "(?i)[0-9A-Za-z]": set(string.digits + string.ascii_letters),
+        "(?i)[a-z]": set(string.ascii_letters),
+        "(?i)[^0-9]": every_ascii - set(string.digits),
+    }[java]
+    assert {char for char in every_ascii if translated.fullmatch(char)} == expected
 
 
 def test_the_stand_in_folds_case_the_way_java_does_and_re_fullmatch_does_not() -> None:
@@ -445,29 +611,65 @@ def test_the_stand_in_reproduces_the_servers_word_boundary(value: str, expected:
     assert server_matches(value) is expected
 
 
-def test_the_stand_in_would_get_these_wrong_without_the_word_view() -> None:
-    """The rewrite is load-bearing, not decoration: plain `re` disagrees here."""
-    disagreements = [
-        value
-        for _label, value, expected in WORD_BOUNDARY_CASES
-        if (re.fullmatch(_as_python_pattern(_UNSUPPORTED_OS_PATTERN), value) is not None)
-        is not expected
-    ]
-    assert len(disagreements) >= 6, disagreements
+def test_the_word_view_is_what_makes_a_b_carrying_pattern_faithful() -> None:
+    """The rewrite is load-bearing machinery, not decoration.
+
+    The shipped patterns no longer contain ``\b``, so production no longer needs
+    this — but the translator is still asked to be faithful, and a future edit
+    that brings ``\b`` back must not find the machinery quietly rotted. Probed
+    with a ``\b`` pattern of this test's own, over the values the two engines
+    disagree about: plain ``re`` gets at least six of them wrong and the word
+    view gets all of them right.
+    """
+    probe_pattern = r"(?is).*\bwindows\b[^0-9]*\b(xp)\b.*"
+    truth = {
+        # Measured on the live server, same day, same bound-parameter form.
+        "\u0300Windows XP": True,
+        "Windows XP\u0300": False,
+        "Windows XP\ufe00": False,
+        "Windows XP\u20d0": False,
+        "Windows XP\u2160": True,
+        "Windows XP\u00b2": True,
+        "Windows XP\u00bd": True,
+        "W\u0130NDOWS XP": False,
+    }
+    naive = {
+        value: re.fullmatch(_as_python_pattern(probe_pattern), value) is not None for value in truth
+    }
+    viewed = {
+        value: re.fullmatch(_as_python_pattern(probe_pattern), _java_word_view(value)) is not None
+        for value in truth
+    }
+    assert viewed == truth, {k: v for k, v in viewed.items() if truth[k] != v}
+    assert len([v for v in truth if naive[v] is not truth[v]]) >= 6, naive
 
 
 @pytest.mark.parametrize("value", JRE_UNICODE_SKEW)
 def test_a_code_point_the_server_and_cpython_disagree_about_is_refused(value: str) -> None:
-    """OpenJDK 11 carries Unicode 10.0 and CPython 3.12 carries 15.1.
+    """OpenJDK 11 carries Unicode 10.0 and this CPython carries 15.0.0.
 
-    A letter assigned in between is a word character to :func:`_java_word_at`
-    and an unassigned non-word character to the server, so the leading ``\\b``
-    lands differently. The server returned ``True`` for all three of these on
-    2026-08-29 and the emulation would answer ``False``, which is precisely the
-    silent disagreement this guard exists to prevent.
+    A letter assigned in between is a word character to :func:`_java_word_at` and
+    an unassigned non-word character to the server, so a ``\b`` lands
+    differently. The guard refuses rather than guesses — and, since round 4, it
+    refuses only while the pattern it is handed actually reads that table, so
+    the shipped patterns pay nothing for a calibration they cannot observe.
     """
     with pytest.raises(UnmeasuredCodePoint):
-        server_matches(value)
+        _matches(r"(?is).*\bwindows\b[^0-9]*\b(xp)\b.*", value)
+
+
+def test_the_guard_stands_down_for_a_pattern_that_cannot_read_that_table() -> None:
+    """Which is the whole reason the calibration above stopped mattering.
+
+    The same three values, against the pattern this module actually ships: no
+    refusal, and the answer agrees with the live server. Sweeping every assigned
+    BMP code point in five positions, the shipped patterns diverge from the
+    server on 0 of 310170 probes where their ``\b``-carrying predecessors
+    diverged on 848 over 236 code points.
+    """
+    for value in JRE_UNICODE_SKEW:
+        assert server_matches(value) is True, value
+        assert esu_matches(value) is False, value
 
 
 def test_no_corpus_sample_carries_an_unmeasured_code_point() -> None:
@@ -480,6 +682,8 @@ def test_no_corpus_sample_carries_an_unmeasured_code_point() -> None:
         *ESU_ONLY,
         *(value for _label, value, _expected in LINE_TERMINATOR_CASES),
         *(value for _label, value, _expected in WORD_BOUNDARY_CASES),
+        *(value for _label, value, _expected in INVISIBLE_MARK_CASES),
+        *(value for _label, value, _expected in RESIDUE_NOT_CLOSABLE_BY_A_PATTERN),
     ]
     for value in corpora:
         assert not _unmeasured(value), (value, sorted(_unmeasured(value)))
@@ -513,6 +717,137 @@ def test_the_dotall_flag_is_what_does_that() -> None:
     assert _ESU_ONLY_PATTERN.startswith("(?is)")
     without_dotall = _UNSUPPORTED_OS_PATTERN.replace("(?is)", "(?i)", 1)
     assert re.fullmatch(_as_python_pattern(without_dotall), _java_word_view("Windows XP\r")) is None
+
+
+# ---------------------------------------------------------------------------
+# HIGH 2 — an invisible mark must not hide an end-of-life host either
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(value, expected) for _label, value, expected in INVISIBLE_MARK_CASES],
+    ids=[label for label, _value, _expected in INVISIBLE_MARK_CASES],
+)
+def test_an_invisible_mark_cannot_hide_an_end_of_life_host(value: str, expected: bool) -> None:
+    """The same threat as HIGH 1, one character class further along.
+
+    ``operatingSystem`` is self-writable by the machine account it describes.
+    Java's ``\b`` treats a non-spacing mark that has a base character as a *word*
+    character, so ``"Windows" + U+0300`` was one unbroken word and
+    ``\bwindows\b`` stopped matching — while the value still rendered as
+    "Windows XP" everywhere a human could read it. Measured server-side over the
+    whole corpus at all four asserted boundaries against all 1763 invisible code
+    points that do this: of 303236 probes ``\b`` hid 148092 and the shipped
+    pattern hides none.
+    """
+    assert server_matches(value) is expected
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "(?<![0-9A-Za-z])windows",
+        "windows(?![0-9A-Za-z])",
+    ],
+    ids=["before the brand", "after the brand"],
+)
+def test_the_brands_token_boundaries_are_pinned_in_both_directions(boundary: str) -> None:
+    """Round 3 left these unpinned: deleting *both* survived all 2103 tests.
+
+    Server-side, deleting them changes five values — it admits "MyWindows XP"
+    and "WindowsX XP" *and* incidentally closes three of the evasions above, so
+    a mutant that deletes them looks like an improvement unless both halves are
+    asserted. Each direction is pinned by its own sample below; this pins the
+    text they rest on, so removing one is a test failure and not a silent
+    widening.
+    """
+    assert boundary in _UNSUPPORTED_OS_PATTERN
+    assert boundary in _ESU_ONLY_PATTERN
+
+
+@pytest.mark.parametrize(
+    ("value", "deletion"),
+    [
+        ("MyWindows XP", "(?<![0-9A-Za-z])windows"),
+        ("WindowsX XP", "windows(?![0-9A-Za-z])"),
+    ],
+    ids=["a suffix of another word", "a prefix of another word"],
+)
+def test_each_brand_boundary_is_load_bearing_on_its_own_side(value: str, deletion: str) -> None:
+    """Delete one side and the sample on that side starts matching."""
+    assert not server_matches(value), value
+    without = _UNSUPPORTED_OS_PATTERN.replace(deletion, "windows", 1)
+    assert re.fullmatch(_as_python_pattern(without), _java_word_view(value)), value
+
+
+@pytest.mark.parametrize(
+    ("value", "deletion"),
+    [
+        ("Windows Home Basic", "(?<![0-9A-Za-z])("),
+        ("Windows 7000", ")(?![0-9A-Za-z])"),
+    ],
+    ids=["the me inside Home", "Windows 7000"],
+)
+def test_each_fragment_boundary_is_load_bearing_on_its_own_side(value: str, deletion: str) -> None:
+    """The same, for the fragment group: `[^0-9]*` may otherwise stop inside a
+    word, and "Windows 7000" may otherwise read as Windows 7."""
+    assert not server_matches(value), value
+    without = _UNSUPPORTED_OS_PATTERN.replace(deletion, "(" if deletion.startswith("(?<") else ")")
+    assert re.fullmatch(_as_python_pattern(without), _java_word_view(value)), value
+
+
+def test_the_boundaries_are_an_ascii_class_and_not_a_word_boundary() -> None:
+    """`\b` is what the evasion walked through, and it is also the only reason
+    the emulation ever needed a Unicode calibration. Neither pattern may carry
+    one — nor any other construct whose meaning comes out of the JRE's table."""
+    for pattern in (_UNSUPPORTED_OS_PATTERN, _ESU_ONLY_PATTERN):
+        assert not reads_the_jre_unicode_table(pattern), pattern
+
+
+# What the fix does not reach, stated so the next reader does not mistake it for
+# an oversight. Every one of these needs the value normalised *before* it is
+# matched; no pattern over the raw attribute can express it, because to a regex
+# an invisible mark is a code point like any other. Measured server-side.
+RESIDUE_NOT_CLOSABLE_BY_A_PATTERN: tuple[tuple[str, str, bool], ...] = (
+    # A mark inside the brand literal: still hides, before and after the fix.
+    ("a mark splitting the brand", "Windo\u0300ws XP Professional", False),
+    ("a homoglyph inside the brand", "Wind\u043ews XP Professional", False),
+    ("a zero-width space inside the brand", "Windo\u200bws XP Professional", False),
+    # A mark splitting a token the other way: forges a finding rather than
+    # hiding one. Pre-existing — under ``\b`` the 744 supplementary-plane marks
+    # already did it, because Java's ``hasBaseCharacter`` indexes the low
+    # surrogate and misses the base — and widened to all 1763 by the ASCII
+    # class. Self-inflicted: a host may only write its own ``operatingSystem``,
+    # so this makes that host louder, not quieter, which is why the trade is
+    # worth taking. Over every supported release at every index against all
+    # 1763 marks, 1063089 probes: ``\b`` raised 2232 false positives over three
+    # sites and the shipped class raises 8815 over the five below.
+    ("a mark forging a version", "Windows 7\u0300000", True),
+    ("a mark forging Windows ME", "Windows Ho\u0300me Basic", True),
+    ("a mark rejoining a prefixed brand", "My\u0300Windows XP", True),
+    ("a mark rejoining a suffixed brand", "Windows\u0300X XP", True),
+)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(value, expected) for _label, value, expected in RESIDUE_NOT_CLOSABLE_BY_A_PATTERN],
+    ids=[label for label, _value, _expected in RESIDUE_NOT_CLOSABLE_BY_A_PATTERN],
+)
+def test_the_residue_a_pattern_cannot_close_is_stated_rather_than_implied(
+    value: str, expected: bool
+) -> None:
+    """Pinned so that "the evasion is closed" is never read as "completely".
+
+    Of 1063089 supported-release probes the shipped pattern raises 8815 false
+    positives against `\b`'s 2232, every site being a mark splitting an
+    alphanumeric token. That is the trade, and it is the right way round: a
+    silent false negative on a critical detection — 232716 probes at the four
+    asserted boundaries, of which `\b` hid 112832 and this pattern hides none —
+    exchanged for a noisy false positive on the attacker's own row.
+    """
+    assert server_matches(value) is expected
 
 
 # ---------------------------------------------------------------------------
@@ -623,12 +958,14 @@ def test_a_version_fragment_only_counts_as_a_whole_token(version: str, lookalike
 
 
 @pytest.mark.parametrize("value", ["Windows Home", "Windows Home Basic", "Windows Home Premium"])
-def test_the_word_boundary_in_front_of_the_fragment_is_load_bearing(value: str) -> None:
-    """The left-hand side, which nothing pinned before: without it `[^0-9]*` may
-    stop inside a word, and the "me" left over in "Home" reads as Windows ME."""
+def test_the_boundary_in_front_of_the_fragment_is_load_bearing(value: str) -> None:
+    """The left-hand side, which nothing pinned before round 3: without it
+    `[^0-9]*` may stop inside a word, and the "me" left over in "Home" reads as
+    Windows ME. Round 4 spells it `(?<![0-9A-Za-z])` rather than `\\b`, for the
+    reason HIGH 2 gives, and it is load-bearing in exactly the same way."""
     assert not server_matches(value), value
-    assert "\\b(" in _UNSUPPORTED_OS_PATTERN
-    without_boundary = _UNSUPPORTED_OS_PATTERN.replace("\\b(", "(", 1)
+    assert "(?<![0-9A-Za-z])(" in _UNSUPPORTED_OS_PATTERN
+    without_boundary = _UNSUPPORTED_OS_PATTERN.replace("(?<![0-9A-Za-z])(", "(", 1)
     assert re.fullmatch(_as_python_pattern(without_boundary), _java_word_view(value)), value
 
 
@@ -639,21 +976,65 @@ def test_the_pattern_is_anchored_at_both_ends_by_the_server() -> None:
 
 
 def test_the_cypher_literal_doubles_every_backslash() -> None:
-    """The pattern sits in a single-quoted Cypher literal, which unescapes once."""
+    """The pattern sits in a single-quoted Cypher literal, which unescapes once.
+
+    Round 4 leaves the shipped patterns with no backslash at all — dropping
+    ``\\b`` was the fix — so ``_cypher_literal`` is the identity on them today
+    and the escaping is pinned on a synthetic pattern instead. It stays because
+    a fragment carrying one puts it straight back in the load-bearing path.
+    """
     for pattern, literal in (
         (_UNSUPPORTED_OS_PATTERN, _UNSUPPORTED_OS_REGEX),
         (_ESU_ONLY_PATTERN, _ESU_ONLY_REGEX),
     ):
         assert literal == pattern.replace("\\", "\\\\")
-        assert "\\\\b" in literal
-        assert "\\b" in pattern
+        assert "\\" not in pattern, "a backslash is back: the doubling is load-bearing again"
+        # The half that never stops mattering: nothing may close the literal.
         assert "'" not in literal
+    assert _cypher_literal(r"(?is).*\bwindows\b.*") == r"(?is).*\\bwindows\\b.*"
 
 
 def test_both_escaped_literals_reach_cypher() -> None:
     sent = statement()
     assert f"=~ '{_UNSUPPORTED_OS_REGEX}'" in sent
     assert f"=~ '{_ESU_ONLY_REGEX}'" in sent
+
+
+def return_columns(statement: str) -> list[str]:
+    """The RETURN clause's columns, in the order the server emits them.
+
+    Named by their ``AS`` alias where they have one and by their expression text
+    where they do not, which is exactly how a positional read has to name them.
+    Commas inside a quoted Cypher literal do not separate columns.
+    """
+    body = statement.split("RETURN", 1)[1].split("ORDER BY")[0]
+    if body.lstrip().startswith("DISTINCT"):
+        body = body.lstrip()[len("DISTINCT") :]
+    columns: list[str] = []
+    current: list[str] = []
+    quoted = False
+    for char in body:
+        if char == "'":
+            quoted = not quoted
+        if char == "," and not quoted:
+            columns.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    columns.append("".join(current))
+    return [(column.split(" AS ")[1] if " AS " in column else column).strip() for column in columns]
+
+
+def test_the_fixture_column_list_mirrors_the_return_clause() -> None:
+    """The handler reads `row[0]`..`row[3]`, so the column list is the contract.
+
+    Round 1 shipped exactly this bug in `stats`. Here, swapping
+    `c.operatingsystem` and `c.owned` in the RETURN would hand the ownership
+    boolean to the OS flag and the OS string to `owned` — every critical finding
+    marked OWNED on every row, carrying `True` where its OS should be — and
+    `COLUMNS` being a hardcoded literal, nothing noticed.
+    """
+    assert return_columns(statement()) == COLUMNS
 
 
 def test_the_tier_is_decided_by_the_server_not_re_matched_here() -> None:
@@ -715,6 +1096,62 @@ def test_the_two_tiers_are_reported_from_one_pass() -> None:
 def test_a_row_without_an_os_or_ownership_records_no_flags() -> None:
     _, findings, _ = run([tuple_row(os_name=None, owned=False)])
     assert findings[0].flags == ()
+
+
+@pytest.mark.parametrize(
+    ("os_value", "rendered"),
+    [
+        (b"Windows XP", "b'Windows XP'"),
+        (2003, "2003"),
+        (["Windows XP"], "['Windows XP']"),
+    ],
+    ids=["bytes", "int", "list"],
+)
+def test_a_non_string_os_cell_is_coerced_rather_than_crashing_the_row(
+    os_value: object, rendered: str
+) -> None:
+    """`str(os_name)` at unsupported_os.py:134 ran on every row with an OS and
+    nothing asserted it. A driver handing back bytes — which `utils.neo4j`'s
+    documented `list(cursor)` fallback can — must not put a raw object into a
+    report or take a critical row down with a TypeError."""
+    _, findings, _ = run([tuple_row(os_name=os_value)])
+    assert list(findings[0].flags) == [rendered]
+
+
+@pytest.mark.parametrize(
+    ("terminator", "name"),
+    [
+        ("\n", "LF"),
+        ("\r", "CR"),
+        ("\u0085", "NEL"),
+        ("\u2028", "LSEP"),
+        ("\u2029", "PSEP"),
+    ],
+    ids=["LF", "CR", "NEL", "LSEP", "PSEP"],
+)
+def test_a_line_terminator_in_the_os_cannot_forge_a_line_in_a_report(
+    terminator: str, name: str
+) -> None:
+    """`(?s)` is what first let such a value match, so this is the first release
+    in which one can reach a report at all.
+
+    Measured before the mitigation: driven through the real ReportWriter,
+    ``"Windows XP Professional\n[!] CRITICAL - Domain Admin\t: FORGED.CORP"``
+    put a forged finding header at column 0 of report.txt line 17 for a host
+    that does not exist, and the CR variant overwrote the real line on a
+    terminal. The general defence belongs where every field is written and
+    `utils/` is out of this batch's scope; this collapses the five terminators
+    on the one field an attacker writes directly.
+    """
+    hostile = f"Windows XP Professional{terminator}[!] CRITICAL - Domain Admin: FORGED.CORP"
+    _, findings, stdout = run([tuple_row(os_name=hostile)])
+    flag = findings[0].flags[0]
+    assert not any(char in flag for char in "\n\r\u0085\u2028\u2029"), repr(flag)
+    # The text is kept, only flattened: this is a mitigation, not a redaction.
+    assert "FORGED.CORP" in flag
+    assert flag.count(" ") == hostile.count(" ") + 1
+    for line in stdout.splitlines():
+        assert not line.lstrip().startswith("[!] CRITICAL - Domain Admin"), line
 
 
 def test_a_null_name_row_is_not_counted_as_a_finding() -> None:

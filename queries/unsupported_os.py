@@ -54,26 +54,56 @@ _ESU_DEADLINES: dict[str, str] = {"2012": "2026-10-13", "10": "2028-10-10"}
 #                 is self-writable by a machine account, so without this a
 #                 compromised end-of-life host suppresses its own detection by
 #                 appending one byte to the property.
-#   .*\bwindows\b tolerates a prefix — "Microsoft Windows XP Professional";
+#   .*            tolerates a prefix — "Microsoft Windows XP Professional";
 #   [^0-9]*       admits arbitrary product-name text between the brand and the
 #                 version ("Windows Server(R) 2008", "Windows Web Server 2008
 #                 R2", "Windows Small Business Server 2003") but stops at the
 #                 first digit, so the first number after the brand *is* the
 #                 version and "Windows Server 2019 Standard" cannot reach a
 #                 fragment further right;
-#   \b(...)\b     makes the fragment a whole token. The leading ``\b`` is what
-#                 keeps "Windows Home Basic" off the "me" inside "Home"; the
-#                 trailing one keeps "Windows 7000" from reading as Windows 7.
+#   (?<![0-9A-Za-z]) … (?![0-9A-Za-z])
+#                 make the brand and the fragment whole tokens: the leading pair
+#                 keeps "Windows Home Basic" off the "me" inside "Home" and
+#                 "MyWindows XP" off the brand, the trailing pair keeps "Windows
+#                 7000" from reading as Windows 7. Both pairs were ``\b`` until
+#                 an invisible code point walked through it. Java counts a
+#                 non-spacing mark that has a base character as a *word*
+#                 character, so "Windows" + U+0300 is one unbroken word and
+#                 ``\bwindows\b`` stops matching — 1763 code points do that,
+#                 every Mn the server's JRE knows, and the value still renders
+#                 as "Windows XP Professional" in BloodHound, in AD and in every
+#                 report. Measured server-side over the whole corpus at all four
+#                 boundaries: of 303236 probes ``\b`` hid 148092 and this class
+#                 hides none. An ASCII class is also the only one of the two
+#                 whose meaning does not come out of the JRE's Unicode table.
 # ``[^0-9]`` and not ``\D``: Java's ``\d`` is ASCII-only where Python's is not,
 # and the offline harness has to evaluate this pattern the way the server does.
+#
+# Still open, because no pattern over the raw attribute can close it: a mark
+# *inside* a token rather than beside one. "Windo◌̀ws" and a Cyrillic "о" break
+# the brand literal, and "Windows 7◌̀000" splits a number into a token that reads
+# as Windows 7. Closing those needs the value normalised before it is matched,
+# which is a property of the collector, not of this regex.
 def _os_pattern(fragments: str) -> str:
-    return rf"(?is).*\bwindows\b[^0-9]*\b({fragments})\b.*"
+    return (
+        r"(?is).*(?<![0-9A-Za-z])windows(?![0-9A-Za-z])[^0-9]*"
+        rf"(?<![0-9A-Za-z])({fragments})(?![0-9A-Za-z]).*"
+    )
 
 
 def _cypher_literal(pattern: str) -> str:
     """Double every backslash: the single-quoted Cypher literal unescapes once."""
     return pattern.replace("\\", "\\\\")
 
+
+# ``(?s)`` above is what first lets a value carrying a raw line terminator match,
+# so this is the first release in which one can reach a report. Driven through
+# the real ReportWriter, "Windows XP Professional\n[!] CRITICAL - ..." puts a
+# forged finding header at column 0 of report.txt for a host that does not
+# exist, and the CR variant overwrites the real line on a terminal. The general
+# defence belongs where every field is written; this collapses the terminators
+# on the one field an attacker writes directly, on the query that reads it.
+_ONE_LINE = str.maketrans(dict.fromkeys("\n\r\u0085\u2028\u2029", " "))
 
 _UNSUPPORTED_OS_PATTERN = _os_pattern(f"{_EOL_FRAGMENTS}|{_EOL_PRODUCT_LINES}")
 _ESU_ONLY_PATTERN = _os_pattern("|".join(_ESU_DEADLINES))
@@ -131,7 +161,7 @@ class UnsupportedOSQuery(BaseQuery):
                 raise ValueError("unsupported-OS row with a null computer name")
             flags = []
             if os_name:
-                flags.append(str(os_name))
+                flags.append(str(os_name).translate(_ONE_LINE))
             if owned:
                 flags.append("OWNED")
             if eol:
