@@ -2,7 +2,9 @@
 
 import argparse
 import io
+import re
 import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -106,6 +108,36 @@ def test_resolve_password_no_tty_raises():
         cli.resolve_password(_ns(), env={}, stdin=fake)
 
 
+def test_password_stdin_keeps_the_whitespace_that_is_part_of_the_password():
+    """Only the line terminator comes off. ``line.strip()`` survived the whole
+    suite and silently returns a *different* credential for any password with a
+    leading or trailing space — and that mangled value is the one
+    ``main._resolved_secrets`` hands to ``register_secret()``, so the real
+    password would go unmasked everywhere a driver error echoes it back, on the
+    one input path this wave added precisely to keep it out of ``argv``.
+    """
+    padded = "  Sp@ce Both  "
+    args = _ns(password_stdin=True)
+    assert cli.resolve_password(args, env={}, stdin=io.StringIO(padded + "\r\n")) == padded
+
+    tabbed = "\tTabbed\t"
+    assert (
+        cli.resolve_password(_ns(password_stdin=True), env={}, stdin=io.StringIO(tabbed)) == tabbed
+    )
+
+
+def test_the_password_env_var_outranks_the_password_file():
+    """The epilog documents ``$BLOODHOUND_PASSWORD`` above
+    ``$BLOODHOUND_PASSWORD_FILE``; swapping the two blocks survived the suite.
+    """
+    out = cli.resolve_password(
+        _ns(),
+        env={"BLOODHOUND_PASSWORD": "from-env", "BLOODHOUND_PASSWORD_FILE": "/nonexistent/pw"},
+        stdin=io.StringIO(""),
+    )
+    assert out == "from-env"
+
+
 def test_password_stdin_via_parse_args(monkeypatch):
     monkeypatch.delenv("BLOODHOUND_PASSWORD", raising=False)
     monkeypatch.delenv("BLOODHOUND_PASSWORD_FILE", raising=False)
@@ -140,11 +172,43 @@ def test_domain_filter_accepts_empty():
         "drop;table",
         "back\\slash",
         "tab\there",
+        # The `re.match` hole. "$" also matches *before* a trailing newline, so
+        # this passed the allow-list, and Neo4j 4.4 accepts a raw LF inside a
+        # string literal: verified live, the query ran and returned 0 rows with
+        # no error. Harmless today only because queries/base.py re-validates
+        # with fullmatch, which is not a defence this layer may rely on.
+        "CORP.LOCAL\n",
+        "CORP.LOCAL\r",
+        "CORP.LOCAL\r\n",
+        "CORP.LOCAL\n\n",
     ],
 )
 def test_domain_filter_rejects_invalid(value):
     with pytest.raises(argparse.ArgumentTypeError):
         cli._domain_filter(value)
+
+
+def test_domain_filter_is_anchored_at_both_ends():
+    """Kills the revert-to-``.match`` mutant directly, and the drop-``^``
+    mutant with it: neither anchor may be load-bearing alone."""
+    assert cli._DOMAIN_FILTER_RE.pattern.startswith("^")
+    assert cli._DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL")
+    assert cli._DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL\n") is None
+
+
+def test_both_allowlist_layers_agree(monkeypatch):
+    """cli.py and queries/base.py must reject the same alphabet; the second
+    was fixed in Wave 2a and the first was left one regex character behind."""
+    from queries.base import BaseQuery
+
+    for value in ("CORP.LOCAL\n", "CORP.LOCAL\r", 'EVIL"} //'):
+        with pytest.raises(argparse.ArgumentTypeError):
+            cli._domain_filter(value)
+        with pytest.raises(ValueError):
+            BaseQuery._build_domain_filter(value)
+    for value in ("CORP.LOCAL", "xn--mnchen-3ya.corp"):
+        assert cli._domain_filter(value) == value
+        assert BaseQuery._build_domain_filter(value) == f' {{domain: "{value}"}}'
 
 
 # ---------------------------------------------------------------------------
@@ -420,3 +484,267 @@ def test_writer_default_layout_when_no_basename(tmp_path):
     )
     names = sorted(p.name for p in written)
     assert names == ["report.json", "report.md", "report.txt", "summary.csv"]
+
+
+# ---------------------------------------------------------------------------
+# Validator and resolution paths the suite never reached
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["notanumber", "1.5", ""])
+def test_positive_int_rejects_a_non_integer(value):
+    with pytest.raises(argparse.ArgumentTypeError, match="expected an integer"):
+        cli._positive_int(value)
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_positive_int_rejects_zero_and_negatives(value):
+    """``--limit 0`` silenced every section while announcing "truncated at 0"."""
+    with pytest.raises(argparse.ArgumentTypeError, match="> 0"):
+        cli._positive_int(value)
+
+
+def test_format_json_warns_that_it_is_deprecated(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    with pytest.warns(DeprecationWarning, match="--format json is deprecated"):
+        cli.parse_args(["--format", "json"])
+
+
+def test_password_stdin_without_a_stream_is_a_cli_error(monkeypatch):
+    """``bhqc --password-stdin 0<&-``: the flag was given, the stream is gone.
+
+    ``stdin=None`` means "use sys.stdin", so the detached case can only be
+    reached by detaching it.
+    """
+    monkeypatch.setattr(cli.sys, "stdin", None)
+    args = argparse.Namespace(password=None, password_stdin=True)
+    with pytest.raises(cli.CliError, match="no stdin is attached"):
+        cli.resolve_password(args, env={}, prompt=False)
+
+
+def test_resolve_password_prompts_on_a_tty(monkeypatch):
+    class _Tty:
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(cli.sys, "stdin", _Tty())
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: "typed-pw")
+    args = argparse.Namespace(password=None, password_stdin=False)
+    assert cli.resolve_password(args, env={}, prompt=True) == "typed-pw"
+
+
+def test_resolve_password_does_not_prompt_when_prompting_is_off(monkeypatch):
+    """The counterweight: a non-interactive run must fail, never block."""
+
+    class _Tty:
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(cli.sys, "stdin", _Tty())
+    args = argparse.Namespace(password=None, password_stdin=False)
+    with pytest.raises(cli.CliError, match="no password supplied"):
+        cli.resolve_password(args, env={}, prompt=False)
+
+
+def test_parse_args_turns_a_cli_error_into_exit_two(monkeypatch, capsys):
+    """A missing password must be a usage error, not a traceback."""
+    monkeypatch.delenv("BLOODHOUND_PASSWORD", raising=False)
+    monkeypatch.delenv("BLOODHOUND_PASSWORD_FILE", raising=False)
+    monkeypatch.setattr(cli.sys, "stdin", None)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args([])
+    assert excinfo.value.code == 2
+    assert "no password supplied" in capsys.readouterr().err
+
+
+def test_an_empty_password_file_is_a_cli_error(tmp_path):
+    """A zero-byte $BLOODHOUND_PASSWORD_FILE must not resolve to "" and then
+    be handed to the driver as a blank password."""
+    pw_file = tmp_path / "pw"
+    pw_file.write_text("\n", encoding="utf-8")
+    args = argparse.Namespace(password=None, password_stdin=False)
+    with pytest.raises(cli.CliError, match="is empty"):
+        cli.resolve_password(args, env={"BLOODHOUND_PASSWORD_FILE": str(pw_file)}, prompt=False)
+
+
+# ---------------------------------------------------------------------------
+# The exit-code tables are documentation of behaviour, and nothing read them
+# ---------------------------------------------------------------------------
+
+# The codes ``main()`` can actually return, and a phrase each must document.
+# Both tables below could be rewritten to nonsense — "0 everything is always
+# fine", "| 3 |" renumbered to "| 7 |" — with the whole suite green: the epilog
+# is rendered by every ``--help`` in this file and nothing asserted its content.
+_EXIT_CODE_PHRASES = {
+    "0": ["nothing met the --fail-on threshold"],
+    "1": ["could not start"],
+    "2": ["findings met the --fail-on threshold"],
+    "3": [
+        "a query could not execute",
+        "--domain matched no domain in this database",
+        "the scope could not be verified",
+    ],
+}
+
+
+def _normalise(text: str) -> str:
+    """Compare wording, not Markdown decoration."""
+    return text.replace("`", "").replace("*", "").replace("—", "-").lower()
+
+
+def _epilog_exit_codes(help_text: str) -> dict[str, str]:
+    """Parse the ``Exit codes:`` block of ``--help`` into {code: description}."""
+    block = help_text.split("Exit codes:", 1)[1].split("\n\n", 1)[0]
+    parsed: dict[str, str] = {}
+    code: str | None = None
+    for raw in block.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        head, _, rest = line.partition(" ")
+        if head.isdigit():
+            code = head
+            parsed[code] = rest.strip()
+        elif code is not None:
+            parsed[code] += " " + line
+    return parsed
+
+
+def test_help_documents_every_exit_code_main_can_return(monkeypatch, capsys):
+    monkeypatch.delenv("BLOODHOUND_PASSWORD", raising=False)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(["--help"])
+    assert excinfo.value.code == 0
+
+    documented = _epilog_exit_codes(capsys.readouterr().out)
+    assert set(documented) == set(_EXIT_CODE_PHRASES)
+    for code, phrases in _EXIT_CODE_PHRASES.items():
+        for phrase in phrases:
+            assert phrase in _normalise(documented[code]), (code, phrase)
+    # Code 3 must keep saying that it outranks the one flag an operator would
+    # reach for to silence it.
+    assert "overrides --fail-on never" in _normalise(documented["3"])
+
+
+# Every claim the epilog makes about behaviour, byte for byte. The exit-code
+# block above is checked semantically; the credential-precedence list, the
+# percent-encoding note and the examples are prose that nothing rendered, and
+# each could be rewritten to nonsense — "3. $BLOODHOUND_TOKEN", "%2G for '|'" —
+# with the whole suite green. A golden is the only thing that kills an arbitrary
+# rewrite. Update it deliberately when the epilog changes.
+_EPILOG_GOLDEN = """\
+Password resolution (first hit wins):
+  1. -p / --password
+  2. --password-stdin            (one line read from stdin)
+  3. $BLOODHOUND_PASSWORD
+  4. $BLOODHOUND_PASSWORD_FILE   (path to a file; first line)
+  5. interactive prompt          (only when stdin is a TTY)
+
+Examples:
+  bhqc -u neo4j --password-stdin <<< "$PW"
+  bhqc -d CORP.LOCAL --heavy --report all
+  bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,...csv}
+
+Environment:
+  BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
+  BLOODHOUND_PASSWORD_FILE
+
+Exit codes:
+  0  complete run, in scope, nothing met the --fail-on threshold
+  1  could not start (connection refused, bad credentials, unusable output dir)
+  2  complete run, in scope, findings met the --fail-on threshold
+  3  the totals are not an answer: a query could not execute, or --domain
+     matched no domain in this database - or named one this database holds no
+     collected objects for - and the run looked at an empty slice, or the
+     scope could not be verified at all.
+     Overrides --fail-on never - "never fail on findings" is not "never fail
+     on blindness". The reports name every failed query and any unmatched
+     --domain filter.
+
+A password embedded in --bolt must be percent-encoded (%2F for '/', %40 for
+'@'); an unencoded '@' after the host cannot be told from a path and is
+rejected. Prefer --password-stdin, which keeps the credential out of the URL.
+"""
+
+
+def test_the_help_epilog_is_pinned_whole():
+    assert cli._EPILOG == _EPILOG_GOLDEN
+
+
+@pytest.mark.parametrize("code_page", ["cp437", "cp850", "cp1252"])
+def test_the_tool_can_print_its_own_help_on_a_windows_console(code_page):
+    """``bhqc --help`` exited 1 with **zero bytes of stdout** under cp437 and
+    cp850, on a traceback, because the epilog carried a ``…``: argparse writes
+    the help inside ``parse_args``, long before ``main``'s tee — the one thing
+    that escapes what a code page cannot encode — exists. Nothing downstream can
+    rescue this, so the help text itself has to stay inside every console
+    encoding the tool claims to run on. Byte-identical on ``master``, so it was
+    never a regression; it was simply never asserted.
+    """
+    parser = cli._build_parser(env={})
+    parser.format_help().encode(code_page)
+    parser.format_usage().encode(code_page)
+    # --help must also still exist: ``add_help=False`` deletes the flag outright.
+    assert "--help" in parser.format_help()
+
+
+def test_the_epilog_password_order_is_the_order_resolve_password_uses():
+    """The golden pins the words; this pins that the words are true."""
+    block = cli._EPILOG.split("Password resolution (first hit wins):", 1)[1]
+    block = block.split("\n\n", 1)[0]
+    documented = [line.strip() for line in block.splitlines() if line.strip()]
+    assert [d.split(". ", 1)[1].split(" ")[0] for d in documented] == [
+        "-p",
+        "--password-stdin",
+        "$BLOODHOUND_PASSWORD",
+        "$BLOODHOUND_PASSWORD_FILE",
+        "interactive",
+    ]
+
+
+def test_the_connect_timeout_default_is_pinned():
+    """``_DEFAULT_TIMEOUT`` could be set to any positive value with the suite
+    green, and it is the whole budget for the Bolt handshake."""
+    assert cli._DEFAULT_TIMEOUT == 10.0
+    assert cli._build_parser({}).parse_args([]).connect_timeout == 10.0
+
+
+def test_every_connection_default_is_pinned():
+    """The whole group, not the one constant a brief happened to name. Each of
+    these was rewritable to an arbitrary value with the suite green: ``_DEFAULT_BOLT``
+    silently retargets every default run at another host, ``_DEFAULT_USERNAME``
+    every default authentication, and ``_DEFAULT_LIMIT`` is the row cap every one
+    of the queries applies to what it prints."""
+    assert cli._DEFAULT_BOLT == "bolt://127.0.0.1:7687"
+    assert cli._DEFAULT_USERNAME == "neo4j"
+    assert cli._DEFAULT_LIMIT == 50
+
+    parsed = cli._build_parser({}).parse_args([])
+    assert parsed.bolt == "bolt://127.0.0.1:7687"
+    assert parsed.username == "neo4j"
+    assert parsed.limit == 50
+
+
+def test_the_domain_help_warns_that_names_are_case_sensitive():
+    """``-d wraith.corp`` and ``-d WRAITH.CORP`` select different node sets on
+    the reference database — 1 object against 913 — and the help text used to
+    offer the lowercase spelling as its only example."""
+    action = next(
+        a for a in cli._build_parser({})._actions if "--domain" in (a.option_strings or [])
+    )
+    help_text = action.help or ""
+    assert "case-sensitive" in help_text
+    assert "CORP.LOCAL" in help_text
+
+
+def test_the_readme_exit_code_table_agrees_with_the_help_epilog():
+    """Two documents, one contract. A reader following either must land in the
+    same place, and only one of them is ever rendered by a test."""
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    table = re.findall(r"^\| (\d+) \| (.+?) \|$", readme, re.MULTILINE)
+    documented = dict(table)
+
+    assert set(documented) == set(_EXIT_CODE_PHRASES)
+    for code, phrases in _EXIT_CODE_PHRASES.items():
+        for phrase in phrases:
+            assert phrase in _normalise(documented[code]), (code, phrase)

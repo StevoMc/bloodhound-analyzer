@@ -17,6 +17,7 @@ from typing import Any, cast
 
 import pytest
 
+from utils import findings
 from utils.findings import (
     SCHEMA_VERSION,
     Finding,
@@ -504,12 +505,33 @@ def test_csv_basename_layout(tmp_path: Path, sample_summary):
 
 
 def test_csv_summary_only_when_no_findings(tmp_path: Path, empty_summary):
-    """C12 (103->125): a summary with zero findings writes exactly one file."""
+    """C12 (103->125): a summary with zero findings writes exactly one file.
+
+    The row count this used to assert (3) is now spelled out cell by cell: the
+    header, the five run_status rows a complete run states positively, then the
+    two query rows. A bare count could not tell a missing status block from a
+    missing query row, which is the failure the status block exists to prevent.
+    """
     written = CsvReporter().write(empty_summary, _ctx(tmp_path))
     assert [p.name for p in written] == ["summary.csv"]
     rows = _read_csv(tmp_path / "summary.csv")
     assert rows[0] == ["severity", "query", "count", "critical", "info"]
-    assert len(rows) == 3
+    assert rows[1:6] == [
+        ["run_status", "complete", "1", "", ""],
+        ["run_status", "truncated", "0", "", ""],
+        ["run_status", "queries_attempted", "0", "", ""],
+        ["run_status", "queries_succeeded", "0", "", ""],
+        ["run_status", "queries_failed", "0", "", ""],
+    ]
+    # The two scope rows follow, stated even for a whole-graph run: a row that
+    # appears only when --domain was given cannot be told from a reporter that
+    # stopped writing it, and this file carries no metadata to fall back on.
+    assert rows[6:8] == [
+        ["run_scope", "", "1", "", ""],
+        ["run_scope_state", "unfiltered", "1", "", ""],
+    ]
+    assert [r[1] for r in rows[8:]] == ["missing_laps", "protected_users"]
+    assert len(rows) == 10
 
 
 def test_csv_huge_cell_roundtrips_with_raised_field_limit(tmp_path: Path):
@@ -2397,3 +2419,689 @@ def test_no_reporter_strips_after_joining_unstripped_fields():
         for site in _strip_after_join_sites(module.read_text(encoding="utf-8"), module.name)
     ]
     assert offenders == [], offenders
+
+
+# ===========================================================================
+# §5.2 — a partial run must be visible in ALL FIVE formats. "A partial report
+# that looks complete in even one format defeats the fix."
+# ===========================================================================
+
+from utils.findings import QueryError  # noqa: E402  - grouped with its own section
+
+_PARTIAL_ERRORS = (
+    QueryError(query="domain_admins", kind="network", message="Neo4jNetworkError: cluster gone"),
+    QueryError(query="acl_analysis", kind="statement", message="ClientError: syntax error"),
+)
+
+
+def _partial_summary() -> ReportSummary:
+    """One critical finding survived; two queries never delivered their rows."""
+    return ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow("missing_laps", "critical", 1, critical=1),),
+        findings=(Finding(query="missing_laps", severity="critical", title="Missing LAPS"),),
+        meta=RunMeta(
+            tool_version="1.0.0",
+            queries_attempted=17,
+            queries_succeeded=15,
+            queries_failed=2,
+            complete=False,
+        ),
+        errors=_PARTIAL_ERRORS,
+    )
+
+
+def _clean_summary() -> ReportSummary:
+    """Byte-for-byte the same findings, from a run that saw everything."""
+    return ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow("missing_laps", "critical", 1, critical=1),),
+        findings=(Finding(query="missing_laps", severity="critical", title="Missing LAPS"),),
+        meta=RunMeta(
+            tool_version="1.0.0",
+            queries_attempted=17,
+            queries_succeeded=17,
+            queries_failed=0,
+            complete=True,
+        ),
+    )
+
+
+def test_json_renders_run_status_and_every_error(tmp_path: Path):
+    JsonReporter().write(_partial_summary(), _ctx(tmp_path))
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+
+    assert payload["run_status"] == {
+        "complete": False,
+        "truncated": False,
+        "queries_attempted": 17,
+        "queries_succeeded": 15,
+        "queries_failed": 2,
+    }
+    assert payload["errors"] == [
+        {"query": "domain_admins", "kind": "network", "message": "Neo4jNetworkError: cluster gone"},
+        {"query": "acl_analysis", "kind": "statement", "message": "ClientError: syntax error"},
+    ]
+    # The meta sidecar consumers read instead of the full report agrees.
+    assert payload["meta"]["complete"] is False
+    assert payload["meta"]["queries_failed"] == 2
+
+
+def test_json_states_completeness_positively_on_a_clean_run(tmp_path: Path):
+    """An absent run_status is indistinguishable from a complete one."""
+    JsonReporter().write(_clean_summary(), _ctx(tmp_path))
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["run_status"]["complete"] is True
+    assert payload["errors"] == []
+
+
+def test_md_banner_marks_a_partial_run_above_the_findings(tmp_path: Path):
+    MarkdownReporter().write(_partial_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+
+    assert "Run status: INCOMPLETE" in text
+    assert "| Failed query | Kind | Error |" in text
+    assert "| domain_admins | network |" in text
+    assert "| acl_analysis | statement |" in text
+    # Above the findings table, not appended after it.
+    assert text.index("Run status: INCOMPLETE") < text.index("## Summary")
+
+
+def test_md_banner_marks_a_clean_run_complete(tmp_path: Path):
+    MarkdownReporter().write(_clean_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "Run status: complete" in text
+    assert "INCOMPLETE" not in text
+
+
+def test_txt_header_line_marks_a_partial_run(tmp_path: Path):
+    TxtReporter().write(_partial_summary(), _ctx(tmp_path))
+    lines = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
+
+    assert lines[2].startswith("Run status: INCOMPLETE")
+    assert "15 of 17" in lines[2]
+    body = "\n".join(lines)
+    assert "  ! domain_admins [network]: Neo4jNetworkError: cluster gone" in body
+    assert "  ! acl_analysis [statement]: ClientError: syntax error" in body
+    # The error lines must not be mistakable for finding lines, which use "  - ".
+    assert not any(line.startswith("  - ") and "network" in line for line in lines)
+
+
+def test_txt_header_line_marks_a_clean_run(tmp_path: Path):
+    TxtReporter().write(_clean_summary(), _ctx(tmp_path))
+    lines = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
+    assert lines[2] == "Run status: COMPLETE - 17 of 17 attempted queries succeeded, 0 failed"
+    assert "Errors" not in "\n".join(lines)
+
+
+def test_csv_status_rows_and_errors_file(tmp_path: Path):
+    written = CsvReporter().write(_partial_summary(), _ctx(tmp_path))
+    assert (tmp_path / "errors.csv") in written
+
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert rows[1] == ["run_status", "complete", "0", "", ""]
+    assert rows[5] == ["run_status", "queries_failed", "2", "", ""]
+
+    errors = _read_csv(tmp_path / "errors.csv")
+    assert errors[0] == ["query", "kind", "message"]
+    assert errors[1] == ["domain_admins", "network", "Neo4jNetworkError: cluster gone"]
+    assert errors[2] == ["acl_analysis", "statement", "ClientError: syntax error"]
+
+
+def test_csv_writes_no_errors_file_for_a_clean_run(tmp_path: Path):
+    written = CsvReporter().write(_clean_summary(), _ctx(tmp_path))
+    assert not any(p.name.endswith("errors.csv") for p in written)
+    assert _read_csv(tmp_path / "summary.csv")[1] == ["run_status", "complete", "1", "", ""]
+
+
+def test_csv_errors_file_follows_the_basename_layout(tmp_path: Path):
+    ctx = ReportContext(out_dir=tmp_path, transcript=None, basename="scan")
+    written = CsvReporter().write(_partial_summary(), ctx)
+    assert tmp_path / "scan-errors.csv" in written
+
+
+def test_csv_error_cells_are_injection_safe(tmp_path: Path):
+    """The message is built from a server-supplied exception string."""
+    summary = dataclasses.replace(
+        _partial_summary(),
+        errors=(QueryError(query="q", kind="statement", message='=cmd|" /C calc"!A1'),),
+    )
+    CsvReporter().write(summary, _ctx(tmp_path))
+    assert _read_csv(tmp_path / "errors.csv")[1][2] == '\'=cmd|" /C calc"!A1'
+
+
+def test_html_banner_marks_a_partial_run(tmp_path: Path):
+    HtmlReporter().write(_partial_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text(encoding="utf-8")
+
+    assert "class='run-status bad'" in text
+    assert "Run status: INCOMPLETE" in text
+    assert "<code>domain_admins</code>" in text
+    assert "Neo4jNetworkError: cluster gone" in text
+    # Above the summary panel, and never mistakable for a finding row.
+    assert text.index("run-status bad") < text.index("summary-h")
+    assert "data-finding-key" not in text.split("</section>")[0]
+
+
+def test_html_banner_marks_a_clean_run(tmp_path: Path):
+    HtmlReporter().write(_clean_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "class='run-status'" in text
+    assert "run-status bad" not in text
+    assert "Run status: complete" in text
+
+
+def test_html_banner_escapes_a_hostile_error_message(tmp_path: Path):
+    """The message is server-supplied and reaches the document verbatim."""
+    summary = dataclasses.replace(
+        _partial_summary(),
+        errors=(QueryError(query="<img src=x>", kind="k", message="<script>alert(1)</script>"),),
+    )
+    HtmlReporter().write(summary, _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "<script>alert(1)</script>" not in text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text
+    assert "&lt;img src=x&gt;" in text
+
+
+def test_a_partial_run_is_never_byte_identical_to_a_clean_one_in_any_format(tmp_path: Path):
+    """§5.4(3): the observable that survives a refactor which keeps the
+    exception but forgets to write it down. Same findings, same totals, same
+    counts — only the completeness differs, and every format must show it.
+    """
+    partial_dir = tmp_path / "partial"
+    clean_dir = tmp_path / "clean"
+    for out in (partial_dir, clean_dir):
+        (out / "findings").mkdir(parents=True)
+    for reporter in (CsvReporter, JsonReporter, HtmlReporter, MarkdownReporter, TxtReporter):
+        reporter().write(_partial_summary(), _ctx(partial_dir))
+        reporter().write(_clean_summary(), _ctx(clean_dir))
+
+    for name in ("report.json", "report.md", "report.txt", "report.html", "summary.csv"):
+        assert (partial_dir / name).read_bytes() != (clean_dir / name).read_bytes(), name
+    assert (partial_dir / "errors.csv").exists()
+    assert not (clean_dir / "errors.csv").exists()
+
+
+# ---------------------------------------------------------------------------
+# Wave 3 MEDIUM 1 — one record is one line in report.txt
+# ---------------------------------------------------------------------------
+
+# Every code point str.splitlines() treats as a line boundary, plus the CR that
+# universal-newline file iteration folds into one.
+_LINE_BREAKERS = [
+    "\n",
+    "\r",
+    "\r\n",
+    "\v",
+    "\f",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\x85",
+    "\u2028",
+    "\u2029",
+]
+
+
+def test_txt_a_newline_in_an_error_message_cannot_forge_a_finding_line(tmp_path: Path):
+    """txt_reporter.py:46-47 promises "a parser reading this file must not
+    mistake an error for a finding"; a ``\\n`` defeated it. Reachable today:
+    utils/neo4j.py builds its message as f"...{detail}\\nQuery: {query[:100]}...".
+    """
+    forged = (
+        "Error executing query: boom\n"
+        "  - FORGED@EVIL.CORP | forged finding | CRITICAL\n"
+        "Query: MATCH (n) RETURN n..."
+    )
+    summary = dataclasses.replace(
+        _partial_summary(),
+        errors=(QueryError(query="domain_admins", kind="network", message=forged),),
+    )
+    TxtReporter().write(summary, _ctx(tmp_path))
+    lines = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
+
+    # The only "  - " line is the one real finding the fixture carries.
+    assert [ln for ln in lines if ln.startswith("  - ")] == [
+        _format_finding_line(_partial_summary().findings[0])
+    ]
+    # ...and nothing was deleted to achieve that: the whole message is still
+    # there, on the single "  ! " line that owns it.
+    (error_line,) = [ln for ln in lines if ln.startswith("  ! ")]
+    assert "FORGED@EVIL.CORP | forged finding | CRITICAL" in error_line
+    assert "Query: MATCH (n) RETURN n..." in error_line
+
+
+@pytest.mark.parametrize("sep", _LINE_BREAKERS)
+def test_txt_no_attacker_controlled_field_can_open_a_second_line(tmp_path: Path, sep: str):
+    """Any of these forges a record for a parser reading report.txt, so no
+    field — finding, error or metadata — may carry one through."""
+    payload = f"head{sep}  - FORGED@EVIL.CORP | forged | CRITICAL"
+
+    def _write(text: str, out: Path) -> list[str]:
+        out.mkdir()
+        summary = ReportSummary(
+            critical_total=1,
+            info_total=0,
+            queries=(QuerySummaryRow("q", "critical", 1, critical=1),),
+            findings=(
+                Finding(
+                    query="q",
+                    severity="critical",
+                    title=text,
+                    source=text,
+                    flags=(text,),
+                    detail=text,
+                    extra={text: text},
+                ),
+            ),
+            meta=RunMeta(tool_version=text, domain_filter="CORP.LOCAL"),
+            errors=(QueryError(query=text, kind=text, message=text),),
+        )
+        TxtReporter().write(summary, _ctx(out))
+        return (out / "report.txt").read_text(encoding="utf-8").splitlines()
+
+    hostile = _write(payload, tmp_path / "hostile")
+    benign = _write(payload.replace(sep, " "), tmp_path / "benign")
+
+    # The separator bought the attacker no extra lines at all...
+    assert len(hostile) == len(benign)
+    # ...and none of the ones it did produce impersonates a finding.
+    assert not any(ln.lstrip().startswith("- FORGED@EVIL.CORP") for ln in hostile)
+
+
+# ---------------------------------------------------------------------------
+# Wave 3 MEDIUM 4 — the errors[] channel is escaped in md and txt too
+# ---------------------------------------------------------------------------
+
+
+def test_md_error_cells_are_escaped(tmp_path: Path):
+    """md_reporter.py:77 could drop ``_esc`` with the suite green. The message
+    is a server-supplied exception string landing in a table cell."""
+    summary = dataclasses.replace(
+        _partial_summary(),
+        errors=(
+            QueryError(
+                query="a|b",
+                kind="<script>alert(1)</script>",
+                message=(
+                    "pipe | breaks ![](https://evil.example/p.png) "
+                    "[go](https://evil.example)\nsecond row"
+                ),
+            ),
+        ),
+    )
+    MarkdownReporter().write(summary, _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+
+    # Pipes escaped: the row keeps its three cells.
+    assert "| a\\|b |" in text
+    # Inline HTML entity-escaped, not passed through to Obsidian/mkdocs/Pandoc.
+    assert "<script>" not in text
+    assert "&lt;script&gt;alert\\(1\\)&lt;/script&gt;" in text
+    # Image/link syntax neutralised: no remote asset read-receipts the analyst.
+    assert "![](" not in text
+    assert "\\!\\[\\]\\(https://evil.example/p.png\\)" in text
+    assert "\\[go\\]\\(https://evil.example\\)" in text
+    # ...and the newline did not break the table into two rows.
+    (row,) = [ln for ln in text.splitlines() if ln.startswith("| a\\|b |")]
+    assert "second row" in row
+
+
+def test_txt_error_cells_are_ansi_stripped(tmp_path: Path):
+    """txt_reporter.py:50 could drop ``strip_ansi`` with the suite green.
+    ``cat report.txt`` is a normal operator workflow."""
+    summary = dataclasses.replace(
+        _partial_summary(),
+        errors=(
+            QueryError(
+                query="q\x1b[1m",
+                kind="k\x1b[0m",
+                # Screen clear, window-title rewrite, colour.
+                message="\x1b[2J\x1b]0;pwned\x07boom \x1b[31mred",
+            ),
+        ),
+    )
+    TxtReporter().write(summary, _ctx(tmp_path))
+    text = (tmp_path / "report.txt").read_text(encoding="utf-8")
+
+    assert "\x1b" not in text
+    assert "\x07" not in text
+    assert "  ! q [k]: 0;pwnedboom red" in text
+
+
+# ---------------------------------------------------------------------------
+# Wave 3 LOW — run_status()["truncated"] survived being forced False
+# ---------------------------------------------------------------------------
+
+
+def _truncated_summary() -> ReportSummary:
+    return ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow("missing_laps", "critical", 1, critical=1),),
+        findings=(Finding(query="missing_laps", severity="critical", title="Missing LAPS"),),
+        meta=RunMeta(
+            tool_version="1.0.0",
+            queries_attempted=17,
+            queries_succeeded=17,
+            queries_failed=0,
+            complete=True,
+            truncated=True,
+        ),
+    )
+
+
+def test_every_format_says_the_display_was_truncated(tmp_path: Path):
+    """Every other fixture is ``truncated=False``, so forcing the flag False in
+    ``ReportSummary.run_status`` changed nothing anybody asserted."""
+    summary = _truncated_summary()
+    assert summary.run_status()["truncated"] is True
+
+    for reporter in (CsvReporter, JsonReporter, HtmlReporter, MarkdownReporter, TxtReporter):
+        reporter().write(summary, _ctx(tmp_path))
+
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["run_status"]["truncated"] is True
+    assert payload["meta"]["truncated"] is True
+    assert ["run_status", "truncated", "1", "", ""] in _read_csv(tmp_path / "summary.csv")
+    assert "(display truncated; all findings recorded)" in (tmp_path / "report.txt").read_text(
+        encoding="utf-8"
+    )
+    assert "Display was truncated" in (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "Display was truncated" in (tmp_path / "report.html").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Wave 3 MEDIUM 2 — an unmatched --domain filter reaches every format
+# ---------------------------------------------------------------------------
+
+
+def _scoped_summary(domain: str, *, state: str) -> ReportSummary:
+    """A complete run that found nothing, plus the scope it actually saw."""
+    return ReportSummary(
+        critical_total=0,
+        info_total=0,
+        queries=(),
+        findings=(),
+        meta=RunMeta(
+            tool_version="1.0.0",
+            domain_filter=domain,
+            queries_attempted=17,
+            queries_succeeded=17,
+            queries_failed=0,
+            complete=True,
+            domain_filter_state=state,
+        ),
+    )
+
+
+def _write_every_format(summary: ReportSummary, out: Path) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    for reporter in (CsvReporter, JsonReporter, HtmlReporter, MarkdownReporter, TxtReporter):
+        reporter().write(summary, _ctx(out))
+
+
+_ARTEFACTS = ("report.json", "report.md", "report.txt", "report.html", "summary.csv")
+
+
+def test_every_scope_outcome_is_distinguishable_in_every_format(tmp_path: Path):
+    """A typo, a domain the collector never visited, a probe that could not run
+    and a genuinely clean domain all end ``0 critical, 0 informational, 17 of 17
+    succeeded``. Telling them apart is the whole point of the probe, so no two
+    may render the same bytes in any format.
+    """
+    cases = {
+        "typo": _scoped_summary("NOSUCH.CORP", state=findings.SCOPE_UNKNOWN),
+        "stub": _scoped_summary("NOSUCH.CORP", state=findings.SCOPE_UNCOLLECTED),
+        "unverified": _scoped_summary("NOSUCH.CORP", state=findings.SCOPE_UNVERIFIED),
+        "clean": _scoped_summary("NOSUCH.CORP", state=findings.SCOPE_MATCHED),
+    }
+    for name, summary in cases.items():
+        _write_every_format(summary, tmp_path / name)
+
+    names = list(cases)
+    for i, left in enumerate(names):
+        for right in names[i + 1 :]:
+            for artefact in _ARTEFACTS:
+                assert (tmp_path / left / artefact).read_bytes() != (
+                    tmp_path / right / artefact
+                ).read_bytes(), (left, right, artefact)
+
+
+def test_two_different_filter_values_are_distinguishable_in_every_format(tmp_path: Path):
+    """The value matters as much as the state: ``summary.csv`` carries no run
+    metadata, so without the filter in a cell two different misses render alike
+    there while every other format tells them apart."""
+    _write_every_format(
+        _scoped_summary("NOSUCH.CORP", state=findings.SCOPE_UNKNOWN), tmp_path / "a"
+    )
+    _write_every_format(_scoped_summary("OTHER.CORP", state=findings.SCOPE_UNKNOWN), tmp_path / "b")
+
+    for artefact in _ARTEFACTS:
+        assert (tmp_path / "a" / artefact).read_bytes() != (
+            tmp_path / "b" / artefact
+        ).read_bytes(), artefact
+
+
+def test_every_format_names_an_unmatched_domain_filter(tmp_path: Path):
+    """LIVE-4's warning lived on stdout alone, which ``--quiet`` and ``-r json``
+    both swallow: zero artefacts mentioned the filter that matched nothing."""
+    _write_every_format(_scoped_summary("NOSUCH.CORP", state=findings.SCOPE_UNKNOWN), tmp_path)
+
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["meta"]["domain_filter"] == "NOSUCH.CORP"
+    assert payload["meta"]["domain_filter_matched"] is False
+    assert payload["meta"]["domain_filter_state"] == "unknown"
+
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "NOSUCH.CORP", "0", "", ""] in rows
+    assert ["run_scope_state", "unknown", "0", "", ""] in rows
+
+    txt = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
+    assert txt[3].startswith("Domain scope: NO MATCH - --domain NOSUCH.CORP matched no domain")
+    assert "--list-domains" in txt[3]
+
+    md = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "> [!WARNING]" in md
+    assert "**Domain scope: NO MATCH.** --domain NOSUCH.CORP" in md
+
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "class='run-status run-scope bad'" in html
+    assert "Domain scope: NO MATCH" in html
+    assert "NOSUCH.CORP" in html
+
+
+def test_every_format_names_a_domain_with_no_collected_objects(tmp_path: Path):
+    """Wave 3 HIGH 2. A :Domain node the collector never visited is neither a
+    match nor a typo, and an operator who scoped a run to a trust stub has to be
+    able to tell which of the two they got — in every format, not just on stdout.
+    """
+    _write_every_format(
+        _scoped_summary("CHILD.WRAITH.CORP", state=findings.SCOPE_UNCOLLECTED), tmp_path
+    )
+
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["meta"]["domain_filter_state"] == "uncollected"
+    assert payload["meta"]["domain_filter_matched"] is False
+
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "CHILD.WRAITH.CORP", "0", "", ""] in rows
+    assert ["run_scope_state", "uncollected", "0", "", ""] in rows
+
+    for name in ("report.txt", "report.md", "report.html"):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert "NO OBJECTS COLLECTED" in text, name
+        assert "CHILD.WRAITH.CORP" in text, name
+        assert "not a clean domain" in text, name
+        # ...and never the wording reserved for a name the database never had.
+        assert "NO MATCH" not in text, name
+
+    assert "class='run-status run-scope bad'" in (tmp_path / "report.html").read_text(
+        encoding="utf-8"
+    )
+    assert "> [!WARNING]" in (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
+def test_every_format_says_when_the_scope_probe_could_not_run(tmp_path: Path):
+    """A probe that never ran must not be rendered as a match — in *any* channel.
+    Round 3 rendered the banner as NOT VERIFIED while ``report.json``,
+    ``meta.json`` and ``summary.csv``'s ``run_scope`` row all said the filter had
+    matched, which is the same contradiction between prose and machine record
+    that round 2's HIGH was rejected for."""
+    _write_every_format(_scoped_summary("WRAITH.CORP", state=findings.SCOPE_UNVERIFIED), tmp_path)
+
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["meta"]["domain_filter_state"] == "unverified"
+    assert payload["meta"]["domain_filter_matched"] is False
+
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "WRAITH.CORP", "0", "", ""] in rows
+    assert ["run_scope_state", "unverified", "0", "", ""] in rows
+
+    for name in ("report.txt", "report.md", "report.html"):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert "NOT VERIFIED" in text, name
+        assert "matched a domain" not in text, name
+
+
+def test_every_format_states_a_matched_domain_filter_positively(tmp_path: Path):
+    """A line that only appears when something is wrong cannot be told from a
+    reporter that forgot to write one — the same rule the run-status line has.
+    """
+    _write_every_format(_scoped_summary("WRAITH.CORP", state=findings.SCOPE_MATCHED), tmp_path)
+
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["meta"]["domain_filter_matched"] is True
+    assert payload["meta"]["domain_filter_state"] == "matched"
+
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "WRAITH.CORP", "1", "", ""] in rows
+    assert ["run_scope_state", "matched", "1", "", ""] in rows
+
+    txt = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
+    assert txt[3] == (
+        "Domain scope: matched - --domain WRAITH.CORP selected collected objects in this database."
+    )
+
+    md = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "> **Domain scope: matched.** --domain WRAITH.CORP selected collected objects" in md
+
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "class='run-status run-scope'" in html
+    assert "Domain scope: matched" in html
+
+
+def test_a_matched_scope_never_reads_as_a_broken_run(tmp_path: Path):
+    """The counterweight: a genuinely clean scoped domain must still look clean
+    in every format, or the new banner is worth nothing."""
+    _write_every_format(_scoped_summary("WRAITH.CORP", state=findings.SCOPE_MATCHED), tmp_path)
+
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["run_status"]["complete"] is True
+    assert payload["errors"] == []
+
+    txt = (tmp_path / "report.txt").read_text(encoding="utf-8")
+    assert txt.splitlines()[2].startswith("Run status: COMPLETE")
+    assert "NO MATCH" not in txt
+    assert "not a clean domain" not in txt
+
+    md = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "Run status: complete" in md
+    assert "INCOMPLETE" not in md
+    assert "[!WARNING]" not in md
+
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "run-status bad" not in html
+    assert not (tmp_path / "errors.csv").exists()
+
+
+def test_no_domain_filter_renders_no_scope_banner(tmp_path: Path):
+    """Whole-graph runs are the common case; they gain no prose banner at all.
+
+    The CSV rows are the exception and are written anyway: ``summary.csv`` has
+    no metadata block, so an absent row there is indistinguishable from a
+    reporter that stopped emitting it.
+    """
+    _write_every_format(_scoped_summary("", state=findings.SCOPE_UNFILTERED), tmp_path)
+
+    for name in ("report.txt", "report.md", "report.html"):
+        assert "Domain scope" not in (tmp_path / name).read_text(encoding="utf-8")
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "", "1", "", ""] in rows
+    assert ["run_scope_state", "unfiltered", "1", "", ""] in rows
+
+
+def test_an_unrecognised_scope_state_never_aborts_a_render(tmp_path: Path):
+    """One unrenderable field must not cost the whole report, and "not
+    verified" is the honest reading of a state nothing can explain."""
+    _write_every_format(_scoped_summary("WRAITH.CORP", state="wat"), tmp_path)
+
+    for name in ("report.txt", "report.md", "report.html"):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert "NOT VERIFIED" in text, name
+    assert ["run_scope_state", "wat", "0", "", ""] in _read_csv(tmp_path / "summary.csv")
+
+
+# ---------------------------------------------------------------------------
+# Wave 3 MEDIUM — the escaping on the four scope channels had no biting test
+# ---------------------------------------------------------------------------
+
+
+def test_csv_scope_cell_defuses_a_formula_the_allow_list_permits(tmp_path: Path):
+    """Reachable today with no library caller at all: ``^[A-Za-z0-9._-]+$``
+    permits a leading ``-``, so ``--domain=-1-1`` is accepted by argparse and
+    lands in this cell. Without the quote prefix Excel evaluates it.
+    """
+    _write_every_format(_scoped_summary("-1-1", state=findings.SCOPE_UNKNOWN), tmp_path)
+
+    assert ["run_scope", "'-1-1", "0", "", ""] in _read_csv(tmp_path / "summary.csv")
+
+
+def test_csv_scope_state_cell_defuses_a_formula(tmp_path: Path):
+    """The state cell needs the same prefix as the filter cell. ``RunMeta`` does
+    not validate ``domain_filter_state``, so a library caller building one
+    reaches this cell directly; the test that covered the line used ``"wat"``,
+    which needs no escaping and therefore let ``_safe`` be deleted."""
+    hostile = "=cmd|'/c calc'!A1"
+    _write_every_format(_scoped_summary("WRAITH.CORP", state=hostile), tmp_path)
+
+    assert ["run_scope_state", "'" + hostile, "0", "", ""] in _read_csv(tmp_path / "summary.csv")
+
+
+def test_html_scope_banner_escapes_the_filter_value(tmp_path: Path):
+    hostile = '<script>alert(1)</script>&"x'
+    _write_every_format(_scoped_summary(hostile, state=findings.SCOPE_UNKNOWN), tmp_path)
+
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    banner = html[html.index("run-scope") : html.index("</section>", html.index("run-scope"))]
+    assert "<script>" not in banner
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;&amp;&quot;x" in banner
+
+
+def test_md_scope_banner_escapes_the_filter_value(tmp_path: Path):
+    hostile = "A|B<img>[x](y)"
+    _write_every_format(_scoped_summary(hostile, state=findings.SCOPE_UNKNOWN), tmp_path)
+
+    md = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "A\\|B&lt;img&gt;\\[x\\]\\(y\\)" in md
+    assert "|B<img>" not in md
+
+
+def test_txt_scope_line_stays_one_line(tmp_path: Path):
+    """This file's structure is line-prefix based, so a break in the filter
+    forges a record. ``report.txt`` line 3 is the scope line and nothing else.
+
+    Each break becomes a *space*, never the empty string: collapsing them would
+    fuse two attacker-controlled tokens into one plausible identifier, so
+    ``A<LF>B`` must not read back as the single name ``AB``.
+    """
+    hostile = "A\nB\r\u2028C"
+    _write_every_format(_scoped_summary(hostile, state=findings.SCOPE_UNKNOWN), tmp_path)
+
+    lines = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
+    assert lines[3].startswith("Domain scope: NO MATCH - --domain A B  C matched no domain")
+    assert sum(1 for line in lines if "Domain scope" in line) == 1
+    assert "AB" not in lines[3]

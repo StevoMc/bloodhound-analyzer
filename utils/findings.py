@@ -6,6 +6,7 @@ analyzer and the reporters:
 * :class:`Finding` — one security finding produced by a query.
 * :class:`FindingSink` — thread-safe accumulator owned by the analyzer.
 * :class:`QuerySummaryRow` — one row in the per-query roll-up table.
+* :class:`QueryError` — one reason a query did not deliver its rows.
 * :class:`ReportSummary` — typed payload handed to every reporter.
 * :class:`RunMeta` — execution metadata (timestamps, tool version, scope).
 * :class:`ReportContext` — per-run options for reporter execution.
@@ -106,6 +107,71 @@ class FindingSink:
 SCHEMA_VERSION = 2
 
 
+# What ``--domain`` selected, as ``core.check_domain_scope`` measured it. Three
+# answers where a boolean used to be, because a BloodHound database holds two
+# domain namespaces that disagree in both directions: a trusted domain that was
+# never collected has a :Domain node and no objects, and a principal recorded
+# under a differently-cased domain value has objects and no :Domain node.
+SCOPE_UNFILTERED = "unfiltered"  # no --domain: the whole graph is in scope
+SCOPE_MATCHED = "matched"  # objects carry this domain value; queries see them
+SCOPE_UNCOLLECTED = "uncollected"  # a :Domain node exists, but nothing was collected for it
+SCOPE_UNKNOWN = "unknown"  # neither namespace has it: a typo or a wrong case
+SCOPE_UNVERIFIED = "unverified"  # the probe itself could not run
+
+# States under which the run still looked at the slice the operator named, so
+# ``main._exit_code_for`` may return 0. ``unverified`` is deliberately *not*
+# here. The probe is the run's only measurement of what ``--domain`` selected,
+# so a probe that could not run has measured nothing to claim a match from.
+# Round 3 admitted it on the reasoning that "the queries that follow surface the
+# same fault", which holds only for a persistent one: measured live at 18 of 18
+# queries succeeded with the probe alone rejected, and the probe is the single
+# unbounded AllNodesScan of the run. Its banner already says NOT VERIFIED; this
+# is what makes ``meta.json``, ``report.json``, ``summary.csv``'s ``run_scope``
+# row and the exit code say the same thing.
+_SCOPE_IN_SCOPE = frozenset({SCOPE_UNFILTERED, SCOPE_MATCHED})
+
+# One wording for five formats. Five copies of the prose drifted the moment a
+# third state existed, and stdout was already saying "EMPTY SCOPE" for what the
+# reports called "NO MATCH". ``{scope}`` is filled by the caller with a value it
+# has *already* escaped for its own format; the templates are constants here.
+_SCOPE_PROSE: dict[str, tuple[str, str]] = {
+    SCOPE_MATCHED: (
+        "matched",
+        "--domain {scope} selected collected objects in this database.",
+    ),
+    SCOPE_UNCOLLECTED: (
+        "NO OBJECTS COLLECTED",
+        "--domain {scope} names a domain this database knows of but holds no "
+        "collected objects for - most likely a trust stub the collector never "
+        "visited - so these totals describe an empty scope, not a clean domain.",
+    ),
+    SCOPE_UNKNOWN: (
+        "NO MATCH",
+        "--domain {scope} matched no domain in this database, so these totals "
+        "describe an empty scope, not a clean domain. Names are case-sensitive; "
+        "run --list-domains to see them.",
+    ),
+    SCOPE_UNVERIFIED: (
+        "NOT VERIFIED",
+        "--domain {scope} could not be checked against this database, so whether "
+        "these totals describe the domain you named is unknown.",
+    ),
+}
+
+
+def scope_prose(state: str, scope: str) -> tuple[str, str]:
+    """Return the ``(headline, detail)`` every format states for ``state``.
+
+    ``scope`` must already be escaped for the target format: the caller owns
+    escaping, this owns the wording. An unrecognised state renders as
+    ``unverified`` rather than raising, because one unrenderable field must
+    never abort a whole report, and "not verified" is the honest reading of a
+    state nothing here can explain.
+    """
+    headline, template = _SCOPE_PROSE.get(state, _SCOPE_PROSE[SCOPE_UNVERIFIED])
+    return headline, template.format(scope=scope)
+
+
 # Severity ordering used for stable, diff-friendly emission across reporters.
 _SEVERITY_RANK: dict[str, int] = {"critical": 0, "info": 1}
 
@@ -148,6 +214,25 @@ class QuerySummaryRow:
 
 
 @dataclass(frozen=True)
+class QueryError:
+    """One recorded reason a query did not deliver the rows it was asked for.
+
+    ``kind`` is the classification :attr:`queries.base.BaseQuery.failures`
+    carries — ``network``/``auth``/``protocol``/``unknown`` for a connector
+    fault, ``statement`` for a server-rejected statement, ``rows`` when every
+    row failed to render, ``sink`` when the finding sink refused a write.
+    Reporters branch on it; no consumer has to match message text.
+    """
+
+    query: str
+    kind: str
+    message: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {"query": self.query, "kind": self.kind, "message": self.message}
+
+
+@dataclass(frozen=True)
 class RunMeta:
     """Execution metadata recorded with every report."""
 
@@ -162,6 +247,30 @@ class RunMeta:
     limit: int | None = None
     host: str = ""
     argv: tuple[str, ...] = ()
+    # Execution record. Zero findings is not evidence of a clean domain unless
+    # every query it was asked to run actually ran, so the count of what was
+    # attempted travels with the totals into every format.
+    queries_attempted: int = 0
+    queries_succeeded: int = 0
+    queries_failed: int = 0
+    complete: bool = True
+    truncated: bool = False
+    # Scope record, and deliberately not part of ``complete``: when ``--domain``
+    # names a domain this database does not have, every query still runs and
+    # still succeeds — it simply runs against an empty slice. "17 of 17
+    # succeeded" is true and "zero findings" is not a clean-domain result, so
+    # the two facts travel as two fields rather than as one overloaded one.
+    domain_filter_state: str = SCOPE_UNFILTERED
+
+    @property
+    def domain_filter_matched(self) -> bool:
+        """True when the filter selected a slice the queries can actually see.
+
+        Derived, never stored: a stored boolean beside the state is two records
+        of one fact that a caller can set into disagreement, which is exactly
+        how the transcript came to contradict the redacted metadata.
+        """
+        return self.domain_filter_state in _SCOPE_IN_SCOPE
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -176,6 +285,13 @@ class RunMeta:
             "limit": self.limit,
             "host": self.host,
             "argv": list(self.argv),
+            "queries_attempted": self.queries_attempted,
+            "queries_succeeded": self.queries_succeeded,
+            "queries_failed": self.queries_failed,
+            "complete": self.complete,
+            "truncated": self.truncated,
+            "domain_filter_matched": self.domain_filter_matched,
+            "domain_filter_state": self.domain_filter_state,
         }
 
 
@@ -189,6 +305,55 @@ class ReportSummary:
     findings: tuple[Finding, ...]
     schema_version: int = SCHEMA_VERSION
     meta: RunMeta | None = None
+    errors: tuple[QueryError, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        """True only when every query ran and nothing was recorded against it.
+
+        Both channels have to agree: a refactor that keeps the exception but
+        forgets to set :attr:`RunMeta.complete` still lands here as incomplete,
+        and a run that never populated ``errors`` is still incomplete if the
+        metadata says so.
+        """
+        if self.errors:
+            return False
+        return self.meta is None or self.meta.complete
+
+    @property
+    def scope_matched(self) -> bool:
+        """False when ``--domain`` named a domain this database does not have.
+
+        Orthogonal to :attr:`complete`: nothing failed, so the run is complete,
+        but it looked at an empty slice of the graph and its zero totals say
+        nothing about the domain the operator meant. Reporters render the two
+        separately and ``main._exit_code_for`` refuses exit 0 for either.
+        """
+        return self.meta is None or self.meta.domain_filter_matched
+
+    @property
+    def scope_state(self) -> str:
+        """Which of :data:`SCOPE_MATCHED` and friends the scope probe measured."""
+        return self.meta.domain_filter_state if self.meta is not None else SCOPE_UNFILTERED
+
+    def run_status(self) -> dict[str, int]:
+        """The execution record every reporter renders alongside the totals.
+
+        ``bool`` is an ``int`` subtype, so the two flags and the three counts
+        share one annotation and every reporter can render the block uniformly;
+        JSON still serialises the flags as ``true``/``false``.
+        """
+        m = self.meta
+        return {
+            "complete": self.complete,
+            "truncated": bool(m.truncated) if m else False,
+            "queries_attempted": m.queries_attempted if m else 0,
+            "queries_succeeded": m.queries_succeeded if m else 0,
+            # Without metadata the error list is the only record of how many
+            # queries went missing; a status block claiming zero would read as
+            # a clean run.
+            "queries_failed": m.queries_failed if m else len({e.query for e in self.errors}),
+        }
 
     @classmethod
     def from_counts(
@@ -198,6 +363,7 @@ class ReportSummary:
         *,
         meta: RunMeta | None = None,
         include_empty: bool = False,
+        errors: Iterable[QueryError] = (),
     ) -> ReportSummary:
         """Build a summary from ``(query_name, default_severity, count)`` triples.
 
@@ -248,6 +414,7 @@ class ReportSummary:
             queries=tuple(query_rows),
             findings=tuple(sorted_findings),
             meta=meta,
+            errors=tuple(errors),
         )
 
     def as_dict(self, *, drop_empty: bool = True) -> dict[str, object]:
@@ -261,6 +428,10 @@ class ReportSummary:
                 "queries": [r.as_dict() for r in self.queries],
             },
             "findings": [f.as_dict(drop_empty=drop_empty) for f in self.findings],
+            # Never dropped when empty: an absent run_status would read exactly
+            # like a complete run to any consumer written against this schema.
+            "run_status": self.run_status(),
+            "errors": [e.as_dict() for e in self.errors],
         }
         # Backward-compat top-level keys (older tests/consumers may still
         # read ``critical_total`` / ``info_total`` / ``queries`` directly).

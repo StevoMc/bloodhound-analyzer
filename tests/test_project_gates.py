@@ -47,6 +47,19 @@ def test_coverage_floor_is_configured_and_never_lowered():
     assert report["fail_under"] >= _RATCHET_FLOOR
 
 
+def test_the_version_the_tool_reports_is_the_version_it_ships():
+    """``cli.__version__`` reaches ``--version`` and ``meta.tool_version`` in
+    every report, and is rewritable with the whole suite green. Pinning it to
+    ``[project] version`` ties it to what the wheel actually ships, so the two
+    cannot drift — and no release has to remember to edit a test.
+    """
+    import cli
+    import main
+
+    assert cli.__version__ == _pyproject()["project"]["version"]
+    assert main._CLI_VERSION == cli.__version__
+
+
 def test_ci_runs_on_the_branches_where_work_actually_happens():
     """AGENTS.md forbids committing to master and there is no PR automation
     here, so any push filter means the gate runs on close to no branch at all.
