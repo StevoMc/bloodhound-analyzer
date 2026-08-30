@@ -779,3 +779,60 @@ Every one was caught by the *next* party measuring it independently rather than 
 it. A fix that arrives with a measurement attached still needs its own measurement -
 **especially** when it arrives from the reviewer, because that is the direction nobody
 audits.
+
+
+---
+
+## Wave 2b complete - all four batches merged. `master @ 434a833`, 2738 passed, 99.80%
+
+| Batch | Rounds | Merge |
+| --- | --- | --- |
+| B | 1 | `46e0524` |
+| A | 2 | `ef57398` |
+| D | 2 | `59f1ce2` |
+| C | 6 | `434a833` |
+
+Coverage 65% -> **99.80%**; tests 1857 -> 2738.
+
+### Batch C's six rounds, as a single sentence each
+
+The `unsupported_os` pattern **matched nothing at all** - a critical detection that had
+never fired. Fixing it exposed four successive evasions, each in a character class the
+previous round had not considered: line terminators (Java's `.` excludes them), invisible
+marks beside a token (Java's `\b` counts Mn-with-base as a word character), invisible
+marks inside a token, and ANSI CSI sequences. A fifth was found *before* shipping the
+fourth fix, and a sixth by the critic after the fifth passed.
+
+### Deferred with a price, not with an impossibility
+
+Two items remain open on `unsupported_os`, and they are recorded here **as costed
+deferrals** because this file has now three times shipped a sentence claiming something
+was impossible that a later measurement refuted:
+
+1. **`\x1b[0m` at a token edge** (indices 0, 7, 8) still hides a host - `Microsoft
+   \x1b[0mWindows XP Professional` is undetected. The fix is measured and works, but
+   costs **28.9s on one 64,000-character value versus 0.004s shipped**, because a leading
+   interleave beside `.*` is quadratic. It is a performance cliff of exactly the kind
+   that made the round-5 critic's own proposal a denial of service, so it needs its own
+   measured round.
+2. **Conceal-with-payload** (`\x1b[8m...\x1b[28m`) **is closable** - one branch does it,
+   measured stack-safe. The shipped comment says otherwise and is wrong.
+
+Neither is "impossible". Both are "measured, closable, costed, deliberately not done in a
+closing round". A later round should delete these paragraphs by closing them.
+
+### Orchestration lesson 12 - reviewers propose broken fixes at the same rate builders ship them
+
+Four reviewer-proposed fixes in this run were wrong, and the pattern is worth naming
+because reviews are the direction nobody audits:
+
+| Proposed by | Fix | What measurement showed |
+| --- | --- | --- |
+| the orchestrator | `\p{M}\p{Cf}` interleave | left **284,391 of 286,719** code points hiding |
+| wave 3 round-4 critic | `suppress(OSError)` alone | exit 1 at line 223/248, losing more than the bug |
+| wave 3 round-6 builder | `iso2022_jp` "does not reproduce" | it does; their sample self-healed on a leading space |
+| batch C round-5 critic | alternation `*` interleave | **StackOverFlowError at 3000 chars; the whole statement dies** |
+
+Every one was caught by the *next* party measuring independently rather than adopting.
+The last would have been a denial of service on a critical detection, shipped as a
+security fix.
