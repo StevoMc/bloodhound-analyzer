@@ -519,6 +519,24 @@ def test_the_domain_admin_numerator_shares_the_denominator_population() -> None:
     assert percentages(render(fake_connection(), DOMAIN))[label_for("users_da")] == "33.78"
 
 
+def test_the_domain_admin_numerator_counts_accounts_and_not_paths() -> None:
+    """`count(DISTINCT m)` -> `count(m)` survived all 2211 tests.
+
+    Round 4 filed this exact defect against `weak_password_policy`; round 5
+    fixed and pinned it there and left this one, where the consequence is worse
+    than a duplicated row. `(n:Group)<-[:MemberOf*1..]-(m:User)` reaches the
+    same account once per path, so in an estate with nested privileged groups —
+    the normal shape — one Domain Admin is counted two or three times. The
+    numerator is divided by `users_enabled`, which counts each account once, so
+    the statistic goes over 100%: a headline percentage that cannot be true,
+    printed as fact, on the summary an operator reads first.
+    """
+    connection = fake_connection()
+    render(connection, DOMAIN)
+    da_query = next(q for q in sent(connection) if "MemberOf" in q)
+    assert "RETURN count(DISTINCT m)" in da_query, da_query
+
+
 @pytest.mark.parametrize("count_key", ["users_spn", "users_asrep"])
 def test_a_roasting_numerator_counts_the_population_it_is_divided_by(count_key: str) -> None:
     """Live GHOST.CORP printed `Users with SPN 50.0% | 1` for an exposure of 0:
