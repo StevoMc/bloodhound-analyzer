@@ -95,45 +95,54 @@ _STRIP = re.compile(
     r"|\x1b[ -/]*[@-~]"  # 7-bit nF / charset (ESC(B)
 )
 
-# Default_Ignorable code points that render as nothing yet whose Unicode
-# category is NOT one of the ``_DROP`` classes below, so the category sweep
-# alone would leave them behind (U+3164 HANGUL FILLER is Lo, U+115F/U+1160 are
-# Lo, and so on). CPython exposes no Default_Ignorable property, so this list is
-# hardcoded — PINNED to the interpreter's Unicode version and locked by a test,
-# so a Python bump that shifts the tables fails loudly rather than silently
-# moving a host across a tier.
+# The only Default_Ignorable code points the ``_DROP`` category sweep below does
+# NOT catch: the four assigned zero-width fillers of category ``Lo`` (the
+# Hangul-type fillers, which render as nothing but are letters). Every other
+# Default_Ignorable point is ``Cf``, ``Mn`` or ``Cn`` and is handled by category
+# — the reserved ``Cn`` ranges (U+FFF0..U+FFF8, plane-14) and the format/mark
+# points do not need an entry here. CPython exposes no Default_Ignorable
+# property, so this short list is hardcoded — PINNED to the interpreter's Unicode
+# version and locked by a test, so a Python bump that shifts the tables fails
+# loudly rather than silently moving a host across a tier.
 _DEFAULT_IGNORABLE = frozenset(
     {
-        0x115F,
-        0x1160,
-        0x3164,
-        0xFFA0,
-        0x2065,
-        0x180E,
-        0x17B4,
-        0x17B5,
-        0x034F,
-        0x061C,
-        0x00AD,
-        0x2060,
-        0x200B,
-        0x200C,
-        0x200D,
-        0xFEFF,
+        0x115F,  # HANGUL CHOSEONG FILLER
+        0x1160,  # HANGUL JUNGSEONG FILLER
+        0x3164,  # HANGUL FILLER
+        0xFFA0,  # HALFWIDTH HANGUL FILLER
     }
 )
 
-# Categories dropped before matching. Cf/Mn/Cc are the invisible-insertion
-# classes. Nl/No/So/Sk are dropped rather than folded because NFKC turns them
-# into ASCII the pattern would then read: superscripts/roman/fractions become
-# digits (``XP²`` -> ``xp2`` fuses; ``20⁰03`` -> ``20003`` a spurious digit) and
-# symbols become letters (NFKC(``™``) = ``TM`` fuses onto ``Windows Vista™``).
-# Real Windows versions are ASCII ``Nd``, never Nl/No, so dropping the enclosed/
-# superscript digit forms costs no true positive (measured 0 false positives).
-# The policy trade: a version written *purely* in superscript or enclosed digits
-# would be hidden — no such SharpHound spelling exists, and closing it would
-# reintroduce the ``XP²`` fusion it is here to prevent.
-_DROP = frozenset({"Cf", "Mn", "Cc", "Nl", "No", "So", "Sk"})
+# Categories dropped before matching, derived from the property definitions and
+# worst-case input rather than tuned to the corpus:
+#   Cf/Mn/Me/Cc — the invisible-insertion classes. Me (combining *enclosing*
+#     marks, e.g. U+0489) renders over its base and, like Mn, both hides a host
+#     ("Windows X" + U+0489 + "P") and forges a fragment boundary
+#     ("Windows 7" + U+0489 + "000"); it must drop for the same reason Mn does.
+#   Cn — reserved / unassigned, which no real OS string contains, so dropping it
+#     shuts the whole "reserved Default_Ignorable survives" class (U+FFF0..U+FFF8
+#     and the plane-14 tag/reserved ranges) with zero false-positive risk.
+#   Nl/No/So/Sk — dropped rather than folded because NFKC turns them into ASCII
+#     the pattern would then read: superscripts/roman/fractions become digits
+#     (``XP²`` -> ``xp2`` fuses; ``20⁰03`` -> ``20003`` a spurious digit) and
+#     symbols become letters (NFKC(``™``) = ``TM`` fuses onto ``Windows Vista™``).
+#     Real Windows versions are ASCII ``Nd``, never Nl/No, so dropping the
+#     enclosed/superscript digit forms costs no true positive (measured 0 FP).
+# Policy trade (measured, accepted): a version written *purely* in superscript or
+# enclosed digits would be hidden — no such SharpHound spelling exists, and
+# closing it would reintroduce the ``XP²`` fusion this is here to prevent.
+_DROP = frozenset({"Cf", "Mn", "Me", "Cc", "Cn", "Nl", "No", "So", "Sk"})
+
+# Cap the raw value before any O(n) work. ``operatingSystem`` is machine-account
+# writable, so an attacker can feed a megabytes-long value; Python ``re`` back-
+# tracks catastrophically on a non-matching ``'windows ' * k`` run (measured
+# O(n^2): 128 KB = 9.5 s, 256 KB = 72 s). Capping bounds BOTH the strip/normalise
+# passes AND the fullmatch to <= CAP^2 (an 8 MB input then classifies in under a
+# millisecond). 512 is 5x the longest plausible real OS string (the live DB max
+# is 28 chars, real names are well under 100), so a genuine EOL host is never
+# truncated and detection pays nothing. Truncating a hostile value can only make
+# it match less, never hide a host that a human would still read as EOL.
+_MATCH_CAP = 512
 
 
 def _normalise(value: str) -> str:
@@ -142,15 +151,19 @@ def _normalise(value: str) -> str:
     Never use the result as evidence — report the raw value. The step order is
     load-bearing:
 
+    (0) cap the raw value first, so no later step and no fullmatch runs unbounded
+        on an attacker-sized input (see ``_MATCH_CAP``).
     (a) strip escape *sequences* first: ESC/CSI introducers are category ``Cc``,
         so dropping ``Cc`` before this would strip the introducer and leave the
         printable parameter bytes (``windo[0mws...``) to break the literal.
-    (b) drop invisibles and the symbol/number marks NFKC would otherwise fold in.
+    (b) drop invisibles (Cf/Mn/Me/Cc/Cn) and the symbol/number marks NFKC would
+        otherwise fold in, plus the four assigned zero-width Lo fillers.
     (c) NFKC folds compatibility forms (fullwidth ``Ｗ`` -> ``w``).
     (d) casefold folds case beyond ASCII upper/lower.
     (e) a second Cf/Mn drop: casefold emits marks (``'İ'.casefold()`` = ``i`` +
         U+0307), and the trailing drop yields ``i`` — closing ``WİNDOWS XP``.
     """
+    value = value[:_MATCH_CAP]  # (0)
     value = _STRIP.sub("", value)  # (a)
     value = "".join(  # (b)
         c
@@ -171,6 +184,16 @@ def _pattern(fragments: str) -> re.Pattern[str]:
     digit, so the first number after the brand *is* the version. Boundaries are
     ASCII-class lookarounds and NOT ``\\b`` — ``\\b`` would let the ``8`` in
     ``8.1`` flip a tier, and the value is casefolded so lowercase suffices.
+
+    Accepted residual (do NOT contort the lookarounds to chase it): because a
+    non-ASCII letter counts as a boundary, a VISIBLE separator can forge a guard
+    SKU — ``"Windows Ho me Basic"`` with a real space, or a U+2028, reads the
+    ``me`` as Windows ME. This is left as-is: it renders visibly as two words,
+    no real supported host is affected (every SUPPORTED sample classifies None,
+    and Server 2016-2025 / Windows 11 are digit-guarded), and the
+    non-ASCII-as-boundary rule must STAY to keep the real ``MyéWindows XP``
+    detection. It is the same shape of trade as the documented forge false
+    positives — a loud, visible row a third party chose to write.
     """
     return re.compile(
         r"(?s).*(?<![0-9a-z])windows(?![0-9a-z])[^0-9]*"
