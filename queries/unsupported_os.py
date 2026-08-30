@@ -1,8 +1,28 @@
-"""Active computers running unsupported / end-of-life Windows versions."""
+"""Active computers running unsupported / end-of-life Windows versions.
+
+``operatingSystem`` is written by the machine account of the host it describes
+*and* by anyone holding WriteProperty/GenericWrite/GenericAll over the computer
+object, so a compromised end-of-life host can rewrite the one field that betrays
+it. Earlier releases matched the raw value with a server-side Java regex; an
+attacker then hid the host behind an invisible code point, an ANSI escape or a
+homoglyph that rendered as "Windows XP Professional" everywhere while the regex
+missed it, and each ever-more-elaborate pattern closed one shape and opened
+another.
+
+This module matches differently: it *normalises* the value in Python first —
+stripping escape sequences and invisible code points, folding compatibility and
+case forms — and then matches a plain pattern against the canonical result. That
+collapses the whole invisible-insertion / ANSI / fullwidth evasion class at once
+and needs no server-side regex at all. Normalisation is for MATCHING ONLY; every
+finding carries the RAW value as evidence, one-lined through :data:`_ONE_LINE`.
+"""
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from datetime import datetime, timedelta
+from typing import Any
 
 from queries._registry import register_query
 from queries.base import BaseQuery
@@ -47,156 +67,121 @@ _EOL_PRODUCT_LINES = (
 _ESU_DEADLINES: dict[str, str] = {"2012": "2026-10-13", "10": "2028-10-10"}
 
 
-# Absorbed between the characters of every literal below. A full match over the
-# raw attribute is the only thing between an end-of-life host and silence, and
-# one code point *inside* a token breaks a literal exactly as thoroughly as one
-# beside a token broke ``\b``: "Windo" + U+200B + "ws XP Professional" still
-# reads as "Windows XP Professional" in BloodHound, in AD and in every report.
-#
-# The second branch is the complement of printable ASCII and not a Unicode
-# property, because every code point that renders as nothing lies outside
-# U+0020..U+007E: absorbing the whole complement absorbs every invisible
-# insertion there can ever be, including one assigned after the server's JRE
-# shipped, where a property class absorbs only what that JRE's own Unicode table
-# already knows. Measured 2026-08-30 against OpenJDK 11.0.27 (Neo4j 4.4.42), all
-# 286719 assigned non-surrogate code points inserted one position inside the
-# brand and inside the version token: with nothing absorbed all 286719 hid the
-# host; ``[\p{M}\p{Cf}]*`` left 284391 hiding, because that JRE's Unicode 10
-# table calls 294 of CPython's 2620 marks and format characters unassigned; this
-# branch leaves 95 — exactly the printable ASCII characters. It is also the only
-# one of the two whose meaning is fixed by the pattern text rather than read out
-# of a Unicode table.
-#
-# The first branch is there because "every one of those 95 draws a glyph" is a
-# fact about a *single* insertion and was written as if it were a fact about
-# renderers. ESC is outside printable ASCII and so already absorbed, but the
-# ``[0m`` behind it is printable ASCII and breaks the literal, so
-# "Windo\x1b[0mws XP Professional" went undetected while rendering as "Windows
-# XP Professional" on any VT-capable console — and ANSI-as-invisible is live in
-# this repo, not hypothetical: ``txt_reporter`` strips SGR before writing.
-# Absorbing the whole CSI sequence closes that. Two ANSI shapes are left, and
-# both are closable rather than impossible — the word this file used to use.
-# A sequence that *conceals a payload* (``\x1b[8mZ\x1b[28m``) is delimited at
-# both ends, so one further alternative absorbing the whole conceal-to-reveal
-# region closes it: measured 2026-08-30 against the live server, that branch
-# takes the two concealed-payload values from False to True, leaves a supported
-# brand False, and answers in 0.002s on a run of 20000 absorbed code points —
-# no stack overflow, the failure mode that made the round-5 proposal a denial of
-# service. An ESC sequence of another shape (an OSC hyperlink, a charset
-# designator, a CSI carrying an intermediate byte) closes the same way, one
-# introducer at a time. Neither is done here: each addition is a new absorbing
-# branch over an attacker-controlled value, and every such branch this module
-# has shipped needed its own measured round before it was safe.
-#
-# ``*+`` and not ``*``. Java compiles a single-class ``*`` to an iterative loop
-# and an alternation ``*`` to a recursive one, so the greedy spelling of this
-# group overflows the server's JVM stack. Measured on the live server: every
-# trial at a run of 3000 absorbed code points and above raised
-# StackOverFlowError, none at 2000 did, and the boundary moves with whatever
-# stack the query thread has left. It needs no ESC at all — 3000 zero-width
-# spaces do it — and the error is raised for the *statement*, so one hostile
-# ``operatingsystem`` value would take every genuine end-of-life host in the
-# domain down with it, which is a worse evasion than the one this branch closes.
-# Possessive costs nothing here: giving the group back a repetition can only
-# leave the next input character an ESC or a code point outside printable ASCII,
-# and the literal that follows every gap is printable ASCII, so a shorter match
-# can never succeed where the longest one failed. Measured over all 286719
-# assigned non-surrogate code points at all 24 insertion indices of "Windows XP
-# Professional", the possessive interleave hides exactly what the bare class
-# hid: 913 flips, all printable ASCII, none non-ASCII.
-_INVISIBLE = r"(?:[\x1b]\[[0-9;]*[A-Za-z]|[^\x20-\x7E])*+"
+# A line terminator on ``operatingsystem`` (self-writable by the machine
+# account) forges a report line: driven through the real ReportWriter, "Windows
+# XP Professional\n[!] CRITICAL - ..." puts a forged finding header at column 0
+# for a host that does not exist. The table is Python's, not Java's: every code
+# point ``str.splitlines`` — which every reporter's line handling rests on —
+# treats as a boundary. The general defence belongs where every field is
+# written; this collapses the terminators on the one field an attacker writes
+# directly, and ``c.name`` on the same row is just as attacker-influenced, so
+# the reporters still owe the field-agnostic fix.
+_ONE_LINE = str.maketrans(dict.fromkeys("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029", " "))
 
 
-def _tokens(literal: str) -> str:
-    """One literal, with the invisible-insertion class between every character."""
-    return _INVISIBLE.join(literal)
+# Match-purpose escape stripper. NOT utils.reporters.base.strip_ansi — that one
+# preserves OSC bodies for evidence and would leave 'windo8;;xws...' behind
+# (a measured miss). This one spans full 7- and 8-bit CSI/OSC/DCS/PM/APC/SOS and
+# nF/charset escapes, so the printable parameter bytes an ANSI sequence carries
+# ("[0m", "]8;;x") are removed *with* the introducer rather than left to break a
+# literal. Used for matching only; never for evidence.
+_STRIP = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # 7-bit OSC .. BEL/ST
+    r"|\x9d[^\x07\x9c]*(?:\x07|\x9c)"  # 8-bit OSC
+    r"|\x1b[P^_X][^\x1b]*(?:\x1b\\)?"  # 7-bit DCS/PM/APC/SOS
+    r"|[\x90\x9e\x9f\x98][^\x9c]*\x9c?"  # 8-bit DCS/PM/APC/SOS
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"  # 7-bit CSI
+    r"|\x9b[0-?]*[ -/]*[@-~]"  # 8-bit CSI
+    r"|\x1b[ -/]*[@-~]"  # 7-bit nF / charset (ESC(B)
+)
+
+# Default_Ignorable code points that render as nothing yet whose Unicode
+# category is NOT one of the ``_DROP`` classes below, so the category sweep
+# alone would leave them behind (U+3164 HANGUL FILLER is Lo, U+115F/U+1160 are
+# Lo, and so on). CPython exposes no Default_Ignorable property, so this list is
+# hardcoded — PINNED to the interpreter's Unicode version and locked by a test,
+# so a Python bump that shifts the tables fails loudly rather than silently
+# moving a host across a tier.
+_DEFAULT_IGNORABLE = frozenset(
+    {
+        0x115F,
+        0x1160,
+        0x3164,
+        0xFFA0,
+        0x2065,
+        0x180E,
+        0x17B4,
+        0x17B5,
+        0x034F,
+        0x061C,
+        0x00AD,
+        0x2060,
+        0x200B,
+        0x200C,
+        0x200D,
+        0xFEFF,
+    }
+)
+
+# Categories dropped before matching. Cf/Mn/Cc are the invisible-insertion
+# classes. Nl/No/So/Sk are dropped rather than folded because NFKC turns them
+# into ASCII the pattern would then read: superscripts/roman/fractions become
+# digits (``XP²`` -> ``xp2`` fuses; ``20⁰03`` -> ``20003`` a spurious digit) and
+# symbols become letters (NFKC(``™``) = ``TM`` fuses onto ``Windows Vista™``).
+# Real Windows versions are ASCII ``Nd``, never Nl/No, so dropping the enclosed/
+# superscript digit forms costs no true positive (measured 0 false positives).
+# The policy trade: a version written *purely* in superscript or enclosed digits
+# would be hidden — no such SharpHound spelling exists, and closing it would
+# reintroduce the ``XP²`` fusion it is here to prevent.
+_DROP = frozenset({"Cf", "Mn", "Cc", "Nl", "No", "So", "Sk"})
 
 
-# Cypher's ``=~`` is a *full* match (java.util.regex ``Matcher.matches``), so
-# the pattern has to span the whole property value:
-#   (?s)          makes ``.`` match a line terminator. Java's ``.`` excludes
-#                 \n \r U+0085 U+2028 U+2029 by default, and ``operatingSystem``
-#                 is writable by the host's own machine account *and* by anyone
-#                 holding WriteProperty/GenericWrite/GenericAll over the computer
-#                 object, so without this a compromised end-of-life host — or a
-#                 third party — suppresses its detection with one byte.
-#   .*            tolerates a prefix — "Microsoft Windows XP Professional";
-#   [^0-9]*       admits arbitrary product-name text between the brand and the
-#                 version ("Windows Server(R) 2008", "Windows Web Server 2008
-#                 R2", "Windows Small Business Server 2003") but stops at the
-#                 first digit, so the first number after the brand *is* the
-#                 version and "Windows Server 2019 Standard" cannot reach a
-#                 fragment further right;
-#   (?<![0-9A-Za-z]) … (?![0-9A-Za-z])
-#                 make the brand and the fragment whole tokens: the leading pair
-#                 keeps "Windows Home Basic" off the "me" inside "Home" and
-#                 "MyWindows XP" off the brand, the trailing pair keeps "Windows
-#                 7000" from reading as Windows 7. Both pairs were ``\b`` until
-#                 an invisible code point walked through it. Java counts a
-#                 non-spacing mark that has a base character as a *word*
-#                 character, so "Windows" + U+0300 is one unbroken word and
-#                 ``\bwindows\b`` stops matching — 1763 code points do that,
-#                 every Mn the server's JRE knows, and the value still renders
-#                 as "Windows XP Professional" in BloodHound, in AD and in every
-#                 report. Measured server-side over the whole corpus at all four
-#                 boundaries: of 303236 probes ``\b`` hid 148092 and this class
-#                 hides none. An ASCII class is also the only one of the two
-#                 whose meaning does not come out of the JRE's Unicode table.
-# ``[^0-9]`` and not ``\D``: Java's ``\d`` is ASCII-only where Python's is not,
-# and the offline harness has to evaluate this pattern the way the server does.
-#
-# What is left after the interleave is *substitution*, not insertion, and it is
-# where the regex-over-the-raw-attribute approach reaches a structural limit
-# rather than merely a gap: "Wind" + U+043E + "ws XP" replaces the brand's "o"
-# with a Cyrillic homoglyph and Ｗｉｎｄｏｗｓ replaces every letter with its
-# fullwidth form. Measured 2026-08-30: 823 non-ASCII code points NFKC-normalise
-# and casefold to a single alphanumeric of this pattern (833 counting the ESU
-# pattern's "1"), and the visually confusable set that folds to nothing at all
-# (U+043E, U+03BF, Cherokee, Deseret) is larger again. The figure this line
-# carried until round 6 was 625, which no reading of the question produces —
-# case-sensitive, casefold, BMP-only or including unassigned — and it
-# understated the surface by about a quarter. A pattern can only close that by
-# carrying a confusables table interleaved into every literal, which is a
-# normalisation of the value and not a property of the regex — so it belongs
-# before the match, in the collector or in a shared normalise-then-compare
-# helper, and a round that adds one closes this line. ``(?u)`` is not that fix:
-# swept over all 29 alphanumerics of the two shipped patterns it closes exactly
-# 3 of the 823 (U+0130, U+0131, U+017F) and buys them by making every case
-# decision in this pattern read the JRE's Unicode table again.
-def _os_pattern(fragments: str) -> str:
-    group = "|".join(_tokens(fragment) for fragment in fragments.split("|"))
-    return (
-        rf"(?is).*(?<![0-9A-Za-z]){_tokens('windows')}(?![0-9A-Za-z])[^0-9]*"
-        rf"(?<![0-9A-Za-z])({group})(?![0-9A-Za-z]).*"
+def _normalise(value: str) -> str:
+    """Collapse an ``operatingSystem`` value to a canonical form for MATCHING.
+
+    Never use the result as evidence — report the raw value. The step order is
+    load-bearing:
+
+    (a) strip escape *sequences* first: ESC/CSI introducers are category ``Cc``,
+        so dropping ``Cc`` before this would strip the introducer and leave the
+        printable parameter bytes (``windo[0mws...``) to break the literal.
+    (b) drop invisibles and the symbol/number marks NFKC would otherwise fold in.
+    (c) NFKC folds compatibility forms (fullwidth ``Ｗ`` -> ``w``).
+    (d) casefold folds case beyond ASCII upper/lower.
+    (e) a second Cf/Mn drop: casefold emits marks (``'İ'.casefold()`` = ``i`` +
+        U+0307), and the trailing drop yields ``i`` — closing ``WİNDOWS XP``.
+    """
+    value = _STRIP.sub("", value)  # (a)
+    value = "".join(  # (b)
+        c
+        for c in value
+        if unicodedata.category(c) not in _DROP and ord(c) not in _DEFAULT_IGNORABLE
+    )
+    value = unicodedata.normalize("NFKC", value)  # (c)
+    value = value.casefold()  # (d)
+    value = "".join(c for c in value if unicodedata.category(c) not in {"Cf", "Mn"})  # (e)
+    return value
+
+
+def _pattern(fragments: str) -> re.Pattern[str]:
+    """A full-match pattern over the normalised value.
+
+    ``.*`` at both ends tolerates surrounding product text; ``[^0-9]*`` admits
+    the product-name run between the brand and the version but stops at the first
+    digit, so the first number after the brand *is* the version. Boundaries are
+    ASCII-class lookarounds and NOT ``\\b`` — ``\\b`` would let the ``8`` in
+    ``8.1`` flip a tier, and the value is casefolded so lowercase suffices.
+    """
+    return re.compile(
+        r"(?s).*(?<![0-9a-z])windows(?![0-9a-z])[^0-9]*"
+        r"(?<![0-9a-z])(?:" + fragments + r")(?![0-9a-z]).*"
     )
 
 
-def _cypher_literal(pattern: str) -> str:
-    """Double every backslash: the single-quoted Cypher literal unescapes once."""
-    return pattern.replace("\\", "\\\\")
-
-
-# ``(?s)`` above is what first lets a value carrying one of Java's five line
-# terminators match, so this is the first release in which one can reach a
-# report. Driven through the real ReportWriter, "Windows XP Professional\n[!]
-# CRITICAL - ..." puts a forged finding header at column 0 of report.txt for a
-# host that does not exist, and the CR variant overwrites the real line on a
-# terminal. The table is Python's, not Java's: the five Java refuses without
-# ``(?s)`` are the newly *reachable* ones, but ``str.splitlines`` — which every
-# reporter's line handling ultimately rests on — breaks on ten, and \x0b \x0c
-# \x1c \x1d \x1e were forging the same header before this query ever matched
-# them, because Java's ``.`` accepts all five without needing ``(?s)`` at all.
-# The general defence belongs where every field is written: this collapses the
-# terminators on ``operatingsystem`` only, and ``c.name`` on the same row is
-# just as attacker-influenced — a principal holding GenericWrite over the
-# computer object writes both — so the reporters still owe the field-agnostic fix.
-_ONE_LINE = str.maketrans(dict.fromkeys("\n\r\v\f\x1c\x1d\x1e\u0085\u2028\u2029", " "))
-
-_UNSUPPORTED_OS_PATTERN = _os_pattern(f"{_EOL_FRAGMENTS}|{_EOL_PRODUCT_LINES}")
-_ESU_ONLY_PATTERN = _os_pattern("|".join(_ESU_DEADLINES))
-
-_UNSUPPORTED_OS_REGEX = _cypher_literal(_UNSUPPORTED_OS_PATTERN)
-_ESU_ONLY_REGEX = _cypher_literal(_ESU_ONLY_PATTERN)
+_EOL_MATCH = _pattern(
+    "|".join(re.escape(f) for f in (_EOL_FRAGMENTS.split("|") + _EOL_PRODUCT_LINES.split("|")))
+)
+_ESU_MATCH = _pattern("|".join(re.escape(k) for k in _ESU_DEADLINES))
 
 
 @register_query("unsupported_os", critical=True)
@@ -210,48 +195,59 @@ class UnsupportedOSQuery(BaseQuery):
     def execute(self) -> None:
         cutoff = int((datetime.now() - timedelta(days=self.ACTIVE_DAYS)).timestamp())
 
-        # The tier is decided by the server, not by re-matching the value here:
-        # java.util.regex is the only engine whose answer counts.
+        # The cursor returns every active, named, OS-bearing computer; the tier
+        # is decided here, in Python, not by the server. No content pre-filter
+        # (e.g. ``toLower(operatingsystem) CONTAINS 'windows'``): the same
+        # zero-width chars that defeat ``=~`` defeat ``CONTAINS`` too. The
+        # remaining predicates read *other* attributes to bound the row count and
+        # are not part of the OS concealment class.
         query = f"""
         MATCH (c:Computer{self.domain_filter})
-        WHERE (
-            c.operatingsystem =~ '{_UNSUPPORTED_OS_REGEX}'
-            OR c.operatingsystem =~ '{_ESU_ONLY_REGEX}'
-        )
-        AND c.enabled = TRUE
-        AND c.name IS NOT NULL
-        AND c.name CONTAINS '.'
-        AND (
-            c.lastlogontimestamp >= {cutoff}
-            OR c.lastlogon >= {cutoff}
-        )
-        RETURN c.name, c.operatingsystem, c.owned,
-               c.operatingsystem =~ '{_UNSUPPORTED_OS_REGEX}' AS eol
+        WHERE c.enabled = TRUE
+          AND c.name IS NOT NULL
+          AND c.name CONTAINS '.'
+          AND c.operatingsystem IS NOT NULL
+          AND (c.lastlogontimestamp >= {cutoff} OR c.lastlogon >= {cutoff})
+        RETURN c.name, c.operatingsystem, c.owned
         ORDER BY c.operatingsystem ASC
         """
-        results = self.run_query(query)
-        if not results:
+        rows = self.run_query(query)
+
+        def tier(row: Any) -> str | None:
+            # A malformed / short / scalar row carries no OS to classify and is
+            # skipped exactly as process_rows would skip it below. Rows are
+            # indexed, never sliced: a py2neo Record raises on ``row[:n]``.
+            if isinstance(row, (str, bytes, bytearray)) or not row or len(row) < 3:
+                return None
+            normalised = _normalise(str(row[1]))
+            if _EOL_MATCH.fullmatch(normalised):
+                return "critical"
+            if _ESU_MATCH.fullmatch(normalised):
+                return "info"
+            return None
+
+        # Partition first. With the server-side regex gone, an empty *cursor* no
+        # longer means "no findings" — the cursor now returns supported hosts
+        # too — so "no findings" is zero EOL/ESU survivors, not an empty cursor.
+        flagged = [row for row in rows if tier(row) is not None]
+        if not flagged:
             print_no_findings("No active computers on unsupported or ESU-only OS found")
             return
 
-        def handler(row) -> None:
-            # Indexed, never sliced: ``row[:4]`` raises TypeError on a real
-            # py2neo.Record and process_rows' allow-list swallows it, dropping
-            # every row of a critical query without a finding to show for it.
-            name, os_name, owned, eol = row[0], row[1], row[2], row[3]
+        def handler(row: Any) -> None:
+            name, os_name, owned = row[0], row[1], row[2]
             if name is None:
-                # Unreachable from the server — ``c.name IS NOT NULL`` above
-                # removes the row — so this never lands in ``failures`` on a
-                # live run. Kept for a driver that hands back a null anyway:
-                # raised, not returned, because a silent return still counts
-                # the row as a finding in BaseQuery.process_rows.
+                # Unreachable from the server — ``c.name IS NOT NULL`` removes
+                # the row — so this never lands in ``failures`` on a live run.
+                # Kept for a driver that hands back a null anyway: raised, not
+                # returned, because a silent return still counts the row as a
+                # finding in BaseQuery.process_rows.
                 raise ValueError("unsupported-OS row with a null computer name")
-            flags = []
-            if os_name:
-                flags.append(str(os_name).translate(_ONE_LINE))
+            # EVIDENCE: the RAW value, one-lined — never the normalised string.
+            flags = [str(os_name).translate(_ONE_LINE)]
             if flag_is_set(owned):
                 flags.append("OWNED")
-            if eol:
+            if tier(row) == "critical":
                 print_critical("Unsupported OS", source=name, flags=flags)
             else:
                 print_finding(
@@ -262,9 +258,9 @@ class UnsupportedOSQuery(BaseQuery):
                 )
 
         self.process_rows(
-            results,
+            flagged,
             handler,
-            min_columns=4,
+            min_columns=3,
             on_empty=None,
             context="unsupported-OS row",
         )
