@@ -103,3 +103,53 @@ the deep edge cases.
 - No `AGENTS.md` / `CONTRIBUTING.md` before this run
 - `.gitignore` missing `.env`, `*.log`, BloodHound ingest data (`*.zip`,
   `*_computers.json` etc.), `coverage.xml`, `.idea/`, `.tox/`
+
+
+## Accepted residuals — decided, not overlooked
+
+Each of these was found by execution, escalated rather than guessed at, and
+deliberately left in place. A future workstream must not "fix" one without
+re-opening the decision.
+
+### `-oA <prefix>` writes filenames containing whatever the prefix is
+
+`bhqc -oA <prefix>` names all 24 output files after the prefix. If an operator
+passes their Neo4j password as the prefix, the **filenames** carry it; every file's
+**contents** remain clean (verified: 0 occurrences in all 24). Pre-existing on
+`master`, not introduced by any wave.
+
+**Decision (user, 2026-08-30): leave it, document it.**
+
+Reasoning: the value is one the operator typed themselves, so it is already in their
+shell history and in the process argument list — the tool is not creating exposure
+that does not already exist. The two alternatives both cost more than they buy:
+masking to `***-summary.csv` breaks the documented contract that `-oA` names files by
+the chosen prefix and leaves the operator unable to find their own output; refusing
+the invocation is a new policy that could break an existing script.
+
+This is a deliberate, bounded exception to the standing "never log, print, or write a
+Neo4j password" rule — bounded because it applies only to a filename the operator
+chose, never to file contents, and never to a value the tool derived on its own.
+
+The wave 3 round-4 builder escalated this rather than guessing, which was correct: a
+mask-versus-refuse choice changes a documented CLI contract and is a product
+decision, not an implementation one.
+
+### `utils/neo4j.py` generic `except` does not set `last_statement_error`
+
+`utils/neo4j.py:486` (`graph is None`) and `:512-516` (the generic `except`) return
+`[]` without recording a fault, so a caller cannot distinguish "no rows" from "the
+statement failed". After wave 3 closed the `Neo4jError` path, these two remain.
+Reproduced: the `:512-516` door still yields a scope verdict of `unknown` and a "NO
+MATCH — empty scope" banner over a report containing **41 critical + 30
+informational** findings, with `complete: true` and `errors: []`.
+
+The exit code is **3**, so no operator acts on a false clean — the defect is
+self-contradicting prose and an unrecorded cause, not a silent pass.
+
+**The one-line fix belongs in `utils/neo4j.py`**: its generic `except` should set
+`last_statement_error` the way its `Neo4jError` clause already does, after which
+`core._domain_values` closes both doors unchanged. Deliberately not patched around
+from `core.py`, which would have required a post-hoc contradiction check
+restructuring `run_analysis` and `summary_data`. **Queued for the wave 4 workstream**
+alongside `queries/base.py`'s declined-row counting.
