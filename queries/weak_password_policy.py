@@ -22,6 +22,7 @@ class WeakPasswordPolicyQuery(BaseQuery):
         WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}"
         AND m.dontreqpreauth = TRUE
         AND m.enabled = TRUE
+        AND m.name IS NOT NULL
         RETURN DISTINCT m.name, m.enabled, m.owned, m.hasspn
         ORDER BY m.name
         """
@@ -34,6 +35,7 @@ class WeakPasswordPolicyQuery(BaseQuery):
         WHERE u.hasspn = TRUE
         AND u.dontreqpreauth = TRUE
         AND u.enabled = TRUE
+        AND u.name IS NOT NULL
         RETURN DISTINCT u.name, u.enabled, u.owned, u.hasspn
         ORDER BY u.name
         """
@@ -46,9 +48,9 @@ class WeakPasswordPolicyQuery(BaseQuery):
         WHERE u.pwdneverexpires = TRUE
         AND u.enabled = TRUE
         AND (u.admincount = TRUE OR u.hasspn = TRUE)
+        AND u.name IS NOT NULL
         RETURN DISTINCT u.name, u.pwdneverexpires, u.owned, u.admincount
         ORDER BY u.name
-        LIMIT 50
         """
         self._render_never_expires(self.run_query(query))
 
@@ -58,9 +60,17 @@ class WeakPasswordPolicyQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            name, _enabled, owned, hasspn = row[:4]
+            # Indexed, never sliced: ``row[:4]`` raises TypeError on a real
+            # py2neo.Record, and process_rows' allow-list swallows it — every
+            # row of a critical query lost with no finding to show for it.
+            name, _enabled, owned, hasspn = row[0], row[1], row[2], row[3]
             if name is None:
-                return
+                # Unreachable from the server — every section filters
+                # ``name IS NOT NULL`` — so a null-named principal never reaches
+                # ``failures`` and never turns a healthy run non-zero. Kept for a
+                # driver that yields one anyway, and raised rather than returned
+                # because a silent return still runs process_rows' counter.
+                raise ValueError("weak-password row with a null account name")
             flags = []
             if owned:
                 flags.append("OWNED")
@@ -86,9 +96,10 @@ class WeakPasswordPolicyQuery(BaseQuery):
             return
 
         def handler(row) -> None:
-            name, _pwdneverexpires, owned, admincount = row[:4]
+            name, _pwdneverexpires, owned, admincount = row[0], row[1], row[2], row[3]
             if name is None:
-                return
+                # Same invariant as _render_weak: filtered out by the Cypher above.
+                raise ValueError("password-never-expires row with a null account name")
             flags = []
             if owned:
                 flags.append("OWNED")

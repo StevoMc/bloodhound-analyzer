@@ -17,6 +17,8 @@ class LAPSQuery(BaseQuery):
         MATCH (u:Computer{self.domain_filter})
         MATCH p=allShortestPaths((g)-[r:ReadLAPSPassword*1..]->(u))
         WHERE u <> g
+        AND g.name IS NOT NULL
+        AND u.name IS NOT NULL
         UNWIND r as rr
         RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned
         """
@@ -29,10 +31,22 @@ class LAPSQuery(BaseQuery):
 
     @staticmethod
     def _render(row) -> None:
-        g_name, u_name, rel_type, admincount, g_owned, u_owned = row[:6]
+        # Indexed, never sliced: a real py2neo.Record raises TypeError on
+        # ``row[:6]`` and process_rows' allow-list swallows it, so every LAPS
+        # edge was dropped whenever utils.neo4j fell back to ``list(cursor)``.
+        g_name, u_name, rel_type = row[0], row[1], row[2]
+        admincount, g_owned, u_owned = row[3], row[4], row[5]
         if g_name is None or u_name is None or rel_type is None:
-            return
-        source_flags = ["OWNED"] if g_owned else None
+            # Unreachable from the server: the two IS NOT NULL clauses above drop
+            # the 18 live null-named nodes from the result set, so no healthy run
+            # can land a `failures` entry here and exit non-zero for it. Kept for a
+            # driver that yields a null anyway, and raised rather than returned
+            # because a silent return still runs BaseQuery.process_rows' counter.
+            raise ValueError("LAPS edge with a null principal or relationship type")
+        # ``is True`` and not truthiness, to match the two target-side reads
+        # below: BloodHound writes ``owned`` as a bool, and a driver that hands
+        # back the string "False" made the reader OWNED and the target not.
+        source_flags = ["OWNED"] if g_owned is True else None
         target_flags: list[str] = []
         if admincount is True:
             target_flags.append("AdminCount")
