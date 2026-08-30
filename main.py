@@ -385,7 +385,7 @@ _GENERATED_META_FIELDS = frozenset(
         "queries_failed",
         "complete",
         "truncated",
-        "domain_filter_matched",
+        "domain_filter_state",
     }
 )
 
@@ -530,7 +530,14 @@ def main():
             _emit_legacy_json(report)
 
         if out_dir is not None:
-            transcript = stdout_sink.getvalue() if stdout_sink is not None else None
+            # The transcript is captured stdout, and stdout is the one artefact
+            # channel no escaper or classifier sees: --domain is free-form user
+            # input that a print() echoes verbatim, and a Neo4j password is legal
+            # under its allow-list, so ``-d "$PW"`` wrote the credential into
+            # report.transcript.txt while _redact_meta scrubbed the very same
+            # field everywhere else. Redacted here, at the single point the
+            # capture becomes an artefact, so no second consumer can reopen it.
+            transcript = redact(stdout_sink.getvalue()) if stdout_sink is not None else None
             _write_reports(args.report, report, transcript, out_dir, args)
 
         return _exit_code_for(args, report)

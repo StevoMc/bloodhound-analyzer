@@ -595,6 +595,83 @@ def test_help_documents_every_exit_code_main_can_return(monkeypatch, capsys):
     assert "overrides --fail-on never" in _normalise(documented["3"])
 
 
+# Every claim the epilog makes about behaviour, byte for byte. The exit-code
+# block above is checked semantically; the credential-precedence list, the
+# percent-encoding note and the examples are prose that nothing rendered, and
+# each could be rewritten to nonsense — "3. $BLOODHOUND_TOKEN", "%2G for '|'" —
+# with the whole suite green. A golden is the only thing that kills an arbitrary
+# rewrite. Update it deliberately when the epilog changes.
+_EPILOG_GOLDEN = """\
+Password resolution (first hit wins):
+  1. -p / --password
+  2. --password-stdin            (one line read from stdin)
+  3. $BLOODHOUND_PASSWORD
+  4. $BLOODHOUND_PASSWORD_FILE   (path to a file; first line)
+  5. interactive prompt          (only when stdin is a TTY)
+
+Examples:
+  bhqc -u neo4j --password-stdin <<< "$PW"
+  bhqc -d CORP.LOCAL --heavy --report all
+  bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,…csv}
+
+Environment:
+  BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
+  BLOODHOUND_PASSWORD_FILE
+
+Exit codes:
+  0  complete run, in scope, nothing met the --fail-on threshold
+  1  could not start (connection refused, bad credentials, unusable output dir)
+  2  complete run, in scope, findings met the --fail-on threshold
+  3  the totals are not an answer: a query could not execute, or --domain
+     matched no domain in this database - or named one this database holds no
+     collected objects for - and the run looked at an empty slice.
+     Overrides --fail-on never - "never fail on findings" is not "never fail
+     on blindness". The reports name every failed query and any unmatched
+     --domain filter.
+
+A password embedded in --bolt must be percent-encoded (%2F for '/', %40 for
+'@'); an unencoded '@' after the host cannot be told from a path and is
+rejected. Prefer --password-stdin, which keeps the credential out of the URL.
+"""
+
+
+def test_the_help_epilog_is_pinned_whole():
+    assert cli._EPILOG == _EPILOG_GOLDEN
+
+
+def test_the_epilog_password_order_is_the_order_resolve_password_uses():
+    """The golden pins the words; this pins that the words are true."""
+    block = cli._EPILOG.split("Password resolution (first hit wins):", 1)[1]
+    block = block.split("\n\n", 1)[0]
+    documented = [line.strip() for line in block.splitlines() if line.strip()]
+    assert [d.split(". ", 1)[1].split(" ")[0] for d in documented] == [
+        "-p",
+        "--password-stdin",
+        "$BLOODHOUND_PASSWORD",
+        "$BLOODHOUND_PASSWORD_FILE",
+        "interactive",
+    ]
+
+
+def test_the_connect_timeout_default_is_pinned():
+    """``_DEFAULT_TIMEOUT`` could be set to any positive value with the suite
+    green, and it is the whole budget for the Bolt handshake."""
+    assert cli._DEFAULT_TIMEOUT == 10.0
+    assert cli._build_parser({}).parse_args([]).connect_timeout == 10.0
+
+
+def test_the_domain_help_warns_that_names_are_case_sensitive():
+    """``-d wraith.corp`` and ``-d WRAITH.CORP`` select different node sets on
+    the reference database — 1 object against 913 — and the help text used to
+    offer the lowercase spelling as its only example."""
+    action = next(
+        a for a in cli._build_parser({})._actions if "--domain" in (a.option_strings or [])
+    )
+    help_text = action.help or ""
+    assert "case-sensitive" in help_text
+    assert "CORP.LOCAL" in help_text
+
+
 def test_the_readme_exit_code_table_agrees_with_the_help_epilog():
     """Two documents, one contract. A reader following either must land in the
     same place, and only one of them is ever rendered by a test."""

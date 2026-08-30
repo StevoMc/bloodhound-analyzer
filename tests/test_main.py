@@ -20,6 +20,7 @@ import pytest
 
 import cli
 import main
+from utils import findings
 from utils.findings import QueryError, ReportSummary, RunMeta
 from utils.redaction import clear_secrets, register_secret
 
@@ -545,6 +546,47 @@ def test_main_writes_no_credential_into_any_report_file(
         contents = path.read_text(encoding="utf-8", errors="replace")
         assert cli_secret not in contents, path.name
         assert url_secret not in contents, path.name
+
+
+def test_main_writes_no_credential_into_the_stdout_transcript(monkeypatch, tmp_path, stub_analyzer):
+    """Wave 3 HIGH 1, reproduced live against the reference database first.
+
+    ``--domain`` accepts ``^[A-Za-z0-9._-]+$``, which the 26-character Neo4j
+    password on that database satisfies, and both scope banners echo the filter
+    to stdout. ``-r txt`` captures stdout verbatim into
+    ``report.transcript.txt``, which was written with ``strip_ansi()`` and no
+    ``redact()`` — so the one field ``_redact_meta`` has scrubbed everywhere
+    else since round 1 reached disk in cleartext, on two separate lines, while
+    report.txt/md/html/json/csv all rendered ``***``.
+
+    This is the seam, not the wording: any future print of any credential into
+    captured stdout fails here.
+    """
+    secret = "Correcthorsebatterystaple"
+    stub_analyzer.summary_data.side_effect = lambda meta: ReportSummary(
+        critical_total=0,
+        info_total=0,
+        queries=(),
+        findings=(),
+        meta=meta,
+    )
+    # What core's two banners do: echo the operator's --domain value verbatim.
+    stub_analyzer.run_analysis.side_effect = lambda **_kw: print(f"[!] --domain {secret} scope")
+    stub_analyzer.print_summary.side_effect = lambda: print(f"[!] EMPTY SCOPE --domain {secret}")
+    out_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bhqc", "-p", secret, "-d", secret, "--report", "all", "-o", str(out_dir)],
+    )
+
+    main.main()
+
+    written = sorted(p for p in out_dir.rglob("*") if p.is_file())
+    # Guard against a vacuous pass: the leaking artefact must actually exist.
+    assert [p.name for p in written].count("report.transcript.txt") == 1
+    for path in written:
+        assert secret not in path.read_text(encoding="utf-8", errors="replace"), path.name
 
 
 def test_main_connection_error_returns_one(monkeypatch, capsys):
@@ -1567,9 +1609,9 @@ def test_a_normal_run_still_resolves_the_output_dir_before_connecting(
 # ===========================================================================
 
 
-def _scoped_report(domain: str, *, matched: bool, **kwargs) -> ReportSummary:
+def _scoped_report(domain: str, *, state: str, **kwargs) -> ReportSummary:
     return _report(
-        meta=RunMeta(complete=True, domain_filter=domain, domain_filter_matched=matched),
+        meta=RunMeta(complete=True, domain_filter=domain, domain_filter_state=state),
         **kwargs,
     )
 
@@ -1579,8 +1621,8 @@ def test_an_unmatched_domain_filter_is_never_exit_zero():
     A run that looked at an empty slice of the graph has no more of an answer
     about that domain than one whose queries failed.
     """
-    matched = _scoped_report("WRAITH.CORP", matched=True)
-    missed = _scoped_report("NOSUCH.CORP", matched=False)
+    matched = _scoped_report("WRAITH.CORP", state=findings.SCOPE_MATCHED)
+    missed = _scoped_report("NOSUCH.CORP", state=findings.SCOPE_UNKNOWN)
 
     assert main._exit_code_for(_args(fail_on="never"), matched) == 0
     assert main._exit_code_for(_args(fail_on="never"), missed) == 3
@@ -1589,20 +1631,49 @@ def test_an_unmatched_domain_filter_is_never_exit_zero():
         assert main._exit_code_for(_args(fail_on=policy), missed) == 3
     assert (
         main._exit_code_for(
-            _args(fail_on="critical"), _scoped_report("NOSUCH.CORP", matched=False, critical=9)
+            _args(fail_on="critical"),
+            _scoped_report("NOSUCH.CORP", state=findings.SCOPE_UNKNOWN, critical=9),
         )
         == 3
     )
 
 
+def test_a_domain_with_no_collected_objects_is_never_exit_zero():
+    """Wave 3 HIGH 2. ``CHILD.WRAITH.CORP`` is a :Domain node this database
+    holds zero collected objects for — a trust stub the collector never
+    visited. Round 2 probed the :Domain names, found it, and reported exit 0,
+    ``domain_filter_matched: true`` and "matched a domain in this database" on
+    a scope no query could see into.
+    """
+    stub = _scoped_report("CHILD.WRAITH.CORP", state=findings.SCOPE_UNCOLLECTED)
+
+    assert stub.scope_matched is False
+    for policy in ("never", "critical", "any"):
+        assert main._exit_code_for(_args(fail_on=policy), stub) == 3
+
+
+def test_a_probe_that_could_not_run_does_not_decide_the_run():
+    """``unverified`` refuses to claim a match and equally refuses to invent a
+    miss: the queries that follow surface the same fault through §5.1, and a
+    probe outage must not turn a clean domain into exit 3."""
+    unverified = _scoped_report("WRAITH.CORP", state=findings.SCOPE_UNVERIFIED)
+
+    assert unverified.scope_matched is True
+    assert main._exit_code_for(_args(fail_on="never"), unverified) == 0
+
+
 def test_main_maps_an_unmatched_domain_filter_to_exit_three(monkeypatch, stub_analyzer):
-    stub_analyzer.summary_data.return_value = _scoped_report("NOSUCH.CORP", matched=False)
+    stub_analyzer.summary_data.return_value = _scoped_report(
+        "NOSUCH.CORP", state=findings.SCOPE_UNKNOWN
+    )
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "-d", "NOSUCH.CORP"])
     assert main.main() == 3
 
 
 def test_main_maps_a_matched_domain_filter_to_exit_zero(monkeypatch, stub_analyzer):
     """The counterweight: a genuinely clean scoped domain must still be 0."""
-    stub_analyzer.summary_data.return_value = _scoped_report("WRAITH.CORP", matched=True)
+    stub_analyzer.summary_data.return_value = _scoped_report(
+        "WRAITH.CORP", state=findings.SCOPE_MATCHED
+    )
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "-d", "WRAITH.CORP"])
     assert main.main() == 0

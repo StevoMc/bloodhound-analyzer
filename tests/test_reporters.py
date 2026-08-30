@@ -17,6 +17,7 @@ from typing import Any, cast
 
 import pytest
 
+from utils import findings
 from utils.findings import (
     SCHEMA_VERSION,
     Finding,
@@ -522,8 +523,15 @@ def test_csv_summary_only_when_no_findings(tmp_path: Path, empty_summary):
         ["run_status", "queries_succeeded", "0", "", ""],
         ["run_status", "queries_failed", "0", "", ""],
     ]
-    assert [r[1] for r in rows[6:]] == ["missing_laps", "protected_users"]
-    assert len(rows) == 8
+    # The two scope rows follow, stated even for a whole-graph run: a row that
+    # appears only when --domain was given cannot be told from a reporter that
+    # stopped writing it, and this file carries no metadata to fall back on.
+    assert rows[6:8] == [
+        ["run_scope", "", "1", "", ""],
+        ["run_scope_state", "unfiltered", "1", "", ""],
+    ]
+    assert [r[1] for r in rows[8:]] == ["missing_laps", "protected_users"]
+    assert len(rows) == 10
 
 
 def test_csv_huge_cell_roundtrips_with_raised_field_limit(tmp_path: Path):
@@ -2811,7 +2819,7 @@ def test_every_format_says_the_display_was_truncated(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-def _scoped_summary(domain: str, *, matched: bool) -> ReportSummary:
+def _scoped_summary(domain: str, *, state: str) -> ReportSummary:
     """A complete run that found nothing, plus the scope it actually saw."""
     return ReportSummary(
         critical_total=0,
@@ -2825,7 +2833,7 @@ def _scoped_summary(domain: str, *, matched: bool) -> ReportSummary:
             queries_succeeded=17,
             queries_failed=0,
             complete=True,
-            domain_filter_matched=matched,
+            domain_filter_state=state,
         ),
     )
 
@@ -2836,37 +2844,61 @@ def _write_every_format(summary: ReportSummary, out: Path) -> None:
         reporter().write(summary, _ctx(out))
 
 
-def test_the_three_scope_outcomes_are_distinguishable_in_every_format(tmp_path: Path):
-    """A typo, a wrong-case real domain and a genuinely clean domain all end
-    ``0 critical, 0 informational, 17 of 17 succeeded``. Telling them apart is
-    the whole point of the probe, so no two may render the same bytes.
+_ARTEFACTS = ("report.json", "report.md", "report.txt", "report.html", "summary.csv")
+
+
+def test_every_scope_outcome_is_distinguishable_in_every_format(tmp_path: Path):
+    """A typo, a domain the collector never visited, a probe that could not run
+    and a genuinely clean domain all end ``0 critical, 0 informational, 17 of 17
+    succeeded``. Telling them apart is the whole point of the probe, so no two
+    may render the same bytes in any format.
     """
     cases = {
-        "typo": _scoped_summary("NOSUCH.CORP", matched=False),
-        "wrong_case": _scoped_summary("wraith.corp", matched=False),
-        "clean": _scoped_summary("WRAITH.CORP", matched=True),
+        "typo": _scoped_summary("NOSUCH.CORP", state=findings.SCOPE_UNKNOWN),
+        "stub": _scoped_summary("NOSUCH.CORP", state=findings.SCOPE_UNCOLLECTED),
+        "unverified": _scoped_summary("NOSUCH.CORP", state=findings.SCOPE_UNVERIFIED),
+        "clean": _scoped_summary("NOSUCH.CORP", state=findings.SCOPE_MATCHED),
     }
     for name, summary in cases.items():
         _write_every_format(summary, tmp_path / name)
 
-    artefacts = ("report.json", "report.md", "report.txt", "report.html", "summary.csv")
-    for left, right in (("typo", "wrong_case"), ("typo", "clean"), ("wrong_case", "clean")):
-        for name in artefacts:
-            assert (tmp_path / left / name).read_bytes() != (
-                tmp_path / right / name
-            ).read_bytes(), (left, right, name)
+    names = list(cases)
+    for i, left in enumerate(names):
+        for right in names[i + 1 :]:
+            for artefact in _ARTEFACTS:
+                assert (tmp_path / left / artefact).read_bytes() != (
+                    tmp_path / right / artefact
+                ).read_bytes(), (left, right, artefact)
+
+
+def test_two_different_filter_values_are_distinguishable_in_every_format(tmp_path: Path):
+    """The value matters as much as the state: ``summary.csv`` carries no run
+    metadata, so without the filter in a cell two different misses render alike
+    there while every other format tells them apart."""
+    _write_every_format(
+        _scoped_summary("NOSUCH.CORP", state=findings.SCOPE_UNKNOWN), tmp_path / "a"
+    )
+    _write_every_format(_scoped_summary("OTHER.CORP", state=findings.SCOPE_UNKNOWN), tmp_path / "b")
+
+    for artefact in _ARTEFACTS:
+        assert (tmp_path / "a" / artefact).read_bytes() != (
+            tmp_path / "b" / artefact
+        ).read_bytes(), artefact
 
 
 def test_every_format_names_an_unmatched_domain_filter(tmp_path: Path):
     """LIVE-4's warning lived on stdout alone, which ``--quiet`` and ``-r json``
     both swallow: zero artefacts mentioned the filter that matched nothing."""
-    _write_every_format(_scoped_summary("NOSUCH.CORP", matched=False), tmp_path)
+    _write_every_format(_scoped_summary("NOSUCH.CORP", state=findings.SCOPE_UNKNOWN), tmp_path)
 
     payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     assert payload["meta"]["domain_filter"] == "NOSUCH.CORP"
     assert payload["meta"]["domain_filter_matched"] is False
+    assert payload["meta"]["domain_filter_state"] == "unknown"
 
-    assert ["run_scope", "NOSUCH.CORP", "0", "", ""] in _read_csv(tmp_path / "summary.csv")
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "NOSUCH.CORP", "0", "", ""] in rows
+    assert ["run_scope_state", "unknown", "0", "", ""] in rows
 
     txt = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
     assert txt[3].startswith("Domain scope: NO MATCH - --domain NOSUCH.CORP matched no domain")
@@ -2874,7 +2906,7 @@ def test_every_format_names_an_unmatched_domain_filter(tmp_path: Path):
 
     md = (tmp_path / "report.md").read_text(encoding="utf-8")
     assert "> [!WARNING]" in md
-    assert "**Domain scope: NO MATCH.** `--domain NOSUCH.CORP`" in md
+    assert "**Domain scope: NO MATCH.** --domain NOSUCH.CORP" in md
 
     html = (tmp_path / "report.html").read_text(encoding="utf-8")
     assert "class='run-status run-scope bad'" in html
@@ -2882,22 +2914,75 @@ def test_every_format_names_an_unmatched_domain_filter(tmp_path: Path):
     assert "NOSUCH.CORP" in html
 
 
+def test_every_format_names_a_domain_with_no_collected_objects(tmp_path: Path):
+    """Wave 3 HIGH 2. A :Domain node the collector never visited is neither a
+    match nor a typo, and an operator who scoped a run to a trust stub has to be
+    able to tell which of the two they got — in every format, not just on stdout.
+    """
+    _write_every_format(
+        _scoped_summary("CHILD.WRAITH.CORP", state=findings.SCOPE_UNCOLLECTED), tmp_path
+    )
+
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["meta"]["domain_filter_state"] == "uncollected"
+    assert payload["meta"]["domain_filter_matched"] is False
+
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "CHILD.WRAITH.CORP", "0", "", ""] in rows
+    assert ["run_scope_state", "uncollected", "0", "", ""] in rows
+
+    for name in ("report.txt", "report.md", "report.html"):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert "NO OBJECTS COLLECTED" in text, name
+        assert "CHILD.WRAITH.CORP" in text, name
+        assert "not a clean domain" in text, name
+        # ...and never the wording reserved for a name the database never had.
+        assert "NO MATCH" not in text, name
+
+    assert "class='run-status run-scope bad'" in (tmp_path / "report.html").read_text(
+        encoding="utf-8"
+    )
+    assert "> [!WARNING]" in (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
+def test_every_format_says_when_the_scope_probe_could_not_run(tmp_path: Path):
+    """A probe that never ran must not be rendered as a match. It does not
+    change the exit code — the queries surface the same fault — but claiming
+    the domain was in scope is a positive assurance nothing measured."""
+    _write_every_format(_scoped_summary("WRAITH.CORP", state=findings.SCOPE_UNVERIFIED), tmp_path)
+
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["meta"]["domain_filter_state"] == "unverified"
+    # Non-deciding: the run still exits on what the queries found.
+    assert payload["meta"]["domain_filter_matched"] is True
+
+    for name in ("report.txt", "report.md", "report.html"):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert "NOT VERIFIED" in text, name
+        assert "matched a domain" not in text, name
+
+
 def test_every_format_states_a_matched_domain_filter_positively(tmp_path: Path):
     """A line that only appears when something is wrong cannot be told from a
     reporter that forgot to write one — the same rule the run-status line has.
     """
-    _write_every_format(_scoped_summary("WRAITH.CORP", matched=True), tmp_path)
+    _write_every_format(_scoped_summary("WRAITH.CORP", state=findings.SCOPE_MATCHED), tmp_path)
 
     payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     assert payload["meta"]["domain_filter_matched"] is True
+    assert payload["meta"]["domain_filter_state"] == "matched"
 
-    assert ["run_scope", "WRAITH.CORP", "1", "", ""] in _read_csv(tmp_path / "summary.csv")
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "WRAITH.CORP", "1", "", ""] in rows
+    assert ["run_scope_state", "matched", "1", "", ""] in rows
 
     txt = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
-    assert txt[3] == "Domain scope: --domain WRAITH.CORP matched a domain in this database"
+    assert txt[3] == (
+        "Domain scope: matched - --domain WRAITH.CORP selected collected objects in this database."
+    )
 
     md = (tmp_path / "report.md").read_text(encoding="utf-8")
-    assert "> **Domain scope:** `--domain WRAITH.CORP` matched a domain in this database." in md
+    assert "> **Domain scope: matched.** --domain WRAITH.CORP selected collected objects" in md
 
     html = (tmp_path / "report.html").read_text(encoding="utf-8")
     assert "class='run-status run-scope'" in html
@@ -2907,7 +2992,7 @@ def test_every_format_states_a_matched_domain_filter_positively(tmp_path: Path):
 def test_a_matched_scope_never_reads_as_a_broken_run(tmp_path: Path):
     """The counterweight: a genuinely clean scoped domain must still look clean
     in every format, or the new banner is worth nothing."""
-    _write_every_format(_scoped_summary("WRAITH.CORP", matched=True), tmp_path)
+    _write_every_format(_scoped_summary("WRAITH.CORP", state=findings.SCOPE_MATCHED), tmp_path)
 
     payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     assert payload["run_status"]["complete"] is True
@@ -2916,6 +3001,7 @@ def test_a_matched_scope_never_reads_as_a_broken_run(tmp_path: Path):
     txt = (tmp_path / "report.txt").read_text(encoding="utf-8")
     assert txt.splitlines()[2].startswith("Run status: COMPLETE")
     assert "NO MATCH" not in txt
+    assert "not a clean domain" not in txt
 
     md = (tmp_path / "report.md").read_text(encoding="utf-8")
     assert "Run status: complete" in md
@@ -2928,9 +3014,78 @@ def test_a_matched_scope_never_reads_as_a_broken_run(tmp_path: Path):
 
 
 def test_no_domain_filter_renders_no_scope_banner(tmp_path: Path):
-    """Whole-graph runs are the common case; they gain no banner at all."""
-    _write_every_format(_scoped_summary("", matched=True), tmp_path)
+    """Whole-graph runs are the common case; they gain no prose banner at all.
+
+    The CSV rows are the exception and are written anyway: ``summary.csv`` has
+    no metadata block, so an absent row there is indistinguishable from a
+    reporter that stopped emitting it.
+    """
+    _write_every_format(_scoped_summary("", state=findings.SCOPE_UNFILTERED), tmp_path)
 
     for name in ("report.txt", "report.md", "report.html"):
         assert "Domain scope" not in (tmp_path / name).read_text(encoding="utf-8")
-    assert not any(row[0] == "run_scope" for row in _read_csv(tmp_path / "summary.csv")[1:])
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "", "1", "", ""] in rows
+    assert ["run_scope_state", "unfiltered", "1", "", ""] in rows
+
+
+def test_an_unrecognised_scope_state_never_aborts_a_render(tmp_path: Path):
+    """One unrenderable field must not cost the whole report, and "not
+    verified" is the honest reading of a state nothing can explain."""
+    _write_every_format(_scoped_summary("WRAITH.CORP", state="wat"), tmp_path)
+
+    for name in ("report.txt", "report.md", "report.html"):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert "NOT VERIFIED" in text, name
+    assert ["run_scope_state", "wat", "0", "", ""] in _read_csv(tmp_path / "summary.csv")
+
+
+# ---------------------------------------------------------------------------
+# Wave 3 MEDIUM — the escaping on the four scope channels had no biting test
+# ---------------------------------------------------------------------------
+
+
+def test_csv_scope_cell_defuses_a_formula_the_allow_list_permits(tmp_path: Path):
+    """Reachable today with no library caller at all: ``^[A-Za-z0-9._-]+$``
+    permits a leading ``-``, so ``--domain=-1-1`` is accepted by argparse and
+    lands in this cell. Without the quote prefix Excel evaluates it.
+    """
+    _write_every_format(_scoped_summary("-1-1", state=findings.SCOPE_UNKNOWN), tmp_path)
+
+    assert ["run_scope", "'-1-1", "0", "", ""] in _read_csv(tmp_path / "summary.csv")
+
+
+def test_html_scope_banner_escapes_the_filter_value(tmp_path: Path):
+    hostile = '<script>alert(1)</script>&"x'
+    _write_every_format(_scoped_summary(hostile, state=findings.SCOPE_UNKNOWN), tmp_path)
+
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    banner = html[html.index("run-scope") : html.index("</section>", html.index("run-scope"))]
+    assert "<script>" not in banner
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;&amp;&quot;x" in banner
+
+
+def test_md_scope_banner_escapes_the_filter_value(tmp_path: Path):
+    hostile = "A|B<img>[x](y)"
+    _write_every_format(_scoped_summary(hostile, state=findings.SCOPE_UNKNOWN), tmp_path)
+
+    md = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "A\\|B&lt;img&gt;\\[x\\]\\(y\\)" in md
+    assert "|B<img>" not in md
+
+
+def test_txt_scope_line_stays_one_line(tmp_path: Path):
+    """This file's structure is line-prefix based, so a break in the filter
+    forges a record. ``report.txt`` line 3 is the scope line and nothing else.
+
+    Each break becomes a *space*, never the empty string: collapsing them would
+    fuse two attacker-controlled tokens into one plausible identifier, so
+    ``A<LF>B`` must not read back as the single name ``AB``.
+    """
+    hostile = "A\nB\r\u2028C"
+    _write_every_format(_scoped_summary(hostile, state=findings.SCOPE_UNKNOWN), tmp_path)
+
+    lines = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
+    assert lines[3].startswith("Domain scope: NO MATCH - --domain A B  C matched no domain")
+    assert sum(1 for line in lines if "Domain scope" in line) == 1
+    assert "AB" not in lines[3]

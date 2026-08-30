@@ -10,7 +10,18 @@ import queries  # noqa: F401 - import for registry side-effects
 from queries import all_queries, critical_queries, heavy_queries
 from queries.base import BaseQuery
 from utils.colors import C
-from utils.findings import FindingSink, QueryError, ReportSummary, RunMeta
+from utils.findings import (
+    SCOPE_MATCHED,
+    SCOPE_UNCOLLECTED,
+    SCOPE_UNFILTERED,
+    SCOPE_UNKNOWN,
+    SCOPE_UNVERIFIED,
+    FindingSink,
+    QueryError,
+    ReportSummary,
+    RunMeta,
+    scope_prose,
+)
 from utils.formatting import print_title, reset_active_query, set_active_query
 from utils.neo4j import Neo4jAuthError, Neo4jConnection, Neo4jConnectionError
 from utils.redaction import redact
@@ -64,7 +75,7 @@ class BloodHoundAnalyzer:
         # Scope record: set by run_analysis from check_domain_scope so the
         # answer travels into every report, not just onto a stdout line that
         # --quiet and -r json both swallow.
-        self.domain_filter_matched = True
+        self.domain_filter_state = SCOPE_UNFILTERED
         self._run_errors: list[QueryError] = []
         critical_set = set(critical_queries())
         self.queries: dict[str, BaseQuery] = {
@@ -82,10 +93,34 @@ class BloodHoundAnalyzer:
 
     # ------------------------------------------------------------------
     _DOMAIN_NAME_QUERY = "MATCH (d:Domain) RETURN d.name ORDER BY d.name ASC"
+    # The namespace every query actually filters on. ``queries/base.py`` builds
+    # ``{domain: "<value>"}``, which selects on a node's ``domain`` *property* and
+    # never on the *name* of a :Domain node. The two disagree in both directions
+    # on a real collection — a trusted domain has a :Domain node and no collected
+    # objects, a principal recorded under a differently-cased domain value has
+    # objects and no :Domain node — so probing the :Domain names certified a
+    # trust stub the collector never visited as matched, clean and exit 0.
+    # It is an all-node scan, deliberately: the seventeen queries that follow
+    # each scan a label for the same property, so this is not the run's cost, and
+    # a cheaper label-scoped guess would answer for a different set of nodes than
+    # the one the queries select from.
+    _COLLECTED_DOMAIN_QUERY = (
+        "MATCH (n) WHERE n.domain IS NOT NULL RETURN DISTINCT n.domain ORDER BY n.domain ASC"
+    )
 
     @staticmethod
-    def _domain_name(row: Any) -> Any:
-        return row[0] if isinstance(row, (list, tuple)) else row.get("d.name", row)
+    def _domain_name(row: Any, key: str = "d.name") -> Any:
+        # Both driver row shapes: py2neo's to_table() yields tuples, a raw cursor
+        # yields mappings. Reading a mapping as ``str(row)`` filled the known-name
+        # set with stringified dicts, after which every filtered run reported an
+        # empty scope while the queries themselves worked perfectly.
+        return row[0] if isinstance(row, (list, tuple)) else row.get(key, row)
+
+    def _domain_values(self, query: str, key: str) -> set[str]:
+        """Every non-empty value ``query`` returns in its ``key`` column."""
+        rows = self.connection.run_query(query)
+        names = (self._domain_name(row, key) for row in rows or ())
+        return {str(name) for name in names if name}
 
     def list_domains(self) -> bool:
         """Print every domain present in the BloodHound database.
@@ -117,33 +152,45 @@ class BloodHoundAnalyzer:
         return True
 
     # ------------------------------------------------------------------
-    def check_domain_scope(self) -> bool:
-        """Warn when ``--domain`` matches no Domain node in the graph.
+    def check_domain_scope(self) -> str:
+        """Classify what ``--domain`` actually selected.
 
-        A typo, the wrong case (BloodHound stores the FQDN uppercase) and a
-        real domain are otherwise the same observation: zero findings and
-        exit 0. The names are compared in Python, never interpolated into
-        Cypher, so this probe adds no injection surface.
+        A typo, the wrong case, a domain the collector never visited and a real
+        clean domain are otherwise the same observation: zero findings and
+        exit 0. The property namespace decides whether the run saw anything at
+        all; the :Domain names only decide which of the two empty answers to
+        give, and are asked for only when the first probe missed. The values are
+        compared in Python, never interpolated into Cypher, so this probe adds
+        no injection surface.
         """
         if not self.domain_filter:
-            return True
+            return SCOPE_UNFILTERED
         try:
-            rows = self.connection.run_query(self._DOMAIN_NAME_QUERY)
+            if self.domain_filter in self._domain_values(self._COLLECTED_DOMAIN_QUERY, "n.domain"):
+                return SCOPE_MATCHED
+            named = self._domain_values(self._DOMAIN_NAME_QUERY, "d.name")
         except Exception as exc:  # noqa: BLE001
             # A warning helper must not decide the run: the queries that follow
-            # surface the same fault through the §5.1 boundary.
+            # surface the same fault through the §5.1 boundary. It must not
+            # claim a match either — a positive assurance from a probe that
+            # never ran is worse than the silence it replaced.
             logger.warning("Could not verify the domain filter: %s", exc)
-            return True
-        known = {str(self._domain_name(row)) for row in rows or ()}
-        if self.domain_filter in known:
-            return True
-        print(
-            f"  {C.YELLOW}[!] --domain {self.domain_filter} matches none of the "
-            f"{len(known)} domain(s) in this database. "
-            f"Names are case-sensitive; run --list-domains to see them.{C.RESET}"
-        )
-        logger.warning("Domain filter %r matches no Domain node", self.domain_filter)
-        return False
+            return SCOPE_UNVERIFIED
+        state = SCOPE_UNCOLLECTED if self.domain_filter in named else SCOPE_UNKNOWN
+        self._print_scope_banner(state)
+        logger.warning("Domain filter %r resolved to scope state %r", self.domain_filter, state)
+        return state
+
+    def _print_scope_banner(self, state: str) -> None:
+        """Print the scope verdict, redacted, in the wording every format uses.
+
+        ``redact`` because a password is legal under the ``--domain`` allow-list
+        and this line is captured verbatim into ``report.transcript.txt``; the
+        metadata copy of the same field has been scrubbed since round 1, and two
+        defences disagreeing about one field is how the credential reached disk.
+        """
+        headline, detail = scope_prose(state, redact(self.domain_filter))
+        print(f"  {C.YELLOW}[!] Domain scope: {headline}{C.RESET} {detail}")
 
     # ------------------------------------------------------------------
     def _plan(self, heavy: bool) -> list[str]:
@@ -162,7 +209,7 @@ class BloodHoundAnalyzer:
         Args:
             heavy: When ``True``, also include queries flagged as heavy.
         """
-        self.domain_filter_matched = self.check_domain_scope()
+        self.domain_filter_state = self.check_domain_scope()
         plan = self._plan(heavy)
         for position, name in enumerate(plan):
             if not self._run_guarded(name):
@@ -292,7 +339,7 @@ class BloodHoundAnalyzer:
                 queries_failed=len(failed),
                 complete=not errors,
                 truncated=any(q.truncated for q in self.queries.values()),
-                domain_filter_matched=self.domain_filter_matched,
+                domain_filter_state=self.domain_filter_state,
             )
         return ReportSummary.from_counts(
             self._iter_query_counts(),
@@ -320,15 +367,11 @@ class BloodHoundAnalyzer:
         ]
 
         print_title("Summary")
-        if not self.domain_filter_matched:
+        if self.domain_filter_state not in (SCOPE_UNFILTERED, SCOPE_MATCHED):
             # Repeated here, not only where the probe ran: the warning is
             # seventeen query sections above this line, and "[+] No findings
             # recorded." is the sentence the operator acts on.
-            print(
-                f"  {C.YELLOW}[!] EMPTY SCOPE{C.RESET} — --domain "
-                f"{self.domain_filter} matched no domain in this database; "
-                "these totals describe an empty scope, not a clean domain."
-            )
+            self._print_scope_banner(self.domain_filter_state)
             print()
         errors = report.errors
         if errors:

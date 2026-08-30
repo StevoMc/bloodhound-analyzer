@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from utils.findings import Finding, ReportContext, ReportSummary
+from utils.findings import Finding, ReportContext, ReportSummary, scope_prose
 from utils.reporters.base import Reporter, atomic_write_text, group_by_query, strip_ansi
 
 # Every code point ``str.splitlines()`` treats as a line boundary, plus the CR
@@ -67,14 +67,10 @@ def _scope_line(report: ReportSummary) -> list[str]:
     m = report.meta
     if m is None or not m.domain_filter:
         return []
-    scope = _one_line(m.domain_filter)
-    if m.domain_filter_matched:
-        return [f"Domain scope: --domain {scope} matched a domain in this database"]
-    return [
-        f"Domain scope: NO MATCH - --domain {scope} matched no domain in this "
-        "database, so these totals describe an empty scope, not a clean domain. "
-        "Names are case-sensitive; run --list-domains to see them."
-    ]
+    # ``_one_line`` before interpolation, not after: the wording is a constant,
+    # the filter is attacker-influenced, and one record here is one line.
+    headline, detail = scope_prose(report.scope_state, _one_line(m.domain_filter))
+    return [f"Domain scope: {headline} - {detail}"]
 
 
 def _errors_block(report: ReportSummary) -> list[str]:

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import core
+from utils import findings
 from utils.neo4j import Neo4jConnection
 
 
@@ -532,36 +533,100 @@ def test_list_domains_returns_true_for_a_genuinely_empty_database(fake_connectio
 # ---------------------------------------------------------------------------
 
 
-def test_domain_filter_matching_no_domain_node_warns(fake_connection, capsys):
-    fake_connection.run_query.return_value = [["WRAITH.CORP"], ["GHOST.CORP"]]
+def _two_namespaces(collected: list[str], named: list[str]):
+    """Answer the collected-property probe and the :Domain-name probe apart.
+
+    The whole of Wave 3 HIGH 2 is that these two are different sets, so a fake
+    that returns one list for every query cannot express the bug being fixed.
+    """
+
+    def answer(query: str, *_a, **_kw):
+        if query == core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY:
+            return [[name] for name in collected]
+        return [[name] for name in named]
+
+    return answer
+
+
+def test_a_domain_filter_matching_nothing_at_all_warns(fake_connection, capsys):
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP", "GHOST.CORP"], named=["WRAITH.CORP", "GHOST.CORP"]
+    )
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p", domain_filter="NOSUCH.CORP"
     )
 
-    assert analyzer.check_domain_scope() is False
+    assert analyzer.check_domain_scope() == findings.SCOPE_UNKNOWN
     out = capsys.readouterr().out
     assert "NOSUCH.CORP" in out
     assert "--list-domains" in out
+    assert "not a clean domain" in out
 
 
-def test_a_wrong_case_domain_filter_warns(fake_connection, capsys):
-    """BloodHound stores the FQDN uppercase; Cypher equality is case-sensitive."""
-    fake_connection.run_query.return_value = [["WRAITH.CORP"]]
+def test_a_domain_node_with_no_collected_objects_is_not_a_match(fake_connection, capsys):
+    """Wave 3 HIGH 2, the measured case. ``CHILD.WRAITH.CORP`` is a :Domain node
+    on the reference database that zero nodes carry as a ``domain`` property — a
+    trust stub the collector never visited. Probing the :Domain names alone
+    reported it matched, complete, clean and exit 0.
+    """
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP", "CHILD.WRAITH.CORP"]
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="CHILD.WRAITH.CORP"
+    )
+
+    assert analyzer.check_domain_scope() == findings.SCOPE_UNCOLLECTED
+    out = capsys.readouterr().out
+    assert "CHILD.WRAITH.CORP" in out
+    assert "not a clean domain" in out
+    # ...and it must not be confused with a name the database never heard of.
+    assert "NO MATCH" not in out
+
+
+def test_a_domain_value_with_no_domain_node_is_still_a_match(fake_connection, capsys):
+    """The converse, also measured: ``wraith.corp`` has no :Domain node and one
+    live principal carrying it, so every query can select that principal. Round
+    2 exited 3 on a filter that does select data."""
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP", "wraith.corp"], named=["WRAITH.CORP"]
+    )
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p", domain_filter="wraith.corp"
     )
 
-    assert analyzer.check_domain_scope() is False
-    assert "wraith.corp" in capsys.readouterr().out
+    assert analyzer.check_domain_scope() == findings.SCOPE_MATCHED
+    assert capsys.readouterr().out == ""
 
 
-def test_a_matching_domain_filter_is_silent(fake_connection, capsys):
-    fake_connection.run_query.return_value = [["WRAITH.CORP"]]
+def test_the_probe_asks_the_namespace_the_queries_filter_on(fake_connection):
+    """``queries/base.py`` builds ``{domain: "<value>"}`` — a node *property*.
+    A probe that asks ``MATCH (d:Domain) RETURN d.name`` answers for a different
+    set of nodes, and the first question asked must be the deciding one.
+    """
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"]
+    )
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
     )
 
-    assert analyzer.check_domain_scope() is True
+    assert analyzer.check_domain_scope() == findings.SCOPE_MATCHED
+
+    asked = [call.args[0] for call in fake_connection.run_query.call_args_list]
+    assert asked == [core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY]
+    assert "n.domain" in core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY
+
+
+def test_a_matching_domain_filter_is_silent(fake_connection, capsys):
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"]
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+
+    assert analyzer.check_domain_scope() == findings.SCOPE_MATCHED
     assert capsys.readouterr().out == ""
 
 
@@ -569,13 +634,15 @@ def test_no_domain_filter_runs_no_probe(fake_connection):
     analyzer = _analyzer()
     fake_connection.run_query.reset_mock()
 
-    assert analyzer.check_domain_scope() is True
+    assert analyzer.check_domain_scope() == findings.SCOPE_UNFILTERED
     fake_connection.run_query.assert_not_called()
 
 
 def test_the_domain_probe_never_decides_the_run(fake_connection, capsys):
     """A warning helper must not turn a query fault into a different exit code;
-    the queries that follow surface it through the §5.1 boundary."""
+    the queries that follow surface it through the §5.1 boundary. It must not
+    claim a match either — a positive assurance from a probe that never ran is
+    worse than the silence round 1 shipped."""
     from utils.neo4j import Neo4jNetworkError
 
     analyzer = core.BloodHoundAnalyzer(
@@ -583,8 +650,28 @@ def test_the_domain_probe_never_decides_the_run(fake_connection, capsys):
     )
     fake_connection.run_query.side_effect = Neo4jNetworkError("gone")
 
-    assert analyzer.check_domain_scope() is True
+    state = analyzer.check_domain_scope()
+    assert state == findings.SCOPE_UNVERIFIED
+    assert core.RunMeta(domain_filter_state=state).domain_filter_matched is True
     assert capsys.readouterr().out == ""
+
+
+def test_a_probe_that_fails_only_on_the_second_question_is_unverified(fake_connection):
+    """The :Domain-name probe runs only after the property probe missed, so its
+    own outage must land on ``unverified`` and not silently on ``unknown``."""
+    from utils.neo4j import Neo4jNetworkError
+
+    def answer(query: str, *_a, **_kw):
+        if query == core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY:
+            return [["WRAITH.CORP"]]
+        raise Neo4jNetworkError("gone")
+
+    fake_connection.run_query.side_effect = answer
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="NOSUCH.CORP"
+    )
+
+    assert analyzer.check_domain_scope() == findings.SCOPE_UNVERIFIED
 
 
 def test_the_domain_probe_interpolates_nothing_into_cypher(fake_connection):
@@ -592,13 +679,42 @@ def test_the_domain_probe_interpolates_nothing_into_cypher(fake_connection):
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
     )
-    fake_connection.run_query.return_value = [["WRAITH.CORP"]]
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"]
+    )
 
     analyzer.check_domain_scope()
 
-    (sent,), _ = fake_connection.run_query.call_args
-    assert sent == core.BloodHoundAnalyzer._DOMAIN_NAME_QUERY
-    assert "WRAITH" not in sent
+    for call in fake_connection.run_query.call_args_list:
+        sent = call.args[0]
+        assert sent in (
+            core.BloodHoundAnalyzer._DOMAIN_NAME_QUERY,
+            core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY,
+        )
+        assert "WRAITH" not in sent
+
+
+def test_the_probe_reads_mapping_shaped_driver_rows(fake_connection, capsys):
+    """Wave 3 LOW. py2neo's ``to_table()`` yields tuples but a raw cursor yields
+    mappings, and ``_domain_name``'s mapping branch was executed by nothing that
+    asserted on it: deleting ``row.get(key, row)`` left the whole suite green at
+    100% statement *and* branch coverage for core.py, while every filtered run
+    against a mapping-shaped driver filled the known set with stringified dicts,
+    reported an empty scope and exited 3 with the queries working perfectly.
+    """
+
+    def answer(query: str, *_a, **_kw):
+        if query == core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY:
+            return [{"n.domain": "WRAITH.CORP"}]
+        return [{"d.name": "WRAITH.CORP"}]
+
+    fake_connection.run_query.side_effect = answer
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+
+    assert analyzer.check_domain_scope() == findings.SCOPE_MATCHED
+    assert capsys.readouterr().out == ""
 
 
 def test_list_domains_skips_a_row_it_cannot_read(fake_connection, capsys):
@@ -839,7 +955,9 @@ def test_run_analysis_stamps_an_unmatched_domain_filter_into_the_meta(fake_conne
     """
     from utils.findings import RunMeta
 
-    fake_connection.run_query.return_value = [["WRAITH.CORP"]]
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"]
+    )
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p", domain_filter="NOSUCH.CORP"
     )
@@ -848,8 +966,9 @@ def test_run_analysis_stamps_an_unmatched_domain_filter_into_the_meta(fake_conne
     analyzer.run_analysis(heavy=False)
     report = analyzer.summary_data(meta=RunMeta())
 
-    assert analyzer.domain_filter_matched is False
+    assert analyzer.domain_filter_state == findings.SCOPE_UNKNOWN
     assert report.meta is not None and report.meta.domain_filter_matched is False
+    assert report.scope_state == findings.SCOPE_UNKNOWN
     assert report.scope_matched is False
     # ...and nothing failed, so the run is still complete. Two facts, two flags.
     assert report.complete is True
@@ -860,7 +979,9 @@ def test_run_analysis_stamps_a_matched_domain_filter_into_the_meta(fake_connecti
     """The counterweight: a real domain must not be reported as an empty scope."""
     from utils.findings import RunMeta
 
-    fake_connection.run_query.return_value = [["WRAITH.CORP"]]
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"]
+    )
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
     )
@@ -869,7 +990,7 @@ def test_run_analysis_stamps_a_matched_domain_filter_into_the_meta(fake_connecti
     analyzer.run_analysis(heavy=False)
     report = analyzer.summary_data(meta=RunMeta())
 
-    assert analyzer.domain_filter_matched is True
+    assert analyzer.domain_filter_state == findings.SCOPE_MATCHED
     assert report.meta is not None and report.meta.domain_filter_matched is True
     assert report.scope_matched is True
 
@@ -890,7 +1011,9 @@ def test_print_summary_repeats_the_empty_scope_beside_the_totals(
 ):
     """ "[+] No findings recorded." is the sentence the operator acts on, and
     the probe's warning is seventeen query sections above it."""
-    fake_connection.run_query.return_value = [["WRAITH.CORP"]]
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"]
+    )
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p", domain_filter="NOSUCH.CORP"
     )
@@ -901,15 +1024,94 @@ def test_print_summary_repeats_the_empty_scope_beside_the_totals(
     analyzer.print_summary()
 
     out = capsys.readouterr().out
-    assert "EMPTY SCOPE" in out
+    assert "NO MATCH" in out
     assert "NOSUCH.CORP" in out
-    assert out.index("EMPTY SCOPE") < out.index("No findings recorded")
+    assert out.index("NO MATCH") < out.index("No findings recorded")
+
+
+@pytest.mark.parametrize(
+    ("state", "headline"),
+    [
+        (findings.SCOPE_UNCOLLECTED, "NO OBJECTS COLLECTED"),
+        (findings.SCOPE_UNKNOWN, "NO MATCH"),
+        (findings.SCOPE_UNVERIFIED, "NOT VERIFIED"),
+    ],
+)
+def test_print_summary_names_which_empty_scope_it_got(
+    fake_connection, monkeypatch, capsys, state, headline
+):
+    """Three different reasons the totals may not describe the named domain, and
+    an operator scoping a run to a trust stub needs to know which they got."""
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="CHILD.WRAITH.CORP"
+    )
+    analyzer.domain_filter_state = state
+    capsys.readouterr()
+
+    analyzer.print_summary()
+
+    out = capsys.readouterr().out
+    assert headline in out
+    assert "CHILD.WRAITH.CORP" in out
+
+
+@pytest.mark.parametrize("banner", ["probe", "summary"])
+def test_the_scope_banners_redact_a_credential_reused_as_the_domain(
+    fake_connection, capsys, banner
+):
+    """Wave 3 HIGH 1 at its source. ``--domain`` accepts
+    ``^[A-Za-z0-9._-]+$``, which most Neo4j passwords satisfy, and ``main``
+    captures every one of these prints into ``report.transcript.txt``. The
+    metadata copy of this very field has been scrubbed since round 1; two
+    defences disagreeing about one field is how the credential reached disk.
+    """
+    from utils.redaction import MASK, register_secret, unregister_secret
+
+    secret = "Correcthorsebatterystaple"
+    register_secret(secret)
+    try:
+        fake_connection.run_query.side_effect = _two_namespaces(
+            collected=["WRAITH.CORP"], named=["WRAITH.CORP"]
+        )
+        analyzer = core.BloodHoundAnalyzer(
+            bolt_url="bolt://x", username="u", password=secret, domain_filter=secret
+        )
+        capsys.readouterr()
+
+        if banner == "probe":
+            analyzer.check_domain_scope()
+        else:
+            analyzer.domain_filter_state = findings.SCOPE_UNKNOWN
+            analyzer.print_summary()
+
+        out = capsys.readouterr().out
+        assert secret not in out
+        assert MASK in out
+    finally:
+        unregister_secret(secret)
+
+
+def test_print_summary_states_the_same_headline_the_reports_do(fake_connection, capsys):
+    """stdout said "EMPTY SCOPE" while every report said "NO MATCH" for one
+    state. One wording, or the transcript and the artefacts disagree."""
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="NOSUCH.CORP"
+    )
+    analyzer.domain_filter_state = findings.SCOPE_UNKNOWN
+    capsys.readouterr()
+
+    analyzer.print_summary()
+
+    headline, _ = findings.scope_prose(findings.SCOPE_UNKNOWN, "NOSUCH.CORP")
+    assert f"Domain scope: {headline}" in capsys.readouterr().out
 
 
 def test_print_summary_of_a_matched_scope_says_nothing_about_it(
     fake_connection, monkeypatch, capsys
 ):
-    fake_connection.run_query.return_value = [["WRAITH.CORP"]]
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"]
+    )
     analyzer = core.BloodHoundAnalyzer(
         bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
     )
@@ -919,7 +1121,7 @@ def test_print_summary_of_a_matched_scope_says_nothing_about_it(
 
     analyzer.print_summary()
 
-    assert "EMPTY SCOPE" not in capsys.readouterr().out
+    assert "Domain scope" not in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

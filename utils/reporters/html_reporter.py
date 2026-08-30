@@ -30,7 +30,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from utils.findings import Finding, ReportContext, ReportSummary
+from utils.findings import SCOPE_MATCHED, Finding, ReportContext, ReportSummary, scope_prose
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -871,22 +871,15 @@ def _scope_banner(report: ReportSummary) -> str:
     m = report.meta
     if m is None or not m.domain_filter:
         return ""
-    if m.domain_filter_matched:
-        headline = "Domain scope: matched"
-        detail = f"--domain {m.domain_filter} matched a domain in this database."
-        bad = ""
-    else:
-        headline = "Domain scope: NO MATCH"
-        detail = (
-            f"--domain {m.domain_filter} matched no domain in this database, so the "
-            "totals below describe an empty scope, not a clean domain. Names are "
-            "case-sensitive; run --list-domains to see them."
-        )
-        bad = " bad"
+    # ``_esc`` before interpolation, not after: the wording is a constant of this
+    # process and the filter is the only value in the sentence an attacker — or a
+    # library caller bypassing the CLI allow-list — can influence.
+    headline, detail = scope_prose(report.scope_state, _esc(m.domain_filter))
+    bad = "" if report.scope_state == SCOPE_MATCHED else " bad"
     return (
         f"<section class='run-status run-scope{bad}' "
         f"role='status' aria-label='Domain scope'>"
-        f"<strong>{_esc(headline)}</strong> <span>{_esc(detail)}</span>"
+        f"<strong>Domain scope: {headline}</strong> <span>{detail}</span>"
         "</section>"
     )
 
