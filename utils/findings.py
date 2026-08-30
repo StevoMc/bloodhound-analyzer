@@ -107,6 +107,65 @@ class FindingSink:
 SCHEMA_VERSION = 2
 
 
+# What ``--domain`` selected, as ``core.check_domain_scope`` measured it. Three
+# answers where a boolean used to be, because a BloodHound database holds two
+# domain namespaces that disagree in both directions: a trusted domain that was
+# never collected has a :Domain node and no objects, and a principal recorded
+# under a differently-cased domain value has objects and no :Domain node.
+SCOPE_UNFILTERED = "unfiltered"  # no --domain: the whole graph is in scope
+SCOPE_MATCHED = "matched"  # objects carry this domain value; queries see them
+SCOPE_UNCOLLECTED = "uncollected"  # a :Domain node exists, but nothing was collected for it
+SCOPE_UNKNOWN = "unknown"  # neither namespace has it: a typo or a wrong case
+SCOPE_UNVERIFIED = "unverified"  # the probe itself could not run
+
+# States under which the run still looked at the slice the operator named, so
+# ``main._exit_code_for`` may return 0. ``unverified`` is in here deliberately:
+# a probe that could not run must not decide the run — the queries that follow
+# surface the same fault — and its banner still refuses to claim a match.
+_SCOPE_IN_SCOPE = frozenset({SCOPE_UNFILTERED, SCOPE_MATCHED, SCOPE_UNVERIFIED})
+
+# One wording for five formats. Five copies of the prose drifted the moment a
+# third state existed, and stdout was already saying "EMPTY SCOPE" for what the
+# reports called "NO MATCH". ``{scope}`` is filled by the caller with a value it
+# has *already* escaped for its own format; the templates are constants here.
+_SCOPE_PROSE: dict[str, tuple[str, str]] = {
+    SCOPE_MATCHED: (
+        "matched",
+        "--domain {scope} selected collected objects in this database.",
+    ),
+    SCOPE_UNCOLLECTED: (
+        "NO OBJECTS COLLECTED",
+        "--domain {scope} names a domain this database knows of but holds no "
+        "collected objects for - most likely a trust stub the collector never "
+        "visited - so these totals describe an empty scope, not a clean domain.",
+    ),
+    SCOPE_UNKNOWN: (
+        "NO MATCH",
+        "--domain {scope} matched no domain in this database, so these totals "
+        "describe an empty scope, not a clean domain. Names are case-sensitive; "
+        "run --list-domains to see them.",
+    ),
+    SCOPE_UNVERIFIED: (
+        "NOT VERIFIED",
+        "--domain {scope} could not be checked against this database, so whether "
+        "these totals describe the domain you named is unknown.",
+    ),
+}
+
+
+def scope_prose(state: str, scope: str) -> tuple[str, str]:
+    """Return the ``(headline, detail)`` every format states for ``state``.
+
+    ``scope`` must already be escaped for the target format: the caller owns
+    escaping, this owns the wording. An unrecognised state renders as
+    ``unverified`` rather than raising, because one unrenderable field must
+    never abort a whole report, and "not verified" is the honest reading of a
+    state nothing here can explain.
+    """
+    headline, template = _SCOPE_PROSE.get(state, _SCOPE_PROSE[SCOPE_UNVERIFIED])
+    return headline, template.format(scope=scope)
+
+
 # Severity ordering used for stable, diff-friendly emission across reporters.
 _SEVERITY_RANK: dict[str, int] = {"critical": 0, "info": 1}
 
@@ -194,9 +253,18 @@ class RunMeta:
     # names a domain this database does not have, every query still runs and
     # still succeeds — it simply runs against an empty slice. "17 of 17
     # succeeded" is true and "zero findings" is not a clean-domain result, so
-    # the two facts travel as two flags rather than as one overloaded one.
-    # ``True`` when no filter was given: the whole graph is always in scope.
-    domain_filter_matched: bool = True
+    # the two facts travel as two fields rather than as one overloaded one.
+    domain_filter_state: str = SCOPE_UNFILTERED
+
+    @property
+    def domain_filter_matched(self) -> bool:
+        """True when the filter selected a slice the queries can actually see.
+
+        Derived, never stored: a stored boolean beside the state is two records
+        of one fact that a caller can set into disagreement, which is exactly
+        how the transcript came to contradict the redacted metadata.
+        """
+        return self.domain_filter_state in _SCOPE_IN_SCOPE
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -217,6 +285,7 @@ class RunMeta:
             "complete": self.complete,
             "truncated": self.truncated,
             "domain_filter_matched": self.domain_filter_matched,
+            "domain_filter_state": self.domain_filter_state,
         }
 
 
@@ -255,6 +324,11 @@ class ReportSummary:
         separately and ``main._exit_code_for`` refuses exit 0 for either.
         """
         return self.meta is None or self.meta.domain_filter_matched
+
+    @property
+    def scope_state(self) -> str:
+        """Which of :data:`SCOPE_MATCHED` and friends the scope probe measured."""
+        return self.meta.domain_filter_state if self.meta is not None else SCOPE_UNFILTERED
 
     def run_status(self) -> dict[str, int]:
         """The execution record every reporter renders alongside the totals.

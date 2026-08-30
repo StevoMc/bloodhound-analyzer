@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from utils.findings import Finding, ReportContext, ReportSummary
+from utils.findings import SCOPE_MATCHED, Finding, ReportContext, ReportSummary, scope_prose
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -91,16 +91,16 @@ def _scope_block(report: ReportSummary) -> list[str]:
     m = report.meta
     if m is None or not m.domain_filter:
         return []
-    scope = _esc(m.domain_filter)
-    if m.domain_filter_matched:
-        return [f"> **Domain scope:** `--domain {scope}` matched a domain in this database.", ""]
-    return [
-        "> [!WARNING]",
-        f"> **Domain scope: NO MATCH.** `--domain {scope}` matched no domain in this "
-        "database, so the totals below describe an empty scope, not a clean domain. "
-        "Names are case-sensitive; run `--list-domains` to see them.",
-        "",
-    ]
+    # ``_esc`` before interpolation, not after: the wording is a constant and the
+    # filter is the only attacker-influenced part of the sentence. Escaping is
+    # stronger than the backtick span this used to lean on — a backtick in an AD
+    # name closes it, ``_esc`` neutralises the pipes, brackets and angle brackets
+    # that a closed span would then expose.
+    headline, detail = scope_prose(report.scope_state, _esc(m.domain_filter))
+    banner = f"> **Domain scope: {headline}.** {detail}"
+    if report.scope_state == SCOPE_MATCHED:
+        return [banner, ""]
+    return ["> [!WARNING]", banner, ""]
 
 
 def _meta_section(report: ReportSummary) -> list[str]:

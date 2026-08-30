@@ -48,9 +48,16 @@ _STATUS_SEVERITY = "run_status"
 # Same reserved-token pattern for the scope record. This file carries no run
 # metadata, so without the filter *value* in a cell two different unmatched
 # filters ("NOSUCH.CORP" and a wrong-case real domain) render identically here
-# while every other format tells them apart. Emitted only when a filter was
-# given, and stated positively when it matched.
+# while every other format tells them apart. Emitted always, including for an
+# unfiltered whole-graph run: a row that appears only when a filter was given
+# cannot be told from a reporter that stopped writing it, which is the exact
+# ambiguity the run-status rows exist to avoid.
 _SCOPE_SEVERITY = "run_scope"
+# The state token gets its own row rather than a sixth column: every other row
+# in this file puts a numeric value in ``count``, and a state string there would
+# make the column hold two types. ``count`` repeats the 0/1 so a consumer can
+# read either row alone.
+_SCOPE_STATE_SEVERITY = "run_scope_state"
 _STATUS_KEYS = (
     "complete",
     "truncated",
@@ -127,16 +134,22 @@ class CsvReporter(Reporter):
         summary_rows = [
             [_STATUS_SEVERITY, key, _safe(int(status[key])), "", ""] for key in _STATUS_KEYS
         ]
-        if report.meta is not None and report.meta.domain_filter:
-            summary_rows.append(
-                [
-                    _SCOPE_SEVERITY,
-                    _safe(report.meta.domain_filter),
-                    _safe(int(report.meta.domain_filter_matched)),
-                    "",
-                    "",
-                ]
-            )
+        scope_filter = report.meta.domain_filter if report.meta is not None else ""
+        # _safe is load-bearing here and reachable without any library caller: the
+        # allow-list permits a leading "-", so ``--domain=-1-1`` lands in this cell
+        # and Excel evaluates it as a formula unless the quote prefix goes on.
+        summary_rows.append(
+            [_SCOPE_SEVERITY, _safe(scope_filter), _safe(int(report.scope_matched)), "", ""]
+        )
+        summary_rows.append(
+            [
+                _SCOPE_STATE_SEVERITY,
+                _safe(report.scope_state),
+                _safe(int(report.scope_matched)),
+                "",
+                "",
+            ]
+        )
         summary_rows += [
             [_safe(r.severity), _safe(r.query), _safe(r.count), _safe(r.critical), _safe(r.info)]
             for r in report.queries

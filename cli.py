@@ -142,7 +142,7 @@ Password resolution (first hit wins):
 
 Examples:
   bhqc -u neo4j --password-stdin <<< "$PW"
-  bhqc -d corp.local --heavy --report all
+  bhqc -d CORP.LOCAL --heavy --report all
   bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,…csv}
 
 Environment:
@@ -154,7 +154,8 @@ Exit codes:
   1  could not start (connection refused, bad credentials, unusable output dir)
   2  complete run, in scope, findings met the --fail-on threshold
   3  the totals are not an answer: a query could not execute, or --domain
-     matched no domain in this database and the run looked at an empty slice.
+     matched no domain in this database - or named one this database holds no
+     collected objects for - and the run looked at an empty slice.
      Overrides --fail-on never - "never fail on findings" is not "never fail
      on blindness". The reports name every failed query and any unmatched
      --domain filter.
@@ -239,7 +240,7 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         type=_domain_filter,
         default="",
         metavar="FQDN",
-        help="restrict analysis to one AD domain (e.g. corp.local)",
+        help="restrict analysis to one AD domain, case-sensitive (e.g. CORP.LOCAL)",
     )
     scope.add_argument(
         "-H",
