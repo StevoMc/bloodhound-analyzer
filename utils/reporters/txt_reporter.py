@@ -5,23 +5,25 @@ from __future__ import annotations
 from pathlib import Path
 
 from utils.findings import Finding, ReportContext, ReportSummary, scope_prose
-from utils.reporters.base import Reporter, atomic_write_text, group_by_query, strip_ansi
+from utils.reporters.base import (
+    Reporter,
+    atomic_write_text,
+    flatten_line_breaks,
+    group_by_query,
+    strip_ansi,
+)
 
-# Every code point ``str.splitlines()`` treats as a line boundary, plus the CR
-# that universal-newline file iteration turns into one. This file's whole
-# structure is line-prefix based ("  - " findings, "  ! " errors), so a value
-# carrying any of these forges a record: an exception message of
-# "boom\n  - FORGED@EVIL.CORP | forged finding | CRITICAL" put a line in
-# report.txt byte-identical in shape to _format_finding_line's output, and
-# utils/neo4j.py already appends "\nQuery: ..." to the messages it raises. md
-# collapses newlines, CSV quotes them and html/json escape them; txt alone did
-# not. One record is one line, so no field may introduce another.
-_LINE_BREAK_MAP = str.maketrans(dict.fromkeys("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029", " "))
+# This file's whole structure is line-prefix based ("  - " findings, "  ! "
+# errors), so a value carrying a line boundary forges a record: an exception
+# message of "boom\n  - FORGED@EVIL.CORP | forged finding | CRITICAL" put a line
+# in report.txt byte-identical in shape to _format_finding_line's output, and
+# utils/neo4j.py already appends "\nQuery: ..." to the messages it raises. The
+# boundary set itself lives in base.py; md and CSV need the same one.
 
 
 def _one_line(text: str) -> str:
     """ANSI-strip ``text`` and flatten every line boundary it could introduce."""
-    return strip_ansi(text).translate(_LINE_BREAK_MAP)
+    return flatten_line_breaks(strip_ansi(text))
 
 
 def _format_finding_line(f: Finding) -> str:

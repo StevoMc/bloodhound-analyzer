@@ -469,7 +469,14 @@ def resolve_password(
             content = Path(pw_file).read_text(encoding="utf-8")
         except OSError as e:
             raise CliError(f"BLOODHOUND_PASSWORD_FILE unreadable: {e}") from e
-        first_line = content.splitlines()[0] if content.splitlines() else ""
+        # split("\n"), not splitlines(): read_text already folded CR and CRLF
+        # into LF, and splitlines *also* ends a line on \v \f \x1c \x1d \x1e
+        # \x85 U+2028 U+2029 — all legal in a Neo4j password. A 12-character
+        # secret containing \x85 resolved to its 8-character prefix, and that
+        # stub is what main._resolved_secrets() registers, so redact() masked
+        # the prefix and the remaining 4 characters survived a driver error
+        # verbatim. This is --password-stdin's rstrip("\r\n") for a file.
+        first_line = content.split("\n", 1)[0]
         if not first_line:
             raise CliError(f"BLOODHOUND_PASSWORD_FILE is empty: {pw_file}")
         return first_line

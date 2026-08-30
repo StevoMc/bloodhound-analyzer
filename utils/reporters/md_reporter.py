@@ -9,6 +9,7 @@ from utils.findings import SCOPE_MATCHED, Finding, ReportContext, ReportSummary,
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
+    flatten_line_breaks,
     group_by_query,
     json_safe,
     strip_ansi,
@@ -31,7 +32,13 @@ def _esc(cell: object) -> str:
     # receipts the analyst who opened the deliverable (and "[go](https://...)"
     # a phishing link). The HTML reporter guarantees no external assets; before
     # this, Markdown did not.
-    return (
+    # ``flatten_line_breaks`` and not the CR/LF pair this used to end with: a
+    # table row is a line, and eight further code points -- VT, FF, FS, GS, RS,
+    # U+2028, U+2029 and (were strip_ansi not already eating it) NEL -- end one
+    # for ``str.splitlines()``. Measured before this: one finding whose source
+    # carried U+2028 made report.md 26 physical lines but 28 splitlines lines,
+    # the two extra being an attacker-authored row shaped like a real one.
+    return flatten_line_breaks(
         text.replace("\\", "\\\\")
         .replace("|", "\\|")
         .replace("<", "&lt;")
@@ -41,8 +48,6 @@ def _esc(cell: object) -> str:
         .replace("]", "\\]")
         .replace("(", "\\(")
         .replace(")", "\\)")
-        .replace("\n", " ")
-        .replace("\r", " ")
     )
 
 

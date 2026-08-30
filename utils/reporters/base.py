@@ -55,6 +55,21 @@ def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
+# Every code point ``str.splitlines()`` treats as a line boundary — verified by
+# sweeping all 0x110000 of them, so the set is closed and not a guess. Nothing
+# else is in it: CR and LF alone leave eight ways for one attacker-controlled
+# field to become two records. Every text artifact this package writes is
+# line-delimited somewhere (``report.txt``'s "  - " prefixes, a Markdown table
+# row, a CSV record), and a forged record is worse than a missing one because it
+# is trusted, so one record stays one line and no field may introduce another.
+_LINE_BREAK_MAP = str.maketrans(dict.fromkeys("\n\r\v\f\x1c\x1d\x1e\x85  ", " "))
+
+
+def flatten_line_breaks(text: str) -> str:
+    """Replace every ``str.splitlines()`` boundary in ``text`` with a space."""
+    return text.translate(_LINE_BREAK_MAP)
+
+
 # json.dumps can encode these directly as object keys; anything else raises.
 _JSON_KEY_TYPES = (str, int, float, bool, type(None))
 

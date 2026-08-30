@@ -450,11 +450,14 @@ class Neo4jConnection:
 
         Returns:
             List of query results (as list of tuples/dicts from py2neo). Empty
-            list for an invalid query or a server-side rejection of this one
-            statement; never a truncated result. A rejection also sets
-            :attr:`last_statement_error`, which is cleared at the head of every
-            call, so the caller that receives the empty list can tell it from a
-            domain that genuinely holds nothing.
+            list for an invalid query or for any failure of this one statement
+            the connection contains; never a truncated result. Every contained
+            failure also sets :attr:`last_statement_error`, which is cleared at
+            the head of every call, so the caller that receives the empty list
+            can tell it from a domain that genuinely holds nothing. The lone
+            exception is the argument check below, which is the caller's own
+            programming error and which ``queries.base.BaseQuery.run_query``
+            raises on before it ever reaches here.
 
         Raises:
             Neo4jNetworkError: If the service becomes unreachable or drops the
@@ -482,6 +485,7 @@ class Neo4jConnection:
         if self._closed:
             raise Neo4jConnectionError("Neo4j connection is closed")
         if graph is None:
+            self.last_statement_error = ("statement", "no Neo4j graph instance is available")
             logger.error("No Neo4j graph instance available to run query")
             return []
 
@@ -510,7 +514,17 @@ class Neo4jConnection:
             logger.error(f"Neo4j error [{e.code}]: {detail}\nQuery: {query[:100]}...")
             return []
         except Exception as e:
-            logger.error(
-                f"Error executing query: {_mask(str(e), self._secrets)}\nQuery: {query[:100]}..."
-            )
+            # Same reasoning as the Neo4jError clause above, and it applies with
+            # more force here: this is the door every fault with no class of its
+            # own comes through — py2neo's ProtocolError (imported at the head of
+            # this module but deliberately absent from _CONNECTION_ERRORS, since
+            # mid-statement it is not a lost connection) and anything the driver
+            # raises materialising the cursor. Returning [] without writing the
+            # cause down left the caller a clean domain's answer and no way to
+            # tell: measured live, an injected ProtocolError on the scope probe
+            # printed "NO OBJECTS COLLECTED" over 69 findings from that very
+            # domain, with complete: true and errors: [].
+            detail = _mask(str(e), self._secrets)
+            self.last_statement_error = ("statement", f"{type(e).__name__}: {detail}")
+            logger.error(f"Error executing query: {detail}\nQuery: {query[:100]}...")
             return []

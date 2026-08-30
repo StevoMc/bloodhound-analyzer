@@ -1,5 +1,7 @@
 """Tests for BaseQuery class."""
 
+import contextlib
+import io
 import re
 from collections.abc import Callable
 from typing import Any
@@ -574,10 +576,11 @@ def test_rc6_non_string_fields_are_rejected_at_the_boundary(field, value):
 
 
 def test_rc7_a_raising_sink_is_recorded_rather_than_lost_silently():
-    """RC7/E9/B-8: ``utils.formatting._capture`` wraps ``record()`` in
-    ``suppress(Exception)``, so a sink failure loses the finding while the row
-    stays counted. base.py cannot remove that suppression (formatting.py is
-    Wave 3's) but it writes the loss down before it is swallowed."""
+    """RC7/E9/B-8: ``utils.formatting._capture`` still swallows the exception —
+    it is a print path — so a sink failure loses the finding. ``record()``
+    writes the loss down before it is swallowed, and exactly once: ``_capture``
+    only names a loss ``record()`` did not already name, so this stays a
+    one-entry list rather than growing a duplicate ``capture`` row."""
     from utils.formatting import capture_finding, reset_active_query, set_active_query
 
     query, _ = _rows_query()
@@ -644,6 +647,76 @@ def test_rc7b_a_sink_failure_from_inside_a_row_handler_never_diverges_the_counte
     persisted = len(sink.all())
     assert query.finding_count == persisted == 0
     assert query.failures[0][0] == "sink"
+
+
+def test_rc11_a_declined_row_is_seen_but_not_counted():
+    """The first of the three outcomes ``process_rows`` must tell apart.
+
+    Every shipped handler declines a row whose principal is NULL by returning
+    early; the counter used to bump once per handler *call*, so the decline
+    counted. Seen and not failed — a decline is a legitimate row, not a fault —
+    but nothing reached the sink, so nothing may reach the count.
+    """
+    query, sink = _rows_query()
+
+    query.process_rows(
+        [["", 1], ["B", 2]],
+        lambda row: query.record("F", source=str(row[0])) if row[0] else None,
+        min_columns=2,
+        on_empty=None,
+    )
+
+    assert query.finding_count == len(sink.all()) == 1
+    assert query.rows_seen == 2
+    assert query.rows_failed == 0
+    assert query.failures == []
+
+
+def test_rc12_a_row_that_records_twice_is_counted_twice():
+    """The second outcome. ``count`` is rendered beside ``critical``/``info`` in
+    every format, so it has to be the number of findings, not of rows: one
+    handler call yielding two findings used to report ``count=1`` next to two.
+    """
+    query, sink = _rows_query()
+
+    def _two(row):
+        query.record("F", source=str(row[0]))
+        query.record("F", source=str(row[0]), target="second")
+
+    query.process_rows([["A", 1]], _two, min_columns=2, on_empty=None)
+
+    assert query.finding_count == len(sink.all()) == 2
+
+
+def test_rc13_a_capture_rejected_before_the_sink_is_neither_counted_nor_silent():
+    """The third outcome, and the one that had no signal anywhere.
+
+    A non-``str`` ``source`` makes ``record()`` raise its boundary ``TypeError``
+    *before* the sink is touched, ``utils.formatting._capture`` swallows it
+    because it is a print path, and the row was printed to the screen. It used
+    to be counted as well, so the summary claimed a finding that reached no
+    report and no ``failures`` entry explained it. Now: not counted, and named.
+    """
+    from utils.formatting import print_critical, reset_active_query, set_active_query
+
+    query, sink = _rows_query()
+    token = set_active_query(query)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            query.process_rows(
+                [[object(), 1]],
+                lambda row: print_critical("Attack path", source=row[0]),
+                min_columns=2,
+                on_empty=None,
+            )
+    finally:
+        reset_active_query(token)
+
+    assert sink.all() == []
+    assert query.finding_count == 0
+    assert query.rows_seen == 1
+    assert [kind for kind, _ in query.failures] == ["capture"]
+    assert "TypeError" in query.failures[0][1]
 
 
 def test_rc8_record_without_a_sink_still_counts(mock_neo4j_connection):

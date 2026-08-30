@@ -219,8 +219,11 @@ class QueryError:
 
     ``kind`` is the classification :attr:`queries.base.BaseQuery.failures`
     carries — ``network``/``auth``/``protocol``/``unknown`` for a connector
-    fault, ``statement`` for a server-rejected statement, ``rows`` when every
-    row failed to render, ``sink`` when the finding sink refused a write.
+    fault, ``statement`` for one statement the connection contained (a
+    server-side rejection, or any other failure of that single query), ``rows``
+    when every row failed to render, ``sink`` when the finding sink refused a
+    write, ``capture`` when a printed row's finding was rejected before the sink
+    saw it.
     Reporters branch on it; no consumer has to match message text.
     """
 
