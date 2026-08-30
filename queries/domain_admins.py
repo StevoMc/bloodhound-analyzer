@@ -5,7 +5,7 @@ from __future__ import annotations
 from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import DOMAIN_ADMIN_RIDS_RE
-from utils.formatting import print_status_row
+from utils.formatting import flag_is_set, print_status_row
 from utils.timestamp import describe_lastlogon
 
 
@@ -46,13 +46,13 @@ class DomainAdminsQuery(BaseQuery):
         if name is None:
             return
         flags: list[str] = []
-        if hasspn:
+        if flag_is_set(hasspn):
             flags.append("SPN")
-        if dontreqpreauth:
+        if flag_is_set(dontreqpreauth):
             flags.append("ASREP")
-        if unconstrained:
+        if flag_is_set(unconstrained):
             flags.append("UNCONSTRAINED")
-        if owned:
+        if flag_is_set(owned):
             flags.append("OWNED")
         # Last-logon belongs in structured ``extra`` and the on-screen suffix
         # — not in the flag list (which is for badges/markers only).

@@ -211,9 +211,12 @@ class BaseQuery(ABC):
                 # loss here survives that suppression.
                 self.failures.append(("sink", f"{type(exc).__name__}: {exc}"))
                 raise
-        # Counted last, and only for a finding that was actually captured: every
-        # return path above is a finding that reached no report, and a count the
-        # report files cannot account for is the divergence this ordering fixes.
+        # Counted last so a sink that *rejects* the finding never reaches here:
+        # the re-raise above is what keeps the count from claiming a row no
+        # report file holds. It is not conditional on there being a sink at all
+        # — a library caller with ``sink=None`` still counts, which
+        # ``test_rc8_record_without_a_sink_still_counts`` pins — because with no
+        # sink there are no report files for the count to disagree with.
         if self._recording_row:
             self._row_findings += 1
         elif increment:

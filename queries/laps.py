@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery
-from utils.formatting import print_relationship_row
+from utils.formatting import flag_is_set, print_relationship_row
 
 
 @register_query("laps")
@@ -43,14 +43,11 @@ class LAPSQuery(BaseQuery):
             # driver that yields a null anyway, and raised rather than returned
             # because a silent return still runs BaseQuery.process_rows' counter.
             raise ValueError("LAPS edge with a null principal or relationship type")
-        # ``is True`` and not truthiness, to match the two target-side reads
-        # below: BloodHound writes ``owned`` as a bool, and a driver that hands
-        # back the string "False" made the reader OWNED and the target not.
-        source_flags = ["OWNED"] if g_owned is True else None
+        source_flags = ["OWNED"] if flag_is_set(g_owned) else None
         target_flags: list[str] = []
-        if admincount is True:
+        if flag_is_set(admincount):
             target_flags.append("AdminCount")
-        if u_owned is True:
+        if flag_is_set(u_owned):
             target_flags.append("OWNED")
         print_relationship_row(
             "[+] LAPS ACL",
@@ -62,6 +59,6 @@ class LAPSQuery(BaseQuery):
             detail=str(rel_type),
             extra={
                 "relation": str(rel_type),
-                "target_admincount": bool(admincount) if admincount is not None else False,
+                "target_admincount": flag_is_set(admincount),
             },
         )

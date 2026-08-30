@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery
-from utils.formatting import print_critical, print_no_findings
+from utils.formatting import flag_is_set, print_critical, print_no_findings
 
 
 @register_query("privilege_escalation", critical=True)
@@ -122,7 +122,7 @@ class HighPrivilegeChainQuery(BaseQuery):
                 "AdminTo relationship",
                 source=computer,
                 target=target,
-                flags=["OWNED"] if owned else None,
+                flags=["OWNED"] if flag_is_set(owned) else None,
             )
 
         self.process_rows(results, handler, min_columns=3, on_empty=None, context="AdminTo row")
@@ -141,7 +141,7 @@ class HighPrivilegeChainQuery(BaseQuery):
                 "GenericAll privilege",
                 source=user,
                 target=target,
-                flags=["OWNED"] if owned else None,
+                flags=["OWNED"] if flag_is_set(owned) else None,
             )
 
         self.process_rows(results, handler, min_columns=4, on_empty=None, context="GenericAll row")

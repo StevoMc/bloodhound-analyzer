@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery
-from utils.formatting import print_critical, print_no_findings
+from utils.formatting import flag_is_set, print_critical, print_no_findings
 
 
 @register_query("tier_zero_sessions", critical=True)
@@ -42,9 +42,9 @@ class TierZeroSessionsQuery(BaseQuery):
             # ``flags`` is reserved for badges/markers (OWNED, ADMIN, ...);
             # the OS string belongs in structured ``extra``/``detail``.
             flags: list[str] = []
-            if u_owned:
+            if flag_is_set(u_owned):
                 flags.append("USER-OWNED")
-            if c_owned:
+            if flag_is_set(c_owned):
                 flags.append("HOST-OWNED")
             extra: dict[str, object] = {}
             if os_name:

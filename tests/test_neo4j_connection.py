@@ -1883,6 +1883,24 @@ def test_the_generic_clause_records_the_fault_it_contains(conn, boom):
     assert conn.last_statement_error == ("statement", f"{type(boom).__name__}: {boom}")
 
 
+@pytest.mark.parametrize("exc_class", [KeyboardInterrupt, SystemExit])
+def test_a_base_exception_mid_statement_is_not_a_contained_statement_fault(conn, exc_class):
+    """Wave 2a pinned exactly this for ``queries/base.py`` and never here.
+
+    An operator's Ctrl-C is not a statement the server rejected. Widening the
+    generic clause to ``BaseException`` turns one into ``[]`` plus a recorded
+    ``("statement", "KeyboardInterrupt: ")`` — the run does not stop, and every
+    report then describes the interruption as a query that could not deliver
+    its rows. ``last_statement_error is None`` also kills a clause that records
+    the fault and re-raises.
+    """
+    conn.graph.run = MagicMock(side_effect=exc_class())
+
+    with pytest.raises(exc_class):
+        conn.run_query("MATCH (n) RETURN n")
+    assert conn.last_statement_error is None
+
+
 def test_a_missing_graph_is_recorded_rather_than_read_as_a_clean_domain(conn):
     """The second door ``baseline.md`` names. Not reachable through ``close()``
     — it sets ``_closed`` before nulling ``graph``, and the closed check raises

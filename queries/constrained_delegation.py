@@ -8,7 +8,7 @@ from typing import Any
 from queries._registry import register_query
 from queries.base import BaseQuery
 from utils.colors import C
-from utils.formatting import print_status_row
+from utils.formatting import flag_is_set, print_status_row
 
 
 @register_query("constrained_delegation")
@@ -64,9 +64,9 @@ class ConstrainedDelegationQuery(BaseQuery):
         if name is None:
             return
         flags: list[str] = []
-        if admincount is True:
+        if flag_is_set(admincount):
             flags.append("AdminCount")
-        if owned:
+        if flag_is_set(owned):
             flags.append("OWNED")
         suffix = ""
         targets: list[str] = []
