@@ -49,6 +49,25 @@ def test_py2neo_record_rows_still_produce_findings(run_query_class, capsys):
     assert "MICROSOFTDNS@GHOST.CORP" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("domain", [7, ("GHOST.CORP",)], ids=["int", "tuple"])
+def test_a_non_string_domain_still_reaches_every_report(run_query_class, capsys, domain):
+    """``g.domain`` is AD data of unpromised type, like ``g.name`` beside it.
+
+    ``record()`` rejects a non-``str`` field and ``utils.formatting._capture``
+    suppresses the rejection, so without the coercion the ACL edge is printed
+    on screen, counted in the per-query summary, and reaches **no report in any
+    format** — the loudest possible way to lose a finding. ``str(domain)``
+    survived deletion because every fixture row here carries a string.
+    """
+    row = (*GROUP_ROW[:4], domain, *GROUP_ROW[5:])
+    query, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    assert [f.source for f in sink.all()] == ["DNSADMINS@GHOST.CORP"]
+    assert sink.all()[0].domain == str(domain)
+    assert query.failures == []
+    assert "MICROSOFTDNS@GHOST.CORP" in capsys.readouterr().out
+
+
 def test_group_section_reads_domain_then_source_then_target_owned(run_query_class):
     """Group section tail is ``g.domain, g.owned, u.owned``.
 

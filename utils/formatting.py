@@ -155,6 +155,28 @@ def format_flags(flags: Sequence[str] | None) -> str:
     return "".join(parts)
 
 
+def flag_is_set(value: object) -> bool:
+    """Is one AD boolean attribute set, for the purpose of badging a finding?
+
+    ``True``/``False`` verbatim. A non-``bool`` ``int`` by ``!= 0``, because
+    ``adminCount`` is an LDAP Integer and a collector may store it unconverted —
+    an identity test drops that badge. Everything else is **not** evidence: a
+    driver handing back the *string* ``"False"`` (or ``"0"``, or ``"no"``) is
+    truthy, and truthiness stamped ``OWNED`` / ``SPN`` / ``ADMIN`` on accounts
+    the data says nothing about, on critical-severity rows. Every badge decision
+    in ``queries/`` goes through here; ``tests/test_project_gates.py`` fails if
+    one drifts back to a bare ``if owned:`` or ``if owned is True:``.
+
+    Not for ``enabled``, which is a rendered tri-state and belongs to
+    :func:`status_label`: there ``None`` means "not collected", not "false".
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    return False
+
+
 def status_label(enabled: bool | None) -> tuple[str, str]:
     """Return ``(label, name_color)`` for a tri-state ``enabled`` field.
 

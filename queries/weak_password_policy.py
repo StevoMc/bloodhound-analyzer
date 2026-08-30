@@ -5,7 +5,7 @@ from __future__ import annotations
 from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import DOMAIN_ADMIN_RIDS_RE
-from utils.formatting import print_critical, print_no_findings
+from utils.formatting import flag_is_set, print_critical, print_no_findings
 
 
 @register_query("weak_password_policy", critical=True)
@@ -72,9 +72,9 @@ class WeakPasswordPolicyQuery(BaseQuery):
                 # because a silent return still runs process_rows' counter.
                 raise ValueError("weak-password row with a null account name")
             flags = []
-            if owned:
+            if flag_is_set(owned):
                 flags.append("OWNED")
-            if hasspn:
+            if flag_is_set(hasspn):
                 flags.append("SPN")
             print_critical(
                 f"{obj_type} DontReqPreAuth",
@@ -101,9 +101,9 @@ class WeakPasswordPolicyQuery(BaseQuery):
                 # Same invariant as _render_weak: filtered out by the Cypher above.
                 raise ValueError("password-never-expires row with a null account name")
             flags = []
-            if owned:
+            if flag_is_set(owned):
                 flags.append("OWNED")
-            if admincount:
+            if flag_is_set(admincount):
                 flags.append("ADMIN")
             print_critical(
                 "Password never expires",

@@ -180,14 +180,19 @@ def test_an_empty_delegation_list_leaves_detail_and_extra_empty(run_query_class)
 
 
 def test_admincount_and_owned_become_badges(run_query_class):
-    """``admincount`` is 0/1/None in BloodHound; only ``True`` is a badge."""
+    """``admincount`` is 0/1/None in BloodHound: ``1`` badges, ``0`` does not,
+    and a truthy *string* is a driver-shape change rather than evidence."""
     _, sink, _ = run_query_class(
         ConstrainedDelegationQuery,
-        [("A.CORP.LOCAL", True, True, ["cifs/X"], True), ("B.CORP.LOCAL", True, 1, ["cifs/X"], 0)],
+        [
+            ("A.CORP.LOCAL", True, True, ["cifs/X"], True),
+            ("B.CORP.LOCAL", True, 1, ["cifs/X"], 0),
+            ("C.CORP.LOCAL", True, "1", ["cifs/X"], "False"),
+        ],
         [],
     )
 
-    assert [f.flags for f in sink.all()] == [("AdminCount", "OWNED"), ()]
+    assert [f.flags for f in sink.all()] == [("AdminCount", "OWNED"), ("AdminCount",), ()]
 
 
 def test_short_rows_are_skipped_not_fatal(run_query_class):

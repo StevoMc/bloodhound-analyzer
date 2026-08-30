@@ -773,6 +773,43 @@ def test_column_never_raises(row: object, index: int, expected: object) -> None:
     assert _column(row, index) == expected
 
 
+class _HostileRow:
+    """A row shape whose ``__getitem__`` fails in a way nothing anticipated."""
+
+    def __getitem__(self, index: int) -> object:
+        raise RuntimeError("py2neo hydration blew up")
+
+
+def test_column_swallows_only_the_three_shapes_it_was_written_for() -> None:
+    """The allow-list is three names on purpose; ``except Exception`` survives.
+
+    ``_column`` exists so a row that is not a sized sequence cannot abort the
+    run, and its three names are exactly the ways *that* happens. Widening it
+    turns any unanticipated driver fault into a ``None`` the caller reads as a
+    missing cell and reports as the statistic ``0``, with a "missing" reason
+    that names the column rather than the fault — a wrong number presented as a
+    measured one. Anything else has to reach the operator.
+    """
+    with pytest.raises(RuntimeError):
+        _column(_HostileRow(), 0)
+
+
+def test_an_unanswered_scalar_statistic_reads_as_zero_not_as_a_negative() -> None:
+    """``_scalar`` returns 0 for an empty result, and 0 is the only safe answer.
+
+    ``utils.neo4j`` contains a rejected statement as ``[]``, so this path is
+    reachable on any run where the Domain Admins aggregate fails. A sentinel
+    such as ``-1`` would print a **negative headline count** — and a negative
+    percentage of the enabled-user population beside it — as a measured fact,
+    in the table ``core.print_stats`` renders after every query has run.
+    """
+    text = render(fake_connection(da_row=None))
+    row = next(r for r in table_rows(text) if r[0] == label_for("users_da"))
+
+    assert row[2] == "0"
+    assert not any(cell.startswith("-") for line in table_rows(text) for cell in line)
+
+
 # ---------------------------------------------------------------------------
 # What the aggregation expressions actually count
 # ---------------------------------------------------------------------------

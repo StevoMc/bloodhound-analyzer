@@ -3,8 +3,11 @@
 import contextlib
 import io
 
+import pytest
+
 from utils.findings import FindingSink
 from utils.formatting import (
+    flag_is_set,
     print_critical,
     print_finding,
     reset_active_query,
@@ -97,3 +100,40 @@ def test_no_active_query_does_not_capture():
         print_critical("noop")
         print_finding("Computer", "X")
     # No assertion needed beyond "did not raise".
+
+
+# ---------------------------------------------------------------------------
+# flag_is_set — one reading of an AD boolean for every query module
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [True, 1, 2, -1, 10], ids=repr)
+def test_a_set_ad_boolean_is_read_as_set(value: object) -> None:
+    """``adminCount`` is an LDAP Integer, so a collector may hand back ``1``.
+
+    Five query modules tested ``is True`` and dropped that badge silently.
+    """
+    assert flag_is_set(value) is True
+
+
+@pytest.mark.parametrize(
+    "value",
+    [False, 0, None, "", "False", "false", "0", "no", "yes", "True", [], [0], {}, 0.0, 1.0],
+    ids=repr,
+)
+def test_anything_that_is_not_a_set_number_is_not_evidence(value: object) -> None:
+    """The strings are the point: ``"False"`` and ``"0"`` are both truthy.
+
+    Four modules tested truthiness, so a driver answering with strings stamped
+    OWNED / SPN / ADMIN onto critical-severity findings — "this account is
+    already compromised" asserted from a cell that says the opposite. Claiming
+    nothing is the only safe direction for a value whose shape is unexpected,
+    and ``1.0`` is included because a float is not a shape BloodHound writes.
+    """
+    assert flag_is_set(value) is False
+
+
+def test_it_returns_a_real_bool_so_extra_fields_stay_json_clean() -> None:
+    """``extra["target_admincount"]`` is serialised into every report format."""
+    assert type(flag_is_set(1)) is bool
+    assert type(flag_is_set("x")) is bool

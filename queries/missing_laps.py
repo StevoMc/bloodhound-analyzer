@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import MIN_VALID_LASTLOGON_TS
-from utils.formatting import print_critical, print_no_findings
+from utils.formatting import flag_is_set, print_critical, print_no_findings
 from utils.timestamp import describe_lastlogon
 
 
@@ -60,7 +60,7 @@ class MissingLAPSQuery(BaseQuery):
                 flags.append("ACTIVE")
             if os_name:
                 flags.append(str(os_name))
-            if owned:
+            if flag_is_set(owned):
                 flags.append("OWNED")
             print_critical(
                 "Missing LAPS",
