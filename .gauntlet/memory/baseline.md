@@ -176,3 +176,34 @@ has no quoting: a row ends where the line ends, so there the flatten is the only
 Wave 4's builder implemented the flatten, measured it, reverted it (file verified
 SHA-256-identical), and escalated. Wave 4's critic independently judged the reasoning
 sound and recommended recording it here rather than leaving it to be rediscovered.
+
+
+### unsupported_os: normalise-before-match replaced the server-side regex (ed23715)
+
+The end-of-life detection matched attacker-controlled `operatingSystem` with a server-side Java
+`=~`. Seven regex rounds could not close the invisible-character / ANSI / homoglyph evasion class
+without net-negatives (false positives, and a 25-90s scan-time DoS on non-matching values); the
+approach was abandoned. It now normalises the value in Python (strip escape sequences -> drop
+`{Cf,Mn,Me,Cc,Cn,Nl,No,So,Sk}` + the assigned-Lo Hangul-filler Default_Ignorables -> NFKC ->
+casefold -> drop `{Cf,Mn}` again), caps the input at 512 chars, and matches a plain pattern.
+Verified from first principles: the entire Unicode 15 Default_Ignorable set is dropped (0 survive).
+
+**Why only this query.** It is the sole detection where an evasion of an attacker-free-text field
+HIDES a threat. The other `=~` matchers are on `objectid` (structural GUID/SID — an evasion there
+under-includes, and an attacker cannot rewrite an objectid without breaking the object's AD
+identity). **The exclusion matchers (rbcd/acl_analysis/dcsync `name =~`) must NOT be normalised** -
+they fail safe, and normalising them would let an attacker force self-exclusion from a finding.
+
+**Accepted residual (documented, never asserted-closed):** cross-script homoglyphs - Cyrillic о
+(U+043E), Greek ο, Turkish dotless ı - fold under NFKC to a DIFFERENT raw string and render as the
+release. They are unclosable by any method that reads the raw attribute; closing them needs a
+confusables/TR39-skeleton map with its own false-positive risk. Also unchanged from master and not
+a regression: a plain non-ASCII letter forge (`MyéWindows XP`) stays critical, and a visible
+word-separator forge (`Windows Ho me Basic`) can flag a version-less guard SKU - it renders as two
+words, hits no real supported host, and the non-ASCII-as-boundary rule is load-bearing for real
+detections.
+
+**Two out-of-scope evasion channels on a DIFFERENT attribute, recorded for a future round:**
+(a) the `c.name CONTAINS '.'` FQDN gate (shared by unsupported_os / missing_laps / stale_accounts) -
+a homoglyph dot (U+FF0E/U+2024/U+3002) skips the host; (b) `acl_analysis._is_critical_edge`'s
+`'DOMAIN ADMINS@' in name.upper()`.
