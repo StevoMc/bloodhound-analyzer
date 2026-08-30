@@ -90,7 +90,7 @@ Key flags:
 | 0 | Complete run, in scope; nothing met the `--fail-on` threshold |
 | 1 | Could not start (connection refused, bad credentials, unusable `--output-dir`) |
 | 2 | Complete run, in scope; findings met the `--fail-on` threshold |
-| 3 | **The totals are not an answer** — a query could not execute, or `--domain` matched no domain in this database (or named one this database holds no collected objects for) so the run looked at an empty slice |
+| 3 | **The totals are not an answer** — a query could not execute, or `--domain` matched no domain in this database (or named one this database holds no collected objects for) so the run looked at an empty slice, or the scope could not be verified at all |
 
 Code `3` overrides `--fail-on never`: that flag says "do not fail on findings",
 not "do not fail on blindness". Every report format names the failed queries

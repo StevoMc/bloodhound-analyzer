@@ -552,6 +552,7 @@ _EXIT_CODE_PHRASES = {
     "3": [
         "a query could not execute",
         "--domain matched no domain in this database",
+        "the scope could not be verified",
     ],
 }
 
@@ -624,7 +625,8 @@ Exit codes:
   2  complete run, in scope, findings met the --fail-on threshold
   3  the totals are not an answer: a query could not execute, or --domain
      matched no domain in this database - or named one this database holds no
-     collected objects for - and the run looked at an empty slice.
+     collected objects for - and the run looked at an empty slice, or the
+     scope could not be verified at all.
      Overrides --fail-on never - "never fail on findings" is not "never fail
      on blindness". The reports name every failed query and any unmatched
      --domain filter.
@@ -658,6 +660,22 @@ def test_the_connect_timeout_default_is_pinned():
     green, and it is the whole budget for the Bolt handshake."""
     assert cli._DEFAULT_TIMEOUT == 10.0
     assert cli._build_parser({}).parse_args([]).connect_timeout == 10.0
+
+
+def test_every_connection_default_is_pinned():
+    """The whole group, not the one constant a brief happened to name. Each of
+    these was rewritable to an arbitrary value with the suite green: ``_DEFAULT_BOLT``
+    silently retargets every default run at another host, ``_DEFAULT_USERNAME``
+    every default authentication, and ``_DEFAULT_LIMIT`` is the row cap every one
+    of the queries applies to what it prints."""
+    assert cli._DEFAULT_BOLT == "bolt://127.0.0.1:7687"
+    assert cli._DEFAULT_USERNAME == "neo4j"
+    assert cli._DEFAULT_LIMIT == 50
+
+    parsed = cli._build_parser({}).parse_args([])
+    assert parsed.bolt == "bolt://127.0.0.1:7687"
+    assert parsed.username == "neo4j"
+    assert parsed.limit == 50
 
 
 def test_the_domain_help_warns_that_names_are_case_sensitive():

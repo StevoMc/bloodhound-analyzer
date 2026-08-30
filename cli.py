@@ -155,7 +155,8 @@ Exit codes:
   2  complete run, in scope, findings met the --fail-on threshold
   3  the totals are not an answer: a query could not execute, or --domain
      matched no domain in this database - or named one this database holds no
-     collected objects for - and the run looked at an empty slice.
+     collected objects for - and the run looked at an empty slice, or the
+     scope could not be verified at all.
      Overrides --fail-on never - "never fail on findings" is not "never fail
      on blindness". The reports name every failed query and any unmatched
      --domain filter.
