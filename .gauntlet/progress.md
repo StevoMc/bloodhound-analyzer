@@ -676,3 +676,69 @@ its own author had separated.
 The builders each had a scoped file list, which is what makes them efficient. The critics
 each had the threat model. **Give a reviewer the threat model, not just the diff** - it is
 the only thing that lets them ask "is this fact filed under the right heading?"
+
+
+---
+
+## Orchestration lesson 10 - the orchestrator's own error pattern
+
+Six of the orchestrator's measurements have been wrong in this run. They are not six
+different mistakes; they are three, repeated.
+
+### (a) Reading stated intent as implemented behaviour - twice, both consequential
+
+1. Labelled `-d CHILD.WRAITH.CORP` "**genuinely clean**" and presented it as the control
+   proving wave 3 round 2's fix worked. It was the bug: a trust stub with zero collected
+   objects, which the tool was confidently reporting as matched-and-clean.
+2. Praised `SCOPE_UNVERIFIED` as a good catch and quoted its comment approvingly -
+   *"a probe that could not run must not decide the run"* - **without reading the
+   frozenset three lines below it**, which put `unverified` in the set that permits
+   exit 0.
+
+Both times the code said one thing in prose and another in behaviour, and the prose was
+the thing being read.
+
+### (b) Sampling inside the region where a claim holds - the most dangerous one
+
+Verified the round-4 critic's proposed fix (`[\p{M}\p{Cf}]*`) against three code points
+- ZWSP, SHY, CGJ - reported "zero false positives, the fix works", and **endorsed it in
+a builder brief**. All three sit inside `\p{M}\p{Cf}`. The builder swept exhaustively
+and found the proposal leaves **284,391 of 286,719** code points still hiding, including
+U+3164 HANGUL FILLER: assigned, renders as literally nothing, and outside both
+categories.
+
+A three-point sample drawn from inside the proposal's own definition cannot fail. That
+is not a small sample; it is a sample with no power at all.
+
+### (c) Constructing a comparison that does not compare - three times
+
+- A `cd` that persisted inside a combined command, so both "trees" ran the same code and
+  produced a false no-difference reading on a real regression.
+- A `.replace()` whose target occurred **zero** times, so "round 4" and "shipped" were
+  the same string in both columns.
+- Two broken probe harnesses (an incomplete fake stream; a tuple used as a context
+  manager) that failed identically in both trees and proved nothing either way.
+
+Each was caught only because the result contradicted something else already known -
+never because the harness announced its own failure.
+
+### What actually caught these
+
+Not review. **Execution by a second party with a different construction.** Every one of
+(a) and (b) was found by an agent that rebuilt the measurement from scratch rather than
+re-running the orchestrator's. (c) was caught by the orchestrator, but only after the
+answer conflicted with source it then went and read.
+
+### The rule this yields
+
+**A measurement that confirms what you expected is the one to rebuild differently.**
+The three errors above all produced the expected answer, which is exactly why none of
+them was questioned at the time. Before endorsing a fix in a brief, sample from outside
+the fix's own definition, and assert that any pattern built by substitution actually
+changed the string.
+
+This is the same lesson the run has produced at four other levels - coverage that cannot
+see what fixtures cannot express, a harness that cannot see what it models wrongly, a
+suite that certifies a vulnerability as correct, and a critic proposing a fix that its
+own sampling could not falsify. **The orchestrator is not outside that pattern; it is
+the fifth instance of it.**
