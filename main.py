@@ -52,19 +52,24 @@ logger = logging.getLogger(__name__)
 
 
 class _TeeStdout(io.TextIOBase):
-    """Minimal write-only tee that fans output to two text streams."""
+    """Write-only tee that redacts once, then fans output to two text streams."""
 
     def __init__(self, primary, secondary):
         self._primary = primary
         self._secondary = secondary
 
     def write(self, data):
-        if self._primary is not None:
-            with contextlib.suppress(Exception):
-                self._primary.write(data)
-        if self._secondary is not None:
-            with contextlib.suppress(Exception):
-                self._secondary.write(data)
+        # The terminal is the last artefact channel with no scrubber on it.
+        # ``--debug`` echoes the generated Cypher, which embeds ``--domain``'s
+        # value verbatim, and a Neo4j password is legal under that allow-list, so
+        # ``-d "$PW" --debug`` printed the credential in cleartext while the
+        # capture, the log file and every report were clean. ``tee``, ``script``
+        # and every CI runner turn that stream into a file.
+        scrubbed = redact(data)
+        for stream in (self._primary, self._secondary):
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.write(scrubbed)
         return len(data)
 
     def flush(self):
@@ -84,14 +89,17 @@ def _make_stdout_redirect(
 
     * ``quiet`` — silence the terminal entirely; everything is captured.
     * ``capture`` (without ``quiet``) — tee output to terminal *and* buffer.
-    * Neither — passthrough.
+    * Neither — the terminal alone, still through the tee.
+
+    Every mode goes through :class:`_TeeStdout`, because the stream redaction
+    lives there and the ``nullcontext()`` passthrough was the one mode with no
+    scrubber on it — the mode a plain ``bhqc --debug`` takes. ``sys.stdout``
+    rather than ``sys.__stdout__``: it is read before the redirect installs the
+    tee, so it is the stream this process was actually writing to, which is what
+    passthrough wrote to before.
     """
-    if not (quiet or capture):
-        return contextlib.nullcontext(), None
-    sink = io.StringIO()
-    if quiet:
-        return contextlib.redirect_stdout(sink), sink
-    return contextlib.redirect_stdout(_TeeStdout(sys.__stdout__, sink)), sink
+    sink = io.StringIO() if (quiet or capture) else None
+    return contextlib.redirect_stdout(_TeeStdout(None if quiet else sys.stdout, sink)), sink
 
 
 def _exit_code_for(args, report: ReportSummary) -> int:
@@ -100,7 +108,8 @@ def _exit_code_for(args, report: ReportSummary) -> int:
     | 0 | complete, in scope, nothing met the threshold               |
     | 1 | could not start (raised, not returned here)                 |
     | 2 | complete, in scope, findings met the ``--fail-on`` threshold |
-    | 3 | a query could not execute, or ``--domain`` matched nothing  |
+    | 3 | a query failed, or ``--domain`` matched nothing or was       |
+    |   | never verified — the totals are not an answer                |
     """
     # First, and above every --fail-on value: "never fail on findings" is not
     # "never fail on blindness". A run that could not look everywhere has no
@@ -108,7 +117,8 @@ def _exit_code_for(args, report: ReportSummary) -> int:
     # A run whose --domain matched no domain in this database looked at an
     # empty slice: nothing failed, but its zero totals are equally not an
     # answer about the domain the operator named, so it lands here too rather
-    # than exiting 0 on a typo or on BloodHound's uppercase FQDNs.
+    # than exiting 0 on a typo or on BloodHound's uppercase FQDNs. A run whose
+    # scope probe could not answer at all has established even less than that.
     if not report.complete or not report.scope_matched:
         return 3
     if args.fail_on == "critical" and report.critical_total > 0:
@@ -440,7 +450,11 @@ def _resolve_report_dir(args) -> Path:
             require_empty=getattr(args, "output_basename", None) is None,
         )
     except OutputDirError as e:
-        raise SystemExit(str(e)) from e
+        # The message quotes --output-dir, which is user input that may itself
+        # embed the credential ("-o /tmp/bhqc-Summer2026!"). SystemExit's message
+        # goes to stderr unformatted, so no handler's formatter scrubs it later —
+        # the same seam, and the same fix, as --log-file above.
+        raise SystemExit(redact(str(e))) from e
 
 
 def _write_reports(

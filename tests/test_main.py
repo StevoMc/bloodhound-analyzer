@@ -5,6 +5,7 @@ mock so only the entry point's own logic is under test.
 """
 
 import argparse
+import contextlib
 import datetime as _dt
 import io
 import json
@@ -22,7 +23,7 @@ import cli
 import main
 from utils import findings
 from utils.findings import QueryError, ReportSummary, RunMeta
-from utils.redaction import clear_secrets, register_secret
+from utils.redaction import clear_secrets, register_secret, unregister_secret
 
 _SECRET = "sup3r-s3cret-pw"
 _URL_SECRET = "Url-P@ssw0rd"
@@ -455,6 +456,51 @@ def test_tee_writes_to_both_streams():
     assert primary.getvalue() == "hello"
 
 
+def test_the_terminal_stream_is_redacted_like_every_other_channel():
+    """``--debug`` prints the generated Cypher, which embeds ``--domain``'s value
+    verbatim, and a Neo4j password is legal under the ``^[A-Za-z0-9._-]+$``
+    allow-list. The capture is scrubbed at ``main()``, the log by
+    ``RedactingFormatter`` — nothing scrubbed the stream, so ``-d "$PW" --debug``
+    printed the credential in cleartext where ``tee``, ``script`` and every CI
+    runner turn it into a file."""
+    terminal, capture = io.StringIO(), io.StringIO()
+    register_secret(_SECRET)
+    try:
+        tee = main._TeeStdout(terminal, capture)
+        # The exact shape queries/base.py builds and utils.formatting echoes.
+        line = f'query: MATCH (n) WHERE n.domain = "{_SECRET}" RETURN n\n'
+        # The return value is the length of what the caller handed over, not of
+        # what reached the stream: print() checks it and a short count truncates.
+        assert tee.write(line) == len(line)
+    finally:
+        unregister_secret(_SECRET)
+
+    for name, stream in (("terminal", terminal), ("capture", capture)):
+        assert _SECRET not in stream.getvalue(), name
+        assert "***" in stream.getvalue(), name
+
+
+def test_the_passthrough_mode_is_redacted_too():
+    """It was the one mode that returned ``nullcontext()`` and therefore had no
+    scrubber on the stream at all — and it is the mode a plain ``bhqc --debug``
+    with no ``--quiet`` and no ``--report txt`` takes."""
+    terminal = io.StringIO()
+    register_secret(_SECRET)
+    try:
+        # Built while ``terminal`` *is* stdout: _make_stdout_redirect reads
+        # sys.stdout once, before the redirect it returns installs the tee.
+        with contextlib.redirect_stdout(terminal):
+            ctx, sink = main._make_stdout_redirect(quiet=False, capture=False)
+            assert sink is None
+            with ctx:
+                print(f"query: {_SECRET}")
+    finally:
+        unregister_secret(_SECRET)
+
+    assert _SECRET not in terminal.getvalue()
+    assert "query: ***" in terminal.getvalue()
+
+
 def test_tee_survives_a_broken_stream():
     """A failing sink must not take down the run."""
     broken = MagicMock()
@@ -817,6 +863,24 @@ def test_resolve_report_dir_maps_output_dir_error_to_system_exit(tmp_path):
     (out / "existing.txt").write_text("x", encoding="utf-8")
     with pytest.raises(SystemExit) as excinfo:
         main._resolve_report_dir(_report_args(tmp_path))
+    assert "not empty" in str(excinfo.value)
+
+
+def test_resolve_report_dir_redacts_the_credential_out_of_its_own_message(tmp_path):
+    """``--output-dir`` is user input that may itself embed the credential
+    (``-o /tmp/bhqc-<pw>``), and SystemExit's message goes to stderr unformatted,
+    so no handler's formatter can scrub it later — the same seam ``--log-file``
+    already closes at ``_attach_log_file``."""
+    out = tmp_path / f"bhqc-{_SECRET}"
+    out.mkdir()
+    (out / "existing.txt").write_text("x", encoding="utf-8")
+    register_secret(_SECRET)
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            main._resolve_report_dir(_report_args(tmp_path, output_dir=str(out)))
+    finally:
+        unregister_secret(_SECRET)
+    assert _SECRET not in str(excinfo.value)
     assert "not empty" in str(excinfo.value)
 
 
@@ -1652,14 +1716,20 @@ def test_a_domain_with_no_collected_objects_is_never_exit_zero():
         assert main._exit_code_for(_args(fail_on=policy), stub) == 3
 
 
-def test_a_probe_that_could_not_run_does_not_decide_the_run():
-    """``unverified`` refuses to claim a match and equally refuses to invent a
-    miss: the queries that follow surface the same fault through §5.1, and a
-    probe outage must not turn a clean domain into exit 3."""
+def test_a_probe_that_could_not_run_is_never_exit_zero():
+    """Round 3 admitted ``unverified`` to the in-scope set on the reasoning that
+    the queries that follow surface the same fault. Measured live at 18 of 18
+    queries succeeded with the probe alone rejected, which restored round 2's
+    rejected HIGH through a new door on the same domain name: exit 0 and
+    ``run_scope,NOSUCH.CORP,1`` under a banner reading NOT VERIFIED. The probe is
+    the run's only measurement of what --domain selected, so a probe that
+    measured nothing may not claim a match in any channel.
+    """
     unverified = _scoped_report("WRAITH.CORP", state=findings.SCOPE_UNVERIFIED)
 
-    assert unverified.scope_matched is True
-    assert main._exit_code_for(_args(fail_on="never"), unverified) == 0
+    assert unverified.scope_matched is False
+    for policy in ("never", "critical", "any"):
+        assert main._exit_code_for(_args(fail_on=policy), unverified) == 3
 
 
 def test_main_maps_an_unmatched_domain_filter_to_exit_three(monkeypatch, stub_analyzer):

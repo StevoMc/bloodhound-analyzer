@@ -1,6 +1,7 @@
 """Tests for core.BloodHoundAnalyzer (orchestration via the registry)."""
 
 import contextlib
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -533,7 +534,7 @@ def test_list_domains_returns_true_for_a_genuinely_empty_database(fake_connectio
 # ---------------------------------------------------------------------------
 
 
-def _two_namespaces(collected: list[str], named: list[str]):
+def _two_namespaces(collected: list[str | None], named: list[str | None]):
     """Answer the collected-property probe and the :Domain-name probe apart.
 
     The whole of Wave 3 HIGH 2 is that these two are different sets, so a fake
@@ -638,11 +639,11 @@ def test_no_domain_filter_runs_no_probe(fake_connection):
     fake_connection.run_query.assert_not_called()
 
 
-def test_the_domain_probe_never_decides_the_run(fake_connection, capsys):
-    """A warning helper must not turn a query fault into a different exit code;
-    the queries that follow surface it through the §5.1 boundary. It must not
-    claim a match either — a positive assurance from a probe that never ran is
-    worse than the silence round 1 shipped."""
+def test_the_domain_probe_records_its_own_outage(fake_connection, capsys):
+    """A probe that could not run must not claim a match, and must not vanish
+    either. Round 3 returned ``unverified`` and wrote nothing down, so the fault
+    survived as a state with no cause in any artefact — and ``unverified`` was in
+    the in-scope set, so it exited 0 while its own banner read NOT VERIFIED."""
     from utils.neo4j import Neo4jNetworkError
 
     analyzer = core.BloodHoundAnalyzer(
@@ -652,8 +653,15 @@ def test_the_domain_probe_never_decides_the_run(fake_connection, capsys):
 
     state = analyzer.check_domain_scope()
     assert state == findings.SCOPE_UNVERIFIED
-    assert core.RunMeta(domain_filter_state=state).domain_filter_matched is True
+    assert core.RunMeta(domain_filter_state=state).domain_filter_matched is False
     assert capsys.readouterr().out == ""
+
+    errors = analyzer.errors()
+    assert [(e.query, e.kind) for e in errors] == [(core._SCOPE_PROBE, "network")]
+    assert "Neo4jNetworkError: gone" in errors[0].message
+    # The name is counted as an attempt as well, or the summary reports one more
+    # outcome than it has attempts.
+    assert analyzer.attempted == [core._SCOPE_PROBE]
 
 
 def test_a_probe_that_fails_only_on_the_second_question_is_unverified(fake_connection):
@@ -672,6 +680,136 @@ def test_a_probe_that_fails_only_on_the_second_question_is_unverified(fake_conne
     )
 
     assert analyzer.check_domain_scope() == findings.SCOPE_UNVERIFIED
+
+
+def test_a_rejected_probe_statement_is_never_read_as_an_absent_domain(fake_connection):
+    """Wave 3 round 3 HIGH. ``utils.neo4j`` contains a server-rejected statement
+    as ``[]`` — byte for byte what a database holding no such domain returns —
+    and records the rejection beside it. Reading only the rows classified an
+    aborted probe as ``unknown``: measured live against WRAITH.CORP with only the
+    two probe statements rejected, the run wrote a report holding 41 real
+    criticals under a confident "NO MATCH ... these totals describe an empty
+    scope", offered ``--list-domains`` as the remedy, and recorded the cause in
+    no artefact at all.
+    """
+    fault = ("statement", "TransientError [Neo.TransientError.General.OutOfMemoryError]: heap")
+    fake_connection.run_query.return_value = []
+    fake_connection.last_statement_error = fault
+
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+
+    assert analyzer.check_domain_scope() == findings.SCOPE_UNVERIFIED
+    errors = analyzer.errors()
+    assert [(e.query, e.kind) for e in errors] == [(core._SCOPE_PROBE, "statement")]
+    assert "OutOfMemoryError" in errors[0].message
+
+
+def test_a_rejected_probe_makes_the_run_incomplete_in_every_channel(fake_connection, monkeypatch):
+    """§5.2: a contained fault must never serialise with no qualifier. The state
+    alone left ``complete: true`` and ``errors: []`` beside the findings."""
+    fake_connection.run_query.return_value = []
+    fake_connection.last_statement_error = ("statement", "TransientError [x]: heap")
+
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis()
+
+    report = analyzer.summary_data(meta=core.RunMeta())
+    assert report.complete is False
+    assert report.scope_matched is False
+    assert report.meta is not None
+    # The probe is counted as an attempt, so the outcomes still add up.
+    assert report.meta.queries_attempted == (
+        report.meta.queries_succeeded + report.meta.queries_failed
+    )
+    assert core._SCOPE_PROBE in analyzer.attempted
+
+
+def test_a_clean_probe_invents_no_failure_for_a_connection_that_reports_none(fake_connection):
+    """``getattr`` with a default: a duck-typed connection (or this ``spec``-
+    limited double) has no ``last_statement_error`` at all, and must not have a
+    failure invented for it."""
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"]
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+
+    assert analyzer.check_domain_scope() == findings.SCOPE_MATCHED
+    assert analyzer.errors() == []
+
+
+def test_a_null_domain_value_never_joins_the_known_set_as_the_string_none(fake_connection):
+    """``if name`` is load-bearing. Without it a NULL column enters the set as
+    the literal ``"None"``, which is legal under the ``^[A-Za-z0-9._-]+$``
+    --domain allow-list, so ``-d None`` flips from ``unknown`` to a match."""
+    fake_connection.run_query.side_effect = _two_namespaces(collected=[None], named=[None])
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="None"
+    )
+
+    assert analyzer.check_domain_scope() == findings.SCOPE_UNKNOWN
+
+
+def test_a_probe_returning_none_instead_of_rows_is_an_empty_answer(fake_connection):
+    """``rows or ()``: py2neo's contained paths return ``[]`` but a duck-typed
+    connection may return ``None``, and iterating that is a TypeError the outer
+    handler would report as an unverifiable scope."""
+    fake_connection.run_query.return_value = None
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+
+    assert analyzer.check_domain_scope() == findings.SCOPE_UNKNOWN
+    assert analyzer.errors() == []
+
+
+def test_the_scope_verdict_reaches_the_log_file(fake_connection, caplog):
+    """``-q`` with no --report writes no artefact at all, so this warning is the
+    only record of the verdict a ``--log-file`` run keeps."""
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"]
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="NOSUCH.CORP"
+    )
+
+    with caplog.at_level(logging.WARNING, logger="core"):
+        assert analyzer.check_domain_scope() == findings.SCOPE_UNKNOWN
+
+    assert "'NOSUCH.CORP' resolved to scope state 'unknown'" in caplog.text
+
+
+def test_list_domains_lists_the_namespace_that_decides_a_match(fake_connection, capsys):
+    """The ``unknown`` banner sends the operator here, so this must list what
+    --domain is actually compared against. Listing the :Domain names alone
+    printed the reference database's five nodes, two of which exit 3, and
+    omitted both lowercase property values — the only spellings there that
+    exit 0."""
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP", "wraith.corp"],
+        named=["WRAITH.CORP", "CHILD.WRAITH.CORP"],
+    )
+
+    assert _analyzer().list_domains() is True
+    out = capsys.readouterr().out
+    assert "wraith.corp" in out
+    assert "CHILD.WRAITH.CORP" in out
+    # ...and the two are told apart, because only one of them can exit 0.
+    lines = {
+        line.split("Domain name: ")[1]: line for line in out.splitlines() if "Domain name: " in line
+    }
+    annotated = {
+        name.split("\033")[1].split("m")[1]
+        for name, line in lines.items()
+        if "(no collected objects)" in line
+    }
+    assert annotated == {"CHILD.WRAITH.CORP"}
 
 
 def test_the_domain_probe_interpolates_nothing_into_cypher(fake_connection):

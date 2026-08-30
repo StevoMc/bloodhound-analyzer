@@ -2946,15 +2946,20 @@ def test_every_format_names_a_domain_with_no_collected_objects(tmp_path: Path):
 
 
 def test_every_format_says_when_the_scope_probe_could_not_run(tmp_path: Path):
-    """A probe that never ran must not be rendered as a match. It does not
-    change the exit code — the queries surface the same fault — but claiming
-    the domain was in scope is a positive assurance nothing measured."""
+    """A probe that never ran must not be rendered as a match — in *any* channel.
+    Round 3 rendered the banner as NOT VERIFIED while ``report.json``,
+    ``meta.json`` and ``summary.csv``'s ``run_scope`` row all said the filter had
+    matched, which is the same contradiction between prose and machine record
+    that round 2's HIGH was rejected for."""
     _write_every_format(_scoped_summary("WRAITH.CORP", state=findings.SCOPE_UNVERIFIED), tmp_path)
 
     payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     assert payload["meta"]["domain_filter_state"] == "unverified"
-    # Non-deciding: the run still exits on what the queries found.
-    assert payload["meta"]["domain_filter_matched"] is True
+    assert payload["meta"]["domain_filter_matched"] is False
+
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "WRAITH.CORP", "0", "", ""] in rows
+    assert ["run_scope_state", "unverified", "0", "", ""] in rows
 
     for name in ("report.txt", "report.md", "report.html"):
         text = (tmp_path / name).read_text(encoding="utf-8")
@@ -3053,6 +3058,17 @@ def test_csv_scope_cell_defuses_a_formula_the_allow_list_permits(tmp_path: Path)
     _write_every_format(_scoped_summary("-1-1", state=findings.SCOPE_UNKNOWN), tmp_path)
 
     assert ["run_scope", "'-1-1", "0", "", ""] in _read_csv(tmp_path / "summary.csv")
+
+
+def test_csv_scope_state_cell_defuses_a_formula(tmp_path: Path):
+    """The state cell needs the same prefix as the filter cell. ``RunMeta`` does
+    not validate ``domain_filter_state``, so a library caller building one
+    reaches this cell directly; the test that covered the line used ``"wat"``,
+    which needs no escaping and therefore let ``_safe`` be deleted."""
+    hostile = "=cmd|'/c calc'!A1"
+    _write_every_format(_scoped_summary("WRAITH.CORP", state=hostile), tmp_path)
+
+    assert ["run_scope_state", "'" + hostile, "0", "", ""] in _read_csv(tmp_path / "summary.csv")
 
 
 def test_html_scope_banner_escapes_the_filter_value(tmp_path: Path):

@@ -29,6 +29,17 @@ from utils.redaction import redact
 logger = logging.getLogger(__name__)
 
 _STATS_QUERY = "stats"  # printed separately by ``print_stats``
+# The scope probe, named so a fault it hits is recorded like any other statement
+# the run issued rather than living only in the state it produced.
+_SCOPE_PROBE = "domain_scope_probe"
+
+
+class ScopeProbeError(Exception):
+    """A scope probe the server rejected, carrying ``utils.neo4j``'s ``kind``."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 class BloodHoundAnalyzer:
@@ -100,10 +111,14 @@ class BloodHoundAnalyzer:
     # objects, a principal recorded under a differently-cased domain value has
     # objects and no :Domain node — so probing the :Domain names certified a
     # trust stub the collector never visited as matched, clean and exit 0.
-    # It is an all-node scan, deliberately: the seventeen queries that follow
-    # each scan a label for the same property, so this is not the run's cost, and
-    # a cheaper label-scoped guess would answer for a different set of nodes than
-    # the one the queries select from.
+    # It is an all-node scan, deliberately: a cheaper label-scoped guess would
+    # answer for a different set of nodes than the one the queries select from.
+    # That does make it the heaviest single statement of the run rather than a
+    # rounding error — EXPLAIN on the reference database plans it as an unbounded
+    # AllNodesScan over all 1520 nodes where every analysis query is a
+    # NodeByLabelScan under a LIMIT — so it is the statement the server is most
+    # likely to abort on its own, and ``_domain_values`` reads that rejection
+    # instead of the ``[]`` containment returns for it.
     _COLLECTED_DOMAIN_QUERY = (
         "MATCH (n) WHERE n.domain IS NOT NULL RETURN DISTINCT n.domain ORDER BY n.domain ASC"
     )
@@ -117,13 +132,50 @@ class BloodHoundAnalyzer:
         return row[0] if isinstance(row, (list, tuple)) else row.get(key, row)
 
     def _domain_values(self, query: str, key: str) -> set[str]:
-        """Every non-empty value ``query`` returns in its ``key`` column."""
+        """Every non-empty value ``query`` returns in its ``key`` column.
+
+        Raises:
+            ScopeProbeError: If the server rejected the statement. ``utils.neo4j``
+                contains that as ``[]`` — byte for byte what a database holding
+                no such domain returns — and writes the rejection down beside it;
+                ``queries/base.py`` reads the same record after its own
+                ``run_query`` for the same reason. Reading only the rows made a
+                lost probe indistinguishable from a measured absence.
+        """
         rows = self.connection.run_query(query)
-        names = (self._domain_name(row, key) for row in rows or ())
-        return {str(name) for name in names if name}
+        # ``getattr`` with a default because a duck-typed connection (or a
+        # ``spec``-limited double) has no such attribute, and a connection that
+        # reports nothing must not have a failure invented for it.
+        fault: tuple[str, str] | None = getattr(self.connection, "last_statement_error", None)
+        if fault is not None:
+            raise ScopeProbeError(*fault)
+        values: set[str] = set()
+        for row in rows or ():
+            try:
+                name = self._domain_name(row, key)
+            except (IndexError, TypeError, AttributeError) as exc:
+                # One malformed row must not cost the rest of the answer.
+                logger.warning("Error processing domain result: %s", exc)
+                continue
+            # A NULL column would otherwise join the set as the literal "None",
+            # which is legal under the --domain allow-list, so ``-d None`` would
+            # stop being ``unknown`` and start being a match.
+            if name:
+                values.add(str(name))
+        return values
 
     def list_domains(self) -> bool:
         """Print every domain present in the BloodHound database.
+
+        Both namespaces, because they answer different questions and the
+        ``unknown`` banner sends the operator straight here: a value in the
+        ``domain`` property namespace is what ``--domain`` must match for the
+        queries to select anything, while a :Domain node the collector never
+        visited exits 3 however it is spelled. Listing the :Domain names alone
+        printed the five nodes of the reference database and omitted the two
+        property values (``wraith.corp``, ``phantom.corp``) that are the only
+        spellings there that exit 0 — advice that could not resolve the warning
+        that produced it.
 
         Returns ``False`` when the listing could not be produced, so ``main``
         can exit non-zero: swallowing the failure and returning normally made
@@ -131,24 +183,20 @@ class BloodHoundAnalyzer:
         """
         print_title("Enumerating domains")
         try:
-            results = self.connection.run_query(self._DOMAIN_NAME_QUERY)
+            collected = self._domain_values(self._COLLECTED_DOMAIN_QUERY, "n.domain")
+            named = self._domain_values(self._DOMAIN_NAME_QUERY, "d.name")
         except Exception as exc:  # noqa: BLE001
             logger.error("Failed to list domains: %s", exc)
             print("[-] Error listing domains. Run with --debug for details.")
             return False
 
-        if not results:
+        if not (collected or named):
             print("[-] No domains found")
             return True
 
-        for row in results:
-            try:
-                domain_name = self._domain_name(row)
-                if domain_name:
-                    print(f"[+] Domain name: \033[92m{domain_name}\033[0m")
-            except (IndexError, TypeError, AttributeError) as exc:
-                logger.warning("Error processing domain result: %s", exc)
-                continue
+        for domain_name in sorted(collected | named):
+            note = "" if domain_name in collected else "  (no collected objects)"
+            print(f"[+] Domain name: \033[92m{domain_name}\033[0m{note}")
         return True
 
     # ------------------------------------------------------------------
@@ -170,10 +218,23 @@ class BloodHoundAnalyzer:
                 return SCOPE_MATCHED
             named = self._domain_values(self._DOMAIN_NAME_QUERY, "d.name")
         except Exception as exc:  # noqa: BLE001
-            # A warning helper must not decide the run: the queries that follow
-            # surface the same fault through the §5.1 boundary. It must not
-            # claim a match either — a positive assurance from a probe that
-            # never ran is worse than the silence it replaced.
+            # "The queries that follow surface the same fault" is false for a
+            # fault only the probe hits, and the probe is the run's heaviest
+            # statement: measured live at 18-of-18 queries succeeded while the
+            # probe alone was rejected. So it is written down here, as the
+            # statement it was — which makes the run incomplete, names the cause
+            # in every format and refuses exit 0 — instead of surviving only as a
+            # state nothing explains. Appended to ``attempted`` as well, because
+            # an error whose query is in no attempt makes the summary report more
+            # outcomes than attempts.
+            self.attempted.append(_SCOPE_PROBE)
+            self._run_errors.append(
+                QueryError(
+                    query=_SCOPE_PROBE,
+                    kind=str(getattr(exc, "kind", "") or "unknown"),
+                    message=redact(f"{type(exc).__name__}: {exc}"),
+                )
+            )
             logger.warning("Could not verify the domain filter: %s", exc)
             return SCOPE_UNVERIFIED
         state = SCOPE_UNCOLLECTED if self.domain_filter in named else SCOPE_UNKNOWN

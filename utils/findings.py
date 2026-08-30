@@ -119,10 +119,16 @@ SCOPE_UNKNOWN = "unknown"  # neither namespace has it: a typo or a wrong case
 SCOPE_UNVERIFIED = "unverified"  # the probe itself could not run
 
 # States under which the run still looked at the slice the operator named, so
-# ``main._exit_code_for`` may return 0. ``unverified`` is in here deliberately:
-# a probe that could not run must not decide the run — the queries that follow
-# surface the same fault — and its banner still refuses to claim a match.
-_SCOPE_IN_SCOPE = frozenset({SCOPE_UNFILTERED, SCOPE_MATCHED, SCOPE_UNVERIFIED})
+# ``main._exit_code_for`` may return 0. ``unverified`` is deliberately *not*
+# here. The probe is the run's only measurement of what ``--domain`` selected,
+# so a probe that could not run has measured nothing to claim a match from.
+# Round 3 admitted it on the reasoning that "the queries that follow surface the
+# same fault", which holds only for a persistent one: measured live at 18 of 18
+# queries succeeded with the probe alone rejected, and the probe is the single
+# unbounded AllNodesScan of the run. Its banner already says NOT VERIFIED; this
+# is what makes ``meta.json``, ``report.json``, ``summary.csv``'s ``run_scope``
+# row and the exit code say the same thing.
+_SCOPE_IN_SCOPE = frozenset({SCOPE_UNFILTERED, SCOPE_MATCHED})
 
 # One wording for five formats. Five copies of the prose drifted the moment a
 # third state existed, and stdout was already saying "EMPTY SCOPE" for what the
