@@ -617,3 +617,62 @@ critics the threat model, not just the diff.
 
 `master` now: **2008 passed, 94.26%**, floor still 89. Ratchet to be raised at wave
 close, not before - a floor raised mid-wave would fail the branches still in flight.
+
+
+---
+
+## The sharpest finding of the run, and the lesson under it
+
+Batch C round 3 fixed a security evasion (line terminators defeating a critical
+detection) and, in the same file, **wrote a second evasion into the test suite as
+expected behaviour**.
+
+Java's `\b` treats a non-spacing mark with a base character as a word character. One
+invisible code point after `Windows` - U+034F COMBINING GRAPHEME JOINER, U+FE00
+VARIATION SELECTOR-1, U+0300 COMBINING GRAVE - breaks `\bwindows\b` and hides **33 of
+33** end-of-life corpus values. The value renders identically in BloodHound, in AD and
+in every report.
+
+`tests/test_unsupported_os.py:242-244`:
+
+```python
+("Mn with a base is a word char to Java", "Windows XP\u0300", False),
+("variation selector likewise",           "Windows XP\ufe00", False),
+("combining mark for symbols likewise",   "Windows XP\u20d0", False),
+```
+
+Those three lines sit **one block above** `test_a_line_terminator_cannot_hide_an_end_of_
+life_host`, which states the identical threat for a different character class.
+
+### Orchestration lesson 8 - the failure was categorisation, not measurement
+
+The builder measured the mechanism exactly right. It ran the probes, got the correct
+answers, and wrote them down. What it got wrong was **which kind of fact it had**: it
+filed "an invisible character makes this pattern fail to match" as a *fidelity fact
+about the offline stand-in* rather than as a *security property of the query*. Same
+measurement, same numbers, opposite meaning.
+
+No amount of additional testing would have caught this, because the test was already
+there and already passing - asserting the wrong expectation. It took a reviewer holding
+the **threat model** rather than the diff to notice that a line in the fidelity table
+and a line in the security table described the same attack.
+
+This is the run's third instance of the same meta-pattern:
+- coverage cannot see a bug the fixtures cannot express (the slice bug, 4 modules at 100%)
+- a harness cannot see a bug it models incorrectly (`re.fullmatch` vs Cypher `=~`)
+- **a suite cannot see a bug it has classified as correct**
+
+Each is a level further from the code and closer to the question *what are we even
+asserting*. Only the third produced a test that actively certified a vulnerability.
+
+### Orchestration lesson 9 - what the critics were given mattered more than what they reviewed
+
+Every finding of this class came from a critic, never a builder, and every one crossed a
+boundary the builder could not see across: three critics independently found the
+reporter line-terminator defect on three branches; three found `queries/base.py`'s
+declined-row counting from three directions; this one joined two tables in a single file
+its own author had separated.
+
+The builders each had a scoped file list, which is what makes them efficient. The critics
+each had the threat model. **Give a reviewer the threat model, not just the diff** - it is
+the only thing that lets them ask "is this fact filed under the right heading?"
