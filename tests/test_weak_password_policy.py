@@ -206,6 +206,38 @@ def test_flags_are_derived_from_the_ownership_columns() -> None:
     assert list(findings[1].flags) == ["OWNED", "ADMIN"]
 
 
+@pytest.mark.parametrize(
+    ("owned", "fourth", "weak_flags", "expiry_flags"),
+    [
+        (True, False, ["OWNED"], ["OWNED"]),
+        (False, True, ["SPN"], ["ADMIN"]),
+    ],
+    ids=["owned but not privileged", "privileged but not owned"],
+)
+def test_each_flag_is_read_from_its_own_column_and_not_its_neighbour(
+    owned: object, fourth: object, weak_flags: list[str], expiry_flags: list[str]
+) -> None:
+    """Swapping `row[2]` and `row[3]` in either handler survived all 2211 tests.
+
+    Round 5 pinned the *Cypher* column order per section and left the Python
+    read that consumes it unpinned, and every fixture put identical values in
+    both discriminating columns — so the mutant could not be seen. In
+    production the swap stamps OWNED on an un-owned privileged account and drops
+    SPN and ADMIN from it, on every row of a critical query: the operator reads
+    "this account is already compromised" about one that is not, and loses the
+    two flags that say why it matters.
+    """
+    connection = section_connection(
+        {
+            "domain_admin": [tuple_row(owned=owned, fourth=fourth)],
+            "never_expires": [tuple_row(owned=owned, fourth=fourth)],
+        }
+    )
+    _, findings, _ = run(connection)
+    assert list(findings[0].flags) == weak_flags
+    assert list(findings[1].flags) == expiry_flags
+
+
 def test_a_row_with_no_ownership_or_privilege_flag_records_none() -> None:
     connection = section_connection(
         {
@@ -341,6 +373,22 @@ def test_every_section_deduplicates_server_side(marker: str) -> None:
     run(connection)
     statement = next(q for q in sent(connection) if marker in q)
     assert "RETURN DISTINCT" in statement, statement
+
+
+def test_the_domain_admin_section_follows_nested_group_membership() -> None:
+    """`MemberOf*1..` -> `MemberOf` survived all 2211 tests.
+
+    The test above *describes* nested privileged groups as the normal shape of a
+    real estate and then asserts only `DISTINCT`. Under the mutant the section
+    sees direct members of a group whose `objectid` ends in a Domain Admin RID
+    and nothing else, so a user who holds DA through `SQL Admins -> Tier 0
+    Admins -> Domain Admins` — the way privilege is actually delegated — is not
+    reported at all. That is silence on a critical query, not a duplicate row.
+    """
+    connection = section_connection()
+    run(connection)
+    statement = next(q for q in sent(connection) if "m.dontreqpreauth = TRUE" in q)
+    assert "<-[:MemberOf*1..]-(m:User)" in statement, statement
 
 
 @pytest.mark.parametrize(

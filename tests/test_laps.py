@@ -293,6 +293,28 @@ def test_the_domain_filter_scopes_both_ends_of_the_edge() -> None:
     assert "MATCH (u:Computer {domain: " in sent
 
 
+def test_the_edge_this_query_exists_to_find_is_the_edge_it_traverses() -> None:
+    """`[r:ReadLAPSPassword*1..]` -> `[r:AdminTo*1..]` survived all 2211 tests.
+
+    The module's entire detection edge was unasserted: every fixture hands
+    ``"ReadLAPSPassword"`` to `_render` as a column value, and nothing looked at
+    the Cypher. Under the mutant this query reports the `AdminTo` graph under
+    the heading "LAPS Readers" — a different, much larger population, none of
+    which can necessarily read a LAPS password, and the real LAPS readers are
+    never reported at all.
+
+    The variable-length hop is half of it: LAPS reads are delegated to a group
+    and the group is nested, so `*1..` is what reaches the principal who
+    actually holds the right rather than only the group the ACE names.
+    """
+    sent = statement()
+    assert "[r:ReadLAPSPassword*1..]" in sent, sent
+    # And nothing else: a second relationship type here silently widens the
+    # population the report calls LAPS readers.
+    assert sent.count("[r:") == 1, sent
+    assert "ReadLAPSPassword" in sent and sent.count("ReadLAPSPassword") == 1
+
+
 def test_the_query_carries_no_hardcoded_row_cap() -> None:
     """A server-side LIMIT is a truncation `--no-limit` cannot lift."""
     connection = MagicMock(spec=Neo4jConnection)
