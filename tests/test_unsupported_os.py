@@ -235,6 +235,8 @@ INSIDE_TOKEN_CASES: tuple[tuple[str, str, bool], ...] = (
     ("a mark inside a product line", "Windows Home Sèrver 2011", True),
     ("an ASCII control inside the brand", "Windo\x0bws XP Professional", True),
     ("a tag character inside the brand", "Windo\U000e0055ws XP Professional", True),
+    ("a reserved code point inside the brand", "Windo￰ws XP Professional", True),
+    ("an enclosing mark inside the version token", "Windows X҉P Professional", True),
     ("a two-code-point run inside the brand", "Windo​̀ws XP Professional", True),
     ("a two-code-point run inside the version", "Windows X​̀P Professional", True),
     ("a two-code-point run in a multi-digit version", "Windows Server 20​̀03", True),
@@ -276,16 +278,19 @@ DETECTED_NON_ASCII_PREFIX = (
 #   * every ANSI escape shape — OSC hyperlink, charset designator, an
 #     intermediate-byte CSI, a token-edge SGR, and the private-mode hide-cursor
 #     CSI ``\x1b[?25l`` that hides every host under the old server regex;
-#   * a combining mark used to *forge* — the four rows master flags as OWNED /
-#     critical false positives are dropped to nothing here.
+#   * a combining or enclosing mark (Mn/Me) used to *forge* — the rows master
+#     flags as OWNED / critical false positives are dropped to nothing here.
 # STILL OPEN (documented, not hidden):
-#   * a homoglyph substitution (Cyrillic o, U+043E) — a different code point the
-#     pattern never sees; only a confusables mapping in front of the match reaches it;
-#   * a Turkish dotless-i (U+0131) — casefolds to itself, not to 'i';
+#   * a homoglyph substitution (Cyrillic o, U+043E; Greek omicron; Turkish
+#     dotless-i U+0131) — a DIFFERENT raw code point the pattern never sees, and
+#     unclosable by any raw-string method; only a confusables mapping in front of
+#     the match reaches it;
 #   * a printable ASCII character inserted alone ("Windo.ws") — it draws a glyph;
 #   * an SGR sequence that *conceals a payload* (``\x1b[8mZ...\x1b[28m``) — the
 #     stripper removes the codes but the concealed 'Z' survives and breaks the
 #     literal; closing it needs a conceal-to-reveal branch of its own;
+#   * a VISIBLE separator forging a guard SKU ("Windows Ho me Basic") — documented
+#     at the code site, not chased: it renders as two words and hits no real host;
 #   * a plain non-ASCII letter *forging* a rejoin ("My" + U+00E9 + "Windows XP") —
 #     stays critical, identical to master; U+00E9 is not dropped, so it satisfies
 #     the ASCII lookaround and rejoins the brand. This is not a regression.
@@ -305,6 +310,8 @@ RESIDUE: tuple[tuple[str, str, str | None], ...] = (
     ("a hide-cursor CSI inside the brand", "Windo\x1b[?25lws XP Professional", "critical"),
     ("a mark forging a version", "Windows 7̀000", None),
     ("a mark forging Windows ME", "Windows Hòme Basic", None),
+    ("an enclosing mark forging a version", "Windows 7҉000", None),
+    ("an enclosing mark forging Windows ME", "Windows Ho҉me Basic", None),
     ("a mark rejoining a prefixed brand", "MỳWindows XP", None),
     ("a mark rejoining a suffixed brand", "Windows̀X XP", None),
     ("a plain letter rejoining a prefixed brand", "MyéWindows XP", "critical"),
@@ -558,48 +565,38 @@ def test_the_esu_deadlines_are_the_published_dates_and_not_merely_future_ones() 
 # ---------------------------------------------------------------------------
 
 
-def test_the_default_ignorable_list_is_locked_to_the_measured_unicode_version() -> None:
-    """The category drops auto-track the interpreter, but this hardcoded list and
-    the casefold/NFKC decisions on a few code points can shift on a Python bump.
+def test_the_default_ignorable_list_and_category_drops_divide_the_labour() -> None:
+    """The invisible-code-point defence is split between category drops that
+    auto-track the interpreter and one short pinned list.
 
-    Locked here so a bump that moves the tables fails loudly. The list is exactly
-    the Default_Ignorable code points that render as nothing yet whose category
-    is *not* one of the dropped classes, so the category sweep alone would leave
-    them behind.
+    The category drops handle Cf/Mn/Me/Cc/Cn — format characters, both mark
+    classes, controls, and the whole reserved/unassigned range — so no
+    Default_Ignorable point of those categories needs an entry here, including the
+    reserved U+FFF0..U+FFF8 and plane-14 ranges. What they do NOT catch is the
+    four assigned Default_Ignorable code points of category ``Lo`` (the
+    Hangul-type zero-width fillers), which is exactly what the pinned list is for.
+
+    Locked to the interpreter's Unicode version so a Python bump that shifts the
+    casefold/NFKC tables fails loudly rather than silently moving a host's tier.
     """
     assert unicodedata.unidata_version == MEASURED_UNICODE_VERSION
-    assert _DEFAULT_IGNORABLE == frozenset(
-        {
-            0x115F,
-            0x1160,
-            0x3164,
-            0xFFA0,
-            0x2065,
-            0x180E,
-            0x17B4,
-            0x17B5,
-            0x034F,
-            0x061C,
-            0x00AD,
-            0x2060,
-            0x200B,
-            0x200C,
-            0x200D,
-            0xFEFF,
-        }
-    )
-    # Every listed code point renders as nothing and is dropped one position
-    # inside the brand — the guarantee the list exists to provide. Some overlap
-    # the category drops (ZWSP is Cf); the ones that do not (U+3164 is Lo) are
-    # why the list is needed at all.
+    assert _DEFAULT_IGNORABLE == frozenset({0x115F, 0x1160, 0x3164, 0xFFA0})
+    # Every pinned point is category Lo — so no category drop would catch it —
+    # and is nonetheless dropped one position inside the brand.
     for code_point in _DEFAULT_IGNORABLE:
+        assert unicodedata.category(chr(code_point)) == "Lo", hex(code_point)
         assert _normalise(f"Windo{chr(code_point)}ws XP") == "windows xp", hex(code_point)
-    # At least one is outside the dropped categories, so the list is load-bearing
-    # rather than wholly redundant with the category sweep.
-    assert any(
-        unicodedata.category(chr(cp)) not in {"Cf", "Mn", "Cc", "Nl", "No", "So", "Sk"}
-        for cp in _DEFAULT_IGNORABLE
-    )
+    # The division of labour: one representative of each dropped invisible class
+    # is handled by the category sweep alone, dropped inside the brand.
+    for sample, category in (
+        ("​", "Cf"),
+        ("̀", "Mn"),
+        ("҉", "Me"),
+        ("\x0b", "Cc"),
+        ("￰", "Cn"),
+    ):
+        assert unicodedata.category(sample) == category, sample
+        assert _normalise(f"Windo{sample}ws XP") == "windows xp", (category, sample)
 
 
 def test_the_escape_stripper_removes_the_sequence_not_only_the_introducer() -> None:
@@ -613,6 +610,31 @@ def test_the_escape_stripper_removes_the_sequence_not_only_the_introducer() -> N
 def test_normalisation_folds_case_and_compatibility_forms() -> None:
     assert _normalise("WINDOWS XP") == "windows xp"
     assert _normalise("Ｗｉｎｄｏｗｓ") == "windows"
+
+
+def test_a_reserved_code_point_cannot_hide_an_esu_host() -> None:
+    """A reserved (Cn) Default_Ignorable point inside the version must not drop an
+    ESU host below the informational tier — the Cn drop closes it for both tiers,
+    not only for the critical one."""
+    assert is_esu("Windows 1￰0 Enterprise")
+
+
+def test_a_hostile_many_windows_value_cannot_wedge_the_matcher() -> None:
+    """DoS PIN. ``operatingSystem`` is machine-account writable, and Python ``re``
+    backtracks catastrophically (O(n^2), measured 128 KB = 9.5 s) on a
+    non-matching ``'windows ' * k`` run. The raw cap in ``_normalise`` bounds both
+    the normalise passes and the fullmatch, so even a 128 KB hostile value must
+    classify in well under a second. Remove the cap and this test wedges."""
+    import time
+
+    hostile = "windows " * 16384  # 128 KB, the size that took ~9.5 s uncapped
+    start = time.perf_counter()
+    result = classify(hostile)
+    elapsed = time.perf_counter() - start
+    assert result is None
+    assert elapsed < 1.0, (
+        f"classify took {elapsed:.3f}s — the length cap is not bounding the matcher"
+    )
 
 
 # ---------------------------------------------------------------------------
