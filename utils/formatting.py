@@ -72,7 +72,9 @@ def _capture(
     record = getattr(query, "record", None)
     if record is None:
         return
-    with contextlib.suppress(Exception):
+    failures = getattr(query, "failures", None)
+    before = len(failures) if isinstance(failures, list) else -1
+    try:
         record(
             _clean_label(title),
             source=source,
@@ -84,6 +86,14 @@ def _capture(
             extra=dict(extra) if extra else None,
             increment=False,  # process_rows already counts
         )
+    except Exception as exc:
+        # Still suppressed — this is a print path and one bad field must not
+        # abort the run — but no longer silently: a row printed to the screen
+        # whose finding reached no report is an incomplete run, not a clean one.
+        # ``record`` names a refused sink itself, so only a loss it did not
+        # already write down is recorded here.
+        if isinstance(failures, list) and len(failures) == before:
+            failures.append(("capture", f"{type(exc).__name__}: {exc}"))
 
 
 def capture_finding(

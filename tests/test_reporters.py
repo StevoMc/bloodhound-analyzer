@@ -2713,6 +2713,78 @@ def test_txt_no_attacker_controlled_field_can_open_a_second_line(tmp_path: Path,
 
 
 # ---------------------------------------------------------------------------
+# Wave 4 — the same boundary class, in the other line-delimited format
+# ---------------------------------------------------------------------------
+
+
+def test_the_line_break_map_is_exactly_the_splitlines_boundary_set():
+    """The completeness proof, not a spot check.
+
+    ``report.txt``'s guard was built by sweeping every code point rather than by
+    listing the ones somebody thought of; md now shares the same table, so the
+    sweep has to be an assertion or a mutant that drops one member (``\x1c``,
+    say) reopens both formats at once with the suite green. Derived here from
+    ``str.splitlines()`` itself, so nothing is copied from the definition under
+    test.
+    """
+    from utils.reporters.base import _LINE_BREAK_MAP
+
+    boundaries = {cp for cp in range(0x110000) if len(f"a{chr(cp)}b".splitlines()) > 1}
+
+    assert set(_LINE_BREAK_MAP) == boundaries
+    assert set(_LINE_BREAK_MAP.values()) == {" "}
+    # The set is not empty and not everything: a vacuous sweep would satisfy the
+    # equality above if both sides were built the same wrong way.
+    assert len(boundaries) == 10
+    assert ord("a") not in boundaries
+
+
+@pytest.mark.parametrize("sep", _LINE_BREAKERS)
+def test_md_no_attacker_controlled_field_can_open_a_second_table_row(tmp_path: Path, sep: str):
+    """``_esc`` collapsed ``\n`` and ``\r`` and left the other eight standing.
+
+    A Markdown table has no quoting: the row ends where the line ends, so any
+    boundary in a cell is a second row. Measured before this fix, one finding
+    whose ``source`` carried U+2028 gave ``report.md`` 26 physical lines and 28
+    ``splitlines()`` lines — and ``_md_findings_rows``, this suite's own reader,
+    is one of the parsers that sees the difference.
+    """
+    forged = "| critical | FORGED | EVIL@CORP | x | y | z | forged | |"
+    payload = f"head{sep}{forged}"
+
+    def _write(text: str, out: Path) -> str:
+        out.mkdir()
+        MarkdownReporter().write(
+            _one_finding_summary(
+                Finding(
+                    query="q",
+                    severity="critical",
+                    title=text,
+                    source=text,
+                    target=text,
+                    domain=text,
+                    flags=(text,),
+                    detail=text,
+                    extra={text: text},
+                )
+            ),
+            _ctx(out),
+        )
+        return (out / "report.md").read_text(encoding="utf-8")
+
+    hostile = _write(payload, tmp_path / "hostile")
+    benign = _write(payload.replace(sep, " "), tmp_path / "benign")
+
+    # One finding is one table row, for the parser that splits the way the
+    # boundary class does...
+    assert len(_md_findings_rows(hostile)) == 1
+    # ...the separator bought no extra lines at all...
+    assert len(hostile.splitlines()) == len(benign.splitlines())
+    # ...and nothing was deleted to achieve it: the payload is still readable.
+    assert "FORGED" in hostile
+
+
+# ---------------------------------------------------------------------------
 # Wave 3 MEDIUM 4 — the errors[] channel is escaped in md and txt too
 # ---------------------------------------------------------------------------
 
