@@ -163,6 +163,33 @@ def test_every_fail_on_value_the_parser_accepts_has_an_exit_code_branch():
         assert main._exit_code_for(args, _report(critical=0, info=1)) == on_info, policy
 
 
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_every_format_value_the_parser_accepts_has_an_implementation(monkeypatch, stub_analyzer):
+    """The same contract as ``--fail-on`` above, left open next door. ``main``
+    tests ``args.format == "json"`` and treats *everything else* as ``plain``, so
+    a third choice — ``"yaml"`` — parses happily and is silently answered with
+    the plain-text run, no error and no report in the format that was asked for.
+    Pinned by behaviour, not by the tuple: each accepted value must both suppress
+    stdout and emit the legacy payload, or do neither.
+    """
+    accepted = next(a.choices for a in cli._build_parser()._actions if a.dest == "format")
+    implemented = {"plain": False, "json": True}
+
+    assert accepted is not None, "--format no longer constrains its values at all"
+    assert set(accepted) == set(implemented)
+
+    for value, is_legacy_json in implemented.items():
+        monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--format", value])
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            assert main.main() == 0
+        emitted = buffer.getvalue().strip()
+        # --format json implies --quiet, so the banner is the tell for plain.
+        assert ("BloodHound Quic" in emitted) is not is_legacy_json, value
+        if is_legacy_json:
+            assert json.loads(emitted)["critical_total"] == 0
+
+
 # ---------------------------------------------------------------------------
 # Credential redaction
 # ---------------------------------------------------------------------------
@@ -622,6 +649,138 @@ def test_a_credential_is_masked_before_the_terminal_escape_can_render_it():
         assert secret not in text, name
         assert "***" in text, name
     assert "\\u0410" not in screen
+
+
+def _cp437_terminal() -> tuple[io.TextIOWrapper, io.BytesIO]:
+    """A stock US ``cmd.exe`` console.
+
+    cp437 is the code page that separates *the console's* codec from the codec
+    the exception names. Every DOS code page raises ``UnicodeEncodeError`` with
+    ``encoding="charmap"`` — the shared implementation, not the page — and
+    ``str.encode("charmap")`` is Latin-1, which is a *superset* of cp437 over
+    U+0080-U+00FF. So a character Latin-1 has and cp437 lacks is exactly the
+    input an escape driven by ``exc.encoding`` leaves untouched.
+    """
+    raw = io.BytesIO()
+    return io.TextIOWrapper(raw, encoding="cp437", errors="strict", write_through=True), raw
+
+
+def test_the_escape_runs_against_the_console_and_not_against_latin_1():
+    """A Norwegian service account is not an exotic input, and cp437 has no
+    ``Ø``. Escaping against ``exc.encoding`` — the string ``"charmap"``, i.e.
+    Latin-1 — returned the name unchanged, so the retry raised a *second*
+    ``UnicodeEncodeError``. That is a ``ValueError``, and
+    ``utils.row_processor`` catches ``ValueError`` as a malformed row: the
+    finding was dropped from ``report.json``, ``report.txt`` and the transcript
+    while the run still reported itself complete, recorded no error and exited
+    0. Round 4 lost the line off the screen; this lost the finding entirely.
+    """
+    terminal, raw = _cp437_terminal()
+    capture = io.StringIO()
+    tee = main._TeeStdout(terminal, capture)
+
+    line = "[+] RBCD : from SVC_BJØRN@PHANTOM.CORP to DC01.PHANTOM.CORP\n"
+    assert tee.write(line) == len(line)
+
+    screen = raw.getvalue().decode("cp437")
+    assert "SVC_BJ\\xd8RN@PHANTOM.CORP" in screen
+    # The artefacts still carry the true name, so the two channels agree about
+    # which findings exist — which is what the second refusal destroyed.
+    assert line == capture.getvalue()
+
+
+def test_no_character_latin_1_has_and_the_console_lacks_can_take_a_line_down():
+    """The single character above is one of seventy-five, forty-two of them
+    printable and ordinary in Danish, Norwegian, French, Portuguese, Spanish and
+    Italian account names, plus the C1 controls an LDAP string attribute carries
+    freely. Sampling only characters *outside* Latin-1 — U+0410, U+2014, U+2026 —
+    tests precisely the subset where Latin-1 and the console happen to agree.
+    """
+    # Latin-1 encodes U+0080-U+00FF by definition, so this whole range is what
+    # an escape driven by "charmap" hands back to the console unchanged.
+    unrenderable = []
+    for codepoint in range(0x80, 0x100):
+        ch = chr(codepoint)
+        try:
+            ch.encode("cp437")
+        except UnicodeEncodeError:
+            unrenderable.append(ch)
+    assert len(unrenderable) == 75
+
+    terminal, raw = _cp437_terminal()
+    capture = io.StringIO()
+    tee = main._TeeStdout(terminal, capture)
+    for ch in unrenderable:
+        line = f"[+] principal: SVC_{ch}01\n"
+        assert tee.write(line) == len(line)
+
+    screen = raw.getvalue().decode("cp437")
+    for ch in unrenderable:
+        assert f"SVC_\\x{ord(ch):02x}01" in screen, ch
+    assert screen.count("[+] principal:") == 75
+
+
+@pytest.mark.parametrize(
+    "codec", ["cp437", "cp850", "cp1252", "cp932", "cp864", "shift_jis", "iso2022_jp"]
+)
+def test_the_retry_is_something_the_refusing_codec_accepts(codec):
+    """A second ``UnicodeEncodeError`` is not loud — ``utils.row_processor``
+    catches ``ValueError`` and files it as a bad row — so the retry must not be
+    able to raise one. That holds only while the escape is driven by the codec
+    the *stream* uses: it is what tells ``backslashreplace`` which characters to
+    stand in for, and cp864 (which has no ``%``) and cp437 (no ``Ø``) refuse
+    characters that ASCII and Latin-1 respectively hand straight through.
+    """
+    text = "".join(chr(c) for c in range(0x20, 0x300)) + "А—…\U0001f600%\n"
+    raw = io.BytesIO()
+    terminal = io.TextIOWrapper(raw, encoding=codec, errors="strict", write_through=True)
+    capture = io.StringIO()
+
+    assert main._TeeStdout(terminal, capture).write(text) == len(text)
+
+    # Nothing is lost: every character either survives or names itself.
+    screen = raw.getvalue().decode(codec)
+    for ch in text:
+        try:
+            ch.encode(codec)
+        except UnicodeEncodeError:
+            forms = (f"\\x{ord(ch):02x}", f"\\u{ord(ch):04x}", f"\\U{ord(ch):08x}")
+            assert any(f in screen for f in forms), ch
+    assert capture.getvalue() == text
+
+
+def test_a_terminal_fault_does_not_deny_the_transcript_the_same_line():
+    """The fan-out is two independent artefact channels. Raising from inside the
+    loop meant an unclassified stdout fault returned before the capture buffer
+    was written, so the transcript — the artefact that exists to outlive the
+    screen — lost exactly the line the screen could not take. Both streams get
+    their turn; the fault is still re-raised afterwards.
+    """
+    primary = MagicMock()
+    primary.write.side_effect = ValueError("I/O operation on closed file")
+    capture = io.StringIO()
+
+    with pytest.raises(ValueError):
+        main._TeeStdout(primary, capture).write("[+] a finding\n")
+    assert capture.getvalue() == "[+] a finding\n"
+
+
+def test_flush_suppresses_every_fault_on_each_stream_independently():
+    """Unlike ``write``, ``flush`` stays blanket: nothing in the run calls it, so
+    it is reached only from ``IOBase.close()``/``__del__`` at teardown, where a
+    ``ValueError`` about a closed terminal is noise over output ``write`` has
+    already delivered or already lost. Pinned in both directions — it swallows,
+    and swallowing one stream does not skip the other.
+    """
+    primary = MagicMock()
+    primary.flush.side_effect = ValueError("I/O operation on closed file")
+    secondary = MagicMock()
+    secondary.flush.side_effect = OSError("closed")
+
+    main._TeeStdout(primary, secondary).flush()
+
+    primary.flush.assert_called_once()
+    secondary.flush.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
