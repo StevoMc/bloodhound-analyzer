@@ -34,6 +34,7 @@ _FINDING_HEADER = [
     "flags",
     "detail",
     "extra_json",
+    "fingerprint",
 ]
 
 _SUMMARY_HEADER = ["severity", "query", "count", "critical", "info"]
@@ -104,6 +105,10 @@ def _finding_row(f: Finding) -> list[str]:
         # call away from mattering if that ever emits raw text, as HTML's
         # _safe_json (ensure_ascii=False) already does. Kept deliberately.
         _safe(_extra_cell(f.extra)),
+        # A hex sha256 digest never starts with an injection-lead character,
+        # but it is derived data flowing through the same escape as every
+        # other cell rather than a documented exception to it.
+        _safe(f.fingerprint),
     ]
 
 

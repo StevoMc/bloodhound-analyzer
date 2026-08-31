@@ -194,7 +194,8 @@ def test_csv_golden_headers_and_rollup(tmp_path: Path, fixed_summary: ReportSumm
     rollup_text = (tmp_path / "findings.csv").read_text()
     rollup_header = rollup_text.splitlines()[0]
     assert rollup_header.startswith("severity,query,title,source,target,domain,flags,detail")
-    assert rollup_header.endswith("extra_json")
+    assert ",extra_json," in rollup_header
+    assert rollup_header.endswith("fingerprint")
 
 
 def test_html_golden_contains_meta_and_findings(
