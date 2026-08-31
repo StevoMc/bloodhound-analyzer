@@ -22,13 +22,53 @@ _GROUP_EXCLUDE_CLAUSE = " OR ".join(f'dagroup.name =~ "{n}"' for n in _GROUP_EXC
 _TARGET_EXCLUDE_CLAUSE = " AND ".join(f'NOT u.name =~ "{n}"' for n in BUILTIN_NOISE_NAMES_RE)
 _GROUP_RIDS_RE = r"(?i).*S-1-5-.*-(4|9|15|498|512|516|517|518|519|520|521|526|527|544|548)"
 
+# Tier-0 RIDs an ``AddMember`` onto is always critical: Domain Admins (512),
+# Enterprise Admins (519), builtin Administrators (544, SID ``S-1-5-32-544``).
+# A RID is the numeric tail of a principal's SID and, unlike its ``name``, is
+# not forgeable without breaking the object's AD identity — so this is the
+# authoritative check, with the English name substring kept only as a
+# fallback for rows where ``objectid`` is unavailable.
+_TIER0_ADDMEMBER_RIDS = frozenset({512, 519, 544})
 
-def _is_critical_edge(rel_type: str, target_name: object) -> bool:
+
+def _rid_from_objectid(objectid: object) -> int | None:
+    """Parse the RID (last ``-``-delimited component) out of a SID-shaped
+    ``objectid``, or ``None`` if it doesn't look like one.
+
+    ``objectid`` is attacker-controlled AD data of unpromised type, exactly
+    like ``name`` beside it — guard non-``str`` and malformed values by
+    returning ``None`` rather than raising. Deliberately not
+    ``constants.DOMAIN_ADMIN_RIDS_RE``: that pattern's inline ``(?i)`` is not
+    at the start, which ``re`` rejects ("global flags not at the start") the
+    moment it is compiled.
+    """
+    if not isinstance(objectid, str):
+        return None
+    if not objectid.upper().startswith("S-1-5-"):
+        return None
+    tail = objectid.rsplit("-", 1)[-1]
+    if not tail.isdigit():
+        return None
+    return int(tail)
+
+
+def _is_critical_edge(rel_type: str, target_name: object, target_objectid: object) -> bool:
     """DCSync / GetChanges* / AddAllowedToAct → always critical;
-    AddMember → critical when targeting Domain Admins."""
+    AddMember → critical when targeting a tier-0 principal.
+
+    The RID is checked first so a null/non-string ``target_name`` (18 of 1520
+    live nodes have one) does not stop a RID-based match from firing; the
+    name substring is an additive fallback, never a replacement for it — a
+    localized DC, a rename, or a homoglyph in the name must not downgrade a
+    real path to Domain Admins to "info".
+    """
     if rel_type in CRITICAL_ACL_EDGES:
         return True
-    if rel_type != "AddMember" or not target_name:
+    if rel_type != "AddMember":
+        return False
+    if _rid_from_objectid(target_objectid) in _TIER0_ADDMEMBER_RIDS:
+        return True
+    if not target_name:
         return False
     # ``name`` is attacker-controlled AD data of unpromised type. ``.upper()``
     # on a non-str raised AttributeError straight out of the row handler, past
@@ -46,10 +86,11 @@ def _render_acl_edge(
     source_owned: bool | None,
     target_owned: bool | None,
     domain: str | None = None,
+    target_objectid: object = None,
 ) -> None:
     if source is None or target is None or rel_type is None:
         return
-    critical = _is_critical_edge(rel_type, target)
+    critical = _is_critical_edge(rel_type, target, target_objectid)
     # On-screen prefix keeps the historic ``[+] ACL`` / ``[!] CRITICAL ACL``
     # chrome for readability; the structured capture uses a clean low-cardinality
     # title and moves the relation type into ``detail`` / ``extra``.
@@ -102,7 +143,7 @@ class ACLAnalysisQuery(BaseQuery):
                 WHERE NOT g.name = u.name AND NONE(rel in r WHERE type(rel)="MemberOf")
                 AND {_TARGET_EXCLUDE_CLAUSE}
             UNWIND r as rr
-            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,g.owned,u.owned
+            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,g.owned,u.owned,u.objectid
             ORDER BY g.domain,g.name
         """
         self.process_rows(
@@ -115,8 +156,9 @@ class ACLAnalysisQuery(BaseQuery):
                 source_owned=row[5],
                 target_owned=row[6],
                 domain=row[4],
+                target_objectid=row[7],
             ),
-            min_columns=7,
+            min_columns=8,
             context="group ACL row",
         )
 
@@ -134,7 +176,7 @@ class ACLAnalysisQuery(BaseQuery):
                 WHERE NONE(rel in r WHERE type(rel)="MemberOf")
                 AND {_TARGET_EXCLUDE_CLAUSE.replace("u.name", "u2.name")}
             UNWIND r as rr
-            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,u1.owned,u2.owned,u1.domain
+            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,u1.owned,u2.owned,u1.domain,u2.objectid
             ORDER BY u1.domain,u1.name
         """
         self.process_rows(
@@ -147,7 +189,8 @@ class ACLAnalysisQuery(BaseQuery):
                 source_owned=row[4],
                 target_owned=row[5],
                 domain=row[6],
+                target_objectid=row[7],
             ),
-            min_columns=7,
+            min_columns=8,
             context="user ACL row",
         )
