@@ -258,3 +258,28 @@ exploit fix** — nothing attacker-controlled reached the dropped deps.
 **Accepted residual (unchanged, pre-existing):** a bolt URL whose *password* contains a literal `@`
 is imperfectly masked by `redaction.py`; unreachable through the driver (userinfo stripped first),
 bare password still masked. Not introduced here.
+
+### CONTAINS '.' host gate: closed for unsupported_os, kept+documented for stale/laps (f5fc50f)
+
+Addresses channel **(a)** recorded earlier. The three critical computer detections gated on
+`c.name CONTAINS '.'` — a spoofable literal ASCII dot (a homoglyph dot U+FF0E/U+3002 or a dotless name
+renders as a host but fails the gate, hiding a real EOL/stale/no-LAPS host from an attacker who owns
+the Computer object).
+
+**Measured on the live DB (34 computers):** 32 with-dot, 2 dotless — both genuine uningested stubs
+(`os=None`, `lastlogon=-1`); **0 dotless real hosts**; and **15 with-dot computers have no OS**, so
+`operatingsystem IS NOT NULL` is NOT a clean stub discriminator for the queries that need one.
+
+**Decision (user, workstream C) — split by query:**
+- **`unsupported_os`: CLOSED.** The dot gate was redundant — the query already requires
+  `operatingsystem IS NOT NULL` + a recent `lastlogon`, the non-spoofable host discriminator that
+  actually excludes the stubs. The line `AND c.name CONTAINS '.'` was removed. A dotless/homoglyph-dot
+  active EOL host is now caught. Verified: full suite 2720 green; mutation-proofed both directions
+  (re-adding the dot fails a test; deleting `operatingsystem IS NOT NULL` fails the discriminator
+  tests); a live `bhqc` run stays **214 critical / 279 informational** (0 stubs re-admitted, 0 FP).
+- **`stale_accounts` + `missing_laps`: KEPT — accepted residual.** Their dot gate is load-bearing: both
+  intentionally include no-OS / old-lastlogon nodes, so `operatingsystem IS NOT NULL` would drop 15
+  real hosts and no other non-spoofable discriminator separates a stub from a real stale/no-LAPS host.
+  The dotless/homoglyph evasion there is **documented, not asserted-closed** — it is second-order
+  (attacker already owns the computer object) and theoretical on this data. A future closer would need
+  a per-node "was this actually collected" signal that BloodHound does not cleanly expose.
