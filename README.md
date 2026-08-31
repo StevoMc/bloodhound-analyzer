@@ -7,7 +7,7 @@ hygiene queries (Kerberoasting, AS-REP, unconstrained / constrained / RBCD
 delegation, DCSync rights, LAPS coverage, stale accounts, weak password
 policy, Tier-0 sessions, and more).
 
-Findings are emitted to stdout (with `rich` colours) and can additionally be
+Findings are emitted to stdout (with ANSI colours) and can additionally be
 exported as **txt / md / csv / json** reports.
 
 ## Requirements
