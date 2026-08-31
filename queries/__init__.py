@@ -6,6 +6,7 @@ decorator side-effect, populating :mod:`queries._registry`.
 
 from queries._registry import all_queries, critical_queries, heavy_queries  # noqa: F401
 from queries.acl_analysis import ACLAnalysisQuery  # noqa: F401
+from queries.adcs import ADCSControlQuery, ADCSEscalationQuery  # noqa: F401
 from queries.asrep_roast import ASRepRoastQuery  # noqa: F401
 from queries.base import BaseQuery  # noqa: F401
 from queries.constrained_delegation import ConstrainedDelegationQuery  # noqa: F401
@@ -33,6 +34,8 @@ from queries.weak_password_policy import WeakPasswordPolicyQuery  # noqa: F401
 
 __all__ = [
     "ACLAnalysisQuery",
+    "ADCSControlQuery",
+    "ADCSEscalationQuery",
     "ASRepRoastQuery",
     "BaseQuery",
     "ConstrainedDelegationQuery",
