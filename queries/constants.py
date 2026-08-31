@@ -11,6 +11,13 @@ PRIVILEGED_RIDS_RE = r"(?i).*S-1-5-.*-(512|516|518|519|520|544|548|549|551|553)"
 
 # RIDs used to identify Domain Controllers (Domain Admins / Domain Controllers
 # / Administrators).
+#
+# CYPHER/JAVA-REGEX ONLY. The inline `(?i)` here is not at the start of the
+# expression, which Neo4j's Java-backed `=~` accepts but Python's `re` module
+# rejects with "global flags not at the start of the expression". Never pass
+# this to `re.compile()` / `re.match()` etc. — interpolate it into a Cypher
+# `=~` string only, the way the existing call sites do. Reordering the
+# `(?i)` needs a live-DB A/B first; do not "fix" the string in place.
 DOMAIN_ADMIN_RIDS_RE = r".*(?i)S-1-5-.*-(512|519|544)"
 
 # Domain Controllers group SID.
@@ -52,6 +59,13 @@ BUILTIN_NOISE_NAMES_RE = (
 
 # RID suffix for the krbtgt account (always present, always has SPN-like
 # attributes; not actionable as a finding).
+#
+# CYPHER/JAVA-REGEX ONLY. The inline `(?i)` here is not at the start of the
+# expression, which Neo4j's Java-backed `=~` accepts but Python's `re` module
+# rejects with "global flags not at the start of the expression". Never pass
+# this to `re.compile()` / `re.match()` etc. — interpolate it into a Cypher
+# `=~` string only, the way the existing call sites do. Reordering the
+# `(?i)` needs a live-DB A/B first; do not "fix" the string in place.
 KRBTGT_RID_RE = r".*(?i)S-1-5-.*-502$"
 
 # BloodHound sometimes records bogus near-epoch lastlogontimestamp values
