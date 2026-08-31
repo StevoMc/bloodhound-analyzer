@@ -1,9 +1,9 @@
 """Tests for ``queries.acl_analysis``.
 
-The two sections return the **same seven values in different orders** — the
-group section ends ``g.domain, g.owned, u.owned`` and the user section ends
-``u1.owned, u2.owned, u1.domain`` — so every mapping assertion below is
-per-section on purpose.
+The two sections return the **same eight values in different orders** — the
+group section ends ``g.domain, g.owned, u.owned, u.objectid`` and the user
+section ends ``u1.owned, u2.owned, u1.domain, u2.objectid`` — so every mapping
+assertion below is per-section on purpose.
 
 Row shapes are the live ones: ``admincount`` and ``owned`` arrive as ``None``
 rather than ``False``, and duplicate rows for one principal are common.
@@ -26,8 +26,18 @@ GROUP_ROW = (
     "GHOST.CORP",
     None,
     None,
+    None,
 )
-USER_ROW = ("JD@PHANTOM.CORP", "SVC@PHANTOM.CORP", "GenericAll", None, None, None, "PHANTOM.CORP")
+USER_ROW = (
+    "JD@PHANTOM.CORP",
+    "SVC@PHANTOM.CORP",
+    "GenericAll",
+    None,
+    None,
+    None,
+    "PHANTOM.CORP",
+    None,
+)
 
 
 def test_py2neo_record_rows_still_produce_findings(run_query_class, capsys):
@@ -35,7 +45,7 @@ def test_py2neo_record_rows_still_produce_findings(run_query_class, capsys):
 
     ``utils.neo4j.run_query`` returns ``list(cursor)`` — py2neo ``Record``
     objects — whenever the cursor exposes no ``to_table``. ``Record`` overrides
-    ``__getitem__`` so any ``row[:7]`` would raise ``TypeError``, which
+    ``__getitem__`` so any ``row[:8]`` would raise ``TypeError``, which
     ``process_rows`` is allowed to swallow: the whole ACL section would report
     "No entries found" on a domain full of abuse paths. Indexing must stay.
     """
@@ -74,7 +84,7 @@ def test_group_section_reads_domain_then_source_then_target_owned(run_query_clas
     Swapping these silently moves the ``OWNED`` badge to the wrong principal and
     writes a domain name into the wrong column of every report.
     """
-    row = ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl", True, "CORP.LOCAL", True, None)
+    row = ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl", True, "CORP.LOCAL", True, None, None)
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
@@ -85,8 +95,9 @@ def test_group_section_reads_domain_then_source_then_target_owned(run_query_clas
 
 
 def test_user_section_reads_source_owned_target_owned_then_domain(run_query_class):
-    """User section tail is ``u1.owned, u2.owned, u1.domain`` — a different order."""
-    row = ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl", True, None, True, "CORP.LOCAL")
+    """User section tail is ``u1.owned, u2.owned, u1.domain, u2.objectid`` —
+    a different order."""
+    row = ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl", True, None, True, "CORP.LOCAL", None)
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [], [row])
 
@@ -100,7 +111,7 @@ def test_user_section_reads_source_owned_target_owned_then_domain(run_query_clas
 def test_domain_compromise_edges_are_recorded_critical(run_query_class, edge):
     """These edges are equivalent to domain compromise; ``--fail-on critical``
     is decided on the tier recorded here, not on the on-screen colour."""
-    row = ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", edge, None, "CORP.LOCAL", None, None)
+    row = ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", edge, None, "CORP.LOCAL", None, None, None)
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
@@ -110,13 +121,19 @@ def test_domain_compromise_edges_are_recorded_critical(run_query_class, edge):
 
 
 def test_add_member_onto_domain_admins_is_critical(run_query_class):
-    """``AddMember`` matters only for what it targets."""
+    """``AddMember`` matters only for what it targets.
+
+    ``objectid`` is ``None`` here on purpose: this is the English-name
+    fallback pin, proving a row with no usable RID (the live BloodHound
+    ingest sometimes omits ``objectid``) still trips on the literal name.
+    """
     row = (
         "SRC@CORP.LOCAL",
         "DOMAIN ADMINS@CORP.LOCAL",
         "AddMember",
         None,
         "CORP.LOCAL",
+        None,
         None,
         None,
     )
@@ -136,6 +153,7 @@ def test_add_member_is_case_insensitive_on_the_target(run_query_class):
         "CORP.LOCAL",
         None,
         None,
+        None,
     )
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
@@ -145,13 +163,211 @@ def test_add_member_is_case_insensitive_on_the_target(run_query_class):
 
 def test_add_member_onto_an_ordinary_group_is_not_critical(run_query_class):
     """Otherwise every group membership write drowns the critical tier."""
-    row = ("SRC@CORP.LOCAL", "HELPDESK@CORP.LOCAL", "AddMember", None, "CORP.LOCAL", None, None)
+    row = (
+        "SRC@CORP.LOCAL",
+        "HELPDESK@CORP.LOCAL",
+        "AddMember",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        None,
+    )
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
     (finding,) = sink.all()
     assert finding.severity == "info"
     assert finding.extra["label"] == "ACL exposure"
+
+
+def test_add_member_onto_localized_da_name_with_512_rid_is_critical(run_query_class):
+    """A localized DC renames the group (``Domänen-Admins``); the English
+    substring match alone would silently downgrade this to "info". The RID
+    (the SID's numeric tail) is not forgeable the way a display name is."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "DOMÄNEN-ADMINS@CORP.LOCAL",
+        "AddMember",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        "S-1-5-21-1111111111-2222222222-3333333333-512",
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    assert sink.all()[0].severity == "critical"
+
+
+def test_add_member_onto_renamed_da_group_with_512_rid_is_critical(run_query_class):
+    """An operator (or an attacker with GenericWrite) renames Domain Admins to
+    something with no "DOMAIN ADMINS" substring at all; only the RID survives."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "TIER0-OPS@CORP.LOCAL",
+        "AddMember",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        "S-1-5-21-1111111111-2222222222-3333333333-512",
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    assert sink.all()[0].severity == "critical"
+
+
+def test_add_member_onto_homoglyph_da_name_with_512_rid_is_critical(run_query_class):
+    """A Cyrillic 'А' (U+0410) replaces the Latin 'A' in "DOMAIN ADMINS" — the
+    substring match silently fails while the object's SID (unforgeable) still
+    ends in the Domain Admins RID."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "DOMАIN ADMINS@CORP.LOCAL",
+        "AddMember",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        "S-1-5-21-1111111111-2222222222-3333333333-512",
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    assert sink.all()[0].severity == "critical"
+
+
+def test_add_member_onto_enterprise_admins_rid_is_critical(run_query_class):
+    """RID 519 (Enterprise Admins) is tier-0 exactly like 512."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "ENTERPRISE ADMINS-RENAMED@CORP.LOCAL",
+        "AddMember",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        "S-1-5-21-1111111111-2222222222-3333333333-519",
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    assert sink.all()[0].severity == "critical"
+
+
+def test_add_member_onto_builtin_administrators_rid_is_critical(run_query_class):
+    """RID 544 (builtin Administrators, SID ``S-1-5-32-544``) is tier-0."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "ADMINISTRATORS-RENAMED@CORP.LOCAL",
+        "AddMember",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        "S-1-5-32-544",
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    assert sink.all()[0].severity == "critical"
+
+
+def test_add_member_onto_ordinary_group_rid_is_not_critical(run_query_class):
+    """A non-tier-0 RID (e.g. an ordinary custom group) must not be flagged,
+    even though it is a real SID and parses cleanly."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "HELPDESK@CORP.LOCAL",
+        "AddMember",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        "S-1-5-21-1111111111-2222222222-3333333333-1104",
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    (finding,) = sink.all()
+    assert finding.severity == "info"
+    assert finding.extra["label"] == "ACL exposure"
+
+
+def test_add_member_with_malformed_objectid_does_not_raise_and_is_not_critical(
+    run_query_class,
+):
+    """``objectid`` is attacker-controlled AD data of unpromised type, exactly
+    like ``name`` beside it. A malformed value must not raise — a raising
+    classifier aborts the whole 17-query run — and must not be treated as a
+    tier-0 match by accident."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "HELPDESK@CORP.LOCAL",
+        "AddMember",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        1234,
+    )
+
+    query, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    assert query.failures == []
+    (finding,) = sink.all()
+    assert finding.severity == "info"
+
+
+def test_add_member_with_a_non_sid_shaped_objectid_string_is_not_critical(run_query_class):
+    """A string ``objectid`` that isn't a SID at all (still attacker-controlled
+    AD data) must fall through to the name check, not raise or match."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "HELPDESK@CORP.LOCAL",
+        "AddMember",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        "not-a-sid",
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    assert sink.all()[0].severity == "info"
+
+
+def test_add_member_with_a_non_numeric_sid_tail_is_not_critical(run_query_class):
+    """A SID-shaped string whose final component isn't a RID at all must not
+    be parsed as one."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "HELPDESK@CORP.LOCAL",
+        "AddMember",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        "S-1-5-21-1111111111-2222222222-3333333333-abc",
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    assert sink.all()[0].severity == "info"
+
+
+def test_add_member_onto_an_empty_target_name_with_no_rid_is_not_critical(run_query_class):
+    """An empty (but non-``None``) target name must not satisfy the English
+    fallback, independent of the RID check."""
+    row = ("SRC@CORP.LOCAL", "", "AddMember", None, "CORP.LOCAL", None, None, None)
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    assert sink.all()[0].severity == "info"
 
 
 def test_a_non_string_target_name_neither_aborts_the_run_nor_loses_the_row(run_query_class):
@@ -164,8 +380,8 @@ def test_a_non_string_target_name_neither_aborts_the_run_nor_loses_the_row(run_q
     all**. The value must be coerced, not trusted.
     """
     rows = [
-        ("SRC@CORP.LOCAL", 1234, "AddMember", None, "CORP.LOCAL", None, None),
-        ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl", None, "CORP.LOCAL", None, None),
+        ("SRC@CORP.LOCAL", 1234, "AddMember", None, "CORP.LOCAL", None, None, None),
+        ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl", None, "CORP.LOCAL", None, None, None),
     ]
 
     query, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
@@ -178,7 +394,7 @@ def test_a_non_string_target_name_neither_aborts_the_run_nor_loses_the_row(run_q
 def test_a_non_string_source_name_still_reaches_the_reports(run_query_class):
     """``record()`` rejects a non-str principal and ``_capture`` suppresses the
     rejection, so an uncoerced name printed on screen and reached no report."""
-    row = (4242, "DST@CORP.LOCAL", "WriteDacl", None, "CORP.LOCAL", None, None)
+    row = (4242, "DST@CORP.LOCAL", "WriteDacl", None, "CORP.LOCAL", None, None, None)
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
@@ -188,7 +404,7 @@ def test_a_non_string_source_name_still_reaches_the_reports(run_query_class):
 @pytest.mark.parametrize("column", [0, 1, 2])
 def test_a_row_missing_a_principal_or_a_relation_records_nothing(run_query_class, column):
     """18 of 1520 live nodes have a null ``name``; there is no edge to report."""
-    row = ["SRC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl", None, "CORP.LOCAL", None, None]
+    row = ["SRC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl", None, "CORP.LOCAL", None, None, None]
     row[column] = None
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [tuple(row)], [])
@@ -198,7 +414,7 @@ def test_a_row_missing_a_principal_or_a_relation_records_nothing(run_query_class
 
 def test_a_row_with_no_domain_records_an_empty_domain_not_the_word_none(run_query_class):
     """``str(None)`` in a report column is worse than an empty one."""
-    row = ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl", None, None, None, None)
+    row = ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl", None, None, None, None, None)
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
@@ -275,7 +491,7 @@ def test_the_user_section_excludes_noise_on_its_own_variable(run_query_class):
 def test_no_ad_value_is_interpolated_into_either_statement(run_query_class):
     """Cypher is built from module constants and the validated filter only."""
     hostile = 'EVIL" OR 1=1 //'
-    row = (hostile, hostile, "WriteDacl", None, hostile, None, None)
+    row = (hostile, hostile, "WriteDacl", None, hostile, None, None, None)
 
     _, _, connection = run_query_class(ACLAnalysisQuery, [row], [])
 
