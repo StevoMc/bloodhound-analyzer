@@ -18,6 +18,11 @@ from queries.missing_laps import MissingLAPSQuery  # noqa: F401
 from queries.privilege_escalation import HighPrivilegeChainQuery  # noqa: F401
 from queries.protected_users import ProtectedUsersQuery  # noqa: F401
 from queries.rbcd import RBCDQuery  # noqa: F401
+from queries.read_secret import (  # noqa: F401
+    DumpSMSAPasswordQuery,
+    ReadGMSAPasswordQuery,
+    SyncLAPSPasswordQuery,
+)
 from queries.spn_privileges import SPNPrivilegesQuery  # noqa: F401
 from queries.stale_accounts import StaleAccountsQuery  # noqa: F401
 from queries.stats import StatsQuery  # noqa: F401
@@ -33,6 +38,7 @@ __all__ = [
     "ConstrainedDelegationQuery",
     "DCSyncQuery",
     "DomainAdminsQuery",
+    "DumpSMSAPasswordQuery",
     "GuestAccountQuery",
     "HighPrivilegeChainQuery",
     "KrbtgtPasswordQuery",
@@ -40,9 +46,11 @@ __all__ = [
     "MissingLAPSQuery",
     "ProtectedUsersQuery",
     "RBCDQuery",
+    "ReadGMSAPasswordQuery",
     "SPNPrivilegesQuery",
     "StaleAccountsQuery",
     "StatsQuery",
+    "SyncLAPSPasswordQuery",
     "TierZeroSessionsQuery",
     "UnconstrainedDelegationQuery",
     "UnsupportedOSQuery",
