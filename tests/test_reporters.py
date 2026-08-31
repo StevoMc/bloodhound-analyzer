@@ -2460,6 +2460,7 @@ def test_no_reporter_strips_after_joining_unstripped_fields():
         "html_reporter.py",
         "json_reporter.py",
         "md_reporter.py",
+        "sarif_reporter.py",
         "txt_reporter.py",
         "writer.py",
     ], "a new reporter module must be swept too"

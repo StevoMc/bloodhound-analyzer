@@ -453,7 +453,7 @@ def test_report_all_expands_to_every_format(monkeypatch):
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["--report", "all"])
     args = cli.parse_args()
-    assert args.report == ["txt", "csv", "md", "json", "html"]
+    assert args.report == ["txt", "csv", "md", "json", "html", "sarif"]
     assert args.output_basename is None
 
 
@@ -461,7 +461,7 @@ def test_report_all_dedupes_with_explicit(monkeypatch):
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["--report", "json", "--report", "all"])
     args = cli.parse_args()
-    assert args.report == ["json", "txt", "csv", "md", "html"]
+    assert args.report == ["json", "txt", "csv", "md", "html", "sarif"]
 
 
 def test_output_all_basename_only(monkeypatch):
@@ -470,7 +470,7 @@ def test_output_all_basename_only(monkeypatch):
     args = cli.parse_args()
     assert args.output_basename == "scan"
     assert args.output_dir == "."
-    assert args.report == ["txt", "csv", "md", "json", "html"]
+    assert args.report == ["txt", "csv", "md", "json", "html", "sarif"]
 
 
 def test_output_all_with_directory(monkeypatch, tmp_path):

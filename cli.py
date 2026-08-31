@@ -37,7 +37,7 @@ _DEFAULT_USERNAME = "neo4j"
 _DEFAULT_LIMIT = 50
 _DEFAULT_TIMEOUT = 10.0
 
-_REPORT_FORMATS: tuple[str, ...] = ("txt", "csv", "md", "json", "html")
+_REPORT_FORMATS: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif")
 _REPORT_CHOICES: tuple[str, ...] = (*_REPORT_FORMATS, "all")
 
 _BOLT_SCHEMES: tuple[str, ...] = (
