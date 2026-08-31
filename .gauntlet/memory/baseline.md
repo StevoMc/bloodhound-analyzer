@@ -207,3 +207,29 @@ detections.
 (a) the `c.name CONTAINS '.'` FQDN gate (shared by unsupported_os / missing_laps / stale_accounts) -
 a homoglyph dot (U+FF0E/U+2024/U+3002) skips the host; (b) `acl_analysis._is_critical_edge`'s
 `'DOMAIN ADMINS@' in name.upper()`.
+
+### acl_analysis: AddMember criticality is now RID-based (0e1f05d)
+
+Closes channel **(b)** recorded above. `_is_critical_edge` flagged an `AddMember` edge critical only
+when the target group's *name* contained the English substring `"DOMAIN ADMINS@"`. `name` is
+attacker-controlled, and it is also defeated for free by a **localized** DC (`Domänen-Admins@…`,
+`Admins du domaine@…`) with no attacker at all — every `AddMember → Domain Admins` path on a
+non-English domain was classified `info`, which under `--fail-on critical` (`main.py:184`, exit 2 iff
+`critical_total > 0`) is a **false clean (exit 0)** over a genuine compromise path.
+
+**Decision (user, workstream B):** classify by the target's **RID** (the unforgeable numeric tail of
+its SID) over `{512 Domain Admins, 519 Enterprise Admins, 544 builtin Administrators}`, evaluated
+before the retained English name-match **fallback** (kept for rows whose `objectid` is null — an
+attacker cannot null their own SID, so this only helps on collector gaps). RID is checked via a
+defensive SID-tail parse (`_rid_from_objectid`), never `DOMAIN_ADMIN_RIDS_RE` (its inline `(?i)`
+mid-pattern raises under Python `re`; that constant stays a Cypher-only Java-regex string). Additive:
+no edge critical before is downgraded; the name fallback is regression-pinned.
+
+**Scope, deliberate:** `{512,519,544}` only. Schema Admins (518) and other protected/tier-0 groups
+stay `info` — a wider set was considered and declined as scope creep. Verified: mutation proof (RID
+branch removed → 5 tests fail → restored SHA-identical), full suite 2780→2790 green, and an
+orchestrator first-principles sweep (malformed/non-str/bytes/non-SID objectid never raises; 0.13 ms
+on a 200k-segment objectid — no DoS). Record: `.gauntlet/rounds/waveB-round1-critic.md`.
+
+**Still open (unchanged):** channel **(a)** the `c.name CONTAINS '.'` FQDN gate; and the cross-script
+homoglyph residual in `unsupported_os`. Neither addressed here.

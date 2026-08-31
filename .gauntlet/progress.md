@@ -925,3 +925,15 @@ rather than impossibility claims:
   redesign.
 
 **181 commits are local. Nothing has been pushed;** `origin/master` remains at `1f2e168`.
+
+## Post-wave workstreams (from the 2026-08-31 next-phases analysis)
+
+A blind 6-candidate research pass (A py2neo · B _is_critical_edge · C CONTAINS-'.' gate · D homoglyph
+TR39 · E stdout ownership · F noise-exclusion-by-name) found the attack-path detection surface at
+diminishing returns — no live unauthenticated exploit remains. Verdicts: B do-next; A do-later (XL,
+needs a live Neo4j to re-verify the lockout-critical retry classifier); C needs a product decision
+(orphan-vs-host discriminator); D/E/F declined with grounded reasons; F newly recorded as a residual.
+
+| Workstream | Round | Verdict | Outcome |
+| --- | --- | --- | --- |
+| B · acl_analysis RID-based AddMember criticality | 1 | **PASS** | `0e1f05d`. RID `{512,519,544}` over the English name-substring (additive fallback); closes the localized/renamed/homoglyph downgrade that made a `--fail-on critical` run a false clean. Mutation-proofed + orchestrator-reverified. 2780→2790 tests. |
