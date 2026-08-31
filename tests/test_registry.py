@@ -122,6 +122,8 @@ def test_production_registry_includes_known_queries():
 # every format. B-14: nothing asserted it, so an import-order change was free.
 _EXPECTED_ORDER = [
     "acl_analysis",
+    "adcs_escalation",
+    "adcs_control",
     "asrep_roast",
     "constrained_delegation",
     "dcsync",
@@ -145,6 +147,8 @@ _EXPECTED_ORDER = [
     "weak_password_policy",
 ]
 _EXPECTED_CRITICAL = [
+    "adcs_escalation",
+    "adcs_control",
     "guest_account",
     "krbtgt_password",
     "missing_laps",

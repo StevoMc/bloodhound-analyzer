@@ -109,8 +109,9 @@ def _mock_driver(monkeypatch, *, verify=None, driver_side_effect=None) -> MagicM
     return gd
 
 
-def _connect(monkeypatch, exc, *, url=_URL, max_retries=1, expected=Neo4jConnectionError,
-             driver_raises=False):
+def _connect(
+    monkeypatch, exc, *, url=_URL, max_retries=1, expected=Neo4jConnectionError, driver_raises=False
+):
     if driver_raises:
         _mock_driver(monkeypatch, driver_side_effect=exc)
     else:
@@ -442,7 +443,9 @@ def test_a_slash_password_url_keeps_its_host_port_and_database(monkeypatch, capl
     password = "2024/Summer!"
     with caplog.at_level(logging.INFO, logger="utils.neo4j"):
         Neo4jConnection(
-            f"bolt://neo4j:{password}@dc01.corp.local:7687/graph", "neo4j", password,
+            f"bolt://neo4j:{password}@dc01.corp.local:7687/graph",
+            "neo4j",
+            password,
             preflight=False,
         )
 
@@ -458,8 +461,13 @@ def test_a_slash_password_url_keeps_its_host_port_and_database(monkeypatch, capl
 
 
 def test_generic_failure_message_has_no_credentials(monkeypatch):
-    message = str(_connect(monkeypatch, ServiceUnavailable(f"cannot open connection to {_URL}"),
-                           expected=Neo4jNetworkError))
+    message = str(
+        _connect(
+            monkeypatch,
+            ServiceUnavailable(f"cannot open connection to {_URL}"),
+            expected=Neo4jNetworkError,
+        )
+    )
     assert _SECRET not in message
     assert f"neo4j:{_SECRET}" not in message
     assert "dc01.corp.local" in message
@@ -844,9 +852,7 @@ def test_a_failing_close_never_replaces_the_exception_in_flight(monkeypatch, cap
     that one — the RuntimeError was demoted to __context__ and `except
     RuntimeError:` stopped matching it."""
     gd = _mock_driver(monkeypatch)
-    gd.driver.return_value.close.side_effect = AttributeError(
-        f"boom while closing {_URL}"
-    )
+    gd.driver.return_value.close.side_effect = AttributeError(f"boom while closing {_URL}")
 
     with (
         caplog.at_level(logging.WARNING, logger="utils.neo4j"),
