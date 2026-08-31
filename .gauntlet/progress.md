@@ -937,3 +937,4 @@ needs a live Neo4j to re-verify the lockout-critical retry classifier); C needs 
 | Workstream | Round | Verdict | Outcome |
 | --- | --- | --- | --- |
 | B · acl_analysis RID-based AddMember criticality | 1 | **PASS** | `0e1f05d`. RID `{512,519,544}` over the English name-substring (additive fallback); closes the localized/renamed/homoglyph downgrade that made a `--fail-on critical` run a false clean. Mutation-proofed + orchestrator-reverified. 2780→2790 tests. |
+| A · py2neo -> official neo4j driver | 1 | **PASS** | `f2e4cbc`. utils/neo4j.py 532->358 LOC; ~180-LOC bespoke preflight deleted (driver bounds the silent peer); py2neo + 7 transitive deps (pillow/urllib3/certifi/pansi/interchange/six/monotonic) dropped, neo4j pulls only pytz. Retry invariant preserved+hardened (rate-limit lockout -> auth, never retried). Live 214/279 identical; mutation-proofed; orchestrator-reverified. 2790->2719 tests. |

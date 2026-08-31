@@ -233,3 +233,28 @@ on a 200k-segment objectid — no DoS). Record: `.gauntlet/rounds/waveB-round1-c
 
 **Still open (unchanged):** channel **(a)** the `c.name CONTAINS '.'` FQDN gate; and the cross-script
 homoglyph residual in `unsupported_os`. Neither addressed here.
+
+### utils/neo4j.py: py2neo replaced by the official neo4j driver (f2e4cbc)
+
+The unmaintained `py2neo 2021.2.4` (last release 2023, never patchable) was the root of the
+dependency-CVE exposure: it dragged pillow/urllib3/certifi/pansi/interchange/six/monotonic into a
+Bolt-only tool. Replaced with the official `neo4j` driver (`>=6.3,<7`; 6.3.0). **`uv tree` confirms
+all eight of those left the tree; `neo4j` pulls only `pytz`.**
+
+**Decision (user, workstream A):** a full Gauntlet migration of the one prod importer
+(`utils/neo4j.py`, 532→358 LOC), the public contract preserved exactly. **Plan A:** the ~180-LOC
+bespoke Bolt-handshake preflight was DELETED — the official driver bounds a dead-silent peer at
+`connect_timeout` when it is passed as both `connection_timeout` and `connection_acquisition_timeout`
+(measured ~3s). The lockout-critical retry invariant is preserved and hardened: only
+`Neo4jNetworkError` retries; auth never retries; a `Security`-category `Neo4jError` (incl. the
+rate-limit lockout that hydrates as a bare `ClientError`) classifies as auth. `run_query` now returns
+plain tuples (`record.values()`), which every consumer already handles.
+
+**Verified:** 2790→2719 tests green (the deleted preflight tests); mutation proof (auth-retry mutant
+killed); a live `bhqc -H --no-limit` on the new driver reproduces **214 critical / 279 informational**
+byte-identical to py2neo; 0 credential leak. This is **dependency hygiene + patchability, not a live
+exploit fix** — nothing attacker-controlled reached the dropped deps.
+
+**Accepted residual (unchanged, pre-existing):** a bolt URL whose *password* contains a literal `@`
+is imperfectly masked by `redaction.py`; unreachable through the driver (userinfo stripped first),
+bare password still masked. Not introduced here.
