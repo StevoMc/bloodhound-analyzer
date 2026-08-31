@@ -902,15 +902,13 @@ def test_rp1_each_section_of_a_query_names_itself_in_the_failure_record():
     computers) must be able to say *which* section could not be rendered.
     Dropping the ``context`` argument collapses all three onto the class name.
     """
-    from py2neo.cypher import Record
-
     query, _ = _rows_query()
-    unrenderable = [Record(["name", "os"], ["WS01", "Windows"])]  # Record slicing raises
+    unrenderable = [("WS01", "Windows")]  # a handler reading past the row raises IndexError
 
     for section in ("unconstrained user row", "unconstrained DC row"):
         query.process_rows(
             unrenderable,
-            lambda row: row[:2],
+            lambda row: row[9],
             min_columns=2,
             on_empty=None,
             context=section,
@@ -925,13 +923,11 @@ def test_rp1_each_section_of_a_query_names_itself_in_the_failure_record():
 def test_rp2_a_section_without_a_context_falls_back_to_the_query_name():
     """The other half of the ``context or`` fallback: an unlabelled call must
     still identify the query, never log an unhelpful ``None row``."""
-    from py2neo.cypher import Record
-
     query, _ = _rows_query()
 
     query.process_rows(
-        [Record(["name", "os"], ["WS01", "Windows"])],
-        lambda row: row[:2],
+        [("WS01", "Windows")],
+        lambda row: row[9],
         min_columns=2,
         on_empty=None,
     )

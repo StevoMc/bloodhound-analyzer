@@ -16,7 +16,6 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from py2neo.cypher import Record
 
 from queries.laps import LAPSQuery
 from utils.findings import Finding, FindingSink
@@ -100,9 +99,9 @@ def tuple_row(
     return (g_name, u_name, rel, admincount, g_owned, u_owned)
 
 
-def record_row(*values: object) -> Record:
-    """A row shaped exactly as ``list(cursor)`` yields it."""
-    return Record(COLUMNS, list(values))
+def record_row(*values: object) -> tuple:
+    """A row shaped exactly as ``run_query`` yields it (``record.values()``)."""
+    return tuple(values)
 
 
 def run(rows: Any, domain_filter: str = "") -> tuple[LAPSQuery, list[Finding], str]:

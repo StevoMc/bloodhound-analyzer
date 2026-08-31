@@ -125,10 +125,11 @@ class BloodHoundAnalyzer:
 
     @staticmethod
     def _domain_name(row: Any, key: str = "d.name") -> Any:
-        # Both driver row shapes: py2neo's to_table() yields tuples, a raw cursor
-        # yields mappings. Reading a mapping as ``str(row)`` filled the known-name
-        # set with stringified dicts, after which every filtered run reported an
-        # empty scope while the queries themselves worked perfectly.
+        # run_query yields positional ``record.values()`` rows; the mapping arm
+        # stays defensive for a caller that hands a dict. Reading a mapping as
+        # ``str(row)`` filled the known-name set with stringified dicts, after
+        # which every filtered run reported an empty scope while the queries
+        # themselves worked perfectly.
         return row[0] if isinstance(row, (list, tuple)) else row.get(key, row)
 
     def _domain_values(self, query: str, key: str) -> set[str]:

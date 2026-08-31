@@ -18,7 +18,6 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from py2neo.cypher import Record
 
 from queries import all_queries, critical_queries
 from queries.asrep_roast import ASRepRoastQuery
@@ -32,9 +31,10 @@ from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
 
 
-def record(*values: Any) -> Record:
-    """A real ``py2neo.cypher.Record``, the row type ``list(cursor)`` yields."""
-    return Record([f"c{index}" for index in range(len(values))], list(values))
+def record(*values: Any) -> tuple:
+    """A row as ``utils.neo4j.run_query`` yields it: the plain tuple of a
+    ``neo4j.Record.values()``."""
+    return tuple(values)
 
 
 def registered_as(cls: type[BaseQuery]) -> tuple[str, str]:
@@ -110,14 +110,14 @@ BATCH_IDS = [cls.__name__ for cls, _ in BATCH]
 # ---------------------------------------------------------------------------
 
 
-def test_py2neo_record_still_raises_on_a_slice() -> None:
-    """Premise of the next test: slicing a Record is a TypeError, not a row."""
+def test_a_driver_row_slices_cleanly() -> None:
+    """The official driver yields ``record.values()`` tuples, which — unlike the
+    py2neo ``Record`` the old suite guarded against — slice without raising."""
     row = record("a", "b", "c")
     assert len(row) == 3
     assert row[0] == "a"
     assert tuple(row) == ("a", "b", "c")
-    with pytest.raises(TypeError):
-        _ = row[:3]
+    assert row[:3] == ("a", "b", "c")
 
 
 @pytest.mark.parametrize(("cls", "row"), BATCH, ids=BATCH_IDS)

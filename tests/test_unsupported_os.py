@@ -29,7 +29,6 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from py2neo.cypher import Record
 
 from queries.unsupported_os import (
     _DEFAULT_IGNORABLE,
@@ -331,8 +330,8 @@ def tuple_row(
     return (name, os_name, owned)
 
 
-def record_row(*values: object) -> Record:
-    return Record(COLUMNS, list(values))
+def record_row(*values: object) -> tuple:
+    return tuple(values)
 
 
 def run(rows: Any, domain_filter: str = "") -> tuple[UnsupportedOSQuery, list[Finding], str]:
