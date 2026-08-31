@@ -422,6 +422,7 @@ def test_csv_injection_prefix_survives_csv_reader_roundtrip(tmp_path: Path):
         "flags",
         "detail",
         "extra_json",
+        "fingerprint",
     ]
     assert len(rows) == 2, "the embedded quote and newline must stay inside one record"
     row = rows[1]
@@ -432,6 +433,31 @@ def test_csv_injection_prefix_survives_csv_reader_roundtrip(tmp_path: Path):
     assert row[5].startswith("'@")
     assert row[6].startswith("'+")
     assert row[7].startswith("'\t")
+
+
+def test_csv_findings_carry_the_fingerprint_column(tmp_path: Path):
+    """The fingerprint reaches ``findings.csv`` (and the per-query file), not
+    just ``Finding.fingerprint`` itself — pins the reporter wiring, not only
+    the model."""
+    from utils.reporters.csv_reporter import _FINDING_HEADER
+
+    finding = Finding(
+        query="missing_laps", severity="critical", title="t", source="A", target="B", domain="D"
+    )
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    idx = _FINDING_HEADER.index("fingerprint")
+
+    for path in (tmp_path / "findings.csv", tmp_path / "findings" / "missing_laps.csv"):
+        row = _read_csv(path)[1]
+        assert row[idx] == finding.fingerprint, path.name
+
+
+def test_json_findings_carry_the_fingerprint_field(tmp_path: Path):
+    """Same pin as the CSV one, for ``report.json``."""
+    finding = Finding(query="q", severity="critical", title="t", source="A", target="B", domain="D")
+    JsonReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    payload = json.loads((tmp_path / "report.json").read_text())
+    assert payload["findings"][0]["fingerprint"] == finding.fingerprint
 
 
 @pytest.mark.parametrize("lead", ["=", "+", "-", "@", "\t", "\r", "\n"])

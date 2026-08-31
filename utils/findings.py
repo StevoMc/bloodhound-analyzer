@@ -17,6 +17,7 @@ Queries do not import this module directly. They call
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,13 +43,34 @@ class Finding:
     detail: str = ""
     extra: Mapping[str, object] = field(default_factory=dict)
 
+    @property
+    def fingerprint(self) -> str:
+        """Deterministic identity hash for this finding.
+
+        Prefers ``extra['objectid']`` when present and truthy: an AD
+        objectid (GUID/SID) is unforgeable and stable across a rename or a
+        differently-localized display name. Falls back to the tuple
+        ``(query, source, target, domain)`` otherwise — the only identity
+        available when no objectid was captured, but attacker-controlled
+        NAMES a rename or a DC-locale change can shift out from under a
+        consumer diffing two runs. Same lesson as the well-known-group RID
+        match: key on the unforgeable value, not the display string.
+        """
+        objectid = self.extra.get("objectid") if self.extra else None
+        if objectid:
+            basis = f"objectid\x1f{objectid}"
+        else:
+            basis = "names\x1f" + "\x1f".join((self.query, self.source, self.target, self.domain))
+        return hashlib.sha256(basis.encode("utf-8")).hexdigest()
+
     def as_dict(self, *, drop_empty: bool = False) -> dict[str, object]:
         """Return a plain dict suitable for json/csv serialisation.
 
         When ``drop_empty=True`` empty strings, empty flag tuples, and
         empty ``extra`` dicts are omitted to keep on-disk output compact.
-        Field iteration order is fixed (no alphabetisation) so JSON
-        diffs stay readable.
+        ``fingerprint`` is always computed and non-empty, so it is never
+        dropped. Field iteration order is fixed (no alphabetisation) so
+        JSON diffs stay readable.
         """
         items: list[tuple[str, object]] = [
             ("severity", self.severity),
@@ -60,6 +82,7 @@ class Finding:
             ("detail", self.detail),
             ("flags", list(self.flags)),
             ("extra", dict(self.extra)),
+            ("fingerprint", self.fingerprint),
         ]
         if drop_empty:
             return {k: v for k, v in items if v not in ("", [], {}, None)}
