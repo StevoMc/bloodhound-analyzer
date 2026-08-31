@@ -678,15 +678,56 @@ def test_the_fixture_column_list_mirrors_the_return_clause() -> None:
     [
         "c.enabled = TRUE",
         "c.name IS NOT NULL",
-        "c.name CONTAINS '.'",
         "c.operatingsystem IS NOT NULL",
     ],
 )
 def test_every_precision_filter_reaches_the_server(clause: str) -> None:
-    """A disabled host, a null name, a non-FQDN placeholder and a null OS are all
-    excluded server-side to bound the row count — none reads the OS *content*, so
-    none is part of the concealment class."""
+    """A disabled host, a null name and a null OS are all excluded server-side to
+    bound the row count — none reads the OS *content*, so none is part of the
+    concealment class.
+
+    ``c.name CONTAINS '.'`` is deliberately absent from this list: unlike
+    stale_accounts/missing_laps (which keep it as their only stub
+    discriminator), it was redundant here and spoofable — see
+    ``test_the_name_dot_gate_is_dropped_but_the_host_discriminator_survives``
+    below.
+    """
     assert clause in statement()
+
+
+def test_the_name_dot_gate_is_dropped_but_the_host_discriminator_survives() -> None:
+    """SAFETY PIN for the ruling that drops ``c.name CONTAINS '.'`` from this
+    query only (kept on stale_accounts / missing_laps, whose dot is their only
+    stub discriminator because they intentionally admit no-OS nodes).
+
+    A homoglyph dot (U+FF0E/U+3002) or a dotless name renders as a real FQDN
+    host while failing a literal ``CONTAINS '.'`` — so an attacker who owns a
+    Computer object could use the dot gate to hide a real EOL host from this
+    query. Here the gate was also redundant: measured live (34 computers, 32
+    with a dot), the 2 dotless computers were also the only 2 with no OS and a
+    sentinel ``lastlogon = -1``, and 0 dotless real hosts existed. Dropping the
+    dot closes the spoofable evasion with zero false positives, because the
+    retained ``operatingsystem IS NOT NULL`` + lastlogon-recency predicates are
+    themselves a non-spoofable host discriminator on this query.
+    """
+    sent = statement()
+    assert "CONTAINS" not in sent
+    assert "c.operatingsystem IS NOT NULL" in sent
+    assert "c.lastlogontimestamp >=" in sent
+    assert "OR c.lastlogon >=" in sent
+
+
+def test_a_dotless_but_active_eol_host_is_now_reachable() -> None:
+    """Before this change, a computer named without a literal ASCII dot — a
+    genuine short-name host, or a spoofed homoglyph-dot evasion — never reached
+    the handler: the Cypher ``CONTAINS '.'`` gate discarded the row
+    server-side, hiding a real EOL host. With the gate gone, the row reaches
+    the handler on the strength of the retained OS/lastlogon predicates alone,
+    and an EOL OS on it is flagged exactly as a dotted name would be.
+    """
+    _, findings, _ = run([tuple_row(name="LEGACYDC", os_name="Windows Server 2003")])
+    assert [f.source for f in findings] == ["LEGACYDC"]
+    assert findings[0].severity == "critical"
 
 
 def test_no_content_pre_filter_narrows_the_scan_on_the_os_string() -> None:

@@ -228,7 +228,6 @@ class UnsupportedOSQuery(BaseQuery):
         MATCH (c:Computer{self.domain_filter})
         WHERE c.enabled = TRUE
           AND c.name IS NOT NULL
-          AND c.name CONTAINS '.'
           AND c.operatingsystem IS NOT NULL
           AND (c.lastlogontimestamp >= {cutoff} OR c.lastlogon >= {cutoff})
         RETURN c.name, c.operatingsystem, c.owned
