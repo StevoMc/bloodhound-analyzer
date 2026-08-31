@@ -22,7 +22,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from py2neo.errors import ServiceUnavailable, TransientError
+from neo4j.exceptions import Neo4jError, ServiceUnavailable
 
 import core
 import main
@@ -42,9 +42,38 @@ _SECRET = "sup3r-s3cret-pw"
 _URL = "bolt://dc01.corp.local:7687"
 
 
-def _transient() -> TransientError:
+def _server_error(code: str, message: str = "boom") -> Neo4jError:
+    """A hydrated ``Neo4jError`` of the subclass ``code`` maps to."""
+    return Neo4jError._hydrate_neo4j(code=code, message=message)
+
+
+def _transient() -> Neo4jError:
     """One statement the server aborted; the connection behind it is fine."""
-    return TransientError("out of memory", "Neo.TransientError.General.OutOfMemoryError")
+    return _server_error("Neo.TransientError.General.OutOfMemoryError", "out of memory")
+
+
+class _Rec:
+    """A driver ``Record``: ``.values()`` is the positional row ``run_query`` yields."""
+
+    def __init__(self, *values: Any) -> None:
+        self._values = list(values)
+
+    def values(self) -> list[Any]:
+        return list(self._values)
+
+
+def _live_conn(monkeypatch: Any) -> tuple[Neo4jConnection, MagicMock]:
+    """A real ``Neo4jConnection`` over a mocked driver, plus the shared session
+    every ``run_query`` call reaches through ``driver.session()``. Set
+    ``session.run.side_effect`` / ``.return_value`` to drive it."""
+    monkeypatch.setattr(neo4j_mod, "GraphDatabase", MagicMock())
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
+    session = MagicMock()
+    ctx = MagicMock()
+    ctx.__enter__.return_value = session
+    ctx.__exit__.return_value = False
+    conn._driver.session.return_value = ctx
+    return conn, session
 
 
 # Every class utils.neo4j raises when the *service* is at fault, not one
@@ -279,22 +308,18 @@ def test_w6_a_rejected_statement_stays_contained(monkeypatch):
     value a clean domain returns. Containment without a record is how a
     statement fault reaches the report as "this query found nothing".
     """
-    from py2neo.errors import Neo4jError
-
-    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
-    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
-    rejected = Neo4jError("Invalid input", "Neo.ClientError.Statement.SyntaxError")
-    conn.graph.run = MagicMock(side_effect=rejected)
+    conn, session = _live_conn(monkeypatch)
+    session.run.side_effect = _server_error(
+        "Neo.ClientError.Statement.SyntaxError", "Invalid input"
+    )
 
     query, _ = _probe(conn)
     assert query.run_query("MATCH bad syntax") == []
-    assert query.failures == [
-        (
-            "statement",
-            "ClientError [Neo.ClientError.Statement.SyntaxError]: "
-            "[Statement.SyntaxError] Invalid input",
-        )
-    ]
+    assert len(query.failures) == 1
+    kind, detail = query.failures[0]
+    assert kind == "statement"
+    assert "CypherSyntaxError [Neo.ClientError.Statement.SyntaxError]" in detail
+    assert "Invalid input" in detail
 
 
 def test_h1_a_transient_statement_fault_is_contained_like_any_other_rejection(monkeypatch):
@@ -306,29 +331,25 @@ def test_h1_a_transient_statement_fault_is_contained_like_any_other_rejection(mo
     discarded every report — 3 statements of 34, no artefacts, exit 1, while the
     operator was told the connection had failed.
     """
-    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
-    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
-    conn.graph.run = MagicMock(side_effect=_transient())
+    conn, session = _live_conn(monkeypatch)
+    session.run.side_effect = _transient()
 
     query, _ = _probe(conn)
     assert query.run_query("MATCH (n) RETURN n") == []
     # Contained, but not invisible: the same [] a clean domain returns, so the
     # abort it must not cause is replaced by a record, not by silence.
-    assert query.failures == [
-        (
-            "statement",
-            "TransientError [Neo.TransientError.General.OutOfMemoryError]: "
-            "[General.OutOfMemoryError] out of memory",
-        )
-    ]
+    assert len(query.failures) == 1
+    kind, detail = query.failures[0]
+    assert kind == "statement"
+    assert "TransientError [Neo.TransientError.General.OutOfMemoryError]" in detail
+    assert "out of memory" in detail
 
 
 def test_h1b_a_lost_connection_is_still_not_contained(monkeypatch):
     """The other half: containing the statement fault must not start containing
     the service failure it was misfiled with."""
-    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
-    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
-    conn.graph.run = MagicMock(side_effect=ServiceUnavailable("Routing table is empty"))
+    conn, session = _live_conn(monkeypatch)
+    session.run.side_effect = ServiceUnavailable("Routing table is empty")
 
     query, _ = _probe(conn)
     with pytest.raises(Neo4jNetworkError):
@@ -342,19 +363,16 @@ def test_h1c_one_transient_statement_does_not_cost_the_other_sixteen_queries(mon
     Both halves in one place — a statement fault is contained, a connection
     failure is not — because either alone is satisfied by the wrong fix.
     """
-    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
-    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
+    conn, session = _live_conn(monkeypatch)
     statements = {"n": 0}
 
-    def _run(_query: str, *_a: Any, **_kw: Any) -> MagicMock:
+    def _run(_query: str, *_a: Any, **_kw: Any) -> list[_Rec]:
         statements["n"] += 1
         if statements["n"] == 3:
             raise _transient()
-        cursor = MagicMock()
-        cursor.to_table.return_value = [["DA@CORP", True]]
-        return cursor
+        return [_Rec("DA@CORP", True)]
 
-    conn.graph.run = MagicMock(side_effect=_run)
+    session.run.side_effect = _run
     sink = FindingSink()
     queries = [Probe(connection=conn, sink=sink, query_name=f"q{i:02d}") for i in range(17)]
 
@@ -374,7 +392,7 @@ def test_h1c_one_transient_statement_does_not_cost_the_other_sixteen_queries(mon
     assert [kind for kind, _ in queries[2].failures] == ["statement"]
 
     # ...and the same loop over a connection failure stops at the first query.
-    conn.graph.run = MagicMock(side_effect=ServiceUnavailable("cluster gone"))
+    session.run.side_effect = ServiceUnavailable("cluster gone")
     with pytest.raises(Neo4jNetworkError):
         for query in queries:
             query.execute()
@@ -388,18 +406,16 @@ def test_h1d_a_contained_fault_is_attributed_to_the_call_that_produced_it(monkey
     nothing and a second call by the same query does not report the first one's
     fault again.
     """
-    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
-    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
-    conn.graph.run = MagicMock(side_effect=_transient())
+    conn, session = _live_conn(monkeypatch)
+    session.run.side_effect = _transient()
     first, _ = _probe(conn, query_name="first")
     second, _ = _probe(conn, query_name="second")
 
     assert first.run_query("MATCH (n) RETURN n") == []
     assert [kind for kind, _ in first.failures] == ["statement"]
 
-    cursor = MagicMock()
-    cursor.to_table.return_value = [["DA@CORP", True]]
-    conn.graph.run = MagicMock(return_value=cursor)
+    session.run.side_effect = None
+    session.run.return_value = [_Rec("DA@CORP", True)]
 
     assert second.run_query("MATCH (n) RETURN n") == [["DA@CORP", True]]
     assert second.failures == []
@@ -411,12 +427,9 @@ def test_h1d_a_contained_fault_is_attributed_to_the_call_that_produced_it(monkey
 def test_h1e_a_contained_faults_record_carries_no_credential(monkeypatch):
     """W12 for the new channel: the rejection text is server-supplied, so it is
     masked by the same call that masks the log."""
-    from py2neo.errors import Neo4jError
-
-    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
-    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
-    conn.graph.run = MagicMock(
-        side_effect=Neo4jError(f"rejected {_SECRET}", "Neo.ClientError.Statement.SyntaxError")
+    conn, session = _live_conn(monkeypatch)
+    session.run.side_effect = _server_error(
+        "Neo.ClientError.Statement.SyntaxError", f"rejected {_SECRET}"
     )
 
     query, _ = _probe(conn)
@@ -494,9 +507,8 @@ def test_w12_a_credentialed_failure_message_never_reaches_a_log_handler(monkeypa
     """W12/A14: utils.neo4j masks its own secrets before raising; pin that the
     masked text is what base.py logs, and that base.py adds nothing back."""
     clear_secrets()
-    monkeypatch.setattr(neo4j_mod, "Graph", MagicMock())
-    conn = Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
-    conn.graph.run = MagicMock(side_effect=ServiceUnavailable(f"auth {_SECRET} refused"))
+    conn, session = _live_conn(monkeypatch)
+    session.run.side_effect = ServiceUnavailable(f"auth {_SECRET} refused")
 
     query, _ = _probe(conn)
     with caplog.at_level(logging.DEBUG):
@@ -513,19 +525,36 @@ def test_w12_a_credentialed_failure_message_never_reaches_a_log_handler(monkeypa
 # ---------------------------------------------------------------------------
 
 
+class _EveryRowFails(Probe):
+    """A query whose handler reads a column no row has: every row fails to
+    render with an allow-listed ``IndexError``. The py2neo ``Record`` slice that
+    once forced this is gone — the driver's rows are plain positional tuples —
+    but the total/partial distinction it exposed still has to hold."""
+
+    def _render(self, row: Sequence[Any]) -> None:
+        _ = row[9]  # IndexError, inside the process_rows allow-list
+
+
+class _FailsOnHostile(Probe):
+    """Renders every row except a single hostile one, which raises."""
+
+    def _render(self, row: Sequence[Any]) -> None:
+        if row[0] == "HOSTILE@CORP":
+            raise ValueError("boom")
+        super()._render(row)
+
+
 def test_b2_a_query_whose_every_row_failed_is_marked_failed_not_empty(capsys):
     """B-2/RISK-2, end to end at the seam the 17 queries actually use.
 
-    ``py2neo.Record`` subclasses ``tuple`` but overrides ``__getitem__``, so the
-    ``row[:N]`` every ``_render`` performs raises ``TypeError`` — which is in
-    the ``process_rows`` allow-list. All 26 live domain-admin rows were dropped
-    one at a time: zero findings, an empty report, exit 0. The allow-list is
-    correct and stays; the missing piece was a total/partial distinction.
+    A renderer that cannot read a row drops it one at a time: 26 live
+    domain-admin rows produced zero findings, an empty report and exit 0. The
+    allow-list is correct and stays; the missing piece was the total/partial
+    distinction, asserted here through the real ``execute`` path.
     """
-    from py2neo.cypher import Record
-
-    rows = [Record(["name", "enabled"], [f"DA{i}@CORP", True]) for i in range(26)]
-    query, sink = _probe(_connection(return_value=rows))
+    rows = [[f"DA{i}@CORP", True] for i in range(26)]
+    sink = FindingSink()
+    query = _EveryRowFails(connection=_connection(return_value=rows), sink=sink)
 
     query.execute()  # the same call path core._run_one uses
 
@@ -534,18 +563,17 @@ def test_b2_a_query_whose_every_row_failed_is_marked_failed_not_empty(capsys):
     assert query.finding_count == 0
     assert query.rows_seen == 26 and query.rows_failed == 26
     # ...and none of that is silent any more:
-    assert query.failures == [("rows", "Probe row: all 26 row(s) failed to render")]
+    assert query.failures == [("rows", "_EveryRowFails row: all 26 row(s) failed to render")]
     assert "incomplete" in out
 
 
 def test_b2b_a_partial_row_failure_is_counted_but_is_not_a_query_failure(capsys):
     """The other side of the line: one hostile name among 25 good rows must not
     mark the query failed, or every real run reports itself incomplete."""
-    from py2neo.cypher import Record
-
     rows: list[Any] = [[f"DA{i}@CORP", True] for i in range(25)]
-    rows.append(Record(["name", "enabled"], ["HOSTILE@CORP", True]))
-    query, sink = _probe(_connection(return_value=rows))
+    rows.append(["HOSTILE@CORP", True])
+    sink = FindingSink()
+    query = _FailsOnHostile(connection=_connection(return_value=rows), sink=sink)
 
     query.execute()
 

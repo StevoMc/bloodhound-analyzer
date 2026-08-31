@@ -136,22 +136,18 @@ def test_p2_a_result_set_where_every_row_failed_is_not_empty(capsys):
     assert "incomplete" in out  # ...it is broken, and says so.
 
 
-def test_p3_real_py2neo_records_slice_and_the_failure_is_surfaced(capsys):
-    """P3/H13/B-2: the exact live shape. ``Record`` subclasses ``tuple`` but
-    overrides ``__getitem__``, so ``row[:2]`` — what every ``_render`` does —
-    raises ``TypeError``, which the allow-list swallows. Reachable through
-    ``utils.neo4j.run_query``'s documented ``list(cursor)`` fallback."""
-    from py2neo.cypher import Record
-
-    rows = [Record(["name", "enabled"], [f"DA{i}@CORP", True]) for i in range(3)]
+def test_p3_a_handler_that_fails_on_every_row_surfaces_a_total_failure(capsys):
+    """P3/H13/B-2: when the per-row handler raises an allow-listed error on
+    every row — a renderer reading a column the row does not have — ``process_rows``
+    swallows each one and surfaces the run as incomplete rather than empty. The
+    driver's rows are plain positional tuples, so the failure is forced by an
+    out-of-range read, not by a slice-hostile row type."""
+    rows = [(f"DA{i}@CORP", True) for i in range(3)]
     seen = []
 
-    # len() and row[i] work on a Record; only the slice raises.
     assert len(rows[0]) == 2 and rows[0][0] == "DA0@CORP"
-    with pytest.raises(TypeError):
-        _ = rows[0][:2]
 
-    stats = process_rows(rows, lambda row: seen.append(row[:2]), min_columns=2, on_empty=None)
+    stats = process_rows(rows, lambda row: seen.append(row[9]), min_columns=2, on_empty=None)
 
     assert seen == []
     assert stats.total_failure is True

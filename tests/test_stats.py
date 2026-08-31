@@ -26,7 +26,6 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from py2neo.cypher import Record
 
 import core
 from queries.stats import (
@@ -690,12 +689,12 @@ def test_an_empty_result_set_reports_no_per_cell_failure() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_real_py2neo_record_rows_are_read_positionally() -> None:
-    """`utils.neo4j` falls back to `list(cursor)`, which yields Records."""
+def test_positional_tuple_rows_are_read_positionally() -> None:
+    """`run_query` yields `record.values()` tuples, read by position."""
     connection = fake_connection(
-        user_row=Record(USER_KEYS, [99, 74, 22, 51, 47, 5, 1, 72, 72, 0, 0]),
-        computer_row=Record(["computers_all", "computers_laps"], [34, 1]),
-        da_row=Record(["c"], [25]),
+        user_row=(99, 74, 22, 51, 47, 5, 1, 72, 72, 0, 0),
+        computer_row=(34, 1),
+        da_row=(25,),
     )
     parsed = totals(render(connection))
     assert parsed["All users"] == 99
@@ -777,7 +776,7 @@ class _HostileRow:
     """A row shape whose ``__getitem__`` fails in a way nothing anticipated."""
 
     def __getitem__(self, index: int) -> object:
-        raise RuntimeError("py2neo hydration blew up")
+        raise RuntimeError("driver hydration blew up")
 
 
 def test_column_swallows_only_the_three_shapes_it_was_written_for() -> None:

@@ -1,21 +1,16 @@
 """Driver-shape parity for the ten row-unpack sites in the batch-D queries.
 
-``utils.neo4j.run_query`` returns two different row shapes. ``cursor.to_table()``
-yields plain tuples; the documented fallback at ``utils/neo4j.py:496``
-(``list(cursor)`` when a cursor exposes no ``to_table``) yields
-:class:`py2neo.cypher.Record`.
+``utils.neo4j.run_query`` yields one row shape today: the ``record.values()``
+list of the official ``neo4j`` driver. A list is positional and slices cleanly,
+which the py2neo ``Record`` this suite once guarded against did not. Every
+``_render`` in these six modules reads positionally, so these tests run each site
+over **both** a ``list`` (the production shape) and a ``tuple`` and assert the two
+are indistinguishable — a regression to ``row[:N]``-that-assumes-a-type, or any
+site that mishandles one container, still fails here.
 
-A ``Record`` subclasses ``tuple`` but overrides ``__getitem__``, so ``len()`` and
-``row[i]`` work while ``row[i:j]`` raises ``TypeError`` — and ``TypeError`` is
-inside the pinned ``utils.row_processor`` allow-list. Every ``_render`` in these
-six modules used to unpack with ``row[:N]``, so on that code path each row failed
-on its own and the section reported nothing. Measured before the fix, with the
-rows below: **0 findings from 12 healthy rows across all six modules.**
-
-Wave 1 took four of these modules to 100% coverage without catching it, because
-every fixture in ``tests/test_domain_admins.py`` and
-``tests/test_timestamp_queries.py`` was a ``list``. These tests therefore run
-each site over **both** shapes and assert the two are indistinguishable.
+Wave 1 took four of these modules to 100% coverage without catching a row-unpack
+defect, because every fixture in ``tests/test_domain_admins.py`` and
+``tests/test_timestamp_queries.py`` was a ``list`` of the same one shape.
 """
 
 from __future__ import annotations
@@ -26,7 +21,6 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from py2neo.cypher import Record
 
 from queries.base import BaseQuery
 from queries.domain_admins import DomainAdminsQuery
@@ -42,16 +36,18 @@ from utils.neo4j import Neo4jConnection
 RECENT_TS = 1700000000
 OLD_TS = 1000000000
 
-# Both shapes ``utils.neo4j.run_query`` can hand a query module.
+# The production shape (``record.values()`` — a list) and a tuple, which every
+# positional unpack site must treat identically.
 SHAPES = ("tuple", "record")
 
 
 def build_row(keys: list[str], values: list[Any], shape: str) -> Any:
-    """One result row in the requested driver shape."""
+    """One result row in the requested container. ``keys`` is unused now that
+    both shapes are positional; it is kept so each call still documents the
+    columns its Cypher RETURNs."""
     if shape == "record":
-        # Record(keys, values) — Record(zip(keys, values)) raises on this
-        # py2neo version, so the two-argument form is the only working one.
-        return Record(keys, values)
+        # What ``run_query`` actually yields: ``neo4j.Record.values()``, a list.
+        return list(values)
     return tuple(values)
 
 

@@ -11,10 +11,10 @@ from __future__ import annotations
 import contextlib
 import io
 from collections.abc import Callable, Sequence
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from py2neo.cypher import Record
 
 from queries.domain_admins import DomainAdminsQuery
 from tests.test_timestamp import HOSTILE_LASTLOGON, case_id, ft
@@ -39,15 +39,15 @@ DA_KEYS = [
 ]
 
 
-def row(name: object, lastlogon: object) -> Record:
+def row(name: object, lastlogon: object) -> Any:
     """A Domain Admin row: name, enabled, hasspn, asrep, unconstrained, ts, owned.
 
-    A real ``py2neo.Record``, not a list: ``utils.neo4j.run_query`` returns
-    Records on its ``list(cursor)`` fallback, and a Record raises ``TypeError``
-    on slicing. Wave 1 built this fixture from lists and so took the module to
-    100% coverage while ``_render``'s ``row[:7]`` dropped every real row.
+    The positional tuple ``utils.neo4j.run_query`` yields (``record.values()``).
+    Wave 1 built this fixture from lists and so took the module to 100% coverage
+    while ``_render``'s ``row[:7]`` dropped every real row of the slice-hostile
+    py2neo ``Record`` this shape replaces.
     """
-    return Record(DA_KEYS, [name, True, False, False, False, lastlogon, False])
+    return (name, True, False, False, False, lastlogon, False)
 
 
 def run_rows(rows: list[object]) -> tuple[DomainAdminsQuery, FindingSink, str]:

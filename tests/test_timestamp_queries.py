@@ -14,7 +14,6 @@ import io
 from unittest.mock import MagicMock
 
 import pytest
-from py2neo.cypher import Record
 
 from queries import krbtgt_password, stale_accounts
 from queries.base import BaseQuery
@@ -46,33 +45,26 @@ def run(query_cls: type[BaseQuery], rows: list[object]) -> tuple[list[Finding], 
     return sink.all(), stdout.getvalue()
 
 
-# Every builder below returns a real ``py2neo.Record``, not a list.
-# ``utils.neo4j.run_query`` yields Records on its ``list(cursor)`` fallback and
-# a Record raises ``TypeError`` on slicing, which ``process_rows`` swallows one
-# row at a time. Wave 1 built these fixtures from lists, which is how all three
-# modules reached 100% coverage while every ``row[:N]`` unpack dropped every
-# real row and reported the domain as clean.
+# Every builder below returns a plain tuple, the row shape
+# ``utils.neo4j.run_query`` now yields (``neo4j.Record.values()``). Wave 1 built
+# these fixtures from lists, which is how all three modules reached 100% coverage
+# while every ``row[:N]`` unpack dropped every real row and reported the domain
+# as clean; a tuple is positional in exactly the same way a real driver row is.
 
 
-def stale_row(lastlogon: object, name: object = "DA@CORP", owned: object = False) -> Record:
+def stale_row(lastlogon: object, name: object = "DA@CORP", owned: object = False) -> tuple:
     """A stale-accounts row: name, lastlogon, enabled, owned."""
-    return Record(
-        ["m.name", "m.lastlogontimestamp", "m.enabled", "m.owned"],
-        [name, lastlogon, True, owned],
-    )
+    return (name, lastlogon, True, owned)
 
 
-def laps_row(lastlogon: object, name: object = "PC1.CORP", owned: object = False) -> Record:
+def laps_row(lastlogon: object, name: object = "PC1.CORP", owned: object = False) -> tuple:
     """A missing-LAPS row: name, operatingsystem, lastlogon, owned."""
-    return Record(
-        ["c.name", "c.operatingsystem", "c.lastlogontimestamp", "c.owned"],
-        [name, "Windows 10", lastlogon, owned],
-    )
+    return (name, "Windows 10", lastlogon, owned)
 
 
-def krbtgt_row(pwdlastset: object, name: object = "KRBTGT@CORP") -> Record:
+def krbtgt_row(pwdlastset: object, name: object = "KRBTGT@CORP") -> tuple:
     """A krbtgt row: name, domain, pwdlastset."""
-    return Record(["u.name", "u.domain", "u.pwdlastset"], [name, "CORP", pwdlastset])
+    return (name, "CORP", pwdlastset)
 
 
 # ---------------------------------------------------------------------------

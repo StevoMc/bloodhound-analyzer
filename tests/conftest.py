@@ -3,7 +3,6 @@
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from py2neo.cypher import Record
 
 from utils.findings import FindingSink
 from utils.formatting import reset_active_query, set_active_query
@@ -97,12 +96,11 @@ class RecordingConnection:
         return self.batches.pop(0) if self.batches else []
 
 
-def neo4j_record(*values: object) -> Record:
-    """A real ``py2neo.cypher.Record``, as ``utils.neo4j`` yields on the
-    ``list(cursor)`` path. Indexes and ``len()`` work; **slicing raises
-    ``TypeError``** — which ``process_rows`` is allowed to swallow, so a
-    render that slices drops every row and reports a clean domain."""
-    return Record([f"c{i}" for i in range(len(values))], list(values))
+def neo4j_record(*values: object) -> tuple:
+    """A row as ``utils.neo4j.run_query`` now yields it: the plain tuple of a
+    ``neo4j.Record.values()``. Indexes, ``len()`` and slicing all work, so a
+    render that slices no longer drops every row."""
+    return tuple(values)
 
 
 @pytest.fixture

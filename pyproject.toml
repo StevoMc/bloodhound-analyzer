@@ -18,9 +18,9 @@ classifiers = [
     "Topic :: Security",
 ]
 dependencies = [
-    "py2neo>=2021.2.4",
     "prettytable>=3.0.0",
     "rich>=14.3.1",
+    "neo4j>=6.3,<7",
 ]
 
 [project.scripts]
@@ -125,7 +125,6 @@ addopts = [
 ]
 filterwarnings = [
     "error",
-    "ignore::DeprecationWarning:py2neo.*",
 ]
 
 # ---------------------------------------------------------------------------

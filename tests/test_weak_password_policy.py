@@ -20,7 +20,6 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from py2neo.cypher import Record
 
 from queries.weak_password_policy import WeakPasswordPolicyQuery
 from utils.findings import Finding, FindingSink
@@ -42,8 +41,8 @@ def tuple_row(
     return (name, second, owned, fourth)
 
 
-def record_row(columns: list[str], *values: object) -> Record:
-    return Record(columns, list(values))
+def record_row(columns: list[str], *values: object) -> tuple:
+    return tuple(values)
 
 
 def section_connection(answers: dict[str, Any] | None = None) -> MagicMock:
