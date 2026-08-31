@@ -120,6 +120,74 @@ def test_domain_compromise_edges_are_recorded_critical(run_query_class, edge):
     assert finding.extra["label"] == "ACL abuse path"
 
 
+def test_add_key_credential_link_edge_is_critical(run_query_class):
+    """``AddKeyCredentialLink`` lets the source shadow-credential the target
+    for Kerberos PKINIT — equivalent to a password reset. Rendered by the
+    same untyped ``allShortestPaths((g)-[r]->(u))`` sweep as every other ACL
+    edge, so it must be in ``CRITICAL_ACL_EDGES`` or it renders as "info" and
+    ``--fail-on critical`` never trips on it."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "DST@CORP.LOCAL",
+        "AddKeyCredentialLink",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        None,
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    (finding,) = sink.all()
+    assert finding.severity == "critical"
+    assert finding.extra["label"] == "ACL abuse path"
+
+
+def test_read_gmsa_password_edge_is_critical(run_query_class):
+    """``ReadGMSAPassword`` hands the source the gMSA's current password
+    blob outright — as directly compromising as ``DCSync``."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "DST@CORP.LOCAL",
+        "ReadGMSAPassword",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        None,
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    (finding,) = sink.all()
+    assert finding.severity == "critical"
+    assert finding.extra["label"] == "ACL abuse path"
+
+
+def test_generic_all_edge_is_not_critical(run_query_class):
+    """``GenericAll`` is intentionally excluded from ``CRITICAL_ACL_EDGES``
+    (it is not itself domain compromise on an arbitrary object) and must stay
+    "info" — pins that the addition of ``AddKeyCredentialLink`` /
+    ``ReadGMSAPassword`` did not accidentally widen the set further."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "DST@CORP.LOCAL",
+        "GenericAll",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        None,
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    (finding,) = sink.all()
+    assert finding.severity == "info"
+    assert finding.extra["label"] == "ACL exposure"
+
+
 def test_add_member_onto_domain_admins_is_critical(run_query_class):
     """``AddMember`` matters only for what it targets.
 

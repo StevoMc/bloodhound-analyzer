@@ -85,5 +85,7 @@ CRITICAL_ACL_EDGES = frozenset(
         "GetChanges",
         "AddAllowedToAct",
         "AllExtendedRights",
+        "AddKeyCredentialLink",
+        "ReadGMSAPassword",
     }
 )
