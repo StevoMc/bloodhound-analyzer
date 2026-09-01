@@ -166,11 +166,11 @@ def test_owned_badge_has_no_escape_when_color_is_disabled() -> None:
         colors.configure("always", stream=None)
 
 
-def test_owned_badge_is_red_and_other_flags_are_yellow_when_color_is_enabled() -> None:
+def test_owned_badge_is_yellow_like_other_flags_when_color_is_enabled() -> None:
     """Companion to the disabled-color regression above: with colour enabled,
-    OWNED must still carry ``C.RED`` and a non-OWNED flag must carry
-    ``C.YELLOW`` — proving the fix routes colour through ``C`` rather than
-    merely deleting the escape."""
+    OWNED renders in ``C.YELLOW`` — the same colour as every other flag, and
+    NOT ``C.RED`` — proving the badge routes colour through ``C`` (rather than
+    merely deleting the escape) and that OWNED carries no red override."""
     import utils.colors as colors
     from utils.formatting import format_flags
 
@@ -178,7 +178,8 @@ def test_owned_badge_is_red_and_other_flags_are_yellow_when_color_is_enabled() -
     try:
         owned_out = format_flags(["OWNED"])
         other_out = format_flags(["SPN"])
-        assert colors.C.RED in owned_out
+        assert colors.C.YELLOW in owned_out
+        assert colors.C.RED not in owned_out
         assert colors.C.YELLOW in other_out
     finally:
         colors.configure("always", stream=None)

@@ -131,21 +131,18 @@ def capture_finding(
 # Flag rendering (single source of truth)
 # ---------------------------------------------------------------------------
 
-# Per-flag color overrides. Anything not listed defaults to YELLOW.
-# Values are ``C`` attribute *names*, resolved via getattr() at call time
-# (not the color value itself) — C.RED/C.YELLOW are rebound by
-# utils.colors.configure() after import, so storing the resolved value here
-# would freeze it at import time and never observe later --color/NO_COLOR
-# changes.
-_FLAG_COLORS: dict[str, str] = {
-    "OWNED": "RED",
-}
+# Per-flag color overrides (``C`` attribute *names*, resolved via getattr() at
+# call time — never the resolved value: C.RED/C.YELLOW are rebound by
+# utils.colors.configure() after import, so a stored value would freeze at
+# import and ignore later --color/NO_COLOR changes). No overrides currently —
+# every flag, OWNED included, renders in the default YELLOW.
+_FLAG_COLORS: dict[str, str] = {}
 
 
 def format_flags(flags: Sequence[str] | None) -> str:
     """Render flags as a leading-space ``[FLAG] [FLAG]…`` ANSI string.
 
-    * ``OWNED`` is red; all other flags are yellow.
+    * All flags render in yellow.
     * Items already starting with ``[`` are passed through verbatim
       (used historically for pre-bracketed labels).
     * ``None`` / empty input → ``""``.
