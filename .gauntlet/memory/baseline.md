@@ -343,3 +343,14 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
 - **Live-gate any tuning.** The detection was validated live (40 findings, diverse primitives, no
   benign-edge dominance); a future edge-set / hop-cap change must re-run the live precision gate and
   break criticals down by edge type before merge (`[[validate-detections-on-live-graph]]`).
+
+## BloodHound CE representation — owned & tier-0 are LABELS (do not regress)
+
+- **This tool targets BloodHound CE.** CE records node markings as **labels** `Tag_<Name>`, NOT legacy
+  boolean properties. Owned = label `:Tag_Owned`; Tier-0 also carries label `:Tag_Tier_Zero` (alongside
+  `system_tags CONTAINS 'admin_tier_0'`). The legacy `owned=true` property is **never** set by CE.
+- **Owned reads must use `(:Tag_Owned) OR (coalesce(.owned,false)=true)`** (`fece4df`, `OWNED_TAG_LABEL`
+  in constants). Verified live: 5 `:Tag_Owned` nodes, 0 legacy `owned=true`. A future query that flags
+  owned must use this superset, as literal Cypher (keep D9 green — no interpolated call).
+- Tier-0 detection via `system_tags CONTAINS 'admin_tier_0'` (∪ RID 512/519/544) is validated (280
+  nodes); `:Tag_Tier_Zero` is the parallel label channel.

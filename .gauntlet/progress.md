@@ -997,3 +997,18 @@ Live precision gate: **40** findings (18 ≤2 hops, 22 at 3; 27 users / 13 group
 (AdminTo 28 / AllowedToDelegate 25 / DCSync / GenericAll / ReadGMSAPassword / …) — **no over-fire
 class**; `critical_total` **352 → 392** (informational 273 unchanged); exit 2; 0 credential leak. Suite
 2903 → **2926**. Merged ff-only, pushed. Deferred: `--owned-from-file`.
+
+## Fix — BloodHound CE owned marks (`:Tag_Owned`) (2026-09-01)
+
+User marked a node owned; it never showed. Root cause: BloodHound CE records owned as the node label
+`:Tag_Owned` (not the legacy `owned=true` the tool read), so OWNED flags never fired on a CE graph.
+Builder → blind critic, orchestrator-reverified + live gate. Details in
+`.gauntlet/rounds/owned-fix-critic.md`.
+
+| Item | Verdict | Outcome |
+| --- | --- | --- |
+| owned reads recognize `:Tag_Owned` (tool-wide) | PASS | `fece4df`. `(:Tag_Owned) OR (owned=true)` across tier_zero_reach + privilege_escalation + acl_analysis; literal Cypher (D9 untouched). |
+
+Live gate: NOPREAUTH (owned, non-Tier-0, enabled) now `[OWNED]` + sorts first; owned Tier-0/disabled
+(FABIAN/ANDY/TOM/WALTER) correctly excluded; `critical_total` **392 / 273 unchanged**; exit 2; 0 leak.
+Suite 2926 → **2930**. Merged ff-only `9bb2a8f → fece4df`, pushed. Deferred: `[OWNED]`-badge colour honouring `--color`.
