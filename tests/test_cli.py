@@ -913,3 +913,54 @@ def test_list_queries_needs_no_password(monkeypatch):
     args = cli.parse_args()
 
     assert args.list_queries is True
+
+
+# ---------------------------------------------------------------------------
+# Guard: terminal-only actions reject report flags
+# (mechanism: cli._reject_reports_on_terminal_actions)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "report_flags",
+    [
+        ["-r", "json"],
+        ["-o", "somedir"],
+        ["-oA", "scan"],
+    ],
+    ids=["report", "output-dir", "output-all"],
+)
+@pytest.mark.parametrize(
+    "action_flag",
+    ["-l", "--list-queries"],
+    ids=["list-domains", "list-queries"],
+)
+def test_terminal_action_rejects_report_flags(monkeypatch, capsys, action_flag, report_flags):
+    """Mechanism: _reject_reports_on_terminal_actions runs before report
+    normalisation, so a terminal action (-l/--list-domains or --list-queries)
+    combined with any report request (-r/-o/-oA) must raise a clean
+    parser.error instead of silently discarding the report flags."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, [action_flag, *report_flags])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "does not produce reports" in err
+
+
+@pytest.mark.parametrize(
+    "action_flag, attr",
+    [("-l", "list_domains"), ("--list-queries", "list_queries")],
+    ids=["list-domains", "list-queries"],
+)
+def test_terminal_action_alone_still_succeeds(monkeypatch, action_flag, attr):
+    """A terminal action with no report flags at all must be unaffected by
+    the new guard."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    monkeypatch.delenv("BLOODHOUND_PASSWORD_FILE", raising=False)
+    _set_argv(monkeypatch, [action_flag])
+
+    args = cli.parse_args()
+
+    assert getattr(args, attr) is True
