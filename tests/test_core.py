@@ -149,6 +149,44 @@ def test_list_domains_prints_results(fake_connection, capsys):
     assert "DEV.LOCAL" in out
 
 
+def test_list_domains_strips_the_domain_name_escape_when_color_is_disabled(fake_connection, capsys):
+    """Regression for a raw ``\\033[92m`` literal that bypassed utils.colors
+    entirely: unlike every other coloured line, it stayed green no matter what
+    ``--color``/``NO_COLOR`` resolved to. Mechanism under test: the line now
+    reads ``C.GREEN``/``C.RESET``, so ``configure("never", ...)`` rebinding
+    those to "" must strip it, exactly like every other C.*-routed line."""
+    import utils.colors as colors
+
+    colors.configure("never", stream=None)
+    try:
+        fake_connection.run_query.return_value = [["CORP.LOCAL"]]
+        analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+        analyzer.list_domains()
+        out = capsys.readouterr().out
+        assert "CORP.LOCAL" in out
+        assert "\033" not in out
+        assert "\x1b" not in out
+    finally:
+        colors.configure("always", stream=None)
+
+
+def test_list_domains_colors_the_domain_name_when_color_is_enabled(fake_connection, capsys):
+    """Companion to the disabled-color regression above: with colour enabled
+    the domain name must still carry C.GREEN/C.RESET, proving the fix routes
+    color through utils.colors rather than merely deleting the escape."""
+    import utils.colors as colors
+
+    colors.configure("always", stream=None)
+    try:
+        fake_connection.run_query.return_value = [["CORP.LOCAL"]]
+        analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+        analyzer.list_domains()
+        out = capsys.readouterr().out
+        assert f"{colors.C.GREEN}CORP.LOCAL{colors.C.RESET}" in out
+    finally:
+        colors.configure("always", stream=None)
+
+
 # ===========================================================================
 # §3.8 — the seam between base.py and core.py. ADDITIVE only: core.py belongs
 # to Wave 3. These pin what base.py now guarantees at that boundary, and

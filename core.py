@@ -228,7 +228,7 @@ class BloodHoundAnalyzer:
 
         for domain_name in sorted(collected | named):
             note = "" if domain_name in collected else "  (no collected objects)"
-            print(f"[+] Domain name: \033[92m{domain_name}\033[0m{note}")
+            print(f"[+] Domain name: {C.GREEN}{domain_name}{C.RESET}{note}")
         return True
 
     # ------------------------------------------------------------------
