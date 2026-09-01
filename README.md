@@ -8,7 +8,7 @@ delegation, DCSync rights, LAPS coverage, stale accounts, weak password
 policy, Tier-0 sessions, and more).
 
 Findings are emitted to stdout (with ANSI colours) and can additionally be
-exported as **txt / md / csv / json** reports.
+exported as **txt / md / csv / json / html / sarif** reports.
 
 ## Requirements
 
@@ -76,7 +76,7 @@ Key flags:
 - `-d/--domain DOMAIN`  Restrict queries to a single AD domain (UPPERCASE)
 - `--heavy`             Enable expensive queries (ACL graphs, etc.)
 - `--limit N` / `--no-limit`   Per-section row cap (default 50)
-- `--report {txt,csv,md,json}` (repeatable) Write report files
+- `--report {txt,csv,md,json,html,sarif}` (repeatable) Write report files
 - `--output-dir DIR`    Where to write reports (default `./bh-report-<UTC>`)
 - `--quiet`             Suppress stdout (reports still written)
 - `--fail-on {never,critical,any}` Exit code policy for CI integration
