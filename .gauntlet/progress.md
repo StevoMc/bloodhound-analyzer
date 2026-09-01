@@ -962,3 +962,23 @@ gate. Details in `.gauntlet/rounds/wave5-round1-critic.md`.
 Live gate: `critical_total` 214 → **352** (93 ADCS escalation + 33 ADCS control + 16 secret-reads +
 the reclassified ACL edges — all real paths previously invisible); exit 2; SARIF valid; **0 credential
 leak**. Suite 2720 → **2847**.
+
+## Wave 6 — CLI & terminal quick-win bundle (2026-09-01)
+
+The brainstorm's follow-up: with the detection surface closed, ship the low-risk usability cluster an
+operator hits every run. Five items, one workstream (`wave6-quickwins` off `master` `3cdebd7`), each
+builder → blind critic, orchestrator-reverified + live gate. Details in
+`.gauntlet/rounds/wave6-round1-critic.md`.
+
+| Item | Verdict | Outcome |
+| --- | --- | --- |
+| 1 docs honesty | PASS | `6263e4a`. `-r`/`-oA` help + README name html+sarif; `'all'` = all six. No behaviour change. |
+| 5 duration line | PASS | `c305a20`. Terminal summary prints `meta.duration_seconds`; suppressed under `--quiet`. |
+| 2 `--color`/TTY | PASS | `cf95b65`. `--color=auto\|always\|never` + isatty; `NO_COLOR` still wins. |
+| 3 `--list-queries`+`--only`/`--skip` | PASS | `72f950c`. Offline listing; registry-validated; **no silent false-green** (drop a critical under a gate → exit 3). |
+| 4 action guard | PASS | `8ccaecf`. `-l`/`--list-queries` + `-r/-o/-oA` now errors. |
+| 2b hardcoded-ANSI sweep | PASS | `5da4a04`. Orchestrator sweep found 3 raw colour literals bypassing `--color`; routed through `C.*`. |
+
+Live gate: `critical_total` **352** / informational **273** — identical to `master` (no detection
+regression); exit 2; piped stdout ANSI-free where master leaked; **0 credential leak**. Suite 2847 →
+**2903**. Merged ff-only `3cdebd7 → 5da4a04`, pushed.

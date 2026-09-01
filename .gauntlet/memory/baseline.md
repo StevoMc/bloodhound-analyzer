@@ -308,3 +308,23 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   `(query,source,target,domain)` fallback (`3be5482`) — same forgeable-name lesson as the RID work;
   SARIF 2.1.0 reporter with `partialFingerprints` (`bc9d4cd`). **Hygiene:** `rich` dropped (unused;
   `eff2036`); the two Java-only RID regex constants marked Cypher-only (`5d03644`).
+
+## Wave 6 — CLI & terminal quick-wins (do not regress)
+
+- **False-green guard (`72f950c`) — a real defence.** `--only`/`--skip` selection is legitimate, but a
+  selection that drops a **critical** query under `--fail-on` (critical|any) must not certify clean:
+  `core._warn_incomplete_selection` records incompleteness through the existing `_run_errors` →
+  `ReportSummary.complete` → `main._exit_code_for` == **3** channel, warns on stderr, and records the
+  excluded set in the report meta. A future selection/gate change must regression-test this (exit 3,
+  never a clean 0/2).
+- **Colour invariant (`cf95b65` + `5da4a04`).** All colour flows through `C.*`/`color()`, governed at
+  runtime by `colors.configure(mode, stream)` (`--color=auto|always|never` + TTY autodetect). `NO_COLOR`
+  in the env **always wins**, even over `--color=always` (no-color.org). Do **not** reintroduce raw
+  `\033[..m` colour literals — they ignore `--color`/`NO_COLOR`/TTY. (The ANSI-*stripping* regexes in
+  `utils/reporters/*` and `queries/unsupported_os.py` are the neutralisation defence — untouched.)
+- **`--list-queries` is offline** — a registry read that opens no `Neo4jConnection` and resolves no
+  password; it must stay connection-free. `--only`/`--skip` names are validated against the registry at
+  parse time (`cli._query_selection`) and are classified as non-credential user input in `main`'s
+  redaction meta-field set.
+- **Docs match code:** `-r all` / `-oA` write all **six** formats (txt,csv,md,json,html,sarif); help +
+  README say so.
