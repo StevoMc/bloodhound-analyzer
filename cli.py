@@ -452,8 +452,25 @@ def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser)
     args.report = list(_REPORT_FORMATS)
 
 
+def _reject_reports_on_terminal_actions(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> None:
+    """-l/--list-domains and --list-queries exit before any reporter runs, so
+    a report flag alongside them would silently do nothing. Catch that here,
+    on the raw (pre-normalisation) values, rather than let it evaporate."""
+    wants_report = args.report or args.output_dir is not None or args.output_all is not None
+    if not wants_report:
+        return
+    if args.list_domains:
+        parser.error("-l/--list-domains does not produce reports; drop -r/-o/-oA")
+    if args.list_queries:
+        parser.error("--list-queries does not produce reports; drop -r/-o/-oA")
+
+
 def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Apply cross-argument validation and normalise the namespace."""
+    _reject_reports_on_terminal_actions(args, parser)
+
     # --no-limit collapses --limit to None for downstream consumers.
     if args.no_limit:
         args.limit = None

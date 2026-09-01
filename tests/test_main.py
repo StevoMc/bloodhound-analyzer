@@ -2049,16 +2049,20 @@ def test_main_emits_the_legacy_stdout_json(monkeypatch, capsys, stub_analyzer):
 # ===========================================================================
 # Wave 3 MEDIUM 3 — --list-domains writes no report, so the empty-dir guard
 # must not govern it (it does on HEAD; it did not on master)
+#
+# Superseded by wave 6 ITEM 4: combining --list-domains with a report flag no
+# longer reaches the empty-dir guard (or the database) at all — it fails fast
+# in cli._reject_reports_on_terminal_actions, before the report request's
+# silent discard the wave 3 fix below used to leave in place.
 # ===========================================================================
 
 
-def test_list_domains_still_works_with_a_non_empty_output_dir(monkeypatch, tmp_path, stub_analyzer):
-    """Measured against master: ``--list-domains -r json -o <non-empty>`` was
-    exit 0 and listed every domain; resolving the report directory before
-    connecting made it exit 1 on a directory nothing would be written to — and
-    ``--list-domains`` is exactly where an unmatched ``--domain`` sends the
-    operator next.
-    """
+def test_list_domains_rejects_a_report_flag(monkeypatch, tmp_path, stub_analyzer):
+    """Measured against master: ``--list-domains -r json -o <non-empty>`` used
+    to exit 0, list every domain, and silently drop the report request on the
+    floor with no signal to the operator. ITEM 4 turns that into a clean
+    parser error raised before the directory — empty or otherwise — is ever
+    inspected, or anything connects."""
     out = tmp_path / "out"
     out.mkdir()
     (out / "existing.txt").write_text("x", encoding="utf-8")
@@ -2068,19 +2072,28 @@ def test_list_domains_still_works_with_a_non_empty_output_dir(monkeypatch, tmp_p
         ["bhqc", "-p", _SECRET, "--list-domains", "--report", "json", "-o", str(out)],
     )
 
-    assert main.main() == 0
-    stub_analyzer.list_domains.assert_called_once()
+    with pytest.raises(SystemExit) as excinfo:
+        main.main()
+
+    assert excinfo.value.code == 2
+    stub_analyzer.ctor.assert_not_called()
+    stub_analyzer.list_domains.assert_not_called()
     # The directory is untouched: nothing written, nothing overwritten.
     assert [p.name for p in out.iterdir()] == ["existing.txt"]
 
 
-def test_list_domains_creates_no_report_directory(monkeypatch, tmp_path, stub_analyzer):
-    """The related LOW: ``--list-domains -r json`` used to create and abandon an
-    empty ``bh-report-<UTC>Z``. Master created it only at write time."""
+def test_list_domains_with_report_flag_creates_no_report_directory(
+    monkeypatch, tmp_path, stub_analyzer
+):
+    """Companion to the above: the rejection happens before any directory —
+    including a fresh ``bh-report-<UTC>Z`` — is ever created."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--list-domains", "--report", "json"])
 
-    assert main.main() == 0
+    with pytest.raises(SystemExit) as excinfo:
+        main.main()
+
+    assert excinfo.value.code == 2
     assert list(tmp_path.iterdir()) == []
 
 
