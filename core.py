@@ -42,6 +42,31 @@ class ScopeProbeError(Exception):
         self.kind = kind
 
 
+# The query named for the false-green guard's own record, the same way
+# ``_SCOPE_PROBE`` names the domain-scope probe: an incompleteness the run
+# itself introduced needs a query identity in ``errors()``/``attempted`` that
+# no registered query answers for, or its cause is unnamed in every report.
+_QUERY_SELECTION_GUARD = "query_selection_guard"
+
+
+def list_queries() -> None:
+    """Print every registered query, its name, and its critical/heavy flags.
+
+    A pure registry read (``queries/_registry.py``'s ``all_queries``/
+    ``critical_queries``/``heavy_queries``) — unlike
+    :meth:`BloodHoundAnalyzer.list_domains`, this opens no
+    :class:`~utils.neo4j.Neo4jConnection` and needs no credentials, so
+    ``--list-queries`` can run before either exists.
+    """
+    print_title("Registered queries")
+    critical = set(critical_queries())
+    heavy = set(heavy_queries())
+    for name in all_queries():
+        crit = "yes" if name in critical else "no "
+        hvy = "yes" if name in heavy else "no"
+        print(f"[+] {name:<28} critical={crit} heavy={hvy}")
+
+
 class BloodHoundAnalyzer:
     """Orchestrates all registered analysis queries."""
 
@@ -87,6 +112,12 @@ class BloodHoundAnalyzer:
         # answer travels into every report, not just onto a stdout line that
         # --quiet and -r json both swallow.
         self.domain_filter_state = SCOPE_UNFILTERED
+        # Selection record: set by run_analysis from --only/--skip, for the
+        # same reason — every report must say what subset the gate actually
+        # saw, not just a stderr line --quiet swallows.
+        self.selected_only: tuple[str, ...] = ()
+        self.selected_skip: tuple[str, ...] = ()
+        self.excluded_critical: tuple[str, ...] = ()
         self._run_errors: list[QueryError] = []
         critical_set = set(critical_queries())
         self.queries: dict[str, BaseQuery] = {
@@ -255,24 +286,106 @@ class BloodHoundAnalyzer:
         print(f"  {C.YELLOW}[!] Domain scope: {headline}{C.RESET} {detail}")
 
     # ------------------------------------------------------------------
-    def _plan(self, heavy: bool) -> list[str]:
-        """Query names in execution order: critical first, then the rest."""
+    def _plan(
+        self,
+        heavy: bool,
+        *,
+        only: tuple[str, ...] | None = None,
+        skip: tuple[str, ...] | None = None,
+    ) -> list[str]:
+        """Query names in execution order: critical first, then the rest.
+
+        ``only``/``skip`` filter the candidate list — intersection for
+        ``only``, removal for ``skip`` — *after* the critical-first / heavy
+        ordering is built, so whatever survives keeps that same ordering
+        rather than however the caller happened to spell the selection.
+        """
         critical = set(critical_queries())
         heavy_set = set(heavy_queries())
-        return list(critical_queries()) + [
+        plan = list(critical_queries()) + [
             name
             for name in self.queries
             if name not in critical and name != _STATS_QUERY and (heavy or name not in heavy_set)
         ]
+        if only is not None:
+            only_set = set(only)
+            plan = [name for name in plan if name in only_set]
+        if skip is not None:
+            skip_set = set(skip)
+            plan = [name for name in plan if name not in skip_set]
+        return plan
 
-    def run_analysis(self, heavy: bool = False) -> None:
+    def _warn_incomplete_selection(self, plan: list[str], *, gated: bool) -> None:
+        """Record and, if gated, guard against a selection that dropped criticals.
+
+        NO SILENT FALSE-GREEN: ``--only``/``--skip`` is a legitimate way to run
+        a quick, targeted check, but a selection that drops a critical query
+        must not let ``--fail-on critical`` (or ``any``) certify a clean gate
+        it never actually evaluated. Reuses the run's existing incompleteness
+        channel (``_run_errors`` -> ``errors()`` -> ``ReportSummary.complete``)
+        rather than a parallel one: a critical exclusion under a live gate is
+        recorded exactly like an aborted or failed query, so every reporter
+        that already renders ``errors`` shows it and ``main._exit_code_for``
+        already refuses exit 0/2 for it via ``not report.complete``.
+        """
+        if not (self.selected_only or self.selected_skip):
+            return
+        self.excluded_critical = tuple(c for c in critical_queries() if c not in plan)
+        if not gated:
+            return
+        detail = (
+            f" Excluded critical: {', '.join(self.excluded_critical)}."
+            if self.excluded_critical
+            else ""
+        )
+        logger.warning(
+            "Query selection (--only/--skip) is active with --fail-on set: this "
+            "run does not check the whole graph, so a clean gate here is not a "
+            "clean-domain result.%s",
+            detail,
+        )
+        if self.excluded_critical:
+            n = len(self.excluded_critical)
+            # Appended to ``attempted`` too, same as ``_SCOPE_PROBE``: an error
+            # whose query is in no attempt makes "X of Y attempted" overcount
+            # failures against attempts in every reporter that renders it.
+            self.attempted.append(_QUERY_SELECTION_GUARD)
+            self._run_errors.append(
+                QueryError(
+                    query=_QUERY_SELECTION_GUARD,
+                    kind="scoped",
+                    message=(
+                        f"--only/--skip excluded {n} critical "
+                        f"quer{'y' if n == 1 else 'ies'} "
+                        f"({', '.join(self.excluded_critical)}) from a gated run "
+                        "(--fail-on); these totals cannot certify the whole graph."
+                    ),
+                )
+            )
+
+    def run_analysis(
+        self,
+        heavy: bool = False,
+        *,
+        only: tuple[str, ...] | None = None,
+        skip: tuple[str, ...] | None = None,
+        gated: bool = False,
+    ) -> None:
         """Run every registered query.
 
         Args:
             heavy: When ``True``, also include queries flagged as heavy.
+            only: Restrict the plan to these query names (intersection).
+            skip: Remove these query names from the plan.
+            gated: Whether ``--fail-on`` will apply a threshold to this run's
+                totals — governs the false-green guard in
+                :meth:`_warn_incomplete_selection`.
         """
         self.domain_filter_state = self.check_domain_scope()
-        plan = self._plan(heavy)
+        self.selected_only = tuple(only) if only else ()
+        self.selected_skip = tuple(skip) if skip else ()
+        plan = self._plan(heavy, only=only, skip=skip)
+        self._warn_incomplete_selection(plan, gated=gated)
         for position, name in enumerate(plan):
             if not self._run_guarded(name):
                 remaining = plan[position + 1 :]

@@ -100,6 +100,8 @@ def _args(**overrides) -> argparse.Namespace:
         "heavy": False,
         "no_limit": False,
         "limit": 100,
+        "only": None,
+        "skip": None,
         "fail_on": "never",
     }
     base.update(overrides)
@@ -873,6 +875,47 @@ def test_main_list_domains_short_circuits(monkeypatch, stub_analyzer):
     stub_analyzer.run_analysis.assert_not_called()
 
 
+def test_main_list_queries_short_circuits_before_connecting(monkeypatch, stub_analyzer, capsys):
+    """Mechanism: --list-queries returns before BloodHoundAnalyzer() is ever
+    constructed — the constructor is what opens the Neo4j connection — and
+    needs no -p/password source at all.
+    """
+    monkeypatch.delenv("BLOODHOUND_PASSWORD", raising=False)
+    monkeypatch.delenv("BLOODHOUND_PASSWORD_FILE", raising=False)
+    monkeypatch.setattr(sys, "argv", ["bhqc", "--list-queries"])
+
+    assert main.main() == 0
+
+    stub_analyzer.ctor.assert_not_called()
+    out = capsys.readouterr().out
+    assert "dcsync" in out
+    assert "critical=" in out
+
+
+def test_main_threads_only_skip_and_gated_into_run_analysis(monkeypatch, stub_analyzer):
+    """Mechanism: --only/--skip/--fail-on reach core.run_analysis verbatim —
+    dropping any one of the three from the call in main() passes ``_report()``
+    (a clean summary) through unaffected but fails this assertion."""
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bhqc", "-p", _SECRET, "--only", "dcsync,rbcd", "--fail-on", "critical"],
+    )
+    assert main.main() == 0
+    _, kwargs = stub_analyzer.run_analysis.call_args
+    assert kwargs["only"] == ("dcsync", "rbcd")
+    assert kwargs["skip"] is None
+    assert kwargs["gated"] is True
+
+
+def test_main_gated_is_false_under_the_default_fail_on_never(monkeypatch, stub_analyzer):
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--skip", "laps"])
+    assert main.main() == 0
+    _, kwargs = stub_analyzer.run_analysis.call_args
+    assert kwargs["skip"] == ("laps",)
+    assert kwargs["gated"] is False
+
+
 @pytest.mark.parametrize(
     ("bolt_url", "url_secret", "cli_secret"),
     [
@@ -1333,6 +1376,22 @@ def test_run_meta_roundtrips_through_report_summary():
     report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=meta)
     assert report.meta is not None
     assert report.meta.bolt_url == "bolt://host:7687"
+
+
+def test_build_run_meta_carries_the_query_selection(monkeypatch):
+    """Mechanism: --only/--skip land on RunMeta.only/skip, sourced straight
+    from args like domain_filter/heavy/limit — not derived after the fact."""
+    monkeypatch.setattr(sys, "argv", ["bhqc"])
+    meta = main._build_run_meta(_args(only=("dcsync", "rbcd"), skip=("laps",)), 0.0)
+    assert meta.only == ("dcsync", "rbcd")
+    assert meta.skip == ("laps",)
+
+
+def test_build_run_meta_selection_defaults_to_empty(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["bhqc"])
+    meta = main._build_run_meta(_args(), 0.0)
+    assert meta.only == ()
+    assert meta.skip == ()
 
 
 # ---------------------------------------------------------------------------

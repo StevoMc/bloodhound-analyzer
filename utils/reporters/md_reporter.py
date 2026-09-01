@@ -121,6 +121,8 @@ def _meta_section(report: ReportSummary) -> list[str]:
         ("Domain filter", m.domain_filter or "(none)"),
         ("Heavy", "yes" if m.heavy else "no"),
         ("Limit", "none" if m.limit is None else str(m.limit)),
+        ("Only", ", ".join(m.only)),
+        ("Skip", ", ".join(m.skip)),
         ("Host", m.host),
     ]
     out = ["## Run metadata", "", "| Field | Value |", "|---|---|"]

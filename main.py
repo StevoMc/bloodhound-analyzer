@@ -24,7 +24,7 @@ from urllib.parse import unquote
 
 from cli import __version__ as _CLI_VERSION
 from cli import parse_args
-from core import BloodHoundAnalyzer
+from core import BloodHoundAnalyzer, list_queries
 from utils.colors import C
 from utils.colors import configure as _configure_colors
 from utils.findings import ReportSummary, RunMeta
@@ -433,8 +433,11 @@ def _redact_argv(argv: Sequence[str], secrets: Sequence[str] = ()) -> list[str]:
 # logger name, "7687" ate the port, and the hostname ate ``host`` and every path
 # in the log — the exact fields an operator reads during triage.
 #
-# Free-form user input, blind-replaced by value.
-_USER_INPUT_META_FIELDS = frozenset({"domain_filter", "heavy", "limit"})
+# Free-form user input, blind-replaced by value. ``only``/``skip`` are tuples
+# drawn from the query registry — cli._query_selection rejects anything not
+# already a registered name — so, like ``heavy``/``limit``, they cannot carry
+# a credential; classified here on the same "came from an argument" basis.
+_USER_INPUT_META_FIELDS = frozenset({"domain_filter", "heavy", "limit", "only", "skip"})
 # User input whose credential is removed *structurally* at construction —
 # ``sanitize_url`` for ``bolt_url``, ``_redact_argv`` for ``argv`` — keeping the
 # scheme, host, port and path byte-exact. Blind replacement on top would protect
@@ -490,6 +493,8 @@ def _build_run_meta(args, started_at: float) -> RunMeta:
         domain_filter=args.domain or "",
         heavy=bool(args.heavy),
         limit=None if args.no_limit else int(args.limit),
+        only=tuple(args.only) if args.only else (),
+        skip=tuple(args.skip) if args.skip else (),
         host=host,
         argv=tuple(_redact_argv(sys.argv, secrets)),
     )
@@ -550,6 +555,15 @@ def main():
         # terminal stream, not yet wrapped by _TeeStdout below, so isatty()
         # reflects what the process is actually attached to.
         _configure_colors(args.color, stream=sys.stdout)
+
+        if args.list_queries:
+            # Registry-only and offline: cli.parse_args() never resolved a
+            # password for this flag (args.password may still be unset), and
+            # nothing below this line may run before returning — no secrets to
+            # register, no log file, no Neo4jConnection.
+            list_queries()
+            return 0
+
         # Teach every log handler both resolved credentials — the one the CLI
         # resolved and the one embedded in the bolt URL — before anything can
         # log.
@@ -600,7 +614,12 @@ def main():
                 # connection reported an empty database as a fact.
                 return 0 if analyzer.list_domains() else 1
 
-            analyzer.run_analysis(heavy=args.heavy)
+            analyzer.run_analysis(
+                heavy=args.heavy,
+                only=args.only,
+                skip=args.skip,
+                gated=args.fail_on != "never",
+            )
             analyzer.print_stats()
             analyzer.print_summary()
 
