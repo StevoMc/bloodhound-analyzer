@@ -1020,3 +1020,33 @@ at import (before `colors.configure()` rebinds `C.*`); other flags read `C.YELLO
 fine. Builder → blind critic (mutation kill), live-verified. `c65f0d5`: store the C attribute name and
 `getattr(C, …)` at call time. Piped `[OWNED]` now carries no ANSI under `--color auto`; red only under
 `--color always`. Suite 2930 → **2932**. Merged ff-only `2790478 → c65f0d5`, pushed.
+
+## Feature — 5-tier severity model + --min-severity (2026-09-02)
+
+The 2-tier {critical, info} model was re-tiering nothing: hygiene, inventory and expected-privilege all
+landed as `critical` or `info`, so a run emitted ~665 undifferentiated findings ("a DA has admin rights"
+noise). User asked for a full **Critical / High / Medium / Low / Informational** scale so findings map to
+report severities, shown severity-first with `--min-severity` to filter on demand (nothing dropped).
+
+Built with a *more-thorough* Gauntlet workflow (`wf_5632c6b4-d0d`): 2 staged builders (core opus,
+per-query sonnet) → 6 blind adversarial critics (distinct lenses) → refute-verify each blocking finding
+→ fix → full-suite gate + a completeness critic. The completeness critic caught csv/md/txt reporters
+never migrated (json/html/sarif were); a follow-up fix-builder + a second blind critic closed those and
+found the last residual — the `meta.json` sidecar `totals` was still 2-tier (`writer.py`, fixed + golden
+pin updated by the orchestrator, mutation-proved to bite).
+
+| Item | Verdict | Outcome |
+| --- | --- | --- |
+| 5-tier core + CLI + all 6 reporters + per-query mapping | PASS | `c5b85ef`. Suite 2932 → **3016**; ruff/format/mypy clean. |
+
+Live precision gate (BHCE ref, read-only, `-H`): **critical 392 → 67** (adcs_escalation 30, tier_zero_reach
+≤2h 18, priv_esc ≤2h 8, read/sync/dump secrets 10, dcsync 1 — all genuine domain-takeover). Splits fired:
+**acl_analysis 187 → 17 high + 170 info**, rbcd 1 high + 58 info, unconstrained 1 high + 3 info (DC expected),
+domain_admins 26 → info, hygiene (stale 54 / missing_laps 31 / pw-never-expires 30) → low, protected_users
+23 → medium. **ADCS rolled up 91 rows → 30 findings, one per principal, 0 dups.** `--min-severity high`
+trims the terminal to Critical+High while reports stay complete; `--fail-on high` → exit 2, `never` → 0;
+**0 credential leak**; `master` untouched (`c05c9eb`). SCHEMA_VERSION 2 → 3 + README migration note.
+
+Deferred/unchanged (deliberate, documented): privilege_escalation computer→computer AdminTo stays CRITICAL;
+unsupported_os ESU-only stays INFO (ESU = still patched); guest_account is MEDIUM only when enabled (disabled
+→ info, which also fixed a prior `--fail-on critical` false-trip on hardened domains).

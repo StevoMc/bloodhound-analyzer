@@ -361,3 +361,15 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   module-level constant/dict that stores a `C.*` VALUE at import freezes it and bypasses `--color`.
   `_FLAG_COLORS` did this for `OWNED` (fixed `c65f0d5`: store the attribute NAME, `getattr(C, …)` at
   call time). Read `C.*` at call time only; a codebase sweep for module-scope `= …C.<X>` must stay empty.
+
+## Severity model — 5 tiers, and --min-severity must never move the exit code (do not regress)
+
+- Findings carry one of **critical | high | medium | low | info** (`SEVERITY_ORDER` in `utils/findings.py`);
+  an unknown severity sorts LAST, never as critical (`_SEVERITY_RANK_UNKNOWN`). `@register_query(critical=…)`
+  is the EXECUTION tier (does the query run before `--heavy`), NOT finding severity — never conflate them.
+- `--min-severity` filters the **terminal display only**. Structured reports (json/html/sarif/csv/md/txt +
+  `meta.json` sidecar) ALWAYS contain every finding, and `--fail-on` ALWAYS evaluates the complete totals —
+  a display filter must never create a false-green gate. Pinned by `test_min_severity_never_moves_the_exit_code`
+  (`tests/test_main.py`); reverting it so `_exit_code_for` honours the filter fails the test.
+- Every reporter surfaces all five tiers; `meta.json` `totals` too (`writer.py`). SARIF: critical/high→error,
+  medium→warning, low/info→note. SCHEMA_VERSION is **3** (was 2). A new reporter/summary must not undercount.
