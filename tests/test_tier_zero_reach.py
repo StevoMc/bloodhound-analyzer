@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from queries._registry import all_queries, critical_queries, heavy_queries
+from queries.constants import OWNED_TAG_LABEL
 from queries.tier_zero_reach import TierZeroReachQuery
 from utils.findings import Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
@@ -230,3 +231,18 @@ def test_a_rejected_domain_filter_never_reaches_cypher() -> None:
     """REG: the ``_DOMAIN_FILTER_RE`` allow-list still guards this module."""
     with pytest.raises(ValueError):
         statement(domain_filter='EVIL"} OR 1=1 //')
+
+
+def test_owned_recognises_the_ce_tag_owned_label_and_the_legacy_property() -> None:
+    """Mechanism: BloodHound CE marks owned with a ``:Tag_Owned`` node label,
+    not the legacy ``owned = true`` property (0 live nodes carry the property).
+    The returned ``owned`` boolean is the superset of both — NOPREAUTH@PHANTOM.CORP
+    is ``:Tag_Owned`` and appeared here unflagged before this widening.
+
+    Mutation target: dropping the ``s:Tag_Owned`` branch fails this test, and
+    dropping the ``coalesce(s.owned, ...)`` legacy fallback fails it too.
+    """
+    assert OWNED_TAG_LABEL == "Tag_Owned"
+    stmt = statement()
+    # Built from the constant so a rename in one place without the other fails.
+    assert f"s:{OWNED_TAG_LABEL} OR coalesce(s.owned, false) = true" in stmt

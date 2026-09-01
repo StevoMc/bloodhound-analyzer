@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from queries.constants import OWNED_TAG_LABEL
 from queries.privilege_escalation import HighPrivilegeChainQuery
 from utils.findings import Finding, FindingSink, ReportSummary
 from utils.formatting import reset_active_query, set_active_query
@@ -285,3 +286,44 @@ def test_a_declined_row_does_not_reach_the_persisted_artefacts(tmp_path: Path) -
     (summary_row,) = payload["queries"]
     assert summary_row["count"] == summary_row["critical"] + summary_row["info"]
     assert summary_row["count"] == len(payload["findings"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Cypher-text contract: owned recognises the BloodHound CE ``:Tag_Owned`` label
+# ---------------------------------------------------------------------------
+
+
+def statements() -> list[str]:
+    """Every Cypher statement ``execute()`` sends, in order (mocked DB)."""
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = []
+    query = HighPrivilegeChainQuery(connection=connection, domain_filter="")
+    with contextlib.redirect_stdout(io.StringIO()):
+        query.execute()
+    return [call.args[0] for call in connection.run_query.call_args_list]
+
+
+def test_admin_to_owned_recognises_tag_owned_label_and_legacy_property() -> None:
+    """The AdminTo section (index 1) both EXCLUDES a ``:Tag_Owned`` target and
+    RETURNs a CE-aware owned boolean for the source.
+
+    BloodHound CE records owned as the label, not the legacy property, so the
+    exclusion must drop label-owned targets and the ``owned`` column must fire
+    on either representation. Mutation target: removing the ``Tag_Owned`` branch
+    of either predicate fails this; the legacy ``coalesce(...owned...)`` fallback
+    must also stay (0 live CE nodes carry the property, but a Legacy graph does).
+    """
+    assert OWNED_TAG_LABEL == "Tag_Owned"
+    admin_to = statements()[1]
+    # Target exclusion widened to the label, legacy ``= false`` conjunct kept.
+    assert f"NOT target:{OWNED_TAG_LABEL}" in admin_to
+    assert "coalesce(target.owned, false) = false" in admin_to
+    # Returned owned boolean is the CE-aware superset for the source ``c``.
+    assert f"(c:{OWNED_TAG_LABEL} OR coalesce(c.owned, false) = true)" in admin_to
+
+
+def test_generic_all_owned_recognises_tag_owned_label_and_legacy_property() -> None:
+    """The GenericAll section (index 2) RETURNs a CE-aware owned boolean for the
+    source ``u``: the ``:Tag_Owned`` label OR the legacy ``owned = true``."""
+    generic_all = statements()[2]
+    assert f"(u:{OWNED_TAG_LABEL} OR coalesce(u.owned, false) = true)" in generic_all
