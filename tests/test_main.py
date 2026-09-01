@@ -1012,6 +1012,44 @@ def test_main_connection_error_returns_one(monkeypatch, capsys):
     assert "Failed to connect" in capsys.readouterr().err
 
 
+def test_main_connection_error_message_carries_no_ansi_when_color_never(monkeypatch, capsys):
+    """Regression for a raw \\033[91m literal that bypassed utils.colors
+    entirely: this message stayed red no matter what --color/NO_COLOR
+    resolved to, unlike every other coloured line. Mechanism under test: the
+    line now reads C.RED/C.RESET, so --color never rebinding those to ""
+    must strip it end-to-end through main()."""
+    from utils.neo4j import Neo4jConnectionError
+
+    monkeypatch.setattr(
+        main,
+        "BloodHoundAnalyzer",
+        MagicMock(side_effect=Neo4jConnectionError("refused")),
+    )
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--color", "never"])
+    assert main.main() == 1
+    err = capsys.readouterr().err
+    assert "Failed to connect" in err
+    assert "\033[" not in err, err
+    assert "\x1b[" not in err, err
+
+
+def test_main_connection_error_message_carries_ansi_when_color_always(monkeypatch, capsys):
+    """Companion to the disabled-color regression above: with --color always
+    the message must still carry C.RED/C.RESET, proving the fix routes color
+    through utils.colors rather than merely deleting the escape."""
+    from utils.neo4j import Neo4jConnectionError
+
+    monkeypatch.setattr(
+        main,
+        "BloodHoundAnalyzer",
+        MagicMock(side_effect=Neo4jConnectionError("refused")),
+    )
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--color", "always"])
+    assert main.main() == 1
+    err = capsys.readouterr().err
+    assert "\033[91m[!] Failed to connect to Neo4j. Run with --debug for details.\033[0m" in err
+
+
 def test_main_unexpected_error_does_not_leak_details(monkeypatch, capsys, stderr_log):
     monkeypatch.setattr(
         main,
@@ -1025,6 +1063,40 @@ def test_main_unexpected_error_does_not_leak_details(monkeypatch, capsys, stderr
     assert "Unexpected error" in logged
     assert "RuntimeError" in logged
     assert _SECRET not in logged
+
+
+def test_main_unexpected_error_message_carries_no_ansi_when_color_never(monkeypatch, capsys):
+    """Regression for a raw \\033[91m literal that bypassed utils.colors
+    entirely: this message stayed red no matter what --color/NO_COLOR
+    resolved to, unlike every other coloured line. Mechanism under test: the
+    line now reads C.RED/C.RESET, so --color never rebinding those to ""
+    must strip it end-to-end through main()."""
+    monkeypatch.setattr(
+        main,
+        "BloodHoundAnalyzer",
+        MagicMock(side_effect=RuntimeError(f"boom {_SECRET}")),
+    )
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--color", "never"])
+    assert main.main() == 1
+    err = capsys.readouterr().err
+    assert "unexpected error occurred" in err
+    assert "\033[" not in err, err
+    assert "\x1b[" not in err, err
+
+
+def test_main_unexpected_error_message_carries_ansi_when_color_always(monkeypatch, capsys):
+    """Companion to the disabled-color regression above: with --color always
+    the message must still carry C.RED/C.RESET, proving the fix routes color
+    through utils.colors rather than merely deleting the escape."""
+    monkeypatch.setattr(
+        main,
+        "BloodHoundAnalyzer",
+        MagicMock(side_effect=RuntimeError(f"boom {_SECRET}")),
+    )
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--color", "always"])
+    assert main.main() == 1
+    err = capsys.readouterr().err
+    assert "\033[91m[!] An unexpected error occurred. Run with --debug for details.\033[0m" in err
 
 
 def test_main_connection_error_is_not_logged_with_credentials(monkeypatch, stderr_log):

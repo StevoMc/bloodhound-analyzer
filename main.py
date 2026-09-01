@@ -654,7 +654,7 @@ def main():
         # utils.neo4j already sanitises; redact again so a future raiser cannot regress this.
         logger.error(f"Connection Error: {redact(str(e))}")
         print(
-            "\n\033[91m[!] Failed to connect to Neo4j. Run with --debug for details.\033[0m",
+            f"\n{C.RED}[!] Failed to connect to Neo4j. Run with --debug for details.{C.RESET}",
             file=sys.stderr,
         )
         return 1
@@ -666,7 +666,7 @@ def main():
     except Exception:
         logger.exception("Unexpected error")
         print(
-            "\n\033[91m[!] An unexpected error occurred. Run with --debug for details.\033[0m",
+            f"\n{C.RED}[!] An unexpected error occurred. Run with --debug for details.{C.RESET}",
             file=sys.stderr,
         )
         return 1
