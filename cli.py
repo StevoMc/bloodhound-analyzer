@@ -276,7 +276,7 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         metavar="FMT",
         help=(
             f"write a report file. Repeatable. choices: "
-            f"{{{','.join(_REPORT_CHOICES)}}} ('all' = txt+csv+md+json)"
+            f"{{{','.join(_REPORT_CHOICES)}}} ('all' = txt+csv+md+json+html+sarif)"
         ),
     )
     out.add_argument(
@@ -294,9 +294,9 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         default=None,
         metavar="BASENAME",
         help=(
-            "nmap-style: write all formats as <BASENAME>.{txt,md,json} and "
-            "<BASENAME>-*.csv. BASENAME may be a path. Mutually exclusive "
-            "with -r/--report and -o/--output-dir."
+            "nmap-style: write all six formats as <BASENAME>.{txt,md,json,"
+            "html,sarif} and <BASENAME>-*.csv. BASENAME may be a path. "
+            "Mutually exclusive with -r/--report and -o/--output-dir."
         ),
     )
     out.add_argument(
