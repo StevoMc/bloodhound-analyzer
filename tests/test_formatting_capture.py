@@ -137,3 +137,48 @@ def test_it_returns_a_real_bool_so_extra_fields_stay_json_clean() -> None:
     """``extra["target_admincount"]`` is serialised into every report format."""
     assert type(flag_is_set(1)) is bool
     assert type(flag_is_set("x")) is bool
+
+
+# ---------------------------------------------------------------------------
+# format_flags — OWNED colour must resolve at call time, not freeze at import
+# ---------------------------------------------------------------------------
+
+
+def test_owned_badge_has_no_escape_when_color_is_disabled() -> None:
+    """Regression: ``_FLAG_COLORS`` used to store the *value* of ``C.RED``,
+    captured once at import time (when colour defaults on). ``configure()``
+    later rebinds ``C.RED``/``C.YELLOW`` in place, but the frozen dict entry
+    never saw that rebind, so ``[OWNED]`` leaked a raw ``\\033[91m`` even with
+    colour disabled. The fix stores the attribute *name* ("RED") and resolves
+    it via ``getattr(C, ...)`` inside ``format_flags`` at call time, so it
+    always reads the current ``C.RED`` — same mechanism as every other flag,
+    which already read ``C.YELLOW`` at call time via ``.get(flag, C.YELLOW)``.
+    """
+    import utils.colors as colors
+    from utils.formatting import format_flags
+
+    colors.configure("never", stream=io.StringIO())
+    try:
+        out = format_flags(["OWNED"])
+        assert "\033" not in out
+        assert "\x1b" not in out
+    finally:
+        colors.configure("always", stream=None)
+
+
+def test_owned_badge_is_red_and_other_flags_are_yellow_when_color_is_enabled() -> None:
+    """Companion to the disabled-color regression above: with colour enabled,
+    OWNED must still carry ``C.RED`` and a non-OWNED flag must carry
+    ``C.YELLOW`` — proving the fix routes colour through ``C`` rather than
+    merely deleting the escape."""
+    import utils.colors as colors
+    from utils.formatting import format_flags
+
+    colors.configure("always", stream=io.StringIO())
+    try:
+        owned_out = format_flags(["OWNED"])
+        other_out = format_flags(["SPN"])
+        assert colors.C.RED in owned_out
+        assert colors.C.YELLOW in other_out
+    finally:
+        colors.configure("always", stream=None)
