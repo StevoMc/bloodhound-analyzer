@@ -829,6 +829,37 @@ def test_main_quiet_suppresses_the_duration_line(monkeypatch, capsys, stub_analy
     assert capsys.readouterr().out == ""
 
 
+def test_main_color_auto_emits_no_ansi_on_a_non_tty_stdout(monkeypatch, capsys, stub_analyzer):
+    # Core mechanism: main() wires args.color into colors.configure(stream=
+    # sys.stdout) before any query output. Under capsys, stdout.isatty() is
+    # False, so the "auto" default (colour was previously import-time-only,
+    # with no isatty check at all) must print no escape codes.
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
+    assert main.main() == 0
+    out = capsys.readouterr().out
+    assert "\033[" not in out, out
+
+
+def test_main_color_always_emits_ansi_on_a_non_tty_stdout(monkeypatch, capsys, stub_analyzer):
+    # Core mechanism: --color=always bypasses TTY-detection, wired all the
+    # way through main() -> colors.configure() -> the C.* constants that
+    # print_banner() uses.
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--color", "always"])
+    assert main.main() == 0
+    out = capsys.readouterr().out
+    assert "\033[" in out, out
+
+
+def test_main_no_color_env_overrides_color_always(monkeypatch, capsys, stub_analyzer):
+    # BASELINE DEFENCE (no-color.org precedence): NO_COLOR must win over
+    # --color=always end-to-end through main(), not just inside configure().
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--color", "always"])
+    assert main.main() == 0
+    out = capsys.readouterr().out
+    assert "\033[" not in out, out
+
+
 def test_main_maps_critical_findings_to_exit_two(monkeypatch, stub_analyzer):
     stub_analyzer.summary_data.return_value = _report(critical=1)
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--fail-on", "critical"])

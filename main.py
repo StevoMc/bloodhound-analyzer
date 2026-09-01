@@ -26,6 +26,7 @@ from cli import __version__ as _CLI_VERSION
 from cli import parse_args
 from core import BloodHoundAnalyzer
 from utils.colors import C
+from utils.colors import configure as _configure_colors
 from utils.findings import ReportSummary, RunMeta
 from utils.formatting import print_banner
 from utils.neo4j import Neo4jConnectionError
@@ -544,6 +545,11 @@ def main():
     log_handler: logging.Handler | None = None
     try:
         args = parse_args()
+        # Before any query output, so every line printed after this — banner
+        # included — respects --color/NO_COLOR. sys.stdout here is the real
+        # terminal stream, not yet wrapped by _TeeStdout below, so isatty()
+        # reflects what the process is actually attached to.
+        _configure_colors(args.color, stream=sys.stdout)
         # Teach every log handler both resolved credentials — the one the CLI
         # resolved and the one embedded in the bolt URL — before anything can
         # log.
