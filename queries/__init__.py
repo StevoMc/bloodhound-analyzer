@@ -27,6 +27,7 @@ from queries.read_secret import (  # noqa: F401
 from queries.spn_privileges import SPNPrivilegesQuery  # noqa: F401
 from queries.stale_accounts import StaleAccountsQuery  # noqa: F401
 from queries.stats import StatsQuery  # noqa: F401
+from queries.tier_zero_reach import TierZeroReachQuery  # noqa: F401
 from queries.tier_zero_sessions import TierZeroSessionsQuery  # noqa: F401
 from queries.unconstrained_delegation import UnconstrainedDelegationQuery  # noqa: F401
 from queries.unsupported_os import UnsupportedOSQuery  # noqa: F401
@@ -54,6 +55,7 @@ __all__ = [
     "StaleAccountsQuery",
     "StatsQuery",
     "SyncLAPSPasswordQuery",
+    "TierZeroReachQuery",
     "TierZeroSessionsQuery",
     "UnconstrainedDelegationQuery",
     "UnsupportedOSQuery",

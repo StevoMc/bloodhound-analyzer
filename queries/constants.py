@@ -89,3 +89,45 @@ CRITICAL_ACL_EDGES = frozenset(
         "ReadGMSAPassword",
     }
 )
+
+# BloodHound Enterprise stamps Tier-0 ("admin tier 0") principals with this
+# token inside the space/comma-separated ``system_tags`` string. Matched with
+# ``CONTAINS`` — never equality — since the field can hold several tags.
+TIER0_SYSTEM_TAG = "admin_tier_0"
+
+# Edges an attacker can traverse to escalate privilege or move laterally toward
+# a Tier-0 principal. ``MemberOf`` is included so a control edge can extend
+# through group membership to reach Tier-0; a path built *only* of ``MemberOf``
+# is existing group membership rather than an attack, and the caller excludes
+# that case separately (``any(rel ... type(rel) <> 'MemberOf')``).
+ESCALATION_EDGES = (
+    "AdminTo",
+    "CanRDP",
+    "CanPSRemote",
+    "ExecuteDCOM",
+    "AllowedToDelegate",
+    "AllowedToAct",
+    "AddMember",
+    "AddSelf",
+    "GenericAll",
+    "GenericWrite",
+    "WriteDacl",
+    "WriteOwner",
+    "Owns",
+    "ForceChangePassword",
+    "AddKeyCredentialLink",
+    "WriteSPN",
+    "ReadGMSAPassword",
+    "SyncLAPSPassword",
+    "HasSIDHistory",
+    "DCSync",
+    "GetChanges",
+    "GetChangesAll",
+    "MemberOf",
+)
+
+# Pipe-joined alternation for a Cypher variable-length relationship pattern,
+# e.g. ``-[:AdminTo|CanRDP|...|MemberOf*1..3]->``. CYPHER-only: this is a
+# relationship-type alternation for ``=~``-free ``[:a|b|c]`` syntax, not a
+# Python regex.
+ESCALATION_EDGES_RE = "|".join(ESCALATION_EDGES)
