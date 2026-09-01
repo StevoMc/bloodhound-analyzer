@@ -67,5 +67,6 @@ class ASRepRoastQuery(BaseQuery):
             name,
             enabled=enabled,
             flags=flags,
+            severity="high",
             detail="" if isinstance(enabled, bool) else "enabled state unknown",
         )

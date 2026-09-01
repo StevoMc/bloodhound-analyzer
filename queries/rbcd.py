@@ -109,6 +109,9 @@ class RBCDQuery(BaseQuery):
             source=str(m_name),
             target=str(n_name),
             flags=flags or None,
+            # An actually-configured RBCD edge: the source can already
+            # impersonate any principal to the target.
+            severity="high",
             detail="AllowedToAct",
             extra=_object_ids(row[4], row[5]),
             increment=False,
@@ -138,6 +141,9 @@ class RBCDQuery(BaseQuery):
             source=str(m_name),
             target=str(n_name),
             flags=flags or None,
+            # Holds the write primitive only — RBCD is not actually
+            # configured yet, unlike the "abuse" section above.
+            severity="info",
             detail=str(rel_type) if rel_type else "",
             extra=_object_ids(row[5], row[6]),
             increment=False,

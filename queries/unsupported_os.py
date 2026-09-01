@@ -270,7 +270,12 @@ class UnsupportedOSQuery(BaseQuery):
             if flag_is_set(owned):
                 flags.append("OWNED")
             if tier(row) == "critical":
-                print_critical("Unsupported OS", source=name, flags=flags)
+                # HIGH, not CRITICAL: an EOL host is a real exposure but is
+                # not, by itself, the confirmed domain-compromise path a
+                # CRITICAL finding reports elsewhere. ESU-only hosts below
+                # keep their own, lower INFO tier — the two are deliberately
+                # not the same severity (see the module docstring).
+                print_critical("Unsupported OS", source=name, flags=flags, severity="high")
             else:
                 print_finding(
                     "OS out of mainstream support (ESU only)",

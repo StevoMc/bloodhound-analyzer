@@ -150,6 +150,9 @@ class TxtReporter(Reporter):
             _status_line(report),
             *_scope_line(report),
             f"Critical findings: {report.critical_total}",
+            f"High findings: {report.high_total}",
+            f"Medium findings: {report.medium_total}",
+            f"Low findings: {report.low_total}",
             f"Informational findings: {report.info_total}",
             f"Queries with findings: {len(report.queries)}",
             "",
@@ -161,11 +164,15 @@ class TxtReporter(Reporter):
         if not report.queries:
             lines.append("  (no findings recorded)")
         else:
-            lines.append(f"  {'Severity':<10} {'Query':<28} {'Crit':>5} {'Info':>5} {'Total':>6}")
+            lines.append(
+                f"  {'Severity':<10} {'Query':<28} {'Crit':>5} {'High':>5} "
+                f"{'Med':>5} {'Low':>5} {'Info':>5} {'Total':>6}"
+            )
             for row in report.queries:
                 lines.append(
                     f"  {_one_line(row.severity):<10} {_one_line(row.query):<28} "
-                    f"{row.critical:>5} {row.info:>5} {row.count:>6}"
+                    f"{row.critical:>5} {row.high:>5} {row.medium:>5} "
+                    f"{row.low:>5} {row.info:>5} {row.count:>6}"
                 )
         lines.append("")
         if report.findings:

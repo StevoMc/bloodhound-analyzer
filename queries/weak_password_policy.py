@@ -80,6 +80,7 @@ class WeakPasswordPolicyQuery(BaseQuery):
                 f"{obj_type} DontReqPreAuth",
                 source=name,
                 flags=flags or None,
+                severity="medium",
             )
 
         self.process_rows(
@@ -109,6 +110,7 @@ class WeakPasswordPolicyQuery(BaseQuery):
                 "Password never expires",
                 source=name,
                 flags=flags or None,
+                severity="low",
             )
 
         self.process_rows(

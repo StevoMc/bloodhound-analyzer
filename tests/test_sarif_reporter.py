@@ -113,6 +113,23 @@ def test_critical_maps_to_error_and_info_to_note(tmp_path):
     assert by_msg["info"] == "note"
 
 
+def test_five_tier_severity_maps_onto_three_sarif_levels(tmp_path):
+    """critical/high -> error, medium -> warning, low/info -> note. The middle
+    three tiers are new; pin the whole map so a later edit cannot quietly send a
+    'high' to 'note' or a 'medium' off the warning rung."""
+    findings = tuple(
+        Finding(query="q", severity=sev, title=sev, source="S")
+        for sev in ("critical", "high", "medium", "low", "info")
+    )
+    doc = _write(tmp_path, _summary(*findings))
+    by_msg = {r["message"]["text"]: r["level"] for r in doc["runs"][0]["results"]}
+    assert by_msg["critical"] == "error"
+    assert by_msg["high"] == "error"
+    assert by_msg["medium"] == "warning"
+    assert by_msg["low"] == "note"
+    assert by_msg["info"] == "note"
+
+
 def test_ruleid_is_query_and_fingerprint_carried(tmp_path):
     f = Finding(
         query="dcsync",

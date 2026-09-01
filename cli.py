@@ -397,10 +397,25 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
     )
     behav.add_argument(
         "--fail-on",
-        choices=("never", "critical", "any"),
+        choices=("never", "critical", "high", "medium", "low", "any"),
         default="never",
         metavar="LEVEL",
-        help="exit-code policy: never | critical | any (default: never)",
+        help=(
+            "exit-code policy: never | critical | high | medium | low | any "
+            "(default: never). A tier trips exit 2 on any finding at that tier "
+            "or above (critical > high > medium > low > info); 'any' trips on "
+            "any finding, 'never' on none."
+        ),
+    )
+    behav.add_argument(
+        "--min-severity",
+        choices=("critical", "high", "medium", "low", "info"),
+        default="info",
+        metavar="LEVEL",
+        help=(
+            "hide terminal findings below this tier (default: info = show all). "
+            "Display only: on-disk reports and --fail-on always see every finding."
+        ),
     )
     # Hidden legacy flag — kept for backward compatibility, deprecated.
     behav.add_argument(

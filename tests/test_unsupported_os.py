@@ -727,7 +727,7 @@ def test_a_dotless_but_active_eol_host_is_now_reachable() -> None:
     """
     _, findings, _ = run([tuple_row(name="LEGACYDC", os_name="Windows Server 2003")])
     assert [f.source for f in findings] == ["LEGACYDC"]
-    assert findings[0].severity == "critical"
+    assert findings[0].severity == "high"
 
 
 def test_no_content_pre_filter_narrows_the_scan_on_the_os_string() -> None:
@@ -796,9 +796,9 @@ def test_real_record_rows_produce_findings() -> None:
     assert "PC2.CORP.LOCAL" in stdout
 
 
-def test_findings_are_critical_and_carry_the_os_as_a_flag() -> None:
+def test_findings_are_high_severity_and_carry_the_os_as_a_flag() -> None:
     _, findings, _ = run([tuple_row(os_name="Windows Server 2003", owned=True)])
-    assert findings[0].severity == "critical"
+    assert findings[0].severity == "high"
     assert list(findings[0].flags) == ["Windows Server 2003", "OWNED"]
 
 
@@ -820,7 +820,7 @@ def test_the_two_tiers_are_reported_from_one_pass() -> None:
         ]
     )
     assert [(f.source, f.severity) for f in findings] == [
-        ("PC1.CORP.LOCAL", "critical"),
+        ("PC1.CORP.LOCAL", "high"),
         ("PC2.CORP.LOCAL", "info"),
     ]
     assert query.finding_count == 2
@@ -833,7 +833,7 @@ def test_the_reported_flag_is_the_raw_value_not_the_normalised_string() -> None:
     operator has to recognise, not the canonical form the pattern matched."""
     raw = "Ｗｉｎｄｏｗｓ XP"
     _, findings, _ = run([tuple_row(os_name=raw)])
-    assert findings[0].severity == "critical"
+    assert findings[0].severity == "high"
     assert list(findings[0].flags) == [raw]
     assert findings[0].flags[0] != _normalise(raw)
 

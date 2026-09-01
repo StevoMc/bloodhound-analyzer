@@ -18,11 +18,17 @@ draws two kinds of relationship a red-team cares about:
 The two live in one module but as two queries: :class:`ADCSEscalationQuery`
 consumes the composite ESC* edges over laps.py's ``allShortestPaths`` shape (an
 untyped source, so a Computer that holds the right is a source too), and
-:class:`ADCSControlQuery` matches the single-hop control edges directly. Both
-are *critical* — severity is fixed at the render call site, as read_secret.py
-does it, so a query misfiled into the info tier cannot silently demote an ADCS
-path — and each finding's ``detail`` carries the *specific* edge (from
-``type(...)``) so a grouped query still names exactly which relationship fired.
+:class:`ADCSControlQuery` matches the single-hop control edges directly.
+Severity is fixed at the render call site, as read_secret.py does it, so a
+query misfiled into a lower execution tier cannot silently demote an ADCS
+finding: escalation is *critical* (an already-abusable domain-compromise
+path), control is *high* (a primitive an attacker chains *into* one). Each
+finding's ``detail`` carries the *specific* edge (from ``type(...)``) so a
+grouped query still names exactly which relationship fired.
+:class:`ADCSEscalationQuery` additionally rolls its rows up per SOURCE
+principal — one finding listing every ESC technique that principal has,
+instead of one finding per (principal, technique) pair — fingerprinted on the
+source's ``objectid`` so a rename or an added technique never forks it.
 
 **Explicitly out of scope:** this module does not compute ESC1 (or any ESC) from
 raw ``CertTemplate`` properties — ``enrolleeSuppliesSubject`` + a client-auth
@@ -43,12 +49,13 @@ name is a false negative, never a false positive on attacker-controlled text.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from queries._registry import register_query
 from queries.base import BaseQuery
 from utils.colors import C
-from utils.formatting import flag_is_set, print_relationship_row
+from utils.formatting import flag_is_set, format_flags, print_relationship_row
 
 
 def _edge_extra(
@@ -93,6 +100,10 @@ class _ADCSQuery(BaseQuery):
     LABEL: str = ""
     #: Per-query remediation guidance, carried into every finding's ``extra``.
     REMEDIATION: str = ""
+    #: Finding tier for every row this query renders (fixed at the call site,
+    #: not inherited from ``self.severity``, so a query misfiled into a lower
+    #: execution tier cannot silently demote the finding).
+    SEVERITY: str = "critical"
 
     def _scan(self, query: str) -> None:
         self.process_rows(
@@ -131,10 +142,62 @@ class _ADCSQuery(BaseQuery):
             source_flags=source_flags,
             target_flags=target_flags or None,
             label_color=C.RED,
-            severity="critical",
+            severity=self.SEVERITY,
             detail=str(rel_type),
             extra=_edge_extra(rel_type, admincount, u_objectid, self.REMEDIATION),
         )
+
+
+@dataclass
+class _EscalationAccumulator:
+    """Every ESC* edge seen so far for one source principal.
+
+    One accumulator per distinct source (``g.name``), built while the raw
+    rows stream in and rendered as a single finding once the scan completes —
+    the roll-up that turns ~91 (principal x technique) rows into ~18
+    per-principal findings without losing which techniques fired.
+    """
+
+    g_owned: object
+    g_objectid: object
+    techniques: list[str] = field(default_factory=list)
+    targets: list[str] = field(default_factory=list)
+    target_admincount: bool = False
+    target_owned: bool = False
+    edges: list[dict[str, object]] = field(default_factory=list)
+    _seen_edges: set[tuple[str, str]] = field(default_factory=set)
+
+    def add(
+        self,
+        rel_type: object,
+        u_name: object,
+        admincount: object,
+        u_owned: object,
+        u_objectid: object,
+    ) -> None:
+        rel = str(rel_type)
+        if rel not in self.techniques:
+            self.techniques.append(rel)
+        target = str(u_name)
+        if target not in self.targets:
+            self.targets.append(target)
+        if flag_is_set(admincount):
+            self.target_admincount = True
+        if flag_is_set(u_owned):
+            self.target_owned = True
+        # ``allShortestPaths`` can hand back the same (technique, target) pair
+        # more than once (a diamond in the graph, or two paths that agree past
+        # the first hop); the detail list must not repeat an edge it already
+        # has.
+        edge_key = (rel, target)
+        if edge_key in self._seen_edges:
+            return
+        self._seen_edges.add(edge_key)
+        edge: dict[str, object] = {"technique": rel, "target": target}
+        if u_objectid is not None:
+            edge["target_objectid"] = str(u_objectid)
+        edge["target_admincount"] = flag_is_set(admincount)
+        self.edges.append(edge)
 
 
 @register_query("adcs_escalation", critical=True)
@@ -150,7 +213,10 @@ class ADCSEscalationQuery(_ADCSQuery):
 
     def execute(self) -> None:
         # ESC* edge names spelled as literals (not interpolated): the D9 gate
-        # allows only ``self.domain_filter`` in a Cypher f-string.
+        # allows only ``self.domain_filter`` in a Cypher f-string. ``g.objectid``
+        # is the extra column beyond the shared ``_ADCSQuery`` shape: the
+        # per-principal roll-up below fingerprints on the SOURCE principal's
+        # SID, not the target's, so it has to travel on every row.
         query = f"""
         MATCH (g{self.domain_filter})
         MATCH (u{self.domain_filter})
@@ -159,15 +225,91 @@ class ADCSEscalationQuery(_ADCSQuery):
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
         UNWIND r as rr
-        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid
+        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,g.objectid
         """
-        self._scan(query)
+        principals: dict[str, _EscalationAccumulator] = {}
+        order: list[str] = []
+
+        def handler(row: Sequence[Any]) -> None:
+            # Indexed, never sliced: see the shared ``_ADCSQuery._render`` note.
+            g_name, u_name, rel_type = row[0], row[1], row[2]
+            admincount, g_owned, u_owned = row[3], row[4], row[5]
+            u_objectid, g_objectid = row[6], row[7]
+            if g_name is None or u_name is None or rel_type is None:
+                raise ValueError("ADCS escalation edge with a null principal or relationship type")
+            acc = principals.get(g_name)
+            if acc is None:
+                acc = _EscalationAccumulator(g_owned=g_owned, g_objectid=g_objectid)
+                principals[g_name] = acc
+                order.append(g_name)
+            acc.add(rel_type, u_name, admincount, u_owned, u_objectid)
+
+        self.process_rows(
+            self.run_query(query),
+            handler,
+            min_columns=8,
+            context=f"{self.query_name} row",
+        )
+        # One finding per source principal, emitted after the scan completes
+        # (not from inside the row handler above) so ``record()`` counts one
+        # finding per principal rather than one per raw edge.
+        for g_name in order:
+            self._emit_principal(g_name, principals[g_name])
+
+    def _emit_principal(self, g_name: str, acc: _EscalationAccumulator) -> None:
+        source_flags = ["OWNED"] if flag_is_set(acc.g_owned) else None
+        target_flags: list[str] = []
+        if acc.target_admincount:
+            target_flags.append("AdminCount")
+        if acc.target_owned:
+            target_flags.append("OWNED")
+        techniques = ", ".join(acc.techniques)
+        targets = ", ".join(acc.targets)
+        extra: dict[str, object] = {
+            "relation": techniques,
+            "techniques": acc.edges,
+            "technique_count": len(acc.techniques),
+            "target_count": len(acc.targets),
+            "remediation": self.REMEDIATION,
+        }
+        if acc.g_objectid is not None:
+            # SOURCE sid: drives the fingerprint (Finding.fingerprint prefers
+            # extra['objectid']), so a rename of the principal — or a second
+            # technique reaching the same target — does not fork this into a
+            # second finding.
+            extra["objectid"] = str(acc.g_objectid)
+        # Recorded directly, not through ``print_relationship_row``: that
+        # helper's auto-capture always passes ``increment=False`` on the
+        # assumption a ``process_rows`` row handler is already tallying the
+        # count — true for every other query in this module, but not for this
+        # roll-up, whose one finding per principal is built and recorded
+        # *after* ``process_rows`` (over the raw edges) has already returned.
+        self.record(
+            "ADCS escalation",  # chrome-stripped form of self.LABEL, as _capture would produce
+            source=g_name,
+            target=targets,
+            flags=(source_flags or []) + target_flags,
+            severity="critical",
+            detail=techniques,
+            extra=extra,
+        )
+        print(
+            f"{C.RED}{self.LABEL}{C.RESET} : {C.GREEN}{g_name}{C.RESET}{format_flags(source_flags)}"
+            f" --> {C.PURPLE}{techniques}{C.RESET} -->"
+            f" {C.GREEN}{targets}{C.RESET}{format_flags(target_flags or None)}"
+        )
 
 
 @register_query("adcs_control", critical=True)
 class ADCSControlQuery(_ADCSQuery):
     title = "Critical: ADCS Control Primitives"
     LABEL = "[!] CRITICAL ADCS control"
+    #: HIGH, not CRITICAL: a single control primitive (ManageCA etc.) is a
+    #: step toward an ESC path, not the confirmed, already-abusable escalation
+    #: ``adcs_escalation`` reports; the visual ``[!] CRITICAL ADCS control``
+    #: chrome stays (utils.formatting.print_critical's documented top-severity
+    #: marker), only the recorded tier changes.
+    SEVERITY = "high"
     REMEDIATION = (
         "Audit the ACL on the target EnterpriseCA / CertTemplate: strip ManageCA, "
         "ManageCertificates, WritePKIEnrollmentFlag and WritePKINameFlag from "

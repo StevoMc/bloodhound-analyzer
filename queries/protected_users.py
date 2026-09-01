@@ -62,6 +62,7 @@ class ProtectedUsersQuery(BaseQuery):
                     "Tier Zero user NOT in Protected Users",
                     source=name,
                     flags=["OWNED"] if flag_is_set(owned) else None,
+                    severity="medium",
                 )
 
         self.process_rows(

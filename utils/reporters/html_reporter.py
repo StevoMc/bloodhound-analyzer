@@ -56,6 +56,12 @@ _CSS = """
   --accent-fg: #ffffff;
   --crit: #c81d25;
   --crit-bg: #fdecee;
+  --high: #b64a06;
+  --high-bg: #fcece0;
+  --med: #8a6d0a;
+  --med-bg: #fbf4dc;
+  --low: #1f7a8c;
+  --low-bg: #e3f3f6;
   --info: #1f6feb;
   --info-bg: #e7f0ff;
   --code-bg: #f1f3f5;
@@ -76,6 +82,12 @@ _CSS = """
     --accent-fg: #0d1117;
     --crit: #ff6b74;
     --crit-bg: #2a1416;
+    --high: #ffa657;
+    --high-bg: #2a1c10;
+    --med: #e3b341;
+    --med-bg: #2a2410;
+    --low: #56d4dd;
+    --low-bg: #10262a;
     --info: #79c0ff;
     --info-bg: #11203b;
     --code-bg: #1c2128;
@@ -94,6 +106,12 @@ _CSS = """
   --accent-fg: #0d1117;
   --crit: #ff6b74;
   --crit-bg: #2a1416;
+  --high: #ffa657;
+  --high-bg: #2a1c10;
+  --med: #e3b341;
+  --med-bg: #2a2410;
+  --low: #56d4dd;
+  --low-bg: #10262a;
   --info: #79c0ff;
   --info-bg: #11203b;
   --code-bg: #1c2128;
@@ -168,6 +186,9 @@ header.top .inner {
   background: var(--accent); color: var(--accent-fg); border-color: var(--accent);
 }
 .chip.crit[aria-pressed="true"] { background: var(--crit); border-color: var(--crit); color: #fff; }
+.chip.high[aria-pressed="true"] { background: var(--high); border-color: var(--high); color: #fff; }
+.chip.med[aria-pressed="true"]  { background: var(--med);  border-color: var(--med);  color: #000; }
+.chip.low[aria-pressed="true"]  { background: var(--low);  border-color: var(--low);  color: #000; }
 .chip.info[aria-pressed="true"] { background: var(--info); border-color: var(--info); color: #fff; }
 
 /* -- Hero / totals ------------------------------------------------------ */
@@ -186,6 +207,9 @@ h1 { font-size: 1.6rem; margin: 1.5rem 0 .25rem; }
 .totals .card .num { font-size: 1.8rem; font-weight: 700; line-height: 1.1; }
 .totals .card .lbl { color: var(--fg-muted); font-size: .9rem; }
 .totals .card.crit .num { color: var(--crit); }
+.totals .card.high .num { color: var(--high); }
+.totals .card.med .num  { color: var(--med); }
+.totals .card.low .num  { color: var(--low); }
 .totals .card.info .num { color: var(--info); }
 
 /* -- Sections ---------------------------------------------------------- */
@@ -309,6 +333,9 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   letter-spacing: .03em;
 }
 .sev-critical { background: var(--crit-bg); color: var(--crit); }
+.sev-high     { background: var(--high-bg); color: var(--high); }
+.sev-medium   { background: var(--med-bg);  color: var(--med); }
+.sev-low      { background: var(--low-bg);  color: var(--low); }
 .sev-info     { background: var(--info-bg); color: var(--info); }
 
 .badge {
@@ -327,6 +354,10 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   width: var(--pct); background: var(--accent);
 }
 .bar.crit > span { background: var(--crit); }
+.bar.high > span { background: var(--high); }
+.bar.med > span  { background: var(--med); }
+.bar.low > span  { background: var(--low); }
+.bar.info > span { background: var(--info); }
 
 .extra {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -704,8 +735,31 @@ def _safe_json(payload: Any) -> str:
     )
 
 
+# Maps a severity tier onto its CSS suffix. Unknown tiers fall back to the
+# least-alarming "info" styling rather than borrowing "critical" red.
+_SEV_SUFFIX: dict[str, str] = {
+    "critical": "critical",
+    "high": "high",
+    "medium": "medium",
+    "low": "low",
+    "info": "info",
+}
+# The short class token used by ``.bar.<x>`` / ``.chip.<x>`` / ``.card.<x>``.
+_SEV_SHORT: dict[str, str] = {
+    "critical": "crit",
+    "high": "high",
+    "medium": "med",
+    "low": "low",
+    "info": "info",
+}
+
+
 def _sev_class(sev: str) -> str:
-    return "sev-critical" if sev == "critical" else "sev-info"
+    return f"sev-{_SEV_SUFFIX.get(sev, 'info')}"
+
+
+def _sev_short(sev: str) -> str:
+    return _SEV_SHORT.get(sev, "info")
 
 
 def _flag_badges(flags: tuple[str, ...]) -> str:
@@ -782,6 +836,12 @@ def _toolbar(report: ReportSummary) -> str:
         "All</button>"
         "<button class='chip crit' data-sev='critical' aria-pressed='false' "
         "type='button'>Critical</button>"
+        "<button class='chip high' data-sev='high' aria-pressed='false' "
+        "type='button'>High</button>"
+        "<button class='chip med' data-sev='medium' aria-pressed='false' "
+        "type='button'>Medium</button>"
+        "<button class='chip low' data-sev='low' aria-pressed='false' "
+        "type='button'>Low</button>"
         "<button class='chip info' data-sev='info' aria-pressed='false' "
         "type='button'>Info</button>"
         f"{select}"
@@ -798,19 +858,48 @@ def _toolbar(report: ReportSummary) -> str:
     )
 
 
+# (tier, short-class, card label), most-severe first — the order the hero
+# cards and the summary table's per-tier columns both render in.
+_TIER_CARDS: tuple[tuple[str, str, str], ...] = (
+    ("critical", "crit", "Critical findings"),
+    ("high", "high", "High findings"),
+    ("medium", "med", "Medium findings"),
+    ("low", "low", "Low findings"),
+    ("info", "info", "Informational findings"),
+)
+
+
 def _hero(report: ReportSummary) -> str:
-    total = report.critical_total + report.info_total
+    totals = report.severity_totals()
+    total = report.total_findings
+    cards = "".join(
+        f"<div class='card {short}'><div class='num'>{totals[tier]}</div>"
+        f"<div class='lbl'>{label}</div></div>"
+        for tier, short, label in _TIER_CARDS
+    )
+    # critical and informational always lead/trail for back-compat with the v2
+    # prose; the three middle tiers are named only when non-zero so a clean run
+    # still reads "N critical and M informational findings".
+    middle = ", ".join(
+        f"{count} {word}"
+        for count, word in (
+            (report.high_total, "high"),
+            (report.medium_total, "medium"),
+            (report.low_total, "low"),
+        )
+        if count
+    )
+    lead = f"{report.critical_total} critical"
+    if middle:
+        lead = f"{lead}, {middle},"
     return (
         "<h1>Findings overview</h1>"
         "<p class='subtitle'>"
-        f"{report.critical_total} critical and {report.info_total} "
+        f"{lead} and {report.info_total} "
         f"informational findings across {len(report.queries)} "
         "queries with hits.</p>"
         "<section class='totals' aria-label='Totals'>"
-        f"<div class='card crit'><div class='num'>{report.critical_total}</div>"
-        "<div class='lbl'>Critical findings</div></div>"
-        f"<div class='card info'><div class='num'>{report.info_total}</div>"
-        "<div class='lbl'>Informational findings</div></div>"
+        f"{cards}"
         f"<div class='card'><div class='num'>{len(report.queries)}</div>"
         "<div class='lbl'>Queries with findings</div></div>"
         f"<div class='card'><div class='num'>{total}</div>"
@@ -1003,7 +1092,12 @@ def _summary_section(report: ReportSummary) -> str:
     rows: list[str] = []
     for r in report.queries:
         pct = int(round(100 * r.count / top))
-        bar_class = "bar crit" if r.severity == "critical" else "bar"
+        bar_class = f"bar {_sev_short(r.severity)}"
+        tier_cells = "".join(
+            f"<td class='num' data-label='{label.split(' ')[0]}' "
+            f"data-sort='{getattr(r, tier)}'>{getattr(r, tier)}</td>"
+            for tier, _short, label in _TIER_CARDS
+        )
         rows.append(
             "<tr>"
             f"<td data-label='Severity' data-sort='{_esc(r.severity)}'>"
@@ -1011,10 +1105,7 @@ def _summary_section(report: ReportSummary) -> str:
             "</td>"
             f"<td data-label='Query' data-sort='{_esc(r.query)}'>"
             f"<a href='#q-{_esc(r.query)}'><code>{_esc(r.query)}</code></a></td>"
-            f"<td class='num' data-label='Critical' "
-            f"data-sort='{r.critical}'>{r.critical}</td>"
-            f"<td class='num' data-label='Info' "
-            f"data-sort='{r.info}'>{r.info}</td>"
+            f"{tier_cells}"
             f"<td class='num' data-label='Total' data-sort='{r.count}'>"
             f"<strong>{r.count}</strong></td>"
             f"<td data-label='Share'>"
@@ -1023,6 +1114,10 @@ def _summary_section(report: ReportSummary) -> str:
             "</tr>"
         )
     body = "\n".join(rows)
+    tier_headers = "".join(
+        f"<th scope='col' class='sortable num'>{label.split(' ')[0]}</th>"
+        for _tier, _short, label in _TIER_CARDS
+    )
     return (
         "<section class='panel' aria-labelledby='summary-h'>"
         "<header><h2 id='summary-h'>Summary</h2>"
@@ -1034,8 +1129,7 @@ def _summary_section(report: ReportSummary) -> str:
         "<thead><tr>"
         "<th scope='col' class='sortable'>Severity</th>"
         "<th scope='col' class='sortable'>Query</th>"
-        "<th scope='col' class='sortable num'>Critical</th>"
-        "<th scope='col' class='sortable num'>Info</th>"
+        f"{tier_headers}"
         "<th scope='col' class='sortable num'>Total</th>"
         "<th scope='col'>Share</th>"
         "</tr></thead>"
@@ -1133,7 +1227,11 @@ def _data_payload(report: ReportSummary) -> str:
         "schema_version": report.schema_version,
         "summary": {
             "critical_total": report.critical_total,
+            "high_total": report.high_total,
+            "medium_total": report.medium_total,
+            "low_total": report.low_total,
             "info_total": report.info_total,
+            "total": report.total_findings,
             "queries": [asdict(r) for r in report.queries],
         },
         "findings": [f.as_dict(drop_empty=False) for f in report.findings],

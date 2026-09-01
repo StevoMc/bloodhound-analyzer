@@ -59,7 +59,9 @@ class UnconstrainedDelegationQuery(BaseQuery):
         """
         self.process_rows(
             self.run_query(query),
-            lambda row: self._render_computer(row, os_color=C.PURPLE, suffix=" [expected]"),
+            lambda row: self._render_computer(
+                row, os_color=C.PURPLE, suffix=" [expected]", severity="info"
+            ),
             min_columns=4,
             context="unconstrained DC row",
         )
@@ -75,7 +77,9 @@ class UnconstrainedDelegationQuery(BaseQuery):
         """
         self.process_rows(
             self.run_query(query),
-            lambda row: self._render_computer(row, os_color=C.BLUE_DIM, os_brackets=True),
+            lambda row: self._render_computer(
+                row, os_color=C.BLUE_DIM, os_brackets=True, severity="high"
+            ),
             min_columns=4,
             context="unconstrained non-DC row",
         )
@@ -104,6 +108,9 @@ class UnconstrainedDelegationQuery(BaseQuery):
             name,
             status=label,
             flags=flags,
+            # Non-DC principal with unconstrained delegation: a compromise of
+            # this account harvests any TGT that authenticates to it.
+            severity="high",
             # The tri-state verbatim: ``true`` / ``false`` / JSON ``null``.
             # ``bool(enabled)`` wrote ``false`` for "unknown", so an analyst
             # filtering ``extra.enabled == true`` dropped a live finding.
@@ -119,6 +126,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
         os_color: str,
         os_brackets: bool = False,
         suffix: str = "",
+        severity: str,
     ) -> None:
         # Custom layout: ``[+] Unconstrained computer (status) : NAME OS [FLAGS] [expected]``.
         # The OS chunk sits between the name and any flags, so we cannot use
@@ -156,6 +164,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
             "Unconstrained computer",
             source=str(name),
             flags=flags,
+            severity=severity,
             detail=str(operatingsystem) if operatingsystem else "",
             extra=extra,
             increment=False,

@@ -54,6 +54,7 @@ class KrbtgtPasswordQuery(BaseQuery):
                     "KRBTGT password never rotated",
                     source=label,
                     domain=str(domain) if domain else "",
+                    severity="high",
                     detail="no pwdlastset value",
                 )
                 return
@@ -67,6 +68,7 @@ class KrbtgtPasswordQuery(BaseQuery):
                     "KRBTGT password rotation overdue",
                     source=label,
                     domain=str(domain) if domain else "",
+                    severity="high",
                     detail=f"{age_days} days old (set {stamp})",
                     extra={"age_days": age_days, "set_date": stamp},
                 )

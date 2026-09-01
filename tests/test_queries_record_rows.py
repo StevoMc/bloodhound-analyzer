@@ -167,6 +167,7 @@ def test_domain_admins_site_renders_a_record_row(shape: str) -> None:
     assert findings[0].flags == ("SPN",)
     assert findings[0].domain == "CORP"
     assert findings[0].extra["lastlogon_ts"] == RECENT_TS
+    assert findings[0].severity == "info"
     assert "DA@CORP" in stdout
     assert query.rows_failed == 0
 
@@ -181,6 +182,7 @@ def test_stale_accounts_site_renders_a_record_row(shape: str) -> None:
         "Computer",
     ]
     assert all(f.extra["lastlogon_ts"] == OLD_TS for f in findings)
+    assert all(f.severity == "low" for f in findings)
     assert "Stale Domain Admin" in stdout
     assert query.rows_failed == 0
 
@@ -192,6 +194,7 @@ def test_missing_laps_site_renders_a_record_row(shape: str) -> None:
     query, findings, stdout = run_sections(MissingLAPSQuery, [rows])
     assert [f.source for f in findings] == ["PC1.CORP"]
     assert "Windows 10" in findings[0].flags
+    assert findings[0].severity == "low"
     assert "Missing LAPS" in stdout
     assert query.rows_failed == 0
 
@@ -203,6 +206,7 @@ def test_krbtgt_site_renders_a_record_row(shape: str) -> None:
     query, findings, stdout = run_sections(KrbtgtPasswordQuery, [rows])
     assert [f.title for f in findings] == ["KRBTGT password rotation overdue"]
     assert findings[0].domain == "CORP"
+    assert findings[0].severity == "high"
     assert "KRBTGT" in stdout
     assert query.rows_failed == 0
 
@@ -213,6 +217,7 @@ def test_unconstrained_user_site_renders_a_record_row(shape: str) -> None:
     _, findings, stdout = run_sections(UnconstrainedDelegationQuery, unconstrained_sections(shape))
     users = [f for f in findings if f.title == "Unconstrained user"]
     assert [f.source for f in users] == ["USER1@CORP"]
+    assert users[0].severity == "high"
     assert "USER1@CORP" in stdout
 
 
@@ -225,6 +230,8 @@ def test_unconstrained_computer_site_renders_a_record_row(shape: str) -> None:
     computers = [f for f in findings if f.title == "Unconstrained computer"]
     assert [f.source for f in computers] == ["DC01.CORP", "WS01.CORP"]
     assert computers[0].extra["note"] == "expected"
+    # DC01 is expected-on-a-DC (INFO); WS01 is a non-DC computer (HIGH).
+    assert [f.severity for f in computers] == ["info", "high"]
     assert "DC01.CORP" in stdout
     assert query.rows_failed == 0
 

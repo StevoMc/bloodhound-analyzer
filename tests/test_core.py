@@ -1690,3 +1690,65 @@ def test_skip_of_a_non_critical_query_under_a_gate_warns_but_stays_complete(
     assert "does not check the whole graph" in caplog.text
     assert not any(e.kind == "scoped" for e in analyzer.errors())
     assert analyzer.summary_data().complete is True
+
+
+# ---------------------------------------------------------------------------
+# --min-severity: a terminal display filter that never touches the totals
+# ---------------------------------------------------------------------------
+
+
+def _two_tier_run(monkeypatch):
+    """A run with one critical finding and one low finding, from two queries."""
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    plan = analyzer._plan(heavy=False)
+    q_crit, q_low = plan[0], plan[1]
+    monkeypatch.setattr(
+        analyzer.queries[q_crit],
+        "execute",
+        lambda: analyzer.queries[q_crit].record("boom", severity="critical"),
+    )
+    monkeypatch.setattr(
+        analyzer.queries[q_low],
+        "execute",
+        lambda: analyzer.queries[q_low].record("meh", severity="low"),
+    )
+    analyzer.run_analysis(heavy=False)
+    return analyzer, q_crit, q_low
+
+
+def test_min_severity_hides_lower_tier_rows_from_the_terminal(fake_connection, monkeypatch, capsys):
+    analyzer, q_crit, q_low = _two_tier_run(monkeypatch)
+    analyzer.print_summary(min_severity="critical")
+    out = capsys.readouterr().out
+    finding_lines = [ln for ln in out.splitlines() if "finding(s)" in ln]
+    assert any(q_crit in ln and "CRITICAL" in ln for ln in finding_lines)
+    # the low-tier query row is held back from the screen...
+    assert not any(q_low in ln for ln in finding_lines)
+    assert "below --min-severity critical hidden" in out
+
+
+def test_min_severity_leaves_the_totals_and_report_complete(fake_connection, monkeypatch, capsys):
+    """The display filter must never subtract from the run's truth: the totals
+    line and the ReportSummary still count the hidden low finding."""
+    analyzer, _q_crit, _q_low = _two_tier_run(monkeypatch)
+    analyzer.print_summary(min_severity="critical")
+    out = capsys.readouterr().out
+    # Totals name every tier that fired, filter or no filter.
+    assert "1 critical" in out and "1 low" in out
+
+    report = analyzer.summary_data()
+    assert report.critical_total == 1
+    assert report.low_total == 1
+    assert report.total_findings == 2
+    assert len(report.findings) == 2
+
+
+def test_min_severity_info_default_shows_every_tier(fake_connection, monkeypatch, capsys):
+    analyzer, q_crit, q_low = _two_tier_run(monkeypatch)
+    analyzer.print_summary()  # default min_severity="info"
+    out = capsys.readouterr().out
+    finding_lines = [ln for ln in out.splitlines() if "finding(s)" in ln]
+    assert any(q_crit in ln for ln in finding_lines)
+    assert any(q_low in ln and "LOW" in ln for ln in finding_lines)
+    assert "hidden" not in out

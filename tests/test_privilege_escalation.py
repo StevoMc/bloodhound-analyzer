@@ -227,15 +227,22 @@ def test_all_four_sections_contribute_to_one_run() -> None:
     assert query.failures == []
 
 
-def test_every_finding_from_this_query_is_critical() -> None:
-    """``@register_query(critical=True)``: ``--fail-on critical`` depends on it."""
+def test_finding_severity_follows_the_mapped_tier_per_section() -> None:
+    """Main escalation chains follow their computed band (<=2 hops CRITICAL,
+    longer HIGH); the direct computer-to-computer admin path stays CRITICAL
+    (no band computed, always short); the two sub-findings — nested admin
+    groups and non-admin GenericAll over a privileged object — are HIGH."""
     _, findings, _ = run(
         chain=[("ALICE@CORP", 3, "DA@CORP")],
         admin_to=[("WS01.CORP", "SRV1.CORP", None)],
         generic_all=[("BOB@CORP", "SRV1.CORP", ["Group"], None)],
         nested=[("CAROL@CORP", "ADMINS@CORP", 2)],
     )
-    assert {f.severity for f in findings} == {"critical"}
+    by_source = {f.source: f.severity for f in findings}
+    assert by_source["ALICE@CORP"] == "high"  # path_length 3 -> HIGH band
+    assert by_source["WS01.CORP"] == "critical"
+    assert by_source["BOB@CORP"] == "high"
+    assert by_source["CAROL@CORP"] == "high"
     assert len(findings) == 4
 
 
@@ -266,6 +273,9 @@ def test_a_declined_row_does_not_reach_the_persisted_artefacts(tmp_path: Path) -
     ``"count": 2`` beside a single finding. A self-contradicting row in three
     persisted files is the whole reason the counter changed, so the assertion
     lives at the artefacts and not only on the attribute.
+
+    BOB's path length is 3, so the surviving finding's mapped tier is HIGH
+    (not CRITICAL) — the row is looked up by that tier throughout.
     """
     query, findings, _ = run(chain=[(None, 2, "DA@CORP"), ("BOB@CORP", 3, "DA@CORP")])
     name = query.query_name
@@ -277,14 +287,15 @@ def test_a_declined_row_does_not_reach_the_persisted_artefacts(tmp_path: Path) -
     (row,) = [
         line.split()
         for line in (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
-        if line.startswith(f"  critical   {name}")
+        if line.startswith(f"  high       {name}")
     ]
-    # severity, query, critical, info, total — total is the last column.
-    assert row[2:] == ["1", "0", "1"]
-    assert f"critical,{name},1,1,0" in (tmp_path / "summary.csv").read_text(encoding="utf-8")
+    # severity, query, then the five per-tier columns critical, high, medium,
+    # low, info, and total last — the surviving finding is HIGH, count 1.
+    assert row[2:] == ["0", "1", "0", "0", "0", "1"]
+    assert f"high,{name},1,0,1,0,0,0" in (tmp_path / "summary.csv").read_text(encoding="utf-8")
     payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     (summary_row,) = payload["queries"]
-    assert summary_row["count"] == summary_row["critical"] + summary_row["info"]
+    assert summary_row["count"] == summary_row["high"] == 1
     assert summary_row["count"] == len(payload["findings"]) == 1
 
 

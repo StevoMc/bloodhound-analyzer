@@ -532,12 +532,22 @@ def test_rc3_a_mis_cased_severity_is_not_silently_downgraded(given):
     assert finding.severity == "critical"
 
 
-@pytest.mark.parametrize("given", ["banana", "high", "CRITICALS", "warn", "0"])
+@pytest.mark.parametrize("given", ["banana", "criticals", "CRITICALS", "warn", "0"])
 def test_rc4_an_unknown_severity_is_rejected(given):
     """RC4/E5: an unknown tier sorts last and is counted as informational."""
     query, _ = _rows_query()
     with pytest.raises(ValueError, match="Unknown severity"):
         query.record("t", severity=given)
+
+
+@pytest.mark.parametrize("given", ["critical", "high", "medium", "low", "info"])
+def test_rc4c_every_five_tier_severity_is_accepted(given):
+    """The 5-tier model: each internal tier token records verbatim, so a query
+    can set high/medium/low the same way it already set critical/info."""
+    query, sink = _rows_query()
+    query.record("t", source="S", severity=given)
+    (finding,) = sink.all()
+    assert finding.severity == given
 
 
 def test_rc4b_an_empty_severity_falls_back_to_the_query_default():

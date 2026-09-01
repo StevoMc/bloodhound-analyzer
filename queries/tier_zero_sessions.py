@@ -54,6 +54,7 @@ class TierZeroSessionsQuery(BaseQuery):
                 source=user_name,
                 target=comp_name,
                 flags=flags or None,
+                severity="high",
                 detail=str(os_name) if os_name else "",
                 extra=extra or None,
             )

@@ -92,6 +92,7 @@ class TierZeroReachQuery(BaseQuery):
                 source=name,
                 target=reached,
                 flags=["OWNED"] if flag_is_set(owned) else None,
+                severity=band.lower(),
                 detail=f"reaches Tier-0 in {n} hop(s)",
                 domain=str(dom) if dom else "",
                 extra={

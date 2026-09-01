@@ -144,6 +144,8 @@ def test_abuse_row_records_both_ends_of_the_edge(run_query_class):
         EXTCA02_SID,
         EXTCA01_SID,
     )
+    # An actually-configured RBCD edge: HIGH, not merely enumeration.
+    assert finding.severity == "high"
 
 
 def test_can_configure_row_records_the_relationship_type(run_query_class):
@@ -156,6 +158,8 @@ def test_can_configure_row_records_the_relationship_type(run_query_class):
         "MYFAKECA2@PHANTOM.CORP",
     )
     assert finding.detail == "GenericAll"
+    # Holds the write primitive only — RBCD is not actually configured yet.
+    assert finding.severity == "info"
 
 
 @pytest.mark.parametrize(

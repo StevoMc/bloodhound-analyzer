@@ -36,9 +36,23 @@ _ARTIFACT_URI = "bhqc://active-directory"
 _FINGERPRINT_KEY = "bhqcFingerprint/v1"
 
 
+_SARIF_LEVELS: dict[str, str] = {
+    "critical": "error",
+    "high": "error",
+    "medium": "warning",
+    "low": "note",
+    "info": "note",
+}
+
+
 def _level_for(severity: str) -> str:
-    """Map a finding severity onto a SARIF result level."""
-    return "error" if severity == "critical" else "note"
+    """Map a finding severity onto a SARIF result level.
+
+    critical/high -> ``error``, medium -> ``warning``, low/info -> ``note``.
+    An unknown severity degrades to ``note`` (the least-alarming level) rather
+    than raising mid-report.
+    """
+    return _SARIF_LEVELS.get(severity, "note")
 
 
 def _principal(f: Finding) -> str:

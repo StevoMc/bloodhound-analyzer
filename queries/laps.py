@@ -56,6 +56,10 @@ class LAPSQuery(BaseQuery):
             u_name,
             source_flags=source_flags,
             target_flags=target_flags or None,
+            # Pure enumeration of who can read a LAPS password, not an abuse
+            # finding on its own — fixed at the call site rather than left to
+            # inherit the query's execution-tier default.
+            severity="info",
             detail=str(rel_type),
             extra={
                 "relation": str(rel_type),

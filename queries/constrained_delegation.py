@@ -88,6 +88,7 @@ class ConstrainedDelegationQuery(BaseQuery):
             enabled=enabled,
             flags=flags,
             suffix=suffix,
+            severity="medium",
             detail=", ".join(targets),
             extra={"allowed_to_delegate": targets} if targets else None,
         )

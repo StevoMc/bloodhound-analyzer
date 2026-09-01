@@ -53,6 +53,9 @@ class DCSyncQuery(BaseQuery):
             enabled=enabled,
             flags=flags,
             suffix=suffix,
+            # Non-admin DCSync is direct credential theft (every domain
+            # secret, via a replication request) — always critical.
+            severity="critical",
             # The DCSync target was on screen only; a 5-domain forest needs it
             # in the structured finding too.
             domain=domain_text,

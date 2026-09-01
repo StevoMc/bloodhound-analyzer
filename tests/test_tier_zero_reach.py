@@ -98,6 +98,9 @@ def test_band_and_source_type_are_derived_from_length_and_labels(
     (finding,) = findings
     assert finding.extra["severity_band"] == band
     assert finding.extra["source_type"] == source_type
+    # The band is not just carried in ``extra`` for a downstream reader: it is
+    # the finding's own recorded tier, so ``--fail-on`` sees it too.
+    assert finding.severity == band.lower()
 
 
 @pytest.mark.parametrize("owned", [True, 1, 2], ids=["true", "int-1", "int-2"])
@@ -137,16 +140,19 @@ def test_the_source_objectid_drives_a_rename_stable_fingerprint() -> None:
     assert findings[0].fingerprint == findings[1].fingerprint
 
 
-def test_every_finding_is_critical_severity() -> None:
-    """Mechanism: findings are emitted through ``print_critical``; ``--fail-on
-    critical`` depends on the severity tier being ``critical``."""
+def test_severity_follows_the_computed_band() -> None:
+    """Findings are emitted through ``print_critical``, but the recorded tier
+    follows ``severity_band`` (<=2 hops CRITICAL, longer HIGH) rather than
+    always being ``critical``."""
     _, findings, _ = run(
         [
             ("ALICE@CORP", 2, "DA@CORP", None, "S-1-5-a", ["User"], "CORP"),
             ("STAFF@CORP", 3, "DA@CORP", None, "S-1-5-b", ["Group"], "CORP"),
         ]
     )
-    assert {f.severity for f in findings} == {"critical"}
+    by_source = {f.source: f.severity for f in findings}
+    assert by_source["ALICE@CORP"] == "critical"
+    assert by_source["STAFF@CORP"] == "high"
     assert len(findings) == 2
 
 

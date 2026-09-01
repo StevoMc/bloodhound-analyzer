@@ -16,6 +16,7 @@ from utils.findings import (
     SCOPE_UNFILTERED,
     SCOPE_UNKNOWN,
     SCOPE_UNVERIFIED,
+    SEVERITY_ORDER,
     FindingSink,
     QueryError,
     ReportSummary,
@@ -32,6 +33,18 @@ _STATS_QUERY = "stats"  # printed separately by ``print_stats``
 # The scope probe, named so a fault it hits is recorded like any other statement
 # the run issued rather than living only in the state it produced.
 _SCOPE_PROBE = "domain_scope_probe"
+
+# Terminal colour per severity tier for the end-of-run Summary. Values are
+# ``utils.colors.C`` attribute *names*, resolved via ``getattr(C, ...)`` at
+# print time — never the resolved escape, which ``configure()`` rebinds after
+# import (the same rule the flag renderer follows).
+_TIER_COLORS: dict[str, str] = {
+    "critical": "RED",
+    "high": "BRIGHT_RED",
+    "medium": "YELLOW",
+    "low": "BLUE",
+    "info": "GREEN",
+}
 
 
 class ScopeProbeError(Exception):
@@ -524,8 +537,8 @@ class BloodHoundAnalyzer:
         )
 
     # ------------------------------------------------------------------
-    def print_summary(self) -> None:
-        """Print a final roll-up of finding counts per query.
+    def print_summary(self, *, min_severity: str = "info") -> None:
+        """Print a final roll-up of findings, grouped by severity tier.
 
         Rendered from the same :class:`ReportSummary` the reporters and
         ``main._exit_code_for`` consume. Counting the rows again here bucketed a
@@ -534,12 +547,14 @@ class BloodHoundAnalyzer:
         informational rows (or the inverse) made the screen and the exit code
         disagree — measured live at ``178 critical`` on screen against
         ``critical_total: 201`` in ``report.json``.
+
+        ``min_severity`` (one of :data:`SEVERITY_ORDER`, default ``info`` = show
+        everything) hides the query rows below that tier from *this terminal
+        view only*. The totals line beneath the rows, the on-disk reports, and
+        ``--fail-on`` all still see every finding, so a display filter can never
+        turn a dirty run green.
         """
         report = self.summary_data()
-        rows = [
-            (row.severity.upper() if row.severity == "critical" else row.severity, row)
-            for row in report.queries
-        ]
 
         print_title("Summary")
         if self.domain_filter_state not in (SCOPE_UNFILTERED, SCOPE_MATCHED):
@@ -560,14 +575,46 @@ class BloodHoundAnalyzer:
             for err in errors:
                 print(f"  {C.RED}!{C.RESET} {err.query} [{err.kind}]: {err.message}")
             print()
-        if not rows:
+        if not report.queries:
             print("[+] No findings recorded.")
             return
-        for sev, row in rows:
-            color = C.RED if sev == "CRITICAL" else C.GREEN
-            print(f"  {color}{sev:<8}{C.RESET}  {row.query:<28} {row.count:>4} finding(s)")
-        print()
-        print(
-            f"  Total: {C.RED}{report.critical_total} critical{C.RESET}, "
-            f"{C.GREEN}{report.info_total} informational{C.RESET}"
+
+        # report.queries is already sorted by severity rank, so iterating the
+        # tiers most-severe-first and emitting each tier's rows presents the run
+        # grouped Critical -> Informational. Rows below --min-severity are held
+        # back from the screen; ``hidden`` counts them so the operator is told a
+        # filter is in effect rather than shown a silently short list.
+        threshold = (
+            SEVERITY_ORDER.index(min_severity)
+            if min_severity in SEVERITY_ORDER
+            else len(SEVERITY_ORDER)
         )
+        hidden = 0
+        for rank, tier in enumerate(SEVERITY_ORDER):
+            tier_rows = [r for r in report.queries if r.severity == tier]
+            if not tier_rows:
+                continue
+            if rank > threshold:
+                hidden += sum(r.count for r in tier_rows)
+                continue
+            color = getattr(C, _TIER_COLORS[tier])
+            label = tier.upper()
+            for row in tier_rows:
+                print(f"  {color}{label:<8}{C.RESET}  {row.query:<28} {row.count:>4} finding(s)")
+        if hidden:
+            print(
+                f"  {C.GRAY}({hidden} finding(s) below --min-severity "
+                f"{min_severity} hidden; on-disk reports and --fail-on are "
+                f"unaffected){C.RESET}"
+            )
+        print()
+        # Totals are the run's truth and are never subject to --min-severity:
+        # critical and informational are always named (the exit-code contract
+        # the operator reads), and the middle tiers are appended when non-zero.
+        parts = [f"{C.RED}{report.critical_total} critical{C.RESET}"]
+        for tier, word in (("high", "high"), ("medium", "medium"), ("low", "low")):
+            n = report.severity_totals()[tier]
+            if n:
+                parts.append(f"{getattr(C, _TIER_COLORS[tier])}{n} {word}{C.RESET}")
+        parts.append(f"{C.GREEN}{report.info_total} informational{C.RESET}")
+        print(f"  Total: {', '.join(parts)}")

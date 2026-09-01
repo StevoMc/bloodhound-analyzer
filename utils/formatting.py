@@ -243,6 +243,7 @@ def print_critical(
     target: str = "",
     flags: Sequence[str] | None = None,
     *,
+    severity: str = "critical",
     detail: str = "",
     domain: str = "",
     extra: Mapping[str, object] | None = None,
@@ -252,13 +253,19 @@ def print_critical(
     Format::
 
         [!] CRITICAL - <finding>  : <source> -> <target> [FLAG]…
+
+    ``severity`` is forwarded to the sink and defaults to ``"critical"`` so
+    every existing caller keeps recording a critical finding unchanged; a caller
+    that passes another tier (e.g. ``"high"``) sets that tier on the finding
+    while keeping this line's ``[!] CRITICAL`` visual prefix, which stays the
+    on-screen marker for a top-severity row.
     """
     _capture(
         finding,
         source=source,
         target=target,
         flags=flags,
-        severity="critical",
+        severity=severity,
         detail=detail,
         domain=domain,
         extra=extra,

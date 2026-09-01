@@ -7,15 +7,23 @@ post-processed ADCS edges: :class:`ADCSEscalationQuery` over the composite
 control primitives. Both group several edge types into one statement, so the
 load-bearing facts pinned here are the ones that live only in the generated
 Cypher or the render call: the exact edge set each traverses, that the two sets
-do not overlap, the critical severity fixed at the call site, and that the
-grouped finding still names the *specific* edge that fired in ``detail``.
+do not overlap, the tier fixed at the call site (CRITICAL for escalation, HIGH
+for control), and that the grouped finding still names the *specific* edge
+that fired in ``detail``.
+
+:class:`ADCSEscalationQuery` additionally rolls its rows up per SOURCE
+principal — one finding listing every ESC technique that principal has,
+instead of one finding per (principal, technique) row — so its RETURN clause
+carries an eighth column (``g.objectid``, the source SID) that
+:class:`ADCSControlQuery` does not, and its rendering tests live in their own
+section below rather than sharing ``CASES`` with the control query.
 """
 
 from __future__ import annotations
 
 import contextlib
 import io
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -64,8 +72,27 @@ def tuple_row(
     u_owned: object = False,
     u_objectid: object = "S-1-5-21-1-2-3-1105",
 ) -> tuple[object, ...]:
-    """A row shaped exactly as the seven-column RETURN yields it."""
+    """A row shaped exactly as :class:`ADCSControlQuery`'s seven-column
+    RETURN yields it."""
     return (g_name, u_name, edge, admincount, g_owned, u_owned, u_objectid)
+
+
+def esc_row(
+    edge: str,
+    *,
+    g_name: object = "IT-STAFF@CORP.LOCAL",
+    u_name: object = "CORP.LOCAL",
+    admincount: object = False,
+    g_owned: object = False,
+    u_owned: object = False,
+    u_objectid: object = "S-1-5-21-1-2-3-1105",
+    g_objectid: object = "S-1-5-21-1-2-3-1106",
+) -> tuple[object, ...]:
+    """A row shaped exactly as :class:`ADCSEscalationQuery`'s eight-column
+    RETURN yields it — one more than :class:`ADCSControlQuery`'s: the source
+    principal's own ``objectid``, which the per-principal roll-up fingerprints
+    on."""
+    return (g_name, u_name, edge, admincount, g_owned, u_owned, u_objectid, g_objectid)
 
 
 def run(
@@ -94,16 +121,17 @@ def statement(cls: type[BaseQuery], domain_filter: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# Registration: each is a distinct critical query
+# Registration: each is a distinct query
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_each_query_is_registered_and_critical(
+def test_each_query_is_registered_and_execution_critical(
     cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
 ) -> None:
-    """``critical=True`` is the whole reason these run in the critical tier; drop
-    it and an ADCS domain-escalation path becomes an ordinary info enumeration."""
+    """``critical=True`` on ``@register_query`` is an EXECUTION-tier flag (runs
+    before the ``--heavy`` gate) — orthogonal to the per-finding severity tier
+    pinned below, which differs between the two queries."""
     assert all_queries().get(name) is cls
     assert name in critical_queries()
 
@@ -113,63 +141,7 @@ def test_the_two_names_are_distinct() -> None:
 
 
 # ---------------------------------------------------------------------------
-# A matching row yields a CRITICAL finding, per specific edge
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_a_matching_row_yields_a_critical_finding(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
-) -> None:
-    query, findings, _ = run(cls, [tuple_row(edges[0])])
-    assert len(findings) == 1
-    finding = findings[0]
-    assert finding.severity == "critical"
-    assert finding.title == title
-    assert finding.source == "IT-STAFF@CORP.LOCAL"
-    assert finding.target == "CORP.LOCAL"
-    assert finding.detail == edges[0]
-    assert finding.extra["relation"] == edges[0]
-    assert query.finding_count == 1
-
-
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_every_edge_in_the_family_is_reported_with_its_own_detail(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
-) -> None:
-    """The grouping is only acceptable because each finding still names the
-    specific edge that fired — ``detail`` and ``extra['relation']`` are that
-    per-edge label, taken from ``type(...)`` and not from a per-query constant."""
-    for edge in edges:
-        _, findings, _ = run(cls, [tuple_row(edge)])
-        assert len(findings) == 1
-        assert findings[0].severity == "critical"
-        assert findings[0].detail == edge
-        assert findings[0].extra["relation"] == edge
-
-
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_the_finding_severity_is_fixed_at_the_call_site(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
-) -> None:
-    """Instantiated with the default ``info`` tier, the finding is still
-    critical: the render passes ``severity="critical"`` explicitly, so a query
-    misfiled into the info tier cannot silently demote an ADCS path."""
-    connection = MagicMock(spec=Neo4jConnection)
-    connection.run_query.return_value = [tuple_row(edges[0])]
-    sink = FindingSink()
-    query = cls(connection=connection, sink=sink, severity="info")
-    token = set_active_query(query)
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            query.execute()
-    finally:
-        reset_active_query(token)
-    assert [f.severity for f in sink.all()] == ["critical"]
-
-
-# ---------------------------------------------------------------------------
-# The edge sets each query exists to find
+# The edge sets each query exists to find (statement-shape contract, shared)
 # ---------------------------------------------------------------------------
 
 
@@ -178,7 +150,7 @@ def test_the_statement_traverses_exactly_its_own_edge_set(
     cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
 ) -> None:
     """The detection edges live only in the Cypher; every fixture hands the edge
-    to ``_render`` as a column value, so nothing but this reads the statement.
+    to the renderer as a column value, so nothing but this reads the statement.
     A dropped or swapped edge name silently changes which population the report
     calls an ADCS path."""
     sent = statement(cls)
@@ -218,13 +190,29 @@ def test_escalation_uses_allshortestpaths_and_control_is_single_hop() -> None:
     assert "type(r)" in ctl
 
 
-def test_enroll_is_not_a_critical_control_edge() -> None:
+def test_escalation_return_clause_carries_the_source_objectid() -> None:
+    """The per-principal roll-up fingerprints on the SOURCE's SID, so
+    ``g.objectid`` has to be the (extra, eighth) column beyond the shape
+    :class:`ADCSControlQuery` shares with it."""
+    esc = statement(ADCSEscalationQuery)
+    assert esc.strip().endswith(
+        "RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,g.objectid"
+    )
+
+    ctl = statement(ADCSControlQuery)
+    assert ctl.strip().endswith(
+        "RETURN g.name,u.name,type(r),u.admincount,g.owned,u.owned,u.objectid"
+    )
+
+
+def test_enroll_is_not_a_high_severity_control_edge() -> None:
     """Regression (live-gate false positive): a bare ``Enroll`` is a normal
     permission nearly every principal holds — an attack path only when combined
     with a misconfigured template, which the ESC* composites already capture. So
     ``adcs_control`` must NOT match ``Enroll`` (the server then never hands this
     query an Enroll row), while the four genuine control primitives stay and each
-    still fires a critical finding. Reverting the drop trips the alternation check.
+    still fires a high-severity finding. Reverting the drop trips the
+    alternation check.
     """
     ctl = statement(ADCSControlQuery)
     listed = ctl.split("[r:", 1)[1].split("]", 1)[0].split("|")
@@ -238,7 +226,7 @@ def test_enroll_is_not_a_critical_control_edge() -> None:
     for edge in listed:
         _, findings, _ = run(ADCSControlQuery, [tuple_row(edge)])
         assert len(findings) == 1
-        assert findings[0].severity == "critical"
+        assert findings[0].severity == "high"
         assert findings[0].detail == edge
 
 
@@ -294,117 +282,12 @@ def test_the_query_carries_no_hardcoded_row_cap(
     assert "LIMIT" not in statement(cls).upper()
 
 
-# ---------------------------------------------------------------------------
-# Flag rendering — flag_is_set, never truthiness
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_flags_are_derived_from_ownership_and_admincount(
+def test_a_rejected_domain_filter_never_reaches_cypher(
     cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
 ) -> None:
-    _, findings, _ = run(cls, [tuple_row(edges[0], admincount=True, g_owned=True, u_owned=True)])
-    assert set(findings[0].flags) == {"OWNED", "AdminCount"}
-    assert findings[0].extra["target_admincount"] is True
-
-
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_a_truthy_string_badges_neither_the_flag_nor_the_extra(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
-) -> None:
-    """``bool("no")`` is truthy; ``flag_is_set`` is not. Both halves of the
-    finding read the same cell through it, so a string cell badges nothing."""
-    _, findings, _ = run(cls, [tuple_row(edges[0], admincount="no", g_owned="no", u_owned="no")])
-    assert findings[0].flags == ()
-    assert findings[0].extra["target_admincount"] is False
-
-
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_an_ldap_integer_admincount_still_earns_the_badge(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
-) -> None:
-    _, findings, _ = run(cls, [tuple_row(edges[0], admincount=1, g_owned=1, u_owned=1)])
-    assert set(findings[0].flags) == {"OWNED", "AdminCount"}
-    assert findings[0].extra["target_admincount"] is True
-
-
-# ---------------------------------------------------------------------------
-# Structured extras: objectid fingerprint + remediation
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_the_target_objectid_is_carried_into_the_finding(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
-) -> None:
-    _, findings, _ = run(cls, [tuple_row(edges[0], u_objectid="S-1-5-21-9-9-9-1234")])
-    assert findings[0].extra["target_objectid"] == "S-1-5-21-9-9-9-1234"
-
-
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_a_null_target_objectid_is_omitted_not_stringified(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
-) -> None:
-    _, findings, _ = run(cls, [tuple_row(edges[0], u_objectid=None)])
-    assert "target_objectid" not in findings[0].extra
-
-
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_every_finding_carries_its_query_remediation(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
-) -> None:
-    """Remediation is dedicated per query and travels on every finding, so it
-    survives into json/md/csv/html next to the row it advises on."""
-    _, findings, _ = run(cls, [tuple_row(edges[0])])
-    remediation = findings[0].extra["remediation"]
-    assert isinstance(remediation, str) and remediation
-    assert remediation == cls.REMEDIATION  # type: ignore[attr-defined]
-
-
-def test_the_two_queries_give_different_remediation() -> None:
-    """CA/template ACL guidance and template-hardening guidance are not the
-    same fix; a copy-paste that shared one would misadvise half the findings."""
-    assert ADCSEscalationQuery.REMEDIATION != ADCSControlQuery.REMEDIATION
-
-
-# ---------------------------------------------------------------------------
-# The counter never claims a finding the reports do not hold
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-@pytest.mark.parametrize(
-    "row",
-    [
-        tuple_row("ADCSESC1", g_name=None),
-        tuple_row("ADCSESC1", u_name=None),
-    ],
-    ids=["null-source", "null-target"],
-)
-def test_an_unrenderable_row_is_not_counted(
-    row: tuple[object, ...],
-    cls: type[BaseQuery],
-    name: str,
-    edges: list[str],
-    title: str,
-    asp: bool,
-) -> None:
-    query, findings, _ = run(cls, [row])
-    assert findings == []
-    assert query.finding_count == 0
-    assert query.rows_failed == 1
-
-
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_a_row_shorter_than_the_return_clause_is_skipped_not_mis_indexed(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
-) -> None:
-    """``min_columns=7`` matches the seven-column RETURN; a six-column row is
-    skipped, not indexed off the end and filed as a render failure."""
-    query, findings, _ = run(cls, [tuple_row(edges[0])[:6]])
-    assert findings == []
-    assert query.rows_failed == 0
-    assert query.finding_count == 0
+    with pytest.raises(ValueError):
+        statement(cls, domain_filter='EVIL"} OR 1=1 //')
 
 
 @pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
@@ -417,9 +300,334 @@ def test_an_empty_result_records_nothing(
     assert "No entries found" in stdout
 
 
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
-def test_a_rejected_domain_filter_never_reaches_cypher(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
-) -> None:
-    with pytest.raises(ValueError):
-        statement(cls, domain_filter='EVIL"} OR 1=1 //')
+# ---------------------------------------------------------------------------
+# ADCSControlQuery: one finding per row, HIGH severity, unchanged shape
+# ---------------------------------------------------------------------------
+
+
+def test_control_matching_row_yields_a_high_severity_finding() -> None:
+    query, findings, _ = run(ADCSControlQuery, [tuple_row(CONTROL_EDGES[0])])
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.severity == "high"
+    assert finding.title == "ADCS control"
+    assert finding.source == "IT-STAFF@CORP.LOCAL"
+    assert finding.target == "CORP.LOCAL"
+    assert finding.detail == CONTROL_EDGES[0]
+    assert finding.extra["relation"] == CONTROL_EDGES[0]
+    assert query.finding_count == 1
+
+
+def test_control_every_edge_is_reported_with_its_own_detail() -> None:
+    """The grouping is only acceptable because each finding still names the
+    specific edge that fired — ``detail`` and ``extra['relation']`` are that
+    per-edge label, taken from ``type(...)`` and not from a per-query constant."""
+    for edge in CONTROL_EDGES:
+        _, findings, _ = run(ADCSControlQuery, [tuple_row(edge)])
+        assert len(findings) == 1
+        assert findings[0].severity == "high"
+        assert findings[0].detail == edge
+        assert findings[0].extra["relation"] == edge
+
+
+def test_control_severity_is_fixed_at_the_call_site() -> None:
+    """Instantiated with the default ``info`` tier, the finding is still
+    high: the render passes ``severity=self.SEVERITY`` explicitly, so a query
+    misfiled into the info tier cannot silently demote an ADCS path."""
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = [tuple_row(CONTROL_EDGES[0])]
+    sink = FindingSink()
+    query = ADCSControlQuery(connection=connection, sink=sink, severity="info")
+    token = set_active_query(query)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            query.execute()
+    finally:
+        reset_active_query(token)
+    assert [f.severity for f in sink.all()] == ["high"]
+
+
+def test_control_flags_are_derived_from_ownership_and_admincount() -> None:
+    _, findings, _ = run(
+        ADCSControlQuery, [tuple_row(CONTROL_EDGES[0], admincount=True, g_owned=True, u_owned=True)]
+    )
+    assert set(findings[0].flags) == {"OWNED", "AdminCount"}
+    assert findings[0].extra["target_admincount"] is True
+
+
+def test_control_a_truthy_string_badges_neither_the_flag_nor_the_extra() -> None:
+    """``bool("no")`` is truthy; ``flag_is_set`` is not. Both halves of the
+    finding read the same cell through it, so a string cell badges nothing."""
+    _, findings, _ = run(
+        ADCSControlQuery, [tuple_row(CONTROL_EDGES[0], admincount="no", g_owned="no", u_owned="no")]
+    )
+    assert findings[0].flags == ()
+    assert findings[0].extra["target_admincount"] is False
+
+
+def test_control_an_ldap_integer_admincount_still_earns_the_badge() -> None:
+    _, findings, _ = run(
+        ADCSControlQuery, [tuple_row(CONTROL_EDGES[0], admincount=1, g_owned=1, u_owned=1)]
+    )
+    assert set(findings[0].flags) == {"OWNED", "AdminCount"}
+    assert findings[0].extra["target_admincount"] is True
+
+
+def test_control_the_target_objectid_is_carried_into_the_finding() -> None:
+    _, findings, _ = run(
+        ADCSControlQuery, [tuple_row(CONTROL_EDGES[0], u_objectid="S-1-5-21-9-9-9-1234")]
+    )
+    assert findings[0].extra["target_objectid"] == "S-1-5-21-9-9-9-1234"
+
+
+def test_control_a_null_target_objectid_is_omitted_not_stringified() -> None:
+    _, findings, _ = run(ADCSControlQuery, [tuple_row(CONTROL_EDGES[0], u_objectid=None)])
+    assert "target_objectid" not in findings[0].extra
+
+
+def test_control_every_finding_carries_its_query_remediation() -> None:
+    _, findings, _ = run(ADCSControlQuery, [tuple_row(CONTROL_EDGES[0])])
+    remediation = findings[0].extra["remediation"]
+    assert isinstance(remediation, str) and remediation
+    assert remediation == ADCSControlQuery.REMEDIATION
+
+
+def test_the_two_queries_give_different_remediation() -> None:
+    """CA/template ACL guidance and template-hardening guidance are not the
+    same fix; a copy-paste that shared one would misadvise half the findings."""
+    assert ADCSEscalationQuery.REMEDIATION != ADCSControlQuery.REMEDIATION
+
+
+@pytest.mark.parametrize(
+    "row",
+    [tuple_row("ManageCA", g_name=None), tuple_row("ManageCA", u_name=None)],
+    ids=["null-source", "null-target"],
+)
+def test_control_an_unrenderable_row_is_not_counted(row: tuple[object, ...]) -> None:
+    query, findings, _ = run(ADCSControlQuery, [row])
+    assert findings == []
+    assert query.finding_count == 0
+    assert query.rows_failed == 1
+
+
+def test_control_a_row_shorter_than_the_return_clause_is_skipped_not_mis_indexed() -> None:
+    """``min_columns=7`` matches the seven-column RETURN; a six-column row is
+    skipped, not indexed off the end and filed as a render failure."""
+    query, findings, _ = run(ADCSControlQuery, [tuple_row(CONTROL_EDGES[0])[:6]])
+    assert findings == []
+    assert query.rows_failed == 0
+    assert query.finding_count == 0
+
+
+# ---------------------------------------------------------------------------
+# ADCSEscalationQuery: rows roll up per source principal, CRITICAL severity
+# ---------------------------------------------------------------------------
+
+
+def test_escalation_matching_row_yields_a_critical_finding() -> None:
+    query, findings, _ = run(ADCSEscalationQuery, [esc_row(ESC_EDGES[0])])
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.severity == "critical"
+    assert finding.title == "ADCS escalation"
+    assert finding.source == "IT-STAFF@CORP.LOCAL"
+    assert finding.target == "CORP.LOCAL"
+    assert finding.detail == ESC_EDGES[0]
+    assert finding.extra["relation"] == ESC_EDGES[0]
+    assert query.finding_count == 1
+
+
+def test_escalation_every_edge_is_reported_with_its_own_detail() -> None:
+    """One row per principal per edge still names the specific technique that
+    fired, exactly as the un-rolled-up control query does."""
+    for edge in ESC_EDGES:
+        _, findings, _ = run(ADCSEscalationQuery, [esc_row(edge)])
+        assert len(findings) == 1
+        assert findings[0].severity == "critical"
+        assert findings[0].detail == edge
+        assert findings[0].extra["relation"] == edge
+
+
+def test_escalation_severity_is_fixed_at_the_call_site() -> None:
+    """Instantiated with the default ``info`` tier, the roll-up still emits a
+    critical finding: ``_emit_principal`` passes ``severity="critical"``
+    explicitly, independent of ``self.severity``."""
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = [esc_row(ESC_EDGES[0])]
+    sink = FindingSink()
+    query = ADCSEscalationQuery(connection=connection, sink=sink, severity="info")
+    token = set_active_query(query)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            query.execute()
+    finally:
+        reset_active_query(token)
+    assert [f.severity for f in sink.all()] == ["critical"]
+
+
+def test_escalation_flags_are_derived_from_ownership_and_admincount() -> None:
+    _, findings, _ = run(
+        ADCSEscalationQuery,
+        [esc_row(ESC_EDGES[0], admincount=True, g_owned=True, u_owned=True)],
+    )
+    assert set(findings[0].flags) == {"OWNED", "AdminCount"}
+
+
+def test_escalation_a_truthy_string_badges_nothing() -> None:
+    """``bool("no")`` is truthy; ``flag_is_set`` is not."""
+    _, findings, _ = run(
+        ADCSEscalationQuery,
+        [esc_row(ESC_EDGES[0], admincount="no", g_owned="no", u_owned="no")],
+    )
+    assert findings[0].flags == ()
+
+
+def test_escalation_an_ldap_integer_admincount_still_earns_the_badge() -> None:
+    _, findings, _ = run(
+        ADCSEscalationQuery, [esc_row(ESC_EDGES[0], admincount=1, g_owned=1, u_owned=1)]
+    )
+    assert set(findings[0].flags) == {"OWNED", "AdminCount"}
+
+
+def test_escalation_every_finding_carries_its_query_remediation() -> None:
+    _, findings, _ = run(ADCSEscalationQuery, [esc_row(ESC_EDGES[0])])
+    remediation = findings[0].extra["remediation"]
+    assert isinstance(remediation, str) and remediation
+    assert remediation == ADCSEscalationQuery.REMEDIATION
+
+
+@pytest.mark.parametrize(
+    "row",
+    [esc_row("ADCSESC1", g_name=None), esc_row("ADCSESC1", u_name=None)],
+    ids=["null-source", "null-target"],
+)
+def test_escalation_an_unrenderable_row_is_not_counted(row: tuple[object, ...]) -> None:
+    query, findings, _ = run(ADCSEscalationQuery, [row])
+    assert findings == []
+    assert query.finding_count == 0
+    assert query.rows_failed == 1
+
+
+def test_escalation_a_row_shorter_than_the_return_clause_is_skipped_not_mis_indexed() -> None:
+    """``min_columns=8`` matches the eight-column RETURN; a seven-column row
+    (e.g. one shaped for :class:`ADCSControlQuery`) is skipped, not indexed off
+    the end and filed as a render failure."""
+    query, findings, _ = run(ADCSEscalationQuery, [esc_row(ESC_EDGES[0])[:7]])
+    assert findings == []
+    assert query.rows_failed == 0
+    assert query.finding_count == 0
+
+
+# --- the roll-up itself -----------------------------------------------------
+
+
+def test_multiple_techniques_for_one_principal_collapse_into_one_finding() -> None:
+    """The whole point of the roll-up: 91 (principal x technique) rows in
+    production become ~18 per-principal findings without losing which
+    technique fired against which target."""
+    rows = [
+        esc_row("ADCSESC1", u_name="CA1.CORP.LOCAL"),
+        esc_row("ADCSESC9a", u_name="CA1.CORP.LOCAL"),
+        esc_row("ADCSESC3", u_name="CA2.CORP.LOCAL"),
+    ]
+    query, findings, stdout = run(ADCSEscalationQuery, rows)
+
+    assert len(findings) == 1
+    assert query.finding_count == 1
+    finding = findings[0]
+    assert finding.severity == "critical"
+    assert finding.source == "IT-STAFF@CORP.LOCAL"
+    assert finding.detail == "ADCSESC1, ADCSESC9a, ADCSESC3"
+    # asserted list-of-dict shape
+    techniques = cast("list[dict[str, object]]", finding.extra["techniques"])
+    assert [t["technique"] for t in techniques] == [
+        "ADCSESC1",
+        "ADCSESC9a",
+        "ADCSESC3",
+    ]
+    assert [t["target"] for t in techniques] == [
+        "CA1.CORP.LOCAL",
+        "CA1.CORP.LOCAL",
+        "CA2.CORP.LOCAL",
+    ]
+    assert finding.extra["technique_count"] == 3
+    assert finding.extra["target_count"] == 2
+    assert "ADCSESC1" in stdout and "ADCSESC9a" in stdout and "ADCSESC3" in stdout
+
+
+def test_distinct_source_principals_still_yield_distinct_findings() -> None:
+    rows = [
+        esc_row("ADCSESC1", g_name="ALICE@CORP.LOCAL", g_objectid="S-1-5-21-1-1-1-1101"),
+        esc_row("ADCSESC1", g_name="BOB@CORP.LOCAL", g_objectid="S-1-5-21-1-1-1-1102"),
+    ]
+    query, findings, _ = run(ADCSEscalationQuery, rows)
+
+    assert len(findings) == 2
+    assert query.finding_count == 2
+    assert {f.source for f in findings} == {"ALICE@CORP.LOCAL", "BOB@CORP.LOCAL"}
+
+
+def test_a_repeated_technique_for_one_principal_is_not_duplicated() -> None:
+    """Two ``allShortestPaths`` runs (or a diamond in the graph) can hand back
+    the same (principal, technique, target) more than once; the roll-up must
+    not list a technique twice."""
+    rows = [esc_row("ADCSESC1"), esc_row("ADCSESC1")]
+    _, findings, _ = run(ADCSEscalationQuery, rows)
+
+    assert len(findings) == 1
+    assert findings[0].extra["techniques"] == [
+        {
+            "technique": "ADCSESC1",
+            "target": "CORP.LOCAL",
+            "target_objectid": "S-1-5-21-1-2-3-1105",
+            "target_admincount": False,
+        }
+    ]
+    assert findings[0].detail == "ADCSESC1"
+
+
+def test_escalation_records_the_target_objectid_inside_each_technique() -> None:
+    """Unlike :class:`ADCSControlQuery` (one row = one finding), the target
+    ``objectid`` here lives per-technique, not at the top level of ``extra`` —
+    a single principal can reach several targets."""
+    _, findings, _ = run(
+        ADCSEscalationQuery, [esc_row(ESC_EDGES[0], u_objectid="S-1-5-21-9-9-9-1234")]
+    )
+    # asserted list-of-dict shape
+    techniques = cast("list[dict[str, object]]", findings[0].extra["techniques"])
+    assert techniques[0]["target_objectid"] == "S-1-5-21-9-9-9-1234"
+
+
+def test_escalation_omits_a_null_target_objectid_not_stringified() -> None:
+    _, findings, _ = run(ADCSEscalationQuery, [esc_row(ESC_EDGES[0], u_objectid=None)])
+    techniques = cast("list[dict[str, object]]", findings[0].extra["techniques"])
+    assert "target_objectid" not in techniques[0]
+
+
+def test_escalation_fingerprint_is_keyed_on_the_source_principal_sid() -> None:
+    """The roll-up's identity is the SOURCE principal, not the (source,
+    target, technique) tuple: ``extra['objectid']`` — which
+    :class:`~utils.findings.Finding.fingerprint` prefers — must be the
+    source's SID, so a rename or an added technique does not fork a new
+    finding for the same principal."""
+    _, findings, _ = run(
+        ADCSEscalationQuery, [esc_row(ESC_EDGES[0], g_objectid="S-1-5-21-1-1-1-500")]
+    )
+    assert findings[0].extra["objectid"] == "S-1-5-21-1-1-1-500"
+
+    _, renamed, _ = run(
+        ADCSEscalationQuery,
+        [
+            esc_row(
+                ESC_EDGES[0],
+                g_name="RENAMED-PRINCIPAL@CORP.LOCAL",
+                g_objectid="S-1-5-21-1-1-1-500",
+            )
+        ],
+    )
+    assert findings[0].fingerprint == renamed[0].fingerprint
+
+
+def test_escalation_omits_the_source_objectid_when_the_row_carried_none() -> None:
+    _, findings, _ = run(ADCSEscalationQuery, [esc_row(ESC_EDGES[0], g_objectid=None)])
+    assert "objectid" not in findings[0].extra
