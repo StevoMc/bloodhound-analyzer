@@ -1488,3 +1488,167 @@ def test_the_fault_run_query_already_recorded_is_not_recorded_twice(fake_connect
     assert [(e.query, e.kind, e.message) for e in analyzer.errors()] == [
         (doomed, "network", "Neo4jNetworkError: gone")
     ]
+
+
+# ===========================================================================
+# ITEM 3 — --list-queries + --only/--skip (no silent false-green)
+# ===========================================================================
+
+
+def test_list_queries_prints_every_registered_name_with_critical_and_heavy_flags(capsys):
+    """Mechanism: ``core.list_queries()`` is a pure registry read (all_queries/
+    critical_queries/heavy_queries), so every one of the ~25 registered names
+    appears, with a visible marker for the two tiers a name can carry.
+    """
+    from queries import all_queries, critical_queries, heavy_queries
+
+    core.list_queries()
+
+    out = capsys.readouterr().out
+    names = all_queries()
+    assert len(names) >= 20, "the registry should hold ~25 queries"
+    for name in names:
+        assert name in out, f"{name!r} missing from --list-queries output"
+    assert critical_queries(), "fixture assumption: at least one critical query exists"
+    assert heavy_queries(), "fixture assumption: at least one heavy query exists"
+    assert "critical=yes" in out
+    assert "heavy=yes" in out
+
+
+def test_list_queries_makes_no_database_connection(monkeypatch):
+    """Mechanism: --list-queries must work with no bolt URL and no password —
+    a Neo4jConnection constructed anywhere inside this call is exactly the
+    regression it exists to avoid.
+    """
+    ctor = MagicMock(side_effect=AssertionError("must not connect to Neo4j"))
+    monkeypatch.setattr(core, "Neo4jConnection", ctor)
+
+    core.list_queries()  # must not raise
+
+    ctor.assert_not_called()
+
+
+def test_plan_only_is_the_intersection_of_the_candidate_set(fake_connection):
+    """Mechanism: ``_plan(..., only=...)`` keeps exactly the named subset, in
+    the plan's own critical-first ordering — not the caller's spelling order.
+    """
+    analyzer = _analyzer()
+    plan = analyzer._plan(heavy=False)
+    subset = {plan[0], plan[2], plan[-1]}
+
+    filtered = analyzer._plan(heavy=False, only=tuple(subset))
+
+    assert set(filtered) == subset
+    assert filtered == [name for name in plan if name in subset]
+
+
+def test_plan_skip_removes_from_the_candidate_set(fake_connection):
+    """Mechanism: ``_plan(..., skip=...)`` removes exactly the named names and
+    nothing else."""
+    analyzer = _analyzer()
+    plan = analyzer._plan(heavy=False)
+    dropped = {plan[0], plan[-1]}
+
+    filtered = analyzer._plan(heavy=False, skip=tuple(dropped))
+
+    assert not (dropped & set(filtered))
+    assert set(filtered) == set(plan) - dropped
+
+
+def test_run_analysis_only_executes_exactly_the_selected_queries(fake_connection, monkeypatch):
+    """Mechanism: --only is not just computed by ``_plan`` and discarded —
+    ``run_analysis`` actually executes only that set."""
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    plan = analyzer._plan(heavy=False)
+    selection = tuple(plan[:2])
+
+    analyzer.run_analysis(heavy=False, only=selection)
+
+    assert set(analyzer.attempted) == set(selection)
+
+
+def test_run_analysis_skip_removes_from_what_is_executed(fake_connection, monkeypatch):
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    plan = analyzer._plan(heavy=False)
+    dropped = plan[0]
+
+    analyzer.run_analysis(heavy=False, skip=(dropped,))
+
+    assert dropped not in analyzer.attempted
+    assert set(analyzer.attempted) == set(plan) - {dropped}
+
+
+def test_skip_of_a_critical_query_under_a_gate_warns_and_blocks_a_clean_result(
+    fake_connection, monkeypatch, caplog
+):
+    """NO SILENT FALSE-GREEN, the mechanism itself: skipping a critical query
+    while a --fail-on gate is active must (1) log a stderr-routed WARNING and
+    (2) mark the run incomplete via the *existing* errors()/complete channel,
+    so main._exit_code_for's ``not report.complete`` refuses exit 0/2. Undoing
+    either half of core._warn_incomplete_selection (or dropping ``gated`` from
+    run_analysis) makes this pass a clean, complete report again.
+    """
+    from queries import critical_queries
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    skipped_critical = critical_queries()[0]
+
+    with caplog.at_level(logging.WARNING, logger="core"):
+        analyzer.run_analysis(heavy=False, skip=(skipped_critical,), gated=True)
+
+    assert "does not check the whole graph" in caplog.text
+    assert skipped_critical in caplog.text
+
+    assert skipped_critical not in analyzer.attempted
+    guard_errors = [e for e in analyzer.errors() if e.kind == "scoped"]
+    assert len(guard_errors) == 1
+    assert skipped_critical in guard_errors[0].message
+
+    report = analyzer.summary_data()
+    assert report.complete is False
+
+
+def test_skip_of_a_critical_query_without_a_gate_is_not_marked_incomplete(
+    fake_connection, monkeypatch, caplog
+):
+    """The counterweight: --fail-on never means never gate on findings *or* on
+    a deliberate selection — the guard must stay silent and the run must stay
+    complete, exactly like an ordinary --skip of an unimportant query today.
+    """
+    from queries import critical_queries
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    skipped_critical = critical_queries()[0]
+
+    with caplog.at_level(logging.WARNING, logger="core"):
+        analyzer.run_analysis(heavy=False, skip=(skipped_critical,), gated=False)
+
+    assert "does not check the whole graph" not in caplog.text
+    assert not any(e.kind == "scoped" for e in analyzer.errors())
+    assert analyzer.summary_data().complete is True
+
+
+def test_skip_of_a_non_critical_query_under_a_gate_warns_but_stays_complete(
+    fake_connection, monkeypatch, caplog
+):
+    """Warn-but-don't-block is scoped to an *actual* critical exclusion: a
+    selection that still runs every critical query has genuinely answered
+    --fail-on critical, even though the operator gets the heads-up either way.
+    """
+    from queries import critical_queries
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    crit = set(critical_queries())
+    non_critical = next(n for n in analyzer._plan(heavy=False) if n not in crit)
+
+    with caplog.at_level(logging.WARNING, logger="core"):
+        analyzer.run_analysis(heavy=False, skip=(non_critical,), gated=True)
+
+    assert "does not check the whole graph" in caplog.text
+    assert not any(e.kind == "scoped" for e in analyzer.errors())
+    assert analyzer.summary_data().complete is True

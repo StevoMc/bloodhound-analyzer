@@ -59,6 +59,12 @@ _SCOPE_SEVERITY = "run_scope"
 # make the column hold two types. ``count`` repeats the 0/1 so a consumer can
 # read either row alone.
 _SCOPE_STATE_SEVERITY = "run_scope_state"
+# Same reserved-token pattern for --only/--skip: emitted always, including for
+# an unfiltered run, so an empty selection can be told from a reporter that
+# stopped writing the row at all — the exact ambiguity the scope rows above
+# already refuse to have.
+_SELECTION_ONLY_SEVERITY = "run_selection_only"
+_SELECTION_SKIP_SEVERITY = "run_selection_skip"
 _STATUS_KEYS = (
     "complete",
     "truncated",
@@ -154,6 +160,22 @@ class CsvReporter(Reporter):
                 "",
                 "",
             ]
+        )
+        # strip_ansi per element, then join, matching every other reporter's
+        # "strip each element, then join" rule (test_no_reporter_strips_after_
+        # joining_unstripped_fields) — even though a registry query name is
+        # not attacker-controlled AD data, unlike every other joined field here.
+        only_names = (
+            ", ".join(strip_ansi(n) for n in report.meta.only) if report.meta is not None else ""
+        )
+        skip_names = (
+            ", ".join(strip_ansi(n) for n in report.meta.skip) if report.meta is not None else ""
+        )
+        summary_rows.append(
+            [_SELECTION_ONLY_SEVERITY, _safe(only_names), _safe(int(bool(only_names))), "", ""]
+        )
+        summary_rows.append(
+            [_SELECTION_SKIP_SEVERITY, _safe(skip_names), _safe(int(bool(skip_names))), "", ""]
         )
         summary_rows += [
             [_safe(r.severity), _safe(r.query), _safe(r.count), _safe(r.critical), _safe(r.info)]

@@ -271,6 +271,12 @@ class RunMeta:
     domain_filter: str = ""
     heavy: bool = False
     limit: int | None = None
+    # --only/--skip: which registered query names this run actually restricted
+    # itself to. Recorded unconditionally (not just when a gate is active) so
+    # every report says what subset was checked, the same way domain_filter is
+    # always present even on an unfiltered run.
+    only: tuple[str, ...] = ()
+    skip: tuple[str, ...] = ()
     host: str = ""
     argv: tuple[str, ...] = ()
     # Execution record. Zero findings is not evidence of a clean domain unless
@@ -309,6 +315,8 @@ class RunMeta:
             "domain_filter": self.domain_filter,
             "heavy": self.heavy,
             "limit": self.limit,
+            "only": list(self.only),
+            "skip": list(self.skip),
             "host": self.host,
             "argv": list(self.argv),
             "queries_attempted": self.queries_attempted,

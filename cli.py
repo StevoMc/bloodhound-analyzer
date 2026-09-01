@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TextIO
 from urllib.parse import urlsplit
 
+from queries import all_queries
 from utils.redaction import has_ambiguous_userinfo
 
 __all__ = ["CliError", "parse_args", "resolve_password"]
@@ -123,6 +124,27 @@ def _positive_float(value: str) -> float:
     if f <= 0:
         raise argparse.ArgumentTypeError("must be > 0")
     return f
+
+
+def _query_selection(value: str) -> tuple[str, ...]:
+    """Parse ``--only``/``--skip``'s comma-separated query-name list.
+
+    Validated here, against the registry, rather than left for ``core.py`` to
+    discover mid-run: an unknown name is a typo the operator can fix before a
+    single Cypher statement runs, not a query that silently never appears in
+    the plan.
+    """
+    names = tuple(n.strip() for n in value.split(",") if n.strip())
+    if not names:
+        raise argparse.ArgumentTypeError("expected a comma-separated list of query names")
+    registered = all_queries()
+    unknown = [n for n in names if n not in registered]
+    if unknown:
+        noun = "query" if len(unknown) == 1 else "queries"
+        raise argparse.ArgumentTypeError(
+            f"unknown {noun}: {', '.join(unknown)} (see --list-queries)",
+        )
+    return names
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +271,20 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         action="store_true",
         help="include expensive queries (ACL paths, relationships)",
     )
+    scope.add_argument(
+        "--only",
+        type=_query_selection,
+        default=None,
+        metavar="NAME[,NAME,...]",
+        help="run only these queries, comma-separated (see --list-queries)",
+    )
+    scope.add_argument(
+        "--skip",
+        type=_query_selection,
+        default=None,
+        metavar="NAME[,NAME,...]",
+        help="skip these queries, comma-separated (see --list-queries)",
+    )
 
     # -- Actions ----------------------------------------------------------
     actions = parser.add_argument_group(
@@ -260,6 +296,11 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         "--list-domains",
         action="store_true",
         help="list domains visible in the database and exit",
+    )
+    actions.add_argument(
+        "--list-queries",
+        action="store_true",
+        help="list every registered query (name, critical/heavy) and exit; no database connection",
     )
 
     # -- Output -----------------------------------------------------------
@@ -514,6 +555,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = _build_parser()
     args = parser.parse_args(argv)
     _post_validate(args, parser)
+    if args.list_queries:
+        # Offline listing: no database, so no password to resolve — resolving
+        # one anyway would demand a credential (or block on an interactive
+        # prompt) for a flag whose entire point is working without either.
+        return args
     try:
         args.password = resolve_password(args)
     except CliError as e:

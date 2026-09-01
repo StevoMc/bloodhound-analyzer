@@ -941,6 +941,11 @@ def _meta_section(report: ReportSummary) -> str:
         if m.limit is None
         else _row("Row limit", f"{m.limit:,}")
     )
+    # Omitted entirely (not a "—" placeholder) when no selection was made:
+    # unlike domain filter, most runs never touch --only/--skip, and a "None"
+    # row on every single report would bury the runs where it actually matters.
+    only_value = _row("Only", ", ".join(m.only), mono=True) if m.only else ""
+    skip_value = _row("Skip", ", ".join(m.skip), mono=True) if m.skip else ""
 
     timing = (
         "<section class='meta-cluster' aria-label='Timing'>"
@@ -959,6 +964,8 @@ def _meta_section(report: ReportSummary) -> str:
         f"{domain_value}"
         f"{_row('Heavy queries', heavy_pill, raw=True)}"
         f"{limit_value}"
+        f"{only_value}"
+        f"{skip_value}"
         "</dl></section>"
     )
     environment = (

@@ -847,3 +847,69 @@ def test_the_readme_exit_code_table_agrees_with_the_help_epilog():
     for code, phrases in _EXIT_CODE_PHRASES.items():
         for phrase in phrases:
             assert phrase in _normalise(documented[code]), (code, phrase)
+
+
+# ---------------------------------------------------------------------------
+# ITEM 3 — --list-queries + --only/--skip
+# ---------------------------------------------------------------------------
+
+
+def test_only_accepts_a_comma_separated_list_of_registered_names(monkeypatch):
+    _set_argv(monkeypatch, ["-p", "x", "--only", "dcsync, rbcd"])
+    args = cli.parse_args()
+    assert args.only == ("dcsync", "rbcd")
+
+
+def test_skip_accepts_a_single_registered_name(monkeypatch):
+    _set_argv(monkeypatch, ["-p", "x", "--skip", "laps"])
+    args = cli.parse_args()
+    assert args.skip == ("laps",)
+
+
+def test_only_defaults_to_none_when_not_given(monkeypatch):
+    _set_argv(monkeypatch, ["-p", "x"])
+    args = cli.parse_args()
+    assert args.only is None
+    assert args.skip is None
+
+
+def test_only_rejects_an_unknown_query_name(monkeypatch, capsys):
+    """Mechanism: --only/--skip is validated against the registry at parse
+    time — a typo becomes a clean CLI error, not a plan that silently never
+    contains the misspelled query."""
+    _set_argv(monkeypatch, ["-p", "x", "--only", "not_a_real_query"])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "unknown query" in err
+    assert "not_a_real_query" in err
+
+
+def test_skip_rejects_every_unknown_name_in_the_list_at_once(monkeypatch, capsys):
+    _set_argv(monkeypatch, ["-p", "x", "--skip", "bogus1,bogus2"])
+    with pytest.raises(SystemExit):
+        cli.parse_args()
+    err = capsys.readouterr().err
+    assert "bogus1" in err
+    assert "bogus2" in err
+
+
+def test_only_rejects_an_empty_selection(monkeypatch, capsys):
+    _set_argv(monkeypatch, ["-p", "x", "--only", " , ,"])
+    with pytest.raises(SystemExit):
+        cli.parse_args()
+
+
+def test_list_queries_needs_no_password(monkeypatch):
+    """Mechanism: --list-queries is a pure offline registry listing. parse_args
+    must return before resolve_password ever runs, so it must not demand a
+    credential — or block on an interactive prompt — for this flag alone.
+    """
+    monkeypatch.delenv("BLOODHOUND_PASSWORD", raising=False)
+    monkeypatch.delenv("BLOODHOUND_PASSWORD_FILE", raising=False)
+    _set_argv(monkeypatch, ["--list-queries"])
+
+    args = cli.parse_args()
+
+    assert args.list_queries is True

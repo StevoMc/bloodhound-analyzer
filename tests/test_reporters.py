@@ -552,12 +552,15 @@ def test_csv_summary_only_when_no_findings(tmp_path: Path, empty_summary):
     # The two scope rows follow, stated even for a whole-graph run: a row that
     # appears only when --domain was given cannot be told from a reporter that
     # stopped writing it, and this file carries no metadata to fall back on.
-    assert rows[6:8] == [
+    # The two --only/--skip selection rows follow the same rule.
+    assert rows[6:10] == [
         ["run_scope", "", "1", "", ""],
         ["run_scope_state", "unfiltered", "1", "", ""],
+        ["run_selection_only", "", "0", "", ""],
+        ["run_selection_skip", "", "0", "", ""],
     ]
-    assert [r[1] for r in rows[8:]] == ["missing_laps", "protected_users"]
-    assert len(rows) == 10
+    assert [r[1] for r in rows[10:]] == ["missing_laps", "protected_users"]
+    assert len(rows) == 12
 
 
 def test_csv_huge_cell_roundtrips_with_raised_field_limit(tmp_path: Path):
@@ -3229,3 +3232,89 @@ def test_txt_scope_line_stays_one_line(tmp_path: Path):
     assert lines[3].startswith("Domain scope: NO MATCH - --domain A B  C matched no domain")
     assert sum(1 for line in lines if "Domain scope" in line) == 1
     assert "AB" not in lines[3]
+
+
+# ===========================================================================
+# ITEM 3 — --only/--skip is recorded in the report meta, every format. A gate
+# that saw only a subset of the graph must not read as a whole-graph answer
+# in any one artifact while every other one says otherwise.
+# ===========================================================================
+
+
+def _selection_summary() -> ReportSummary:
+    """A clean, complete run whose --only/--skip selection is under test."""
+    return ReportSummary(
+        critical_total=0,
+        info_total=0,
+        queries=(),
+        findings=(),
+        meta=RunMeta(
+            tool_version="1.0.0",
+            queries_attempted=2,
+            queries_succeeded=2,
+            queries_failed=0,
+            complete=True,
+            only=("dcsync", "rbcd"),
+            skip=("laps",),
+        ),
+    )
+
+
+def test_query_selection_is_visible_in_every_report_format(tmp_path: Path):
+    """Mechanism: RunMeta.only/skip -> every reporter's own meta block, the
+    same way --domain's scope banner is never format-exclusive. Dropping the
+    fields from any one reporter's row list fails only that assertion here.
+    """
+    _write_every_format(_selection_summary(), tmp_path)
+
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["meta"]["only"] == ["dcsync", "rbcd"]
+    assert payload["meta"]["skip"] == ["laps"]
+
+    txt = (tmp_path / "report.txt").read_text(encoding="utf-8")
+    assert "Only" in txt and "dcsync, rbcd" in txt
+    assert "Skip" in txt and "laps" in txt
+
+    md = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "| Only | dcsync, rbcd |" in md
+    assert "| Skip | laps |" in md
+
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "<dt>Only</dt>" in html and "dcsync, rbcd" in html
+    assert "<dt>Skip</dt>" in html and ">laps<" in html
+
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_selection_only", "dcsync, rbcd", "1", "", ""] in rows
+    assert ["run_selection_skip", "laps", "1", "", ""] in rows
+
+
+def test_query_selection_rows_are_absent_without_a_selection(tmp_path: Path):
+    """The converse: an ordinary run must not gain an "Only: (none)" row on
+    every single report — CSV still states it positively (0/1), matching the
+    scope rows' own "state it even when unfiltered" rule, but the two
+    human-readable prose reporters only add the row when it means something.
+    """
+    summary = ReportSummary(
+        critical_total=0,
+        info_total=0,
+        queries=(),
+        findings=(),
+        meta=RunMeta(tool_version="1.0.0", complete=True),
+    )
+    _write_every_format(summary, tmp_path)
+
+    txt = (tmp_path / "report.txt").read_text(encoding="utf-8")
+    assert "Only" not in txt
+    assert "Skip" not in txt
+
+    md = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "| Only |" not in md
+    assert "| Skip |" not in md
+
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "<dt>Only</dt>" not in html
+    assert "<dt>Skip</dt>" not in html
+
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert ["run_selection_only", "", "0", "", ""] in rows
+    assert ["run_selection_skip", "", "0", "", ""] in rows
