@@ -10,7 +10,7 @@ draws two kinds of relationship a red-team cares about:
   flags, the EKUs, the enrollment rights and the CA configuration), so the mere
   existence of the edge is the finding: a principal that can escalate to domain
   compromise through certificate services.
-* **Control primitives** — ``ManageCA``, ``ManageCertificates``, ``Enroll``,
+* **Control primitives** — ``ManageCA``, ``ManageCertificates``,
   ``WritePKIEnrollmentFlag`` and ``WritePKINameFlag``. These are the direct
   control relationships an attacker chains *into* an escalation, held over an
   ``EnterpriseCA`` or a ``CertTemplate``.
@@ -171,8 +171,7 @@ class ADCSControlQuery(_ADCSQuery):
     REMEDIATION = (
         "Audit the ACL on the target EnterpriseCA / CertTemplate: strip ManageCA, "
         "ManageCertificates, WritePKIEnrollmentFlag and WritePKINameFlag from "
-        "non-admin principals, and scope Enroll to only the principals that need "
-        "the template. Re-run collection to confirm the control edge is gone."
+        "non-admin principals. Re-run collection to confirm the control edge is gone."
     )
 
     def execute(self) -> None:
@@ -180,7 +179,7 @@ class ADCSControlQuery(_ADCSQuery):
         query = f"""
         MATCH (g{self.domain_filter})
         MATCH (u{self.domain_filter})
-        MATCH p=(g)-[r:ManageCA|ManageCertificates|Enroll|WritePKIEnrollmentFlag|WritePKINameFlag]->(u)
+        MATCH p=(g)-[r:ManageCA|ManageCertificates|WritePKIEnrollmentFlag|WritePKINameFlag]->(u)
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL

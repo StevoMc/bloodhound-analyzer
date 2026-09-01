@@ -3,7 +3,7 @@
 Mirrors ``tests/test_read_secret.py``. Two queries consume BloodHound CE's
 post-processed ADCS edges: :class:`ADCSEscalationQuery` over the composite
 ``ADCSESC*`` escalation edges (laps.py's ``allShortestPaths`` shape) and
-:class:`ADCSControlQuery` over the single-hop ``Manage*``/``Enroll``/``WritePKI*``
+:class:`ADCSControlQuery` over the single-hop ``Manage*``/``WritePKI*``
 control primitives. Both group several edge types into one statement, so the
 load-bearing facts pinned here are the ones that live only in the generated
 Cypher or the render call: the exact edge set each traverses, that the two sets
@@ -42,7 +42,6 @@ ESC_EDGES = [
 CONTROL_EDGES = [
     "ManageCA",
     "ManageCertificates",
-    "Enroll",
     "WritePKIEnrollmentFlag",
     "WritePKINameFlag",
 ]
@@ -217,6 +216,30 @@ def test_escalation_uses_allshortestpaths_and_control_is_single_hop() -> None:
     ctl = statement(ADCSControlQuery)
     assert "allShortestPaths" not in ctl
     assert "type(r)" in ctl
+
+
+def test_enroll_is_not_a_critical_control_edge() -> None:
+    """Regression (live-gate false positive): a bare ``Enroll`` is a normal
+    permission nearly every principal holds — an attack path only when combined
+    with a misconfigured template, which the ESC* composites already capture. So
+    ``adcs_control`` must NOT match ``Enroll`` (the server then never hands this
+    query an Enroll row), while the four genuine control primitives stay and each
+    still fires a critical finding. Reverting the drop trips the alternation check.
+    """
+    ctl = statement(ADCSControlQuery)
+    listed = ctl.split("[r:", 1)[1].split("]", 1)[0].split("|")
+    assert "Enroll" not in listed, ctl
+    assert listed == [
+        "ManageCA",
+        "ManageCertificates",
+        "WritePKIEnrollmentFlag",
+        "WritePKINameFlag",
+    ], ctl
+    for edge in listed:
+        _, findings, _ = run(ADCSControlQuery, [tuple_row(edge)])
+        assert len(findings) == 1
+        assert findings[0].severity == "critical"
+        assert findings[0].detail == edge
 
 
 def test_escalation_is_not_computed_from_raw_certtemplate_properties() -> None:
