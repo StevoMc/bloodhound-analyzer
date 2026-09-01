@@ -338,6 +338,16 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         help="verbose diagnostics on stderr (DEBUG log level)",
     )
     behav.add_argument(
+        "--color",
+        choices=("auto", "always", "never"),
+        default="auto",
+        metavar="MODE",
+        help=(
+            "colorize output: auto (default, only when stdout is a TTY) | "
+            "always | never (NO_COLOR env always wins over this)"
+        ),
+    )
+    behav.add_argument(
         "--log-file",
         type=str,
         default=None,

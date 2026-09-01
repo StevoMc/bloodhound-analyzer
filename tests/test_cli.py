@@ -428,6 +428,32 @@ def test_no_limit_sets_limit_none(monkeypatch):
     assert args.limit is None
 
 
+def test_color_defaults_to_auto(monkeypatch):
+    # Pins the --color default: TTY-autodetection, not "always" (which would
+    # reintroduce ANSI leaking into pipes/redirects) or "never".
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, [])
+    args = cli.parse_args()
+    assert args.color == "auto"
+
+
+@pytest.mark.parametrize("value", ["auto", "always", "never"])
+def test_color_accepts_every_documented_choice(monkeypatch, value):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--color", value])
+    args = cli.parse_args()
+    assert args.color == value
+
+
+def test_color_rejects_an_unknown_mode(monkeypatch, capsys):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--color", "rainbow"])
+    with pytest.raises(SystemExit):
+        cli.parse_args()
+    err = capsys.readouterr().err
+    assert "--color" in err
+
+
 def test_report_dedupes(monkeypatch):
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["--report", "csv", "--report", "csv", "--report", "md"])
