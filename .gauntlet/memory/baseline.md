@@ -354,3 +354,10 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   owned must use this superset, as literal Cypher (keep D9 green — no interpolated call).
 - Tier-0 detection via `system_tags CONTAINS 'admin_tier_0'` (∪ RID 512/519/544) is validated (280
   nodes); `:Tag_Tier_Zero` is the parallel label channel.
+
+## Colour governance — no module-level `C.*` captures (do not regress)
+
+- `C.*` attributes are REBOUND at runtime by `colors.configure()` (`--color`/`NO_COLOR`/TTY). Any
+  module-level constant/dict that stores a `C.*` VALUE at import freezes it and bypasses `--color`.
+  `_FLAG_COLORS` did this for `OWNED` (fixed `c65f0d5`: store the attribute NAME, `getattr(C, …)` at
+  call time). Read `C.*` at call time only; a codebase sweep for module-scope `= …C.<X>` must stay empty.

@@ -1012,3 +1012,11 @@ Builder → blind critic, orchestrator-reverified + live gate. Details in
 Live gate: NOPREAUTH (owned, non-Tier-0, enabled) now `[OWNED]` + sorts first; owned Tier-0/disabled
 (FABIAN/ANDY/TOM/WALTER) correctly excluded; `critical_total` **392 / 273 unchanged**; exit 2; 0 leak.
 Suite 2926 → **2930**. Merged ff-only `9bb2a8f → fece4df`, pushed. Deferred: `[OWNED]`-badge colour honouring `--color`.
+
+## Fix — [OWNED] badge colour honours --color (2026-09-01)
+
+The `[OWNED]` flag badge leaked raw `\033[91m` into piped output because `_FLAG_COLORS` froze `C.RED`
+at import (before `colors.configure()` rebinds `C.*`); other flags read `C.YELLOW` at call time and were
+fine. Builder → blind critic (mutation kill), live-verified. `c65f0d5`: store the C attribute name and
+`getattr(C, …)` at call time. Piped `[OWNED]` now carries no ANSI under `--color auto`; red only under
+`--color always`. Suite 2930 → **2932**. Merged ff-only `2790478 → c65f0d5`, pushed.
