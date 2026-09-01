@@ -328,3 +328,18 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   redaction meta-field set.
 - **Docs match code:** `-r all` / `-oA` write all **six** formats (txt,csv,md,json,html,sarif); help +
   README say so.
+
+## Wave 7 — Tier-Zero reachability detection (do not regress)
+
+- **`tier_zero_reach` (`84508df`) is a critical detection.** Enabled non-Tier-0 User/Group principals
+  with a ≤3-hop path to a Tier-0 asset (`system_tags CONTAINS 'admin_tier_0'` ∪ RID 512/519/544) that
+  carries **≥1 non-MemberOf edge**. The non-MemberOf requirement is load-bearing precision (pure
+  membership is not an attack) — a mutation removing it flips benign rows critical; keep it pinned.
+- **Cypher injection stays closed.** The Tier-0 predicates are **precomputed module-level constants**
+  (`_TIER0_TARGET`/`_TIER0_SOURCE`), so the query interpolates only constants + `self.domain_filter`.
+  Do not interpolate an AD-derived value (name/objectid/system_tags) into Cypher and do not widen the
+  `test_d9_...` allow-list — precompute a constant instead (this is how the wave stayed compliant).
+- **Fingerprint keys on the SOURCE SID** (`extra['objectid']`) — the rename-proof identity lesson again.
+- **Live-gate any tuning.** The detection was validated live (40 findings, diverse primitives, no
+  benign-edge dominance); a future edge-set / hop-cap change must re-run the live precision gate and
+  break criticals down by edge type before merge (`[[validate-detections-on-live-graph]]`).

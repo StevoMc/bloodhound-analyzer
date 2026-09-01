@@ -982,3 +982,18 @@ builder → blind critic, orchestrator-reverified + live gate. Details in
 Live gate: `critical_total` **352** / informational **273** — identical to `master` (no detection
 regression); exit 2; piped stdout ANSI-free where master leaked; **0 credential leak**. Suite 2847 →
 **2903**. Merged ff-only `3cdebd7 → 5da4a04`, pushed.
+
+## Wave 7 — Tier-Zero reachability (the "starting point") (2026-09-01)
+
+The brainstorm's headline feature: which enabled non-Tier-0 users/groups can be misused to escalate or
+move laterally to Tier-0, ranked owned-first then shortest. Builder → blind critic, orchestrator-
+reverified + live precision gate. Details in `.gauntlet/rounds/wave7-round1-critic.md`.
+
+| Item | Verdict | Outcome |
+| --- | --- | --- |
+| `tier_zero_reach` detection | PASS | `84508df`. One CRITICAL/principal: enabled non-Tier-0 User/Group with a ≤3-hop non-MemberOf path to a Tier-0 asset (`admin_tier_0` tag ∪ RID 512/519/544); owned-first ordering; objectid-keyed fingerprint. |
+
+Live precision gate: **40** findings (18 ≤2 hops, 22 at 3; 27 users / 13 groups), diverse primitives
+(AdminTo 28 / AllowedToDelegate 25 / DCSync / GenericAll / ReadGMSAPassword / …) — **no over-fire
+class**; `critical_total` **352 → 392** (informational 273 unchanged); exit 2; 0 credential leak. Suite
+2903 → **2926**. Merged ff-only, pushed. Deferred: `--owned-from-file`.
