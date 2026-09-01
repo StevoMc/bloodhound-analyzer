@@ -132,8 +132,13 @@ def capture_finding(
 # ---------------------------------------------------------------------------
 
 # Per-flag color overrides. Anything not listed defaults to YELLOW.
+# Values are ``C`` attribute *names*, resolved via getattr() at call time
+# (not the color value itself) — C.RED/C.YELLOW are rebound by
+# utils.colors.configure() after import, so storing the resolved value here
+# would freeze it at import time and never observe later --color/NO_COLOR
+# changes.
 _FLAG_COLORS: dict[str, str] = {
-    "OWNED": C.RED,
+    "OWNED": "RED",
 }
 
 
@@ -150,7 +155,7 @@ def format_flags(flags: Sequence[str] | None) -> str:
     parts: list[str] = []
     for flag in flags:
         text = flag if flag.startswith("[") else f"[{flag}]"
-        color_code = _FLAG_COLORS.get(flag, C.YELLOW)
+        color_code = getattr(C, _FLAG_COLORS.get(flag, "YELLOW"))
         parts.append(f" {color_code}{text}{C.RESET}")
     return "".join(parts)
 
