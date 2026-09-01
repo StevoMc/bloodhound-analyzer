@@ -11,6 +11,7 @@ import io
 import json
 import logging
 import os
+import re
 import socket
 import stat
 import subprocess
@@ -807,6 +808,25 @@ def test_main_returns_zero_on_clean_run(monkeypatch, stub_analyzer):
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
     assert main.main() == 0
     stub_analyzer.run_analysis.assert_called_once()
+
+
+def test_main_prints_a_run_duration_line_after_the_summary(monkeypatch, capsys, stub_analyzer):
+    """Pins the terminal duration line: ``duration_seconds`` was already computed
+    for the JSON/report meta but never surfaced on the terminal. Regressing this
+    back to "computed but not printed" must fail here.
+    """
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
+    assert main.main() == 0
+    out = capsys.readouterr().out
+    assert re.search(r"Duration:\s+\d+\.\d{3}s", out), out
+
+
+def test_main_quiet_suppresses_the_duration_line(monkeypatch, capsys, stub_analyzer):
+    """--quiet must silence the duration line along with the rest of stdout,
+    via the same redirect/``quiet`` gate as print_stats()/print_summary()."""
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--quiet"])
+    assert main.main() == 0
+    assert capsys.readouterr().out == ""
 
 
 def test_main_maps_critical_findings_to_exit_two(monkeypatch, stub_analyzer):

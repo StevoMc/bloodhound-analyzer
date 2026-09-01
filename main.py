@@ -25,6 +25,7 @@ from urllib.parse import unquote
 from cli import __version__ as _CLI_VERSION
 from cli import parse_args
 from core import BloodHoundAnalyzer
+from utils.colors import C
 from utils.findings import ReportSummary, RunMeta
 from utils.formatting import print_banner
 from utils.neo4j import Neo4jConnectionError
@@ -598,6 +599,14 @@ def main():
             analyzer.print_summary()
 
         meta = _build_run_meta(args, started_at)
+        if not quiet:
+            # The terminal summary above never showed how long the run took,
+            # even though duration_seconds is already computed for the JSON/
+            # report payload below — surface that same value here instead of
+            # timing the run a second time. Gated on the same ``quiet`` that
+            # silenced print_stats()/print_summary() via the redirect above,
+            # so this line disappears under --quiet exactly like they do.
+            print(f"  {C.GRAY}Duration: {meta.duration_seconds:.3f}s{C.RESET}")
         report = analyzer.summary_data(meta=meta)
 
         if legacy_json and not want_reports:
