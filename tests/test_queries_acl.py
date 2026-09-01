@@ -14,7 +14,7 @@ from __future__ import annotations
 import pytest
 
 from queries.acl_analysis import ACLAnalysisQuery
-from queries.constants import CRITICAL_ACL_EDGES
+from queries.constants import CRITICAL_ACL_EDGES, OWNED_TAG_LABEL
 from tests.conftest import neo4j_record
 
 # DNSADMINS@GHOST.CORP -[WriteDacl]-> MICROSOFTDNS@GHOST.CORP, as measured live.
@@ -571,3 +571,23 @@ def test_neither_statement_carries_a_hardcoded_row_cap(run_query_class):
     _, _, connection = run_query_class(ACLAnalysisQuery, [], [])
 
     assert all("LIMIT" not in statement for statement in connection.queries)
+
+
+def test_both_owned_columns_recognise_the_ce_tag_owned_label(run_query_class):
+    """The ``source_owned``/``target_owned`` columns of both sections are the
+    CE-aware superset: a ``:Tag_Owned`` node label (how BloodHound CE records
+    owned) OR the legacy ``owned = true`` property.
+
+    The group tail is ``g.owned, u.owned`` and the user tail ``u1.owned,
+    u2.owned``; each becomes the widened boolean in its own position. Mutation
+    target: removing the ``Tag_Owned`` branch of any of the four fails here, and
+    the legacy ``coalesce(...owned...)`` fallback for each must remain.
+    """
+    assert OWNED_TAG_LABEL == "Tag_Owned"
+    _, _, connection = run_query_class(ACLAnalysisQuery, [], [])
+    group_q, user_q = connection.queries
+
+    for alias in ("g", "u"):
+        assert f"({alias}:{OWNED_TAG_LABEL} OR coalesce({alias}.owned, false) = true)" in group_q
+    for alias in ("u1", "u2"):
+        assert f"({alias}:{OWNED_TAG_LABEL} OR coalesce({alias}.owned, false) = true)" in user_q

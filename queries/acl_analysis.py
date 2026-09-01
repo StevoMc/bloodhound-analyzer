@@ -129,6 +129,10 @@ class ACLAnalysisQuery(BaseQuery):
     title = "ACL Analysis (Heavy - Groups and Users)"
 
     def execute(self) -> None:
+        # Both sections RETURN a CE-aware owned boolean per principal: a
+        # ``:Tag_Owned`` node label (how BloodHound CE records owned; see
+        # constants.OWNED_TAG_LABEL) OR the legacy ``owned = true`` property.
+        # ``Tag_Owned`` is a literal, so no AD-derived value is interpolated.
         # Group ACL paths
         print("\n[*] relationships - testing which group can do what to others (all)")
         query = f"""
@@ -143,7 +147,7 @@ class ACLAnalysisQuery(BaseQuery):
                 WHERE NOT g.name = u.name AND NONE(rel in r WHERE type(rel)="MemberOf")
                 AND {_TARGET_EXCLUDE_CLAUSE}
             UNWIND r as rr
-            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,g.owned,u.owned,u.objectid
+            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,(g:Tag_Owned OR coalesce(g.owned, false) = true),(u:Tag_Owned OR coalesce(u.owned, false) = true),u.objectid
             ORDER BY g.domain,g.name
         """
         self.process_rows(
@@ -176,7 +180,7 @@ class ACLAnalysisQuery(BaseQuery):
                 WHERE NONE(rel in r WHERE type(rel)="MemberOf")
                 AND {_TARGET_EXCLUDE_CLAUSE.replace("u.name", "u2.name")}
             UNWIND r as rr
-            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,u1.owned,u2.owned,u1.domain,u2.objectid
+            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,(u1:Tag_Owned OR coalesce(u1.owned, false) = true),(u2:Tag_Owned OR coalesce(u2.owned, false) = true),u1.domain,u2.objectid
             ORDER BY u1.domain,u1.name
         """
         self.process_rows(

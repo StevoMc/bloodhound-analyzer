@@ -95,6 +95,17 @@ CRITICAL_ACL_EDGES = frozenset(
 # ``CONTAINS`` — never equality — since the field can hold several tags.
 TIER0_SYSTEM_TAG = "admin_tier_0"
 
+# BloodHound Community Edition records an "owned" principal as a node LABEL
+# ``:Tag_Owned`` — NOT the legacy ``owned = true`` property BloodHound Legacy
+# used. A CE graph carries ``owned`` as a property on zero nodes, so every read
+# that keyed on the property alone silently never fired. The single source of
+# truth for the label name; every owned read is widened to the superset
+# ``(<alias>:Tag_Owned OR coalesce(<alias>.owned, false) = true)`` so it fires
+# on both representations. The query modules spell that predicate inline as
+# LITERAL Cypher text (the label is a literal, never an interpolated value —
+# interpolating one would trip the D9 no-AD-value-in-Cypher invariant).
+OWNED_TAG_LABEL = "Tag_Owned"
+
 # Edges an attacker can traverse to escalate privilege or move laterally toward
 # a Tier-0 principal. ``MemberOf`` is included so a control edge can extend
 # through group membership to reach Tier-0; a path built *only* of ``MemberOf``

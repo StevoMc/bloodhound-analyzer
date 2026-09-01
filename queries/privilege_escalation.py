@@ -46,13 +46,17 @@ class HighPrivilegeChainQuery(BaseQuery):
         # coalesce, not ``= FALSE``: BloodHound only writes ``owned`` when an
         # operator marks a node, so ``owned = FALSE`` matched 0 of 34 live
         # computers and this whole section could never return a row.
+        # A BloodHound CE graph marks owned with the ``:Tag_Owned`` node label
+        # (see constants.OWNED_TAG_LABEL), not the legacy property, so the
+        # exclusion drops label-owned targets too and the returned ``owned``
+        # boolean recognizes both representations. ``Tag_Owned`` is a literal.
         print("\n[*] Computers with direct admin path to critical servers")
         query = f"""
         MATCH p=(c:Computer{self.domain_filter})-[r:AdminTo]->(target:Computer{self.domain_filter})
-        WHERE coalesce(target.owned, false) = false
+        WHERE coalesce(target.owned, false) = false AND NOT target:Tag_Owned
         AND c.enabled = TRUE
-        RETURN DISTINCT c.name, target.name, c.owned
-        ORDER BY c.owned DESC, c.name
+        RETURN DISTINCT c.name, target.name, (c:Tag_Owned OR coalesce(c.owned, false) = true) AS owned
+        ORDER BY owned DESC, c.name
         """
         self._render_admin_to(self.run_query(query))
 
@@ -63,8 +67,8 @@ class HighPrivilegeChainQuery(BaseQuery):
         WHERE u.admincount = FALSE
         AND u.enabled = TRUE
         AND (target:User OR target:Computer OR target:Group)
-        RETURN DISTINCT u.name, target.name, labels(target) as target_type, u.owned
-        ORDER BY u.owned DESC, u.name
+        RETURN DISTINCT u.name, target.name, labels(target) as target_type, (u:Tag_Owned OR coalesce(u.owned, false) = true) AS owned
+        ORDER BY owned DESC, u.name
         """
         self._render_generic_all(self.run_query(query))
 
