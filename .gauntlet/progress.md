@@ -939,3 +939,26 @@ needs a live Neo4j to re-verify the lockout-critical retry classifier); C needs 
 | B · acl_analysis RID-based AddMember criticality | 1 | **PASS** | `0e1f05d`. RID `{512,519,544}` over the English name-substring (additive fallback); closes the localized/renamed/homoglyph downgrade that made a `--fail-on critical` run a false clean. Mutation-proofed + orchestrator-reverified. 2780→2790 tests. |
 | A · py2neo -> official neo4j driver | 1 | **PASS** | `f2e4cbc`. utils/neo4j.py 532->358 LOC; ~180-LOC bespoke preflight deleted (driver bounds the silent peer); py2neo + 7 transitive deps (pillow/urllib3/certifi/pansi/interchange/six/monotonic) dropped, neo4j pulls only pytz. Retry invariant preserved+hardened (rate-limit lockout -> auth, never retried). Live 214/279 identical; mutation-proofed; orchestrator-reverified. 2790->2719 tests. |
 | C · CONTAINS-dot host gate (unsupported_os) | 1 | **PASS** | `f5fc50f`. Dropped the redundant spoofable `c.name CONTAINS '.'` from unsupported_os (OS-not-null + lastlogon is the non-spoofable discriminator); kept it in stale/laps as a documented residual (no clean replacement — OS-not-null would drop 15 real hosts). Closes the dotless/homoglyph EOL-host evasion. Mutation-proofed both ways; live 214/279 unchanged (0 FP). 2719->2720 tests. |
+
+## Wave 5 — detection coverage + reporting hygiene (2026-09-01, branch wave5-coverage)
+
+A blind 6-dimension research sweep (security / detection-coverage / correctness / code-quality /
+dependencies / reporting) found the one large unshipped value was **detection coverage**: bhqc was
+structurally blind to the post-2021 escalation surface, so a Domain-Admins path via
+`AddKeyCredentialLink` / ADCS ESC / gMSA-read exited `0` under `--fail-on critical`. Seven `do-next`
+items shipped as one workstream; each builder → blind critic, then orchestrator-reverified + live
+gate. Details in `.gauntlet/rounds/wave5-round1-critic.md`.
+
+| Item | Verdict | Outcome |
+| --- | --- | --- |
+| 6 drop unused `rich` | PASS | `eff2036`. rich + markdown-it-py + mdurl leave the closure; prettytable `<4`. Provably behavior-neutral. |
+| 7 mark Java-only RID regexes | PASS | `5d03644`. `DOMAIN_ADMIN_RIDS_RE`/`KRBTGT_RID_RE` marked Cypher-only; `re.compile` raise pinned. |
+| 1 `AddKeyCredentialLink`+`ReadGMSAPassword` critical | PASS | `793d2aa`. Already-rendered INFO ACL rows flip critical. |
+| 3 read-the-secret family | PASS | `9265989`. `read_gmsa_password`/`sync_laps_password`/`dump_smsa_password`, untyped source reaches Computer. |
+| 2 ADCS family | PASS | `9142097` + fix `8cd3a23`. `adcs_escalation` (ESC* composites) + `adcs_control`; **live gate caught 302 benign `Enroll` false-criticals → dropped**. |
+| 4 objectid-keyed fingerprint | PASS | `3be5482`. `extra['objectid']` preferred over forgeable names; emitted in json/csv (+SARIF). |
+| 5 SARIF 2.1.0 reporter | PASS | `bc9d4cd`. `-r sarif`; error/note + `partialFingerprints`. |
+
+Live gate: `critical_total` 214 → **352** (93 ADCS escalation + 33 ADCS control + 16 secret-reads +
+the reclassified ACL edges — all real paths previously invisible); exit 2; SARIF valid; **0 credential
+leak**. Suite 2720 → **2847**.

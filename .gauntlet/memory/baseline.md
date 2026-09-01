@@ -283,3 +283,28 @@ the Computer object).
   The dotless/homoglyph evasion there is **documented, not asserted-closed** — it is second-order
   (attacker already owns the computer object) and theoretical on this data. A future closer would need
   a per-node "was this actually collected" signal that BloodHound does not cleanly expose.
+
+## Wave 5 — detection coverage + reporting hygiene (branch wave5-coverage → master)
+
+Closes the **structural blindness to the post-2021 escalation surface**: a path to Domain Admins via
+`AddKeyCredentialLink`, an ADCS ESC, or a gMSA-password read previously exited `0` under
+`--fail-on critical`. Seven items, each mutation-proofed + orchestrator-reverified + validated on the
+live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 2; 0 credential leak).
+
+- **New critical detections (do not "simplify" away):** `AddKeyCredentialLink` + `ReadGMSAPassword`
+  added to `CRITICAL_ACL_EDGES` (`793d2aa`); the read-the-secret family `read_gmsa_password` /
+  `sync_laps_password` / `dump_smsa_password` (`9265989`, untyped source so it reaches Computer
+  sources the ACL sweep cannot); the ADCS family `adcs_escalation` (BHCE `ADCSESC*` composites) +
+  `adcs_control` (`9142097`). These key on **BHCE's post-processed edge relationship types** — a wrong
+  edge spelling fails safe (no rows, no false positive), verified live.
+- **`Enroll` is NOT a critical control edge (`8cd3a23`).** The live gate flagged 302 bare `Enroll`
+  rows critical; `Enroll` (enrollment rights) is a normal permission and an attack path only with a
+  misconfigured template, which the `ADCSESC*` composites already model. Dropped from `adcs_control`;
+  pinned by `test_enroll_is_not_a_critical_control_edge`. A future ADCS wave must not re-add it.
+- **Scoped OUT (documented, not a gap):** computing ESC1 from raw `CertTemplate` properties
+  (`enrolleeSuppliesSubject` + client-auth EKU + enrollment rights) — separate XL. Computer-sourced
+  shadow credentials and NTLM-coercion / cross-domain-trust families remain `needs-product-decision`.
+- **Reporting:** per-finding `fingerprint` keyed on `extra['objectid']` (unforgeable) with a
+  `(query,source,target,domain)` fallback (`3be5482`) — same forgeable-name lesson as the RID work;
+  SARIF 2.1.0 reporter with `partialFingerprints` (`bc9d4cd`). **Hygiene:** `rich` dropped (unused;
+  `eff2036`); the two Java-only RID regex constants marked Cypher-only (`5d03644`).
