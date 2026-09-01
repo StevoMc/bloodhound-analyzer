@@ -964,3 +964,38 @@ def test_terminal_action_alone_still_succeeds(monkeypatch, action_flag, attr):
     args = cli.parse_args()
 
     assert getattr(args, attr) is True
+
+
+# ---------------------------------------------------------------------------
+# 5-tier --fail-on / --min-severity flags
+# ---------------------------------------------------------------------------
+
+
+def test_fail_on_accepts_the_five_tier_ladder(monkeypatch):
+    for level in ("never", "critical", "high", "medium", "low", "any"):
+        _set_argv(monkeypatch, ["-p", "pw", "--fail-on", level])
+        assert cli.parse_args().fail_on == level
+
+
+def test_fail_on_rejects_an_unknown_level(monkeypatch):
+    _set_argv(monkeypatch, ["-p", "pw", "--fail-on", "info"])
+    with pytest.raises(SystemExit):
+        cli.parse_args()
+
+
+def test_min_severity_defaults_to_info(monkeypatch):
+    _set_argv(monkeypatch, ["-p", "pw"])
+    assert cli.parse_args().min_severity == "info"
+
+
+def test_min_severity_accepts_every_tier(monkeypatch):
+    for level in ("critical", "high", "medium", "low", "info"):
+        _set_argv(monkeypatch, ["-p", "pw", "--min-severity", level])
+        assert cli.parse_args().min_severity == level
+
+
+def test_min_severity_rejects_any(monkeypatch):
+    # 'any' is a --fail-on word, not a display tier.
+    _set_argv(monkeypatch, ["-p", "pw", "--min-severity", "any"])
+    with pytest.raises(SystemExit):
+        cli.parse_args()

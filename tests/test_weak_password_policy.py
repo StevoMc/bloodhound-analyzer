@@ -248,9 +248,15 @@ def test_a_row_with_no_ownership_or_privilege_flag_records_none() -> None:
     assert all(f.flags == () for f in findings)
 
 
-def test_every_finding_is_critical() -> None:
+def test_password_not_required_is_medium_and_never_expires_is_low() -> None:
+    """The two ``DontReqPreAuth`` sections (Domain Admin, Service Account) are
+    MEDIUM; the ``PasswordNeverExpires`` section is LOW — a weaker, but still
+    real, exposure."""
     query, findings, _ = run_all_sections([tuple_row()])
-    assert {f.severity for f in findings} == {"critical"}
+    by_title = {f.title: f.severity for f in findings}
+    assert by_title["Domain Admin DontReqPreAuth"] == "medium"
+    assert by_title["Service Account DontReqPreAuth"] == "medium"
+    assert by_title["Password never expires"] == "low"
     assert len(findings) == SECTIONS
 
 

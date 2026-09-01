@@ -66,6 +66,7 @@ class MissingLAPSQuery(BaseQuery):
                 "Missing LAPS",
                 source=name,
                 flags=flags or None,
+                severity="low",
             )
 
         self.process_rows(

@@ -37,7 +37,7 @@ _FINDING_HEADER = [
     "fingerprint",
 ]
 
-_SUMMARY_HEADER = ["severity", "query", "count", "critical", "info"]
+_SUMMARY_HEADER = ["severity", "query", "count", "critical", "high", "medium", "low", "info"]
 
 _ERROR_HEADER = ["query", "kind", "message"]
 
@@ -72,6 +72,10 @@ _STATUS_KEYS = (
     "queries_succeeded",
     "queries_failed",
 )
+# The five per-tier count columns (critical/high/medium/low/info), left blank on
+# every run-level row: the status, scope and selection rows carry no per-tier
+# breakdown — only the per-query rows below fill these five columns in.
+_EMPTY_TIER_CELLS = ("", "", "", "", "")
 
 
 def _safe(cell: object) -> str:
@@ -143,22 +147,27 @@ class CsvReporter(Reporter):
         # int() over both shapes: the two booleans become 1/0, the three counts
         # stay themselves, so the ``count`` column holds one numeric type.
         summary_rows = [
-            [_STATUS_SEVERITY, key, _safe(int(status[key])), "", ""] for key in _STATUS_KEYS
+            [_STATUS_SEVERITY, key, _safe(int(status[key])), *_EMPTY_TIER_CELLS]
+            for key in _STATUS_KEYS
         ]
         scope_filter = report.meta.domain_filter if report.meta is not None else ""
         # _safe is load-bearing here and reachable without any library caller: the
         # allow-list permits a leading "-", so ``--domain=-1-1`` lands in this cell
         # and Excel evaluates it as a formula unless the quote prefix goes on.
         summary_rows.append(
-            [_SCOPE_SEVERITY, _safe(scope_filter), _safe(int(report.scope_matched)), "", ""]
+            [
+                _SCOPE_SEVERITY,
+                _safe(scope_filter),
+                _safe(int(report.scope_matched)),
+                *_EMPTY_TIER_CELLS,
+            ]
         )
         summary_rows.append(
             [
                 _SCOPE_STATE_SEVERITY,
                 _safe(report.scope_state),
                 _safe(int(report.scope_matched)),
-                "",
-                "",
+                *_EMPTY_TIER_CELLS,
             ]
         )
         # strip_ansi per element, then join, matching every other reporter's
@@ -172,13 +181,32 @@ class CsvReporter(Reporter):
             ", ".join(strip_ansi(n) for n in report.meta.skip) if report.meta is not None else ""
         )
         summary_rows.append(
-            [_SELECTION_ONLY_SEVERITY, _safe(only_names), _safe(int(bool(only_names))), "", ""]
+            [
+                _SELECTION_ONLY_SEVERITY,
+                _safe(only_names),
+                _safe(int(bool(only_names))),
+                *_EMPTY_TIER_CELLS,
+            ]
         )
         summary_rows.append(
-            [_SELECTION_SKIP_SEVERITY, _safe(skip_names), _safe(int(bool(skip_names))), "", ""]
+            [
+                _SELECTION_SKIP_SEVERITY,
+                _safe(skip_names),
+                _safe(int(bool(skip_names))),
+                *_EMPTY_TIER_CELLS,
+            ]
         )
         summary_rows += [
-            [_safe(r.severity), _safe(r.query), _safe(r.count), _safe(r.critical), _safe(r.info)]
+            [
+                _safe(r.severity),
+                _safe(r.query),
+                _safe(r.count),
+                _safe(r.critical),
+                _safe(r.high),
+                _safe(r.medium),
+                _safe(r.low),
+                _safe(r.info),
+            ]
             for r in report.queries
         ]
         if ctx.basename:

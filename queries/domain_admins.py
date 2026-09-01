@@ -75,6 +75,10 @@ class DomainAdminsQuery(BaseQuery):
             enabled=enabled,
             flags=flags,
             suffix=suffix,
+            # Roster enumeration, not a finding on its own — fixed at the call
+            # site rather than left to inherit the query's execution-tier
+            # default.
+            severity="info",
             domain=domain,
             extra=extra or None,
         )

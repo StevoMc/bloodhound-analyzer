@@ -165,3 +165,98 @@ def test_sink_records_and_groups():
     assert grouped["a"][0].source == "s1"
     assert grouped["b"][0].source == "s2"
     assert len(sink.all()) == 3
+
+
+# ---------------------------------------------------------------------------
+# 5-tier severity model
+# ---------------------------------------------------------------------------
+
+
+def test_severity_order_is_most_severe_first():
+    """The single source of tier ordering the whole feature reads."""
+    from utils.findings import SEVERITY_ORDER
+
+    assert SEVERITY_ORDER == ("critical", "high", "medium", "low", "info")
+
+
+def test_severity_rank_orders_all_five_tiers():
+    from utils.findings import _SEVERITY_RANK
+
+    ranks = [_SEVERITY_RANK[t] for t in ("critical", "high", "medium", "low", "info")]
+    assert ranks == sorted(ranks) == [0, 1, 2, 3, 4]
+
+
+def test_findings_sort_severity_first_across_five_tiers():
+    """A shuffled bag of all five tiers sorts critical -> info regardless of the
+    query/title tie-breakers."""
+    from utils.findings import _finding_sort_key
+
+    bag = [
+        Finding(query="q", severity="info", title="t"),
+        Finding(query="q", severity="critical", title="t"),
+        Finding(query="q", severity="low", title="t"),
+        Finding(query="q", severity="high", title="t"),
+        Finding(query="q", severity="medium", title="t"),
+    ]
+    ordered = [f.severity for f in sorted(bag, key=_finding_sort_key)]
+    assert ordered == ["critical", "high", "medium", "low", "info"]
+
+
+def _report_of(*severities: str):
+    from utils.findings import ReportSummary
+
+    findings = [Finding(query="q", severity=s, title=s, source=s) for s in severities]
+    # default_severity in the row triple is irrelevant here; the breakdown is
+    # sourced from the findings themselves.
+    return ReportSummary.from_counts([("q", "info", len(findings))], findings)
+
+
+def test_from_counts_breaks_a_query_down_across_five_tiers():
+    report = _report_of("critical", "high", "high", "medium", "low", "info")
+    (row,) = report.queries
+    assert (row.critical, row.high, row.medium, row.low, row.info) == (1, 2, 1, 1, 1)
+    # The reported tier is the most-severe tier the query reached.
+    assert row.severity == "critical"
+
+
+def test_from_counts_reports_the_most_severe_present_tier():
+    report = _report_of("medium", "low", "info")
+    (row,) = report.queries
+    assert row.severity == "medium"
+
+
+def test_per_tier_totals_and_severity_totals_agree():
+    report = _report_of("critical", "high", "high", "medium", "low", "low", "low", "info")
+    assert report.critical_total == 1
+    assert report.high_total == 2
+    assert report.medium_total == 1
+    assert report.low_total == 3
+    assert report.info_total == 1
+    assert report.severity_totals() == {
+        "critical": 1,
+        "high": 2,
+        "medium": 1,
+        "low": 3,
+        "info": 1,
+    }
+    assert report.total_findings == 8
+
+
+def test_count_at_or_above_is_inclusive_and_ordered():
+    report = _report_of("critical", "high", "medium", "low", "info")
+    assert report.count_at_or_above("critical") == 1
+    assert report.count_at_or_above("high") == 2
+    assert report.count_at_or_above("medium") == 3
+    assert report.count_at_or_above("low") == 4
+    assert report.count_at_or_above("info") == 5
+
+
+def test_as_dict_summary_carries_every_tier_total():
+    report = _report_of("critical", "high", "medium", "low", "info")
+    summary = report.as_dict()["summary"]
+    assert summary["critical_total"] == 1
+    assert summary["high_total"] == 1
+    assert summary["medium_total"] == 1
+    assert summary["low_total"] == 1
+    assert summary["info_total"] == 1
+    assert summary["total"] == 5

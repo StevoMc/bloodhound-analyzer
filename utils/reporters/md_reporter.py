@@ -139,6 +139,9 @@ def _summary_section(report: ReportSummary) -> list[str]:
         "# BloodHound Analyzer Report",
         "",
         f"- **Critical findings:** {report.critical_total}",
+        f"- **High findings:** {report.high_total}",
+        f"- **Medium findings:** {report.medium_total}",
+        f"- **Low findings:** {report.low_total}",
         f"- **Informational findings:** {report.info_total}",
         f"- **Queries with findings:** {len(report.queries)}",
         "",
@@ -149,14 +152,15 @@ def _summary_section(report: ReportSummary) -> list[str]:
         [
             "## Summary",
             "",
-            "| Severity | Query | Critical | Info | Total |",
-            "|---|---|---:|---:|---:|",
+            "| Severity | Query | Critical | High | Medium | Low | Info | Total |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for row in report.queries:
         lines.append(
             f"| {_esc(row.severity)} | {_esc(row.query)} "
-            f"| {_esc(row.critical)} | {_esc(row.info)} | {_esc(row.count)} |"
+            f"| {_esc(row.critical)} | {_esc(row.high)} | {_esc(row.medium)} "
+            f"| {_esc(row.low)} | {_esc(row.info)} | {_esc(row.count)} |"
         )
     lines.append("")
     return lines

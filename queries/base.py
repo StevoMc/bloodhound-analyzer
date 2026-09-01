@@ -10,6 +10,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
+from utils.findings import SEVERITY_ORDER as _findings_severity_order
 from utils.findings import Finding, FindingSink
 from utils.formatting import print_debug
 from utils.neo4j import Neo4jConnection
@@ -25,7 +26,8 @@ _DOMAIN_FILTER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 # Severity tiers understood by ``utils.findings._SEVERITY_RANK``. Anything else
 # sorts last and is counted as informational, so ``severity="CRITICAL"`` would
 # quietly demote a critical finding and take ``--fail-on critical`` with it.
-_SEVERITY_TIERS = frozenset({"critical", "info"})
+# Kept in lock-step with ``utils.findings.SEVERITY_ORDER`` (the 5-tier model).
+_SEVERITY_TIERS = frozenset(_findings_severity_order)
 
 
 class BaseQuery(ABC):

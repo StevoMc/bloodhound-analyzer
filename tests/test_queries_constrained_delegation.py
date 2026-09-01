@@ -62,6 +62,7 @@ def test_the_delegation_targets_reach_the_reports(run_query_class, capsys):
     (finding,) = sink.all()
     assert finding.extra["allowed_to_delegate"] == LIVE_TARGETS
     assert finding.detail == ", ".join(LIVE_TARGETS)
+    assert finding.severity == "medium"
     assert "cifs/DC01.phantom.corp/phantom.corp" in capsys.readouterr().out
 
 

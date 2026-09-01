@@ -34,7 +34,7 @@ class Finding:
     """
 
     query: str
-    severity: str  # "critical" | "info"
+    severity: str  # "critical" | "high" | "medium" | "low" | "info"
     title: str
     source: str = ""
     target: str = ""
@@ -127,7 +127,7 @@ class FindingSink:
 # ---------------------------------------------------------------------------
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 # What ``--domain`` selected, as ``core.check_domain_scope`` measured it. Three
@@ -195,14 +195,25 @@ def scope_prose(state: str, scope: str) -> tuple[str, str]:
     return headline, template.format(scope=scope)
 
 
+# The five severity tiers, most-severe first. This tuple is the single source
+# of ordering: ``_SEVERITY_RANK`` (below), ``--fail-on``'s "at that tier or
+# above" ladder, ``--min-severity``'s display filter, and the terminal Summary's
+# grouping all read it, so a sixth tier is added in exactly one place.
+SEVERITY_ORDER: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
+
 # Severity ordering used for stable, diff-friendly emission across reporters.
-_SEVERITY_RANK: dict[str, int] = {"critical": 0, "info": 1}
+_SEVERITY_RANK: dict[str, int] = {tier: i for i, tier in enumerate(SEVERITY_ORDER)}
+
+# Sorts after every real tier so an unknown/garbled severity lands last rather
+# than aliasing "critical" (rank 0); ``record`` already rejects such a value, so
+# this only guards a Finding constructed directly.
+_SEVERITY_RANK_UNKNOWN = len(SEVERITY_ORDER)
 
 
 def _finding_sort_key(f: Finding) -> tuple[int, str, str, str, str]:
     """Stable ordering: severity → query → title → source → target."""
     return (
-        _SEVERITY_RANK.get(f.severity, 99),
+        _SEVERITY_RANK.get(f.severity, _SEVERITY_RANK_UNKNOWN),
         f.query,
         f.title,
         f.source or "",
@@ -214,24 +225,35 @@ def _finding_sort_key(f: Finding) -> tuple[int, str, str, str, str]:
 class QuerySummaryRow:
     """One row in the per-query roll-up table.
 
-    ``count`` is the total finding count across both severities (kept for
-    backward-compat); ``critical`` and ``info`` give the breakdown so
+    ``count`` is the total finding count across every tier (kept for
+    backward-compat); the five per-tier fields give the breakdown so
     mixed-severity queries (e.g. ``acl_analysis``) are no longer
     misrepresented as a single tier.
+
+    ``high``/``medium``/``low`` are declared *after* ``info`` on purpose:
+    existing positional callers pass ``QuerySummaryRow(q, sev, count,
+    critical, info)`` and that shape must keep meaning what it meant.
     """
 
     query: str
-    severity: str  # "critical" | "info"
+    severity: str  # one of SEVERITY_ORDER
     count: int
     critical: int = 0
     info: int = 0
+    high: int = 0
+    medium: int = 0
+    low: int = 0
 
     def as_dict(self) -> dict[str, object]:
+        # Emitted most-severe first regardless of field declaration order.
         return {
             "query": self.query,
             "severity": self.severity,
             "count": self.count,
             "critical": self.critical,
+            "high": self.high,
+            "medium": self.medium,
+            "low": self.low,
             "info": self.info,
         }
 
@@ -340,6 +362,42 @@ class ReportSummary:
     schema_version: int = SCHEMA_VERSION
     meta: RunMeta | None = None
     errors: tuple[QueryError, ...] = ()
+    # Per-tier totals for the three tiers added by the 5-tier model. Declared
+    # after ``errors`` (all keyword-constructed) so existing positional/keyword
+    # ``ReportSummary(critical_total=…, info_total=…)`` callers are untouched;
+    # ``critical_total``/``info_total`` keep their meaning (count of that exact
+    # tier). ``severity_totals`` reads all five as one mapping.
+    high_total: int = 0
+    medium_total: int = 0
+    low_total: int = 0
+
+    def severity_totals(self) -> dict[str, int]:
+        """The five per-tier finding counts, keyed by tier, most-severe first."""
+        return {
+            "critical": self.critical_total,
+            "high": self.high_total,
+            "medium": self.medium_total,
+            "low": self.low_total,
+            "info": self.info_total,
+        }
+
+    @property
+    def total_findings(self) -> int:
+        """Every finding, across all five tiers."""
+        return sum(self.severity_totals().values())
+
+    def count_at_or_above(self, tier: str) -> int:
+        """How many findings sit at ``tier`` or a more-severe one.
+
+        Drives ``--fail-on <tier>``'s "at that tier or above" semantics from the
+        totals (not the ``findings`` tuple) so a caller that supplied only the
+        aggregate counts — as ``main._exit_code_for``'s tests do — is answered
+        the same way a full run is.
+        """
+        threshold = _SEVERITY_RANK.get(tier, _SEVERITY_RANK_UNKNOWN)
+        return sum(
+            n for name, n in self.severity_totals().items() if _SEVERITY_RANK[name] <= threshold
+        )
 
     @property
     def complete(self) -> bool:
@@ -408,43 +466,69 @@ class ReportSummary:
         for diff-friendly output.
         """
         all_findings = list(findings)
-        # severity breakdown per query name, sourced from the sink.
+
+        def _empty_counts() -> dict[str, int]:
+            return dict.fromkeys(SEVERITY_ORDER, 0)
+
+        # per-tier severity breakdown per query name, sourced from the sink. A
+        # finding whose severity is not a known tier is bucketed as ``info`` —
+        # the same demotion ``_finding_sort_key`` applies — so a garbled value
+        # never inflates a more-severe total.
         breakdown: dict[str, dict[str, int]] = {}
         for f in all_findings:
-            tier = "critical" if f.severity == "critical" else "info"
-            breakdown.setdefault(f.query, {"critical": 0, "info": 0})[tier] += 1
+            tier = f.severity if f.severity in _SEVERITY_RANK else "info"
+            breakdown.setdefault(f.query, _empty_counts())[tier] += 1
 
         query_rows: list[QuerySummaryRow] = []
         for name, default_sev, count in rows:
             if count <= 0 and not include_empty:
                 continue
-            sev_counts = breakdown.get(name, {"critical": 0, "info": 0})
-            # Reported "tier" is critical if any critical row exists, else
-            # falls back to the registry default.
-            tier = "critical" if sev_counts["critical"] > 0 else default_sev
+            sev_counts = breakdown.get(name, _empty_counts())
+            # Reported "tier" is the most-severe tier any of the query's rows
+            # reached, else the registry default when it recorded nothing.
+            present = [t for t in SEVERITY_ORDER if sev_counts[t] > 0]
+            tier = present[0] if present else default_sev
             query_rows.append(
                 QuerySummaryRow(
                     query=name,
                     severity=tier,
                     count=count,
                     critical=sev_counts["critical"],
+                    high=sev_counts["high"],
+                    medium=sev_counts["medium"],
+                    low=sev_counts["low"],
                     info=sev_counts["info"],
                 )
             )
-        # Stable ordering: criticals first, then by descending count, then name.
-        query_rows.sort(key=lambda r: (r.severity != "critical", -r.count, r.query))
+        # Stable ordering: by severity rank, then descending count, then name.
+        query_rows.sort(
+            key=lambda r: (
+                _SEVERITY_RANK.get(r.severity, _SEVERITY_RANK_UNKNOWN),
+                -r.count,
+                r.query,
+            )
+        )
 
-        critical_total = sum(r.critical for r in query_rows) or sum(
-            1 for f in all_findings if f.severity == "critical"
-        )
-        info_total = sum(r.info for r in query_rows) or sum(
-            1 for f in all_findings if f.severity != "critical"
-        )
+        # Per-tier totals from the query rows, falling back to a direct scan of
+        # the findings when no rows carried a breakdown (the same guard the two
+        # tiers used before, now generalised to five).
+        def _tier_total(tier: str) -> int:
+            from_rows = sum(getattr(r, tier) for r in query_rows)
+            if from_rows:
+                return from_rows
+            return sum(
+                1
+                for f in all_findings
+                if (f.severity if f.severity in _SEVERITY_RANK else "info") == tier
+            )
 
         sorted_findings = sorted(all_findings, key=_finding_sort_key)
         return cls(
-            critical_total=critical_total,
-            info_total=info_total,
+            critical_total=_tier_total("critical"),
+            high_total=_tier_total("high"),
+            medium_total=_tier_total("medium"),
+            low_total=_tier_total("low"),
+            info_total=_tier_total("info"),
             queries=tuple(query_rows),
             findings=tuple(sorted_findings),
             meta=meta,
@@ -452,13 +536,17 @@ class ReportSummary:
         )
 
     def as_dict(self, *, drop_empty: bool = True) -> dict[str, object]:
-        """Return the on-disk JSON shape (v2)."""
+        """Return the on-disk JSON shape (v3)."""
         out: dict[str, object] = {
             "schema_version": self.schema_version,
             "meta": self.meta.as_dict() if self.meta else {},
             "summary": {
                 "critical_total": self.critical_total,
+                "high_total": self.high_total,
+                "medium_total": self.medium_total,
+                "low_total": self.low_total,
                 "info_total": self.info_total,
+                "total": self.total_findings,
                 "queries": [r.as_dict() for r in self.queries],
             },
             "findings": [f.as_dict(drop_empty=drop_empty) for f in self.findings],

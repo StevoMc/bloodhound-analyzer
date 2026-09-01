@@ -52,9 +52,30 @@ def _rid_from_objectid(objectid: object) -> int | None:
     return int(tail)
 
 
-def _is_critical_edge(rel_type: str, target_name: object, target_objectid: object) -> bool:
-    """DCSync / GetChanges* / AddAllowedToAct → always critical;
-    AddMember → critical when targeting a tier-0 principal.
+def _is_high_severity_edge(
+    rel_type: str,
+    target_name: object,
+    target_objectid: object,
+    target_admincount: object,
+) -> bool:
+    """HIGH: a non-privileged principal's control edge over a privileged /
+    Tier-0 object.
+
+    Every row this query renders already has a non-privileged SOURCE by
+    construction — both Cypher sections above exclude admin-tier principals
+    and groups from ``g``/``u1`` before the ACL edges are even matched — so
+    the only remaining question is whether the TARGET is privileged:
+
+    * ``target_admincount`` is BloodHound's own signal for an
+      AdminSDHolder-protected principal, which covers GenericAll / WriteDacl
+      / Owns / GenericWrite / WriteOwner / ForceChangePassword / etc. onto
+      *any* privileged target, not just Domain Admins;
+    * DCSync / GetChanges* / AddAllowedToAct / ... (``CRITICAL_ACL_EDGES``)
+      grant domain-wide rights regardless of the specific target, so they are
+      always HIGH;
+    * ``AddMember`` onto a Tier-0 RID (Domain Admins / Enterprise Admins /
+      builtin Administrators) is HIGH even when the target's own
+      ``admincount`` was never collected.
 
     The RID is checked first so a null/non-string ``target_name`` (18 of 1520
     live nodes have one) does not stop a RID-based match from firing; the
@@ -63,6 +84,8 @@ def _is_critical_edge(rel_type: str, target_name: object, target_objectid: objec
     real path to Domain Admins to "info".
     """
     if rel_type in CRITICAL_ACL_EDGES:
+        return True
+    if flag_is_set(target_admincount):
         return True
     if rel_type != "AddMember":
         return False
@@ -90,12 +113,14 @@ def _render_acl_edge(
 ) -> None:
     if source is None or target is None or rel_type is None:
         return
-    critical = _is_critical_edge(rel_type, target, target_objectid)
+    high = _is_high_severity_edge(rel_type, target, target_objectid, admincount)
     # On-screen prefix keeps the historic ``[+] ACL`` / ``[!] CRITICAL ACL``
-    # chrome for readability; the structured capture uses a clean low-cardinality
-    # title and moves the relation type into ``detail`` / ``extra``.
-    visual_label = "[!] CRITICAL ACL" if critical else "[+] ACL"
-    structured_label = "ACL abuse path" if critical else "ACL exposure"
+    # chrome for readability (utils.formatting.print_critical's documented
+    # top-severity marker survives a tier below "critical"); the structured
+    # capture uses a clean low-cardinality title and moves the relation type
+    # into ``detail`` / ``extra``.
+    visual_label = "[!] CRITICAL ACL" if high else "[+] ACL"
+    structured_label = "ACL abuse path" if high else "ACL exposure"
     src_flags = ["OWNED"] if flag_is_set(source_owned) else None
     tgt_flags: list[str] = []
     if flag_is_set(admincount):
@@ -112,8 +137,8 @@ def _render_acl_edge(
         str(target),
         source_flags=src_flags,
         target_flags=tgt_flags or None,
-        label_color=C.RED if critical else "",
-        severity="critical" if critical else None,
+        label_color=C.RED if high else "",
+        severity="high" if high else "info",
         detail=str(rel_type),
         domain=str(domain) if domain else "",
         extra={

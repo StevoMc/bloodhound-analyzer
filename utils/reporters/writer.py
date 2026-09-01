@@ -75,7 +75,11 @@ def _write_meta_sidecar(report: ReportSummary, ctx: ReportContext) -> Path | Non
         "meta": report.meta.as_dict(),
         "totals": {
             "critical": report.critical_total,
+            "high": report.high_total,
+            "medium": report.medium_total,
+            "low": report.low_total,
             "info": report.info_total,
+            "total": report.total_findings,
             "queries_with_findings": len(report.queries),
         },
     }

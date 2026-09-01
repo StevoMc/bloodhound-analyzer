@@ -47,6 +47,7 @@ class GuestAccountQuery(BaseQuery):
                     source=name,
                     domain=domain_text,
                     flags=["OWNED"] if flag_is_set(owned) else None,
+                    severity="medium",
                 )
             else:
                 # An uncollected ``enabled`` is not evidence the account is

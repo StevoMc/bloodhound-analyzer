@@ -79,7 +79,8 @@ Key flags:
 - `--report {txt,csv,md,json,html,sarif}` (repeatable) Write report files
 - `--output-dir DIR`    Where to write reports (default `./bh-report-<UTC>`)
 - `--quiet`             Suppress stdout (reports still written)
-- `--fail-on {never,critical,any}` Exit code policy for CI integration
+- `--fail-on {never,critical,high,medium,low,any}` Exit-code policy for CI. A named tier trips on a finding **at that tier or above** (`critical` on critical only; `low` on anything low-or-worse); `any` trips on any finding at all including `info`; `never` never trips on findings (default)
+- `--min-severity {critical,high,medium,low,info}` Filter the **terminal display only** (default `info` = show every tier). On-disk reports and `--fail-on` always see every finding, so a display filter can never change the exit code
 - `--log-file PATH`     Mirror logger output to a file
 - `--connect-timeout S` Neo4j connect timeout (default 10s)
 
@@ -98,6 +99,29 @@ not "do not fail on blindness". Every report format names the failed queries
 text, `run_status` rows plus `errors.csv` in CSV) and any unmatched `--domain`
 filter (`meta.domain_filter_state` in JSON, a banner in Markdown/HTML, a
 header line in text, a `run_scope` row in `summary.csv`).
+
+### Migration — v2→v3 (5-tier severity)
+
+`report.json`'s `schema_version` is now **3**. What changed:
+
+- **Findings carry one of `critical | high | medium | low | info`** (was just
+  `critical | info`). Every finding already exposed a `severity`; the vocabulary
+  grew from two values to five.
+- **`report.json`'s `summary` gained `high_total`, `medium_total`, `low_total`
+  and `total`** alongside the existing `critical_total` / `info_total`
+  (`total` is the sum across all five tiers). The top-level back-compat
+  `critical_total` / `info_total` keys are unchanged.
+- **Every report format now surfaces all five tiers**: `csv` (five per-tier
+  columns `critical,high,medium,low,info` in `summary.csv`), `md` and `txt`
+  (a total line/bullet and a summary-table column per tier), `html` (per-tier
+  hero cards, filter chips and summary columns) and `sarif` (per-tier levels).
+- **`--fail-on` accepts the new tiers `high | medium | low`** in addition to
+  `never | critical | any`. The exit code is unchanged (`0` clean, `2` tripped);
+  a named tier trips **at that tier or above** (e.g. `--fail-on medium` trips on
+  a critical, high or medium finding, but not on low or info).
+- **`--min-severity {critical,high,medium,low,info}`** (default `info`) filters
+  the **terminal display only** — on-disk reports stay complete and it never
+  affects `--fail-on` or the exit code.
 
 ### Examples
 

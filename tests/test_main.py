@@ -135,6 +135,50 @@ def test_exit_code_for(fail_on, critical, info, expected):
     assert main._exit_code_for(args, _report(critical=critical, info=info)) == expected
 
 
+def _tier_report(**totals) -> ReportSummary:
+    """A ReportSummary carrying only per-tier totals, for the fail-on ladder."""
+    return ReportSummary(
+        critical_total=totals.get("critical", 0),
+        high_total=totals.get("high", 0),
+        medium_total=totals.get("medium", 0),
+        low_total=totals.get("low", 0),
+        info_total=totals.get("info", 0),
+        queries=(),
+        findings=(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("policy", "present_tier", "expected"),
+    [
+        # --fail-on <tier> trips (2) on that tier or ANY more-severe one, and
+        # stays clean (0) on a strictly-less-severe finding.
+        ("high", "critical", 2),
+        ("high", "high", 2),
+        ("high", "medium", 0),
+        ("high", "low", 0),
+        ("high", "info", 0),
+        ("medium", "high", 2),
+        ("medium", "medium", 2),
+        ("medium", "low", 0),
+        ("medium", "info", 0),
+        ("low", "medium", 2),
+        ("low", "low", 2),
+        ("low", "info", 0),
+        # 'any' trips on the least-severe tier there is.
+        ("any", "info", 2),
+        ("never", "critical", 0),
+    ],
+)
+def test_exit_code_ladder_is_at_or_above(policy, present_tier, expected):
+    """The rung the critical-vs-info matrix cannot see: a single finding at one
+    tier, read by one policy, must give exactly the 'at that tier or above'
+    verdict (order critical > high > medium > low > info)."""
+    args = _args(fail_on=policy)
+    report = _tier_report(**{present_tier: 1})
+    assert main._exit_code_for(args, report) == expected
+
+
 def test_exit_code_default_policy_is_never():
     """The CLI default must not break existing non-CI callers."""
     from cli import parse_args
@@ -156,7 +200,19 @@ def test_every_fail_on_value_the_parser_accepts_has_an_exit_code_branch():
     """
     # argparse exposes no public accessor for an action's ``choices``.
     accepted = next(a.choices for a in cli._build_parser()._actions if a.dest == "fail_on")
-    implemented = {"never": (0, 0), "critical": (2, 0), "any": (2, 2)}
+    # A critical-only report and an info-only report separate never/critical/any;
+    # the three middle tiers all trip on the critical report (critical is "at or
+    # above" every one of them) and stay clean on the info report, so they read
+    # like "critical" here — ``test_exit_code_ladder_is_at_or_above`` pins the
+    # rung that actually distinguishes high from medium from low.
+    implemented = {
+        "never": (0, 0),
+        "critical": (2, 0),
+        "high": (2, 0),
+        "medium": (2, 0),
+        "low": (2, 0),
+        "any": (2, 2),
+    }
 
     assert accepted is not None, "--fail-on no longer constrains its values at all"
     assert set(accepted) == set(implemented)
@@ -164,6 +220,28 @@ def test_every_fail_on_value_the_parser_accepts_has_an_exit_code_branch():
         args = _args(fail_on=policy)
         assert main._exit_code_for(args, _report(critical=1, info=0)) == on_critical, policy
         assert main._exit_code_for(args, _report(critical=0, info=1)) == on_info, policy
+
+
+@pytest.mark.parametrize("min_sev", ["critical", "high", "medium", "low", "info"])
+@pytest.mark.parametrize("policy", ["never", "critical", "high", "medium", "low", "any"])
+def test_min_severity_never_moves_the_exit_code(policy, min_sev):
+    """``--min-severity`` filters the terminal display ONLY; ``_exit_code_for``
+    must answer off the complete totals, never the display filter. So for any
+    given report the exit code is identical at every ``--min-severity``.
+
+    The biting case is an info-only report under ``--fail-on any``: a mutation
+    that filtered findings down to ``--min-severity`` before counting would drop
+    the info findings and return 0 where the contract says 2. Each report is
+    compared against its own ``min_severity='info'`` (show-all) baseline.
+    """
+    for report in (
+        _report(critical=1, info=5),
+        _report(critical=0, info=5),
+        _report(critical=2, info=0),
+    ):
+        baseline = main._exit_code_for(_args(fail_on=policy, min_severity="info"), report)
+        got = main._exit_code_for(_args(fail_on=policy, min_severity=min_sev), report)
+        assert got == baseline, (policy, min_sev, report)
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
@@ -982,7 +1060,9 @@ def test_main_writes_no_credential_into_the_stdout_transcript(monkeypatch, tmp_p
     )
     # What core's two banners do: echo the operator's --domain value verbatim.
     stub_analyzer.run_analysis.side_effect = lambda **_kw: print(f"[!] --domain {secret} scope")
-    stub_analyzer.print_summary.side_effect = lambda: print(f"[!] EMPTY SCOPE --domain {secret}")
+    stub_analyzer.print_summary.side_effect = lambda **_kw: print(
+        f"[!] EMPTY SCOPE --domain {secret}"
+    )
     out_dir = tmp_path / "reports"
     monkeypatch.setattr(
         sys,

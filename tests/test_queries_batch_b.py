@@ -179,14 +179,14 @@ class TestTierZeroSessions:
         assert 'MATCH (c:Computer {domain: "CORP.LOCAL"})' in body
         assert '(u:User {domain: "CORP.LOCAL"})' in body
 
-    def test_session_is_recorded_as_a_critical_source_target_pair(self) -> None:
+    def test_session_is_recorded_as_a_high_severity_source_target_pair(self) -> None:
         _, findings, stdout = run(
             TierZeroSessionsQuery,
             [["JD@PHANTOM.CORP", "WS01.PHANTOM.CORP", "WINDOWS 10 PRO", None, None]],
         )
         assert len(findings) == 1
         finding = findings[0]
-        assert finding.severity == "critical"
+        assert finding.severity == "high"
         assert finding.source == "JD@PHANTOM.CORP"
         assert finding.target == "WS01.PHANTOM.CORP"
         assert finding.detail == "WINDOWS 10 PRO"
@@ -258,7 +258,7 @@ class TestProtectedUsers:
             ],
         )
         by_source = {f.source: f for f in findings}
-        assert by_source["OUT@P.CORP"].severity == "critical"
+        assert by_source["OUT@P.CORP"].severity == "medium"
         assert by_source["OUT@P.CORP"].title == "Tier Zero user NOT in Protected Users"
         assert by_source["IN@P.CORP"].severity == "info"
         assert by_source["IN@P.CORP"].extra == {"status": "enabled"}
@@ -293,14 +293,14 @@ class TestProtectedUsers:
     def test_an_unusable_membership_count_surfaces_the_account(self, count: object) -> None:
         """Unknown protection is not proof of protection: report, never hide."""
         query, findings, _ = run(ProtectedUsersQuery, [["JD@P.CORP", None, count]])
-        assert [f.severity for f in findings] == ["critical"]
+        assert [f.severity for f in findings] == ["medium"]
         assert findings[0].title == "Tier Zero user NOT in Protected Users"
         assert query.rows_failed == 0
 
     def test_zero_and_positive_counts_keep_their_meaning(self) -> None:
         _, zero, _ = run(ProtectedUsersQuery, [["A@P.CORP", None, 0]])
         _, one, _ = run(ProtectedUsersQuery, [["A@P.CORP", None, 1]])
-        assert zero[0].severity == "critical"
+        assert zero[0].severity == "medium"
         assert one[0].severity == "info"
 
     def test_a_null_named_row_is_skipped_and_uncounted(self) -> None:
@@ -321,10 +321,10 @@ class TestProtectedUsers:
 
 
 class TestGuestAccount:
-    def test_enabled_guest_is_critical(self) -> None:
+    def test_enabled_guest_is_medium(self) -> None:
         _, findings, stdout = run(GuestAccountQuery, [["GUEST@P.CORP", "P.CORP", True, None]])
         assert len(findings) == 1
-        assert findings[0].severity == "critical"
+        assert findings[0].severity == "medium"
         assert findings[0].title == "Guest account is ENABLED"
         assert "GUEST@P.CORP" in stdout
 
@@ -408,6 +408,13 @@ class TestDCSync:
         assert findings[0].source == "DOMAINUSER@P.CORP"
         assert findings[0].extra == {"status": "enabled"}
         assert "DOMAINUSER@P.CORP" in stdout
+
+    def test_the_finding_is_critical(self) -> None:
+        """Non-admin DCSync is direct credential theft — every domain secret,
+        via a replication request — so it is always CRITICAL, not inherited
+        from the query's ``info`` execution-tier default."""
+        _, findings, _ = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None]])
+        assert findings[0].severity == "critical"
 
     def test_uncollected_enabled_does_not_discard_the_attack_path(self) -> None:
         """A NULL ``enabled`` used to drop the row before it reached the sink.
@@ -501,6 +508,14 @@ class TestASRepRoast:
         assert findings[1].flags == ("AdminCount",)
         assert query.finding_count == 2
         assert "DA@P.CORP" in stdout and "USER@P.CORP" in stdout
+
+    def test_both_sections_are_high_severity(self) -> None:
+        _, findings, _ = run(
+            ASRepRoastQuery,
+            [["DA@P.CORP", True, None]],
+            [["USER@P.CORP", True, True, None]],
+        )
+        assert [f.severity for f in findings] == ["high", "high"]
 
     def test_admincount_flag_tracks_the_value_not_its_truthiness(self) -> None:
         """``adminCount`` is an LDAP Integer, so ``1`` is a badge and ``0`` is

@@ -131,6 +131,9 @@ def test_json_golden_shape(tmp_path: Path, fixed_summary: ReportSummary) -> None
         "severity": "critical",
         "count": 2,
         "critical": 2,
+        "high": 0,
+        "medium": 0,
+        "low": 0,
         "info": 0,
     }
 
@@ -155,7 +158,7 @@ def test_md_golden_sections(tmp_path: Path, fixed_summary: ReportSummary) -> Non
     assert text.startswith("# BloodHound Analyzer Report\n")
     assert "## Run metadata" in text
     assert "## Summary" in text
-    assert "| Severity | Query | Critical | Info | Total |" in text
+    assert "| Severity | Query | Critical | High | Medium | Low | Info | Total |" in text
     assert "## Findings — table of contents" in text
     assert "[`missing_laps`](#missing-laps)" in text
     assert "### `missing_laps` (critical) — 2 finding(s)" in text
@@ -169,7 +172,7 @@ def test_txt_golden_synthetic(tmp_path: Path, fixed_summary: ReportSummary) -> N
 
     assert text.startswith("BloodHound Analyzer Report\n")
     # Severity-breakdown columns header in the synthetic table.
-    assert re.search(r"Severity\s+Query\s+Crit\s+Info\s+Total", text)
+    assert re.search(r"Severity\s+Query\s+Crit\s+High\s+Med\s+Low\s+Info\s+Total", text)
     assert "missing_laps" in text and "protected_users" in text
     # Run metadata block is rendered.
     assert "Run metadata" in text
@@ -189,7 +192,7 @@ def test_csv_golden_headers_and_rollup(tmp_path: Path, fixed_summary: ReportSumm
     assert "protected_users.csv" in names
 
     summary_text = (tmp_path / "summary.csv").read_text()
-    assert summary_text.splitlines()[0] == "severity,query,count,critical,info"
+    assert summary_text.splitlines()[0] == "severity,query,count,critical,high,medium,low,info"
 
     rollup_text = (tmp_path / "findings.csv").read_text()
     rollup_header = rollup_text.splitlines()[0]
@@ -330,7 +333,11 @@ def test_writer_emits_meta_sidecar(tmp_path: Path, fixed_summary: ReportSummary)
     assert payload["meta"]["tool_version"] == "1.0.0"
     assert payload["totals"] == {
         "critical": 2,
+        "high": 0,
+        "medium": 0,
+        "low": 0,
         "info": 1,
+        "total": 3,
         "queries_with_findings": 2,
     }
 

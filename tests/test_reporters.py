@@ -176,7 +176,16 @@ def test_csv_reporter_writes_summary_and_per_query(tmp_path: Path, sample_summar
 
     # Summary content
     summary_rows = _read_csv(tmp_path / "summary.csv")
-    assert summary_rows[0] == ["severity", "query", "count", "critical", "info"]
+    assert summary_rows[0] == [
+        "severity",
+        "query",
+        "count",
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "info",
+    ]
     assert any(r[:3] == ["critical", "missing_laps", "2"] for r in summary_rows[1:])
 
 
@@ -541,23 +550,23 @@ def test_csv_summary_only_when_no_findings(tmp_path: Path, empty_summary):
     written = CsvReporter().write(empty_summary, _ctx(tmp_path))
     assert [p.name for p in written] == ["summary.csv"]
     rows = _read_csv(tmp_path / "summary.csv")
-    assert rows[0] == ["severity", "query", "count", "critical", "info"]
+    assert rows[0] == ["severity", "query", "count", "critical", "high", "medium", "low", "info"]
     assert rows[1:6] == [
-        ["run_status", "complete", "1", "", ""],
-        ["run_status", "truncated", "0", "", ""],
-        ["run_status", "queries_attempted", "0", "", ""],
-        ["run_status", "queries_succeeded", "0", "", ""],
-        ["run_status", "queries_failed", "0", "", ""],
+        ["run_status", "complete", "1", "", "", "", "", ""],
+        ["run_status", "truncated", "0", "", "", "", "", ""],
+        ["run_status", "queries_attempted", "0", "", "", "", "", ""],
+        ["run_status", "queries_succeeded", "0", "", "", "", "", ""],
+        ["run_status", "queries_failed", "0", "", "", "", "", ""],
     ]
     # The two scope rows follow, stated even for a whole-graph run: a row that
     # appears only when --domain was given cannot be told from a reporter that
     # stopped writing it, and this file carries no metadata to fall back on.
     # The two --only/--skip selection rows follow the same rule.
     assert rows[6:10] == [
-        ["run_scope", "", "1", "", ""],
-        ["run_scope_state", "unfiltered", "1", "", ""],
-        ["run_selection_only", "", "0", "", ""],
-        ["run_selection_skip", "", "0", "", ""],
+        ["run_scope", "", "1", "", "", "", "", ""],
+        ["run_scope_state", "unfiltered", "1", "", "", "", "", ""],
+        ["run_selection_only", "", "0", "", "", "", "", ""],
+        ["run_selection_skip", "", "0", "", "", "", "", ""],
     ]
     assert [r[1] for r in rows[10:]] == ["missing_laps", "protected_users"]
     assert len(rows) == 12
@@ -2596,8 +2605,8 @@ def test_csv_status_rows_and_errors_file(tmp_path: Path):
     assert (tmp_path / "errors.csv") in written
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert rows[1] == ["run_status", "complete", "0", "", ""]
-    assert rows[5] == ["run_status", "queries_failed", "2", "", ""]
+    assert rows[1] == ["run_status", "complete", "0", "", "", "", "", ""]
+    assert rows[5] == ["run_status", "queries_failed", "2", "", "", "", "", ""]
 
     errors = _read_csv(tmp_path / "errors.csv")
     assert errors[0] == ["query", "kind", "message"]
@@ -2608,7 +2617,16 @@ def test_csv_status_rows_and_errors_file(tmp_path: Path):
 def test_csv_writes_no_errors_file_for_a_clean_run(tmp_path: Path):
     written = CsvReporter().write(_clean_summary(), _ctx(tmp_path))
     assert not any(p.name.endswith("errors.csv") for p in written)
-    assert _read_csv(tmp_path / "summary.csv")[1] == ["run_status", "complete", "1", "", ""]
+    assert _read_csv(tmp_path / "summary.csv")[1] == [
+        "run_status",
+        "complete",
+        "1",
+        "",
+        "",
+        "",
+        "",
+        "",
+    ]
 
 
 def test_csv_errors_file_follows_the_basename_layout(tmp_path: Path):
@@ -2933,7 +2951,9 @@ def test_every_format_says_the_display_was_truncated(tmp_path: Path):
     payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     assert payload["run_status"]["truncated"] is True
     assert payload["meta"]["truncated"] is True
-    assert ["run_status", "truncated", "1", "", ""] in _read_csv(tmp_path / "summary.csv")
+    assert ["run_status", "truncated", "1", "", "", "", "", ""] in _read_csv(
+        tmp_path / "summary.csv"
+    )
     assert "(display truncated; all findings recorded)" in (tmp_path / "report.txt").read_text(
         encoding="utf-8"
     )
@@ -3024,8 +3044,8 @@ def test_every_format_names_an_unmatched_domain_filter(tmp_path: Path):
     assert payload["meta"]["domain_filter_state"] == "unknown"
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_scope", "NOSUCH.CORP", "0", "", ""] in rows
-    assert ["run_scope_state", "unknown", "0", "", ""] in rows
+    assert ["run_scope", "NOSUCH.CORP", "0", "", "", "", "", ""] in rows
+    assert ["run_scope_state", "unknown", "0", "", "", "", "", ""] in rows
 
     txt = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
     assert txt[3].startswith("Domain scope: NO MATCH - --domain NOSUCH.CORP matched no domain")
@@ -3055,8 +3075,8 @@ def test_every_format_names_a_domain_with_no_collected_objects(tmp_path: Path):
     assert payload["meta"]["domain_filter_matched"] is False
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_scope", "CHILD.WRAITH.CORP", "0", "", ""] in rows
-    assert ["run_scope_state", "uncollected", "0", "", ""] in rows
+    assert ["run_scope", "CHILD.WRAITH.CORP", "0", "", "", "", "", ""] in rows
+    assert ["run_scope_state", "uncollected", "0", "", "", "", "", ""] in rows
 
     for name in ("report.txt", "report.md", "report.html"):
         text = (tmp_path / name).read_text(encoding="utf-8")
@@ -3085,8 +3105,8 @@ def test_every_format_says_when_the_scope_probe_could_not_run(tmp_path: Path):
     assert payload["meta"]["domain_filter_matched"] is False
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_scope", "WRAITH.CORP", "0", "", ""] in rows
-    assert ["run_scope_state", "unverified", "0", "", ""] in rows
+    assert ["run_scope", "WRAITH.CORP", "0", "", "", "", "", ""] in rows
+    assert ["run_scope_state", "unverified", "0", "", "", "", "", ""] in rows
 
     for name in ("report.txt", "report.md", "report.html"):
         text = (tmp_path / name).read_text(encoding="utf-8")
@@ -3105,8 +3125,8 @@ def test_every_format_states_a_matched_domain_filter_positively(tmp_path: Path):
     assert payload["meta"]["domain_filter_state"] == "matched"
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_scope", "WRAITH.CORP", "1", "", ""] in rows
-    assert ["run_scope_state", "matched", "1", "", ""] in rows
+    assert ["run_scope", "WRAITH.CORP", "1", "", "", "", "", ""] in rows
+    assert ["run_scope_state", "matched", "1", "", "", "", "", ""] in rows
 
     txt = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
     assert txt[3] == (
@@ -3157,8 +3177,8 @@ def test_no_domain_filter_renders_no_scope_banner(tmp_path: Path):
     for name in ("report.txt", "report.md", "report.html"):
         assert "Domain scope" not in (tmp_path / name).read_text(encoding="utf-8")
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_scope", "", "1", "", ""] in rows
-    assert ["run_scope_state", "unfiltered", "1", "", ""] in rows
+    assert ["run_scope", "", "1", "", "", "", "", ""] in rows
+    assert ["run_scope_state", "unfiltered", "1", "", "", "", "", ""] in rows
 
 
 def test_an_unrecognised_scope_state_never_aborts_a_render(tmp_path: Path):
@@ -3169,7 +3189,9 @@ def test_an_unrecognised_scope_state_never_aborts_a_render(tmp_path: Path):
     for name in ("report.txt", "report.md", "report.html"):
         text = (tmp_path / name).read_text(encoding="utf-8")
         assert "NOT VERIFIED" in text, name
-    assert ["run_scope_state", "wat", "0", "", ""] in _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope_state", "wat", "0", "", "", "", "", ""] in _read_csv(
+        tmp_path / "summary.csv"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3184,7 +3206,7 @@ def test_csv_scope_cell_defuses_a_formula_the_allow_list_permits(tmp_path: Path)
     """
     _write_every_format(_scoped_summary("-1-1", state=findings.SCOPE_UNKNOWN), tmp_path)
 
-    assert ["run_scope", "'-1-1", "0", "", ""] in _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "'-1-1", "0", "", "", "", "", ""] in _read_csv(tmp_path / "summary.csv")
 
 
 def test_csv_scope_state_cell_defuses_a_formula(tmp_path: Path):
@@ -3195,7 +3217,9 @@ def test_csv_scope_state_cell_defuses_a_formula(tmp_path: Path):
     hostile = "=cmd|'/c calc'!A1"
     _write_every_format(_scoped_summary("WRAITH.CORP", state=hostile), tmp_path)
 
-    assert ["run_scope_state", "'" + hostile, "0", "", ""] in _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope_state", "'" + hostile, "0", "", "", "", "", ""] in _read_csv(
+        tmp_path / "summary.csv"
+    )
 
 
 def test_html_scope_banner_escapes_the_filter_value(tmp_path: Path):
@@ -3284,8 +3308,8 @@ def test_query_selection_is_visible_in_every_report_format(tmp_path: Path):
     assert "<dt>Skip</dt>" in html and ">laps<" in html
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_selection_only", "dcsync, rbcd", "1", "", ""] in rows
-    assert ["run_selection_skip", "laps", "1", "", ""] in rows
+    assert ["run_selection_only", "dcsync, rbcd", "1", "", "", "", "", ""] in rows
+    assert ["run_selection_skip", "laps", "1", "", "", "", "", ""] in rows
 
 
 def test_query_selection_rows_are_absent_without_a_selection(tmp_path: Path):
@@ -3316,5 +3340,164 @@ def test_query_selection_rows_are_absent_without_a_selection(tmp_path: Path):
     assert "<dt>Skip</dt>" not in html
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_selection_only", "", "0", "", ""] in rows
-    assert ["run_selection_skip", "", "0", "", ""] in rows
+    assert ["run_selection_only", "", "0", "", "", "", "", ""] in rows
+    assert ["run_selection_skip", "", "0", "", "", "", "", ""] in rows
+
+
+# ---------------------------------------------------------------------------
+# HTML — 5-tier severity chrome (chips, sev tags, per-tier summary columns)
+# ---------------------------------------------------------------------------
+
+
+def test_html_renders_a_chip_for_every_tier(tmp_path: Path):
+    """The filter toolbar must offer all five tiers so a viewer can narrow to
+    high/medium/low, not only critical/info."""
+    html = _html_for(_one_finding_summary(Finding(query="q", severity="high", title="t")), tmp_path)
+    for tier in ("critical", "high", "medium", "low", "info"):
+        assert f"data-sev='{tier}'" in html
+
+
+def test_html_sev_tag_class_is_tier_specific(tmp_path: Path):
+    for tier, css in (
+        ("critical", "sev-critical"),
+        ("high", "sev-high"),
+        ("medium", "sev-medium"),
+        ("low", "sev-low"),
+        ("info", "sev-info"),
+    ):
+        html = _html_for(
+            _one_finding_summary(Finding(query="q", severity=tier, title="t")), tmp_path
+        )
+        assert css in html
+        # ...and each tier defines its own colour token, not a shared one.
+        assert f".{css}" in html
+
+
+def test_html_summary_has_a_column_per_tier(tmp_path: Path):
+    report = ReportSummary(
+        critical_total=1,
+        high_total=1,
+        medium_total=1,
+        low_total=1,
+        info_total=1,
+        queries=(QuerySummaryRow("q", "critical", 5, critical=1, high=1, medium=1, low=1, info=1),),
+        findings=(Finding(query="q", severity="critical", title="t"),),
+    )
+    html = _html_for(report, tmp_path)
+    for label in ("High", "Medium", "Low"):
+        assert f"data-label='{label}'" in html
+    # the hero total counts every tier, not just critical+info
+    assert "Total findings" in html
+
+
+# ---------------------------------------------------------------------------
+# 5-tier severity — the text reporters (csv/md/txt) must surface every tier,
+# not just critical/info. These are the pins the 2-tier gap slipped past: a
+# mutation dropping any High/Medium/Low column or total must fail here.
+# ---------------------------------------------------------------------------
+
+
+def _five_tier_summary() -> ReportSummary:
+    """One query whose rows land in all five tiers, with matching totals."""
+    return ReportSummary(
+        critical_total=5,
+        high_total=4,
+        medium_total=3,
+        low_total=2,
+        info_total=1,
+        queries=(
+            QuerySummaryRow("mixed", "critical", 15, critical=5, high=4, medium=3, low=2, info=1),
+        ),
+        findings=(Finding(query="mixed", severity="critical", title="t"),),
+    )
+
+
+def test_csv_summary_surfaces_all_five_tiers(tmp_path: Path):
+    """summary.csv header names all five tiers and the per-query row carries the
+    full breakdown — dropping a tier column changes the row shape and fails."""
+    CsvReporter().write(_five_tier_summary(), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert rows[0] == ["severity", "query", "count", "critical", "high", "medium", "low", "info"]
+    query_row = next(r for r in rows if r[1] == "mixed")
+    # count, then critical, high, medium, low, info — one column per tier.
+    assert query_row == ["critical", "mixed", "15", "5", "4", "3", "2", "1"]
+
+
+def test_md_summary_surfaces_all_five_tiers(tmp_path: Path):
+    """report.md states a run-level total bullet for every tier and a summary
+    table column for every tier, Critical | High | Medium | Low | Info."""
+    MarkdownReporter().write(_five_tier_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    # Run-level total bullets, one per tier.
+    assert "- **Critical findings:** 5" in text
+    assert "- **High findings:** 4" in text
+    assert "- **Medium findings:** 3" in text
+    assert "- **Low findings:** 2" in text
+    assert "- **Informational findings:** 1" in text
+    # Summary table header names every tier in Critical|High|Medium|Low|Info order.
+    assert "| Severity | Query | Critical | High | Medium | Low | Info | Total |" in text
+    # The per-query row carries every tier's count.
+    assert "| critical | mixed | 5 | 4 | 3 | 2 | 1 | 15 |" in text
+
+
+def test_txt_summary_surfaces_all_five_tiers(tmp_path: Path):
+    """report.txt states a total line for every tier and a summary table column
+    for every tier, in the same Crit|High|Med|Low|Info order as md/csv."""
+    TxtReporter().write(_five_tier_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.txt").read_text(encoding="utf-8")
+    # Run-level total lines, one per tier.
+    assert "Critical findings: 5" in text
+    assert "High findings: 4" in text
+    assert "Medium findings: 3" in text
+    assert "Low findings: 2" in text
+    assert "Informational findings: 1" in text
+    # Summary table header and the per-query breakdown row.
+    assert re.search(r"Severity\s+Query\s+Crit\s+High\s+Med\s+Low\s+Info\s+Total", text)
+    assert re.search(r"critical\s+mixed\s+5\s+4\s+3\s+2\s+1\s+15", text)
+
+
+def test_html_finding_sev_tag_class_is_applied_per_tier(tmp_path: Path):
+    """7b(i): _sev_class must tag the *rendered* finding span with a tier-
+    specific class. ``.sev-high {`` sits in the static <style> for every tier,
+    so only the applied ``class='sev sev-high'`` form bites a mutation that
+    collapses a tier to 'info'/'critical' in ``_SEV_SUFFIX``."""
+    applied = {
+        "critical": "sev-critical",
+        "high": "sev-high",
+        "medium": "sev-medium",
+        "low": "sev-low",
+        "info": "sev-info",
+    }
+    for tier, css in applied.items():
+        html = _html_for(
+            _one_finding_summary(Finding(query="q", severity=tier, title="t")), tmp_path
+        )
+        assert f"class='sev {css}'" in html, tier
+        # No other tier's applied tag may appear for a single-tier report.
+        for other_tier, other_css in applied.items():
+            if other_tier == tier:
+                continue
+            assert f"class='sev {other_css}'" not in html, (tier, other_css)
+
+
+def test_html_summary_bar_class_is_tier_specific(tmp_path: Path):
+    """7b(ii): the per-row Share bar keys its colour off _sev_short. ``.bar.high``
+    sits in the static <style> for every tier, so only the applied
+    ``class='bar high'`` form bites a mutation collapsing a tier in
+    ``_SEV_SHORT``."""
+    applied = {
+        "critical": "crit",
+        "high": "high",
+        "medium": "med",
+        "low": "low",
+        "info": "info",
+    }
+    for tier, short in applied.items():
+        html = _html_for(
+            _one_finding_summary(Finding(query="q", severity=tier, title="t")), tmp_path
+        )
+        assert f"class='bar {short}'" in html, tier
+        for other_tier, other_short in applied.items():
+            if other_tier == tier:
+                continue
+            assert f"class='bar {other_short}'" not in html, (tier, other_short)

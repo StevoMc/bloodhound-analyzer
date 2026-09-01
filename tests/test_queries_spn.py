@@ -43,6 +43,14 @@ def test_py2neo_record_rows_still_produce_findings(run_query_class, capsys):
     assert "SVC_KERB_DEL@PHANTOM.CORP" in capsys.readouterr().out
 
 
+def test_every_finding_from_both_sections_is_high_severity(run_query_class):
+    """Kerberoastable accounts are HIGH severity in both sections — the
+    privileged (DA/BA) section and the all-SPN section alike."""
+    _, sink, _ = run_query_class(SPNPrivilegesQuery, list(PRIV_ROWS), list(USER_ROWS))
+
+    assert {f.severity for f in sink.all()} == {"high"}
+
+
 def test_record_rows_and_tuple_rows_are_indistinguishable(run_query_class):
     """The two driver row types must produce byte-identical findings."""
     _, tuple_sink, _ = run_query_class(SPNPrivilegesQuery, list(PRIV_ROWS), list(USER_ROWS))

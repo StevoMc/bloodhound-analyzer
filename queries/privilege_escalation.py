@@ -100,6 +100,7 @@ class HighPrivilegeChainQuery(BaseQuery):
                 source=user_name,
                 target=target,
                 flags=[band],
+                severity=band.lower(),
                 detail=f"length {path_length}",
                 extra={
                     "path_length": int(path_length) if path_length is not None else None,
@@ -146,6 +147,7 @@ class HighPrivilegeChainQuery(BaseQuery):
                 source=user,
                 target=target,
                 flags=["OWNED"] if flag_is_set(owned) else None,
+                severity="high",
             )
 
         self.process_rows(results, handler, min_columns=4, on_empty=None, context="GenericAll row")
@@ -164,6 +166,7 @@ class HighPrivilegeChainQuery(BaseQuery):
                 "Nested admin group",
                 source=user,
                 target=group,
+                severity="high",
                 detail=f"depth {depth}",
                 extra={"nested_depth": int(depth) if depth is not None else None},
             )

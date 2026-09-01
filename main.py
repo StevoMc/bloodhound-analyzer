@@ -183,11 +183,16 @@ def _exit_code_for(args, report: ReportSummary) -> int:
     # scope probe could not answer at all has established even less than that.
     if not report.complete or not report.scope_matched:
         return 3
-    if args.fail_on == "critical" and report.critical_total > 0:
-        return 2
-    if args.fail_on == "any" and (report.critical_total + report.info_total) > 0:
-        return 2
-    return 0
+    policy = args.fail_on
+    if policy == "never":
+        return 0
+    # "any" trips on any finding at all (including info); every named tier trips
+    # on a finding at that tier or a more-severe one. Evaluated on the totals,
+    # which always cover every finding — the terminal --min-severity filter
+    # never reaches here, so a display filter cannot manufacture a clean gate.
+    if policy == "any":
+        return 2 if report.total_findings > 0 else 0
+    return 2 if report.count_at_or_above(policy) > 0 else 0
 
 
 def _open_log_dir(directory: Path) -> int:
@@ -621,7 +626,7 @@ def main():
                 gated=args.fail_on != "never",
             )
             analyzer.print_stats()
-            analyzer.print_summary()
+            analyzer.print_summary(min_severity=getattr(args, "min_severity", "info"))
 
         meta = _build_run_meta(args, started_at)
         if not quiet:

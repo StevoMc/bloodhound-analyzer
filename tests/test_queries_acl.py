@@ -108,24 +108,24 @@ def test_user_section_reads_source_owned_target_owned_then_domain(run_query_clas
 
 
 @pytest.mark.parametrize("edge", sorted(CRITICAL_ACL_EDGES))
-def test_domain_compromise_edges_are_recorded_critical(run_query_class, edge):
-    """These edges are equivalent to domain compromise; ``--fail-on critical``
+def test_domain_compromise_edges_are_recorded_high_severity(run_query_class, edge):
+    """These edges are equivalent to domain compromise; ``--fail-on high``
     is decided on the tier recorded here, not on the on-screen colour."""
     row = ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", edge, None, "CORP.LOCAL", None, None, None)
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
     (finding,) = sink.all()
-    assert finding.severity == "critical"
+    assert finding.severity == "high"
     assert finding.extra["label"] == "ACL abuse path"
 
 
-def test_add_key_credential_link_edge_is_critical(run_query_class):
+def test_add_key_credential_link_edge_is_high_severity(run_query_class):
     """``AddKeyCredentialLink`` lets the source shadow-credential the target
     for Kerberos PKINIT — equivalent to a password reset. Rendered by the
     same untyped ``allShortestPaths((g)-[r]->(u))`` sweep as every other ACL
     edge, so it must be in ``CRITICAL_ACL_EDGES`` or it renders as "info" and
-    ``--fail-on critical`` never trips on it."""
+    ``--fail-on high`` never trips on it."""
     row = (
         "SRC@CORP.LOCAL",
         "DST@CORP.LOCAL",
@@ -140,11 +140,11 @@ def test_add_key_credential_link_edge_is_critical(run_query_class):
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
     (finding,) = sink.all()
-    assert finding.severity == "critical"
+    assert finding.severity == "high"
     assert finding.extra["label"] == "ACL abuse path"
 
 
-def test_read_gmsa_password_edge_is_critical(run_query_class):
+def test_read_gmsa_password_edge_is_high_severity(run_query_class):
     """``ReadGMSAPassword`` hands the source the gMSA's current password
     blob outright — as directly compromising as ``DCSync``."""
     row = (
@@ -161,7 +161,7 @@ def test_read_gmsa_password_edge_is_critical(run_query_class):
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
     (finding,) = sink.all()
-    assert finding.severity == "critical"
+    assert finding.severity == "high"
     assert finding.extra["label"] == "ACL abuse path"
 
 
@@ -188,7 +188,33 @@ def test_generic_all_edge_is_not_critical(run_query_class):
     assert finding.extra["label"] == "ACL exposure"
 
 
-def test_add_member_onto_domain_admins_is_critical(run_query_class):
+def test_generic_all_onto_an_admincount_target_is_high_severity(run_query_class):
+    """``GenericAll``/``WriteDacl``/``Owns``/etc. are not in
+    ``CRITICAL_ACL_EDGES`` on their own, but the SOURCE of every row here is
+    already non-privileged by construction (both Cypher sections exclude
+    admin-tier principals as sources) — so a control edge onto a TARGET that
+    carries ``admincount`` (BloodHound's own AdminSDHolder-protection marker)
+    is a non-privileged principal controlling a privileged object, not mere
+    enumeration, regardless of which specific edge type it is."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "DST@CORP.LOCAL",
+        "GenericAll",
+        True,
+        "CORP.LOCAL",
+        None,
+        None,
+        None,
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+
+    (finding,) = sink.all()
+    assert finding.severity == "high"
+    assert finding.extra["label"] == "ACL abuse path"
+
+
+def test_add_member_onto_domain_admins_is_high_severity(run_query_class):
     """``AddMember`` matters only for what it targets.
 
     ``objectid`` is ``None`` here on purpose: this is the English-name
@@ -208,7 +234,7 @@ def test_add_member_onto_domain_admins_is_critical(run_query_class):
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
-    assert sink.all()[0].severity == "critical"
+    assert sink.all()[0].severity == "high"
 
 
 def test_add_member_is_case_insensitive_on_the_target(run_query_class):
@@ -226,11 +252,11 @@ def test_add_member_is_case_insensitive_on_the_target(run_query_class):
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
-    assert sink.all()[0].severity == "critical"
+    assert sink.all()[0].severity == "high"
 
 
 def test_add_member_onto_an_ordinary_group_is_not_critical(run_query_class):
-    """Otherwise every group membership write drowns the critical tier."""
+    """Otherwise every group membership write drowns the high-severity tier."""
     row = (
         "SRC@CORP.LOCAL",
         "HELPDESK@CORP.LOCAL",
@@ -249,7 +275,7 @@ def test_add_member_onto_an_ordinary_group_is_not_critical(run_query_class):
     assert finding.extra["label"] == "ACL exposure"
 
 
-def test_add_member_onto_localized_da_name_with_512_rid_is_critical(run_query_class):
+def test_add_member_onto_localized_da_name_with_512_rid_is_high_severity(run_query_class):
     """A localized DC renames the group (``Domänen-Admins``); the English
     substring match alone would silently downgrade this to "info". The RID
     (the SID's numeric tail) is not forgeable the way a display name is."""
@@ -266,10 +292,10 @@ def test_add_member_onto_localized_da_name_with_512_rid_is_critical(run_query_cl
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
-    assert sink.all()[0].severity == "critical"
+    assert sink.all()[0].severity == "high"
 
 
-def test_add_member_onto_renamed_da_group_with_512_rid_is_critical(run_query_class):
+def test_add_member_onto_renamed_da_group_with_512_rid_is_high_severity(run_query_class):
     """An operator (or an attacker with GenericWrite) renames Domain Admins to
     something with no "DOMAIN ADMINS" substring at all; only the RID survives."""
     row = (
@@ -285,10 +311,10 @@ def test_add_member_onto_renamed_da_group_with_512_rid_is_critical(run_query_cla
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
-    assert sink.all()[0].severity == "critical"
+    assert sink.all()[0].severity == "high"
 
 
-def test_add_member_onto_homoglyph_da_name_with_512_rid_is_critical(run_query_class):
+def test_add_member_onto_homoglyph_da_name_with_512_rid_is_high_severity(run_query_class):
     """A Cyrillic 'А' (U+0410) replaces the Latin 'A' in "DOMAIN ADMINS" — the
     substring match silently fails while the object's SID (unforgeable) still
     ends in the Domain Admins RID."""
@@ -305,10 +331,10 @@ def test_add_member_onto_homoglyph_da_name_with_512_rid_is_critical(run_query_cl
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
-    assert sink.all()[0].severity == "critical"
+    assert sink.all()[0].severity == "high"
 
 
-def test_add_member_onto_enterprise_admins_rid_is_critical(run_query_class):
+def test_add_member_onto_enterprise_admins_rid_is_high_severity(run_query_class):
     """RID 519 (Enterprise Admins) is tier-0 exactly like 512."""
     row = (
         "SRC@CORP.LOCAL",
@@ -323,10 +349,10 @@ def test_add_member_onto_enterprise_admins_rid_is_critical(run_query_class):
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
-    assert sink.all()[0].severity == "critical"
+    assert sink.all()[0].severity == "high"
 
 
-def test_add_member_onto_builtin_administrators_rid_is_critical(run_query_class):
+def test_add_member_onto_builtin_administrators_rid_is_high_severity(run_query_class):
     """RID 544 (builtin Administrators, SID ``S-1-5-32-544``) is tier-0."""
     row = (
         "SRC@CORP.LOCAL",
@@ -341,7 +367,7 @@ def test_add_member_onto_builtin_administrators_rid_is_critical(run_query_class)
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
-    assert sink.all()[0].severity == "critical"
+    assert sink.all()[0].severity == "high"
 
 
 def test_add_member_onto_ordinary_group_rid_is_not_critical(run_query_class):

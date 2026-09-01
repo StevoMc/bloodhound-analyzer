@@ -116,6 +116,7 @@ class StaleAccountsQuery(BaseQuery):
                 f"Stale {obj_type}",
                 source=name,
                 flags=["OWNED"] if flag_is_set(owned) else None,
+                severity="low",
                 detail=detail,
                 domain=domain,
                 extra=extra,
