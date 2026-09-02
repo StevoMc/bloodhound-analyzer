@@ -1050,3 +1050,26 @@ trims the terminal to Critical+High while reports stay complete; `--fail-on high
 Deferred/unchanged (deliberate, documented): privilege_escalation computer→computer AdminTo stays CRITICAL;
 unsupported_os ESU-only stays INFO (ESU = still patched); guest_account is MEDIUM only when enabled (disabled
 → info, which also fixed a prior `--fail-on critical` false-trip on hardened domains).
+
+## QA + code-review Gauntlet on the 5-tier feature (2026-09-02)
+
+Thorough read-only review (workflow `wf_dce95feb-412`): 11 blind adversarial critics (distinct QA +
+code-review lenses) → 15 findings → 4 actionable refute-verified (0 rejected). Fixed on branch
+`fix/5tier-review` via fix-builder → blind critic (PASS) → orchestrator live gate, then a follow-up
+names-fallback fingerprint fix (orchestrator-built → blind critic PASS → live gate).
+
+| # | Sev | Fix | Commit |
+| --- | --- | --- | --- |
+| 1 | HIGH | krbtgt healthy branch recorded CRITICAL (missing `severity=` → critical-registered default); now `info` | `40781dd` |
+| 2 | MED | `Finding.fingerprint` objectid branch dropped the query → adcs_escalation vs tier_zero_reach collided; now `(query, objectid)` | `40781dd` |
+| 3 | MED | ADCS rollup keyed on forgeable display name; now the source objectid | `40781dd` |
+| 4 | HIGH* | per-tier totals now authoritative from the sink; `summary.csv` gained run-level per-tier totals | `40781dd` |
+| 5 | LOW | false-green guard test was vacuous (`findings=()`); rebuilt with real Findings | `40781dd` |
+| 6-9 | cosmetic | adcs_control title, `--min-severity` help, OWNED dedup, README/comment/doc, top-level json `total` | `40781dd` |
+| 10 | MED | 44 names-fallback fingerprint collisions (distinct findings sharing an id); fallback now keys on source/target objectid + title + relation, surrogatepass encode; rbcd stamps `relation` | `d06d37e` |
+
+Live gate (BHCE ref, read-only, `-H`): duplicate fingerprints **44 → 0**; reconcile 604 = five-tier sum =
+top-level total; ADCS one-per-principal (30, 0 dups); krbtgt fix latent here (stale krbtgt → HIGH);
+`--fail-on high` → exit 2; **0 credential leak**; `master` untouched (`25edc8a`). Suite 3016 → **3024**;
+ruff/format/mypy clean. Not a regression: the 44 collisions pre-existed in the names-fallback and only
+bite a fingerprint-diff consumer (the deferred baseline/`--fail-on-new` feature).

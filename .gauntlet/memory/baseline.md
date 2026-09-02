@@ -373,3 +373,16 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   (`tests/test_main.py`); reverting it so `_exit_code_for` honours the filter fails the test.
 - Every reporter surfaces all five tiers; `meta.json` `totals` too (`writer.py`). SARIF: critical/high→error,
   medium→warning, low/info→note. SCHEMA_VERSION is **3** (was 2). A new reporter/summary must not undercount.
+
+## Finding fingerprint identity — query-scoped, discriminated, surrogate-safe (do not regress)
+
+- `Finding.fingerprint` (`utils/findings.py`): the objectid branch is `(query, objectid)` — the query
+  MUST stay in the key so two queries about the same principal SID (adcs_escalation vs tier_zero_reach)
+  do not collide. The names-fallback branch is `(query, source-id, target-id, domain, title, relation)`:
+  source/target prefer `extra['source_objectid']`/`extra['target_objectid']` over the display name
+  (rename-stable), and `title` + `extra['relation']` discriminate distinct findings about one
+  source→target pair. Adding a discriminator can only SPLIT — never drop one so two distinct findings
+  merge. Encoding is `.encode("utf-8", "surrogatepass")` so a hostile lone-surrogate name hashes, not raises.
+- A query that emits several findings per (source,target) MUST carry a stable discriminator
+  (`extra['relation']` = the edge/technique, e.g. rbcd's WriteOwner/WriteDacl) or a distinct `title`.
+  Verified live: 0 duplicate fingerprints across 604 findings. Related: [[match-wellknown-ad-groups-by-rid]].
