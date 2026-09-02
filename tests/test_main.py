@@ -2324,6 +2324,32 @@ def test_a_domain_with_no_collected_objects_is_never_exit_zero():
         assert main._exit_code_for(_args(fail_on=policy), stub) == 3
 
 
+def test_a_domain_with_no_analyzable_objects_is_never_exit_zero():
+    """OBS 5, the engagement report. ``phantom.corp`` exists on the reference
+    forest only as a single ``ENTERPRISE DOMAIN CONTROLLERS@PHANTOM.CORP`` Group
+    — a cross-domain reference stub a sibling domain's collection dragged in —
+    with zero users and zero computers. It carries a ``domain`` property, so the
+    broad "any node with a .domain" probe called it matched: exit 0,
+    ``domain_filter_matched: true``, an all-zero Statistics table and "[+] No
+    findings recorded." over a domain nothing had ever been collected for.
+    """
+    stub = _scoped_report("phantom.corp", state=findings.SCOPE_STUB_ONLY)
+
+    assert stub.scope_matched is False
+    for policy in ("never", "critical", "any"):
+        assert main._exit_code_for(_args(fail_on=policy), stub) == 3
+
+
+def test_main_maps_a_stub_only_domain_filter_to_exit_three(monkeypatch, stub_analyzer):
+    """End to end, because ``_exit_code_for`` alone cannot show that the state
+    survives the trip through ``RunMeta`` that an operator's shell reads."""
+    stub_analyzer.summary_data.return_value = _scoped_report(
+        "phantom.corp", state=findings.SCOPE_STUB_ONLY
+    )
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "-d", "phantom.corp"])
+    assert main.main() == 3
+
+
 def test_a_probe_that_could_not_run_is_never_exit_zero():
     """Round 3 admitted ``unverified`` to the in-scope set on the reasoning that
     the queries that follow surface the same fault. Measured live at 18 of 18

@@ -2,11 +2,12 @@
 
 Mirrors ``tests/test_laps.py``. The three queries share laps.py's execute/render
 shape — an untyped source, ``allShortestPaths``, indexed-not-sliced rows and
-``flag_is_set`` badges — but every path is a *critical* finding and each
-traverses a distinct BloodHound CE edge. The load-bearing facts that live only
-in the generated statement or the render call are the ones pinned here: the
-edge label, the critical severity, and the target ``objectid`` a sibling item
-fingerprints on.
+``flag_is_set`` badges — and each traverses a distinct BloodHound CE edge. A
+LAPS or sMSA password read is *critical* whoever performs it; a gMSA read is
+authorized by design for every reader, so its tier is the reader's type. The
+load-bearing facts that live only in the generated statement or the render call
+are the ones pinned here: the edge label, the severity each row earns, and the
+target ``objectid`` a sibling item fingerprints on.
 """
 
 from __future__ import annotations
@@ -47,9 +48,18 @@ def tuple_row(
     g_owned: object = False,
     u_owned: object = False,
     u_objectid: object = "S-1-5-21-1-2-3-1104",
+    labels: object = ("Base", "User"),
 ) -> tuple[object, ...]:
-    """A row shaped exactly as the seven-column RETURN yields it."""
-    return (g_name, u_name, edge, admincount, g_owned, u_owned, u_objectid)
+    """A row shaped exactly as the RETURN of ``edge``'s own query yields it.
+
+    Seven columns, plus the eighth ``labels(g)`` that only the gMSA statement
+    projects (its tier keys on the reader's type). The default reader is a
+    ``:User`` — the tier every reader of every edge here carried before that
+    distinction existed — so a case that is not about the gMSA reader type reads
+    exactly as it did.
+    """
+    row: tuple[object, ...] = (g_name, u_name, edge, admincount, g_owned, u_owned, u_objectid)
+    return (*row, labels) if edge == "ReadGMSAPassword" else row
 
 
 def run(
@@ -317,9 +327,9 @@ def test_a_rejected_domain_filter_never_reaches_cypher(
 
 
 # ---------------------------------------------------------------------------
-# FP audit (A4): sync_laps and dump_smsa exclude a Tier-0 source; read_gmsa
-# is left unchanged. The filter is server-side, so it is pinned on the
-# statement (mutation-checkable: drop the negation and both asserts fail).
+# FP audit (A4): every read-secret query excludes a Tier-0 source. The filter is
+# server-side, so it is pinned on the statement (mutation-checkable: drop the
+# negation and both asserts fail).
 # ---------------------------------------------------------------------------
 
 
@@ -336,7 +346,145 @@ def test_sync_laps_and_dump_smsa_exclude_a_tier0_source(cls: type[BaseQuery]) ->
     assert "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)')" in sent
 
 
-def test_read_gmsa_is_left_unchanged_by_the_fp_audit() -> None:
-    """Only sync_laps and dump_smsa gained the Tier-0 source exclusion; the gMSA
-    reader query must not (its readers are the genuine non-privileged case)."""
-    assert "system_tags" not in statement(ReadGMSAPasswordQuery)
+def test_read_gmsa_also_excludes_a_tier0_source() -> None:
+    """OBS 2, first half. ``read_gmsa`` was the one read-secret query without the
+    source exclusion its two siblings carry, and the reasoning that exempted it
+    ("its readers are the genuine non-privileged case") is wrong for the same
+    reason a Tier-0 LAPS read is: a principal that already owns the domain
+    reading a service account's password is a tautology, not exposure. Same
+    predicate, same two mutation-checkable halves.
+    """
+    sent = statement(ReadGMSAPasswordQuery)
+    assert "AND NOT (g:Tag_Tier_Zero OR coalesce(g.system_tags, '') CONTAINS 'admin_tier_0'" in sent
+    assert "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)')" in sent
+
+
+# ---------------------------------------------------------------------------
+# OBS 2: the gMSA tier is the READER's type, not the read right
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("labels", "severity", "reader_type"),
+    [
+        (["Base", "Computer"], "info", "Computer"),
+        (["Base", "Group"], "high", "Group"),
+        (["Base", "User"], "critical", "User"),
+        (["Base"], "critical", "unclassified"),
+        (None, "critical", "unclassified"),
+    ],
+    ids=["computer", "group", "user", "untyped", "null"],
+)
+def test_the_gmsa_tier_is_the_reader_type(labels: object, severity: str, reader_type: str) -> None:
+    """BHCE derives ``ReadGMSAPassword`` from ``msDS-GroupMSAMembership``, so
+    every reader is authorized by design — "authorized" is not the signal, the
+    reader's type is. A member Computer retrieving its own managed password is
+    by design (66 of them buried the real findings on one engagement); a Group
+    is worth a review; a User able to read a service account's password is the
+    dangerous case, and so is a reader this cannot classify — an unreadable
+    label must fail towards the finding, never away from it.
+    """
+    _, found, _ = run(ReadGMSAPasswordQuery, [tuple_row(labels=labels)])
+    assert [f.severity for f in found] == [severity]
+    assert found[0].extra["reader_type"] == reader_type
+
+
+def test_the_gmsa_reader_type_travels_into_the_finding_for_every_tier() -> None:
+    """The demotion has to be auditable: an operator who sees a gMSA read filed
+    ``info`` must be able to read *why* out of the structured report rather than
+    re-deriving it from the graph."""
+    rows = [
+        tuple_row(labels=["Computer"], u_name="GMSA01$@CORP.LOCAL"),
+        tuple_row(labels=["User"], u_name="GMSA02$@CORP.LOCAL"),
+    ]
+    _, found, _ = run(ReadGMSAPasswordQuery, rows)
+    assert [(f.severity, f.extra["reader_type"]) for f in found] == [
+        ("info", "Computer"),
+        ("critical", "User"),
+    ]
+
+
+def test_the_gmsa_statement_returns_the_reader_labels_the_tier_needs() -> None:
+    """The tier reads column 8; nothing else in the suite reads the RETURN, and
+    a dropped ``labels(g)`` would silently file every reader as unclassified —
+    i.e. quietly restore the all-critical behaviour this replaced. ``min_columns``
+    moves with it, or every healthy eight-column row is skipped in silence.
+    """
+    assert statement(ReadGMSAPasswordQuery).rstrip().endswith("u.objectid,labels(g)")
+    assert ReadGMSAPasswordQuery.MIN_COLUMNS == 8
+    # ...and a row short of it is skipped, not indexed off the end.
+    query, found, _ = run(ReadGMSAPasswordQuery, [tuple_row()[:7]])
+    assert found == []
+    assert query.rows_failed == 0
+
+
+@pytest.mark.parametrize(
+    ("cls", "edge"),
+    [(SyncLAPSPasswordQuery, "SyncLAPSPassword"), (DumpSMSAPasswordQuery, "DumpSMSAPassword")],
+    ids=["sync_laps", "dump_smsa"],
+)
+def test_laps_and_smsa_stay_critical_whoever_the_reader_is(cls: type[BaseQuery], edge: str) -> None:
+    """The counterweight to the gMSA tiering: only the gMSA edge is authorized by
+    design. A LAPS/sMSA password read is critical whoever performs it, so these
+    two must not inherit the reader-type demotion — and they carry no
+    ``reader_type``, because their tier never consulted one.
+    """
+    for labels in (["Computer"], ["Group"], ["User"]):
+        # The eighth column is absent from their own RETURN; a driver that hands
+        # one over anyway must still not move their tier.
+        _, found, _ = run(cls, [(*tuple_row(edge), labels)])
+        assert [f.severity for f in found] == ["critical"]
+        assert "reader_type" not in found[0].extra
+
+
+@pytest.mark.parametrize(
+    ("labels", "severity", "chrome"),
+    [
+        (("Base", "Computer"), "info", "[+] gMSA password read"),
+        (("Base", "Group"), "high", "[+] gMSA password read"),
+        (("Base", "User"), "critical", "[!] CRITICAL gMSA password read"),
+    ],
+    ids=["computer_info", "group_high", "user_critical"],
+)
+def test_the_gmsa_screen_chrome_follows_the_tier(
+    labels: object, severity: str, chrome: str
+) -> None:
+    """An operator must not read CRITICAL on a row every report files lower.
+
+    The engagement that produced the reader-type tiers reported 66 by-design
+    member-host reads shouting ``CRITICAL`` on screen; filing them ``info``
+    while the terminal still said otherwise would have fixed the report and left
+    the noise exactly where the operator looks. ``label_color`` follows too, so a
+    demoted row is not printed in the critical red either.
+    """
+    _, found, out = run(ReadGMSAPasswordQuery, [tuple_row(labels=labels)])
+    assert [f.severity for f in found] == [severity]
+    assert chrome in out
+    if severity != "critical":
+        assert "CRITICAL" not in out
+
+
+def test_the_gmsa_title_is_stable_across_every_tier() -> None:
+    """The chrome moves per row; the structured title must not.
+
+    ``Finding.fingerprint``'s names branch keys on the title, so a per-row title
+    would give one reader two identities across runs whose tier changed. Both
+    chrome forms strip to the same title, which is what makes the per-row
+    ``visual_label`` safe (the same split ``acl_analysis`` makes).
+    """
+    titles = {
+        run(ReadGMSAPasswordQuery, [tuple_row(labels=labels)])[1][0].title
+        for labels in (("Base", "Computer"), ("Base", "Group"), ("Base", "User"))
+    }
+    assert titles == {"gMSA password read"}
+
+
+@pytest.mark.parametrize(
+    "cls", [SyncLAPSPasswordQuery, DumpSMSAPasswordQuery], ids=["sync_laps", "dump_smsa"]
+)
+def test_laps_and_smsa_keep_the_critical_chrome(cls: type[BaseQuery]) -> None:
+    """The two always-critical siblings are untouched by the gMSA chrome split."""
+    edge = "SyncLAPSPassword" if cls is SyncLAPSPasswordQuery else "DumpSMSAPassword"
+    _, found, out = run(cls, [tuple_row(edge)])
+    assert [f.severity for f in found] == ["critical"]
+    assert "[!] CRITICAL" in out

@@ -3,12 +3,20 @@
 Each of these BloodHound CE edges lets the source principal recover a
 high-value secret straight out of the directory — a gMSA's managed password
 (``ReadGMSAPassword``), a computer's LAPS local-admin password
-(``SyncLAPSPassword``), or an sMSA's password (``DumpSMSAPassword``) — so every
-path is a *critical* finding. The three queries share laps.py's shape: an
-untyped source (so the path reaches Computer principals too) reaching the
-credential holder over a variable-length run of a single edge type. Only that
-edge differs, so the row plumbing and the render live on ``_ReadSecretQuery``
-and each concrete subclass supplies its own statement.
+(``SyncLAPSPassword``), or an sMSA's password (``DumpSMSAPassword``).
+
+LAPS and sMSA reads are *critical* per path. ``ReadGMSAPassword`` is not: BHCE
+derives it from ``msDS-GroupMSAMembership``, so **every** reader is authorized by
+design and "authorized" carries no signal — the reader's *type* does. Flagging
+all of them critical buried the real findings under 66 member computers reading
+their own gMSA on one engagement, so that query tiers by reader label
+(:func:`_reader_tier`) and records which label decided it.
+
+The three queries share laps.py's shape: an untyped source (so the path reaches
+Computer principals too) reaching the credential holder over a variable-length
+run of a single edge type. Only that edge differs, so the row plumbing and the
+render live on ``_ReadSecretQuery`` and each concrete subclass supplies its own
+statement.
 """
 
 from __future__ import annotations
@@ -23,11 +31,57 @@ from utils.colors import C
 from utils.formatting import admincount_owned_flags, flag_is_set, print_relationship_row
 
 # Precomputed at import so the statements below interpolate only module-level
-# constants and ``self.domain_filter`` (the D9 invariant). ``sync_laps`` and
-# ``dump_smsa`` add this as a source exclusion: their flagged readers are all
-# Tier-0 built-ins/DCs for which the read right is expected (DC01 reading its
-# own sMSA, Administrators reading LAPS), so a Tier-0 source is not exposure.
+# constants and ``self.domain_filter`` (the D9 invariant). All three add this as
+# a source exclusion: a Tier-0 principal reading a secret is a tautology, not
+# exposure — the read right is expected of exactly those readers (DC01 reading
+# its own sMSA, Administrators reading LAPS, a Tier-0 group reading a gMSA).
 _TIER0_SOURCE = _is_tier0("g")
+
+
+def _reader_tier(labels: object) -> tuple[str, str]:
+    """``(severity, reader_type)`` for one gMSA reader, from ``labels(g)``.
+
+    Every ``ReadGMSAPassword`` edge is authorized — BHCE derives it from the
+    gMSA's own ``msDS-GroupMSAMembership`` — so the tier keys on *who* the
+    reader is:
+
+    * ``:Computer`` — the designated member host retrieving the managed password
+      it exists to use: by design, ``info``;
+    * ``:Group`` — every principal in it can retrieve the password: worth a
+      review, ``high``, not automatically an incident;
+    * ``:User`` (or a reader this cannot classify) — a user account able to read
+      a service account's password: ``critical``, the genuinely dangerous case,
+      and the unclassifiable reader defaults there rather than to silence.
+
+    ``Computer`` is tested first because a node carries its type label alongside
+    ``Base``, and a reader that is somehow both is the by-design host.
+    """
+    names = {str(label) for label in labels} if isinstance(labels, (list, tuple, set)) else set()
+    if "Computer" in names:
+        return "info", "Computer"
+    if "Group" in names:
+        return "high", "Group"
+    return "critical", ("User" if "User" in names else "unclassified")
+
+
+_CRITICAL_CHROME = "[!] CRITICAL "
+
+
+def _downgrade_chrome(label: str) -> str:
+    """``"[!] CRITICAL gMSA password read"`` -> ``"[+] gMSA password read"``.
+
+    The on-screen chrome follows the row's tier; the structured TITLE must not.
+    ``utils.formatting`` strips both ``[!] CRITICAL`` and ``[+]`` to reach the
+    finding title, so the two forms yield the identical title — and therefore
+    the identical fingerprint, which keys on it (measured: both hash to the same
+    value). This is the split :mod:`queries.acl_analysis` already makes between
+    its per-row ``visual_label`` and its stable structured label, and it exists
+    because an operator was reading ``CRITICAL`` on a screen row that every
+    report filed as ``info``.
+    """
+    if label.startswith(_CRITICAL_CHROME):
+        return "[+] " + label[len(_CRITICAL_CHROME) :]
+    return label
 
 
 def _edge_extra(rel_type: object, admincount: object, target_objectid: object) -> dict[str, object]:
@@ -66,12 +120,29 @@ class _ReadSecretQuery(BaseQuery):
     EDGE: str = ""
     #: On-screen row label; its chrome-stripped form is the structured title.
     LABEL: str = ""
+    #: Arity of this subclass's ``RETURN`` clause; a row shorter than this is
+    #: skipped rather than indexed off the end. Raised by the one subclass whose
+    #: statement projects an extra column.
+    MIN_COLUMNS: int = 7
+
+    @classmethod
+    def _severity_for(cls, labels: object) -> tuple[str, str]:
+        """``(severity, reader_type)`` for a source with these ``labels(g)``.
+
+        The overridable seam: reading a LAPS or sMSA password is critical
+        whoever does it, so the default ignores ``labels`` and says so — only
+        ``ReadGMSAPassword``, where every reader is authorized by design,
+        overrides it. An empty ``reader_type`` means "the tier did not depend on
+        the reader" and is left out of the finding rather than recorded as a
+        basis that was never consulted.
+        """
+        return "critical", ""
 
     def _scan(self, query: str) -> None:
         self.process_rows(
             self.run_query(query),
             self._render,
-            min_columns=7,
+            min_columns=self.MIN_COLUMNS,
             context=f"{self.EDGE} row",
         )
 
@@ -89,28 +160,46 @@ class _ReadSecretQuery(BaseQuery):
             raise ValueError("read-secret edge with a null principal or relationship type")
         source_flags = ["OWNED"] if flag_is_set(g_owned) else None
         target_flags = admincount_owned_flags(admincount, u_owned)
+        # ``MIN_COLUMNS`` guarantees the label column for the subclass that
+        # projects one; the guard is for the two that do not.
+        severity, reader_type = self._severity_for(row[7] if len(row) > 7 else None)
+        extra = _edge_extra(rel_type, admincount, u_objectid)
+        if reader_type:
+            # Why this row got the tier it got, so an operator triaging a demoted
+            # gMSA read can audit the decision instead of re-deriving it.
+            extra["reader_type"] = reader_type
         # severity is passed explicitly, as acl_analysis does for its critical
         # edges: the finding's tier is fixed at the call site rather than
         # inherited from the query, so it cannot be silently demoted.
+        # Chrome and colour follow the row's tier; the title does not (see
+        # ``_downgrade_chrome``). A gMSA read by its own member host is filed
+        # ``info``, so it must not print as CRITICAL in red.
+        critical = severity == "critical"
         print_relationship_row(
-            self.LABEL,
+            self.LABEL if critical else _downgrade_chrome(self.LABEL),
             g_name,
             rel_type,
             u_name,
             source_flags=source_flags,
             target_flags=target_flags or None,
-            label_color=C.RED,
-            severity="critical",
+            label_color=C.RED if critical else "",
+            severity=severity,
             detail=str(rel_type),
-            extra=_edge_extra(rel_type, admincount, u_objectid),
+            extra=extra,
         )
 
 
 @register_query("read_gmsa_password", critical=True)
 class ReadGMSAPasswordQuery(_ReadSecretQuery):
-    title = "Critical: gMSA Password Readers"
+    title = "gMSA Password Readers"
     EDGE = "ReadGMSAPassword"
     LABEL = "[!] CRITICAL gMSA password read"
+    #: The eighth column is ``labels(g)`` — the reader type the tier keys on.
+    MIN_COLUMNS = 8
+
+    @classmethod
+    def _severity_for(cls, labels: object) -> tuple[str, str]:
+        return _reader_tier(labels)
 
     def execute(self) -> None:
         query = f"""
@@ -120,8 +209,9 @@ class ReadGMSAPasswordQuery(_ReadSecretQuery):
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
+        AND NOT ({_TIER0_SOURCE})
         UNWIND r as rr
-        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid
+        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,labels(g)
         """
         self._scan(query)
 
