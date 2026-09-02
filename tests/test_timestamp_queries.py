@@ -248,6 +248,37 @@ def test_krbtgt_overdue_and_recent_rotations() -> None:
     assert findings[0].extra["age_days"] == 1
 
 
+def test_krbtgt_healthy_rotation_is_recorded_as_info() -> None:
+    """A healthy, recently-rotated KRBTGT is a status row, not a CRITICAL.
+
+    The query is registered ``critical=True``; without an explicit ``info`` tier
+    on the healthy branch (``age_days <= WARN_DAYS``) the finding defaulted to
+    the query's execution tier, so a hardened domain's freshly-rotated KRBTGT
+    counted toward ``critical_total`` and tripped ``--fail-on critical``.
+
+    Bound with ``severity="critical"`` exactly as the analyzer instantiates a
+    critical-registered query (``core.py``): the shared ``run`` helper leaves it
+    at the ``"info"`` constructor default, which would mask a healthy row
+    inheriting the query's critical tier.
+    """
+    import time
+
+    sink = FindingSink()
+    connection = MagicMock(spec=Neo4jConnection)
+    fresh = int(time.time()) - 86400
+    connection.run_query.return_value = [krbtgt_row(fresh)]
+    query = KrbtgtPasswordQuery(connection=connection, sink=sink, severity="critical")
+    token = set_active_query(query)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            query.execute()
+    finally:
+        reset_active_query(token)
+    findings = sink.all()
+    assert [f.title for f in findings] == ["KRBTGT password"]
+    assert findings[0].severity == "info"
+
+
 def test_krbtgt_age_days_is_exact_on_both_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sibling of the stale-accounts site: ``age_days`` is persisted too."""
     monkeypatch.setattr(krbtgt_password, "_now", lambda: NOW)

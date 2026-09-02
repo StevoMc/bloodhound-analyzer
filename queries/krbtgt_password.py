@@ -73,10 +73,16 @@ class KrbtgtPasswordQuery(BaseQuery):
                     extra={"age_days": age_days, "set_date": stamp},
                 )
             else:
+                # Explicit tier: the query is registered critical, so without
+                # this a healthy, recently-rotated krbtgt counted toward
+                # critical_total and tripped ``--fail-on critical`` on a hardened
+                # domain. A healthy krbtgt is a status row (mirror
+                # queries/guest_account.py's info-tier disabled-Guest row).
                 print_finding(
                     "KRBTGT password",
                     label,
                     status="enabled",
+                    severity="info",
                     domain=str(domain) if domain else "",
                     detail=f"age {age_days} days, set {stamp}",
                     extra={"age_days": age_days, "set_date": stamp},

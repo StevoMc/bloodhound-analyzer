@@ -114,7 +114,9 @@ header line in text, a `run_scope` row in `summary.csv`).
 - **Every report format now surfaces all five tiers**: `csv` (five per-tier
   columns `critical,high,medium,low,info` in `summary.csv`), `md` and `txt`
   (a total line/bullet and a summary-table column per tier), `html` (per-tier
-  hero cards, filter chips and summary columns) and `sarif` (per-tier levels).
+  hero cards, filter chips and summary columns) and `sarif` (the five tiers
+  collapse onto SARIF's three levels: critical/high &rarr; `error`, medium
+  &rarr; `warning`, low/info &rarr; `note`).
 - **`--fail-on` accepts the new tiers `high | medium | low`** in addition to
   `never | critical | any`. The exit code is unchanged (`0` clean, `2` tripped);
   a named tier trips **at that tier or above** (e.g. `--fail-on medium` trips on

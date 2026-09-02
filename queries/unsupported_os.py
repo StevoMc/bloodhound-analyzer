@@ -274,7 +274,7 @@ class UnsupportedOSQuery(BaseQuery):
                 # not, by itself, the confirmed domain-compromise path a
                 # CRITICAL finding reports elsewhere. ESU-only hosts below
                 # keep their own, lower INFO tier — the two are deliberately
-                # not the same severity (see the module docstring).
+                # not the same severity.
                 print_critical("Unsupported OS", source=name, flags=flags, severity="high")
             else:
                 print_finding(

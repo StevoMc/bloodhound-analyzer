@@ -226,22 +226,32 @@ def test_every_fail_on_value_the_parser_accepts_has_an_exit_code_branch():
 @pytest.mark.parametrize("policy", ["never", "critical", "high", "medium", "low", "any"])
 def test_min_severity_never_moves_the_exit_code(policy, min_sev):
     """``--min-severity`` filters the terminal display ONLY; ``_exit_code_for``
-    must answer off the complete totals, never the display filter. So for any
+    must answer off the complete findings, never the display filter. So for any
     given report the exit code is identical at every ``--min-severity``.
 
-    The biting case is an info-only report under ``--fail-on any``: a mutation
-    that filtered findings down to ``--min-severity`` before counting would drop
-    the info findings and return 0 where the contract says 2. Each report is
-    compared against its own ``min_severity='info'`` (show-all) baseline.
+    The reports carry REAL ``Finding`` objects across tiers, not just aggregate
+    totals: a mutation that filtered ``report.findings`` down to
+    ``--min-severity`` before counting genuinely changes the count and trips
+    this assertion. The biting case is the info-only report under
+    ``--fail-on any`` — filtering to ``--min-severity critical`` would drop the
+    info finding and return 0 where the contract says 2. Each report is compared
+    against its own ``min_severity='info'`` (show-all) baseline.
     """
+    from utils.findings import Finding, ReportSummary
+
+    def _report_with(*severities: str) -> ReportSummary:
+        findings = [Finding(query="q", severity=s, title=s, source=s) for s in severities]
+        return ReportSummary.from_counts([("q", "info", len(findings))], findings)
+
     for report in (
-        _report(critical=1, info=5),
-        _report(critical=0, info=5),
-        _report(critical=2, info=0),
+        _report_with("critical", "info", "info"),
+        _report_with("info"),  # the biting case under --fail-on any
+        _report_with("high", "medium", "low"),
+        _report_with("critical"),
     ):
         baseline = main._exit_code_for(_args(fail_on=policy, min_severity="info"), report)
         got = main._exit_code_for(_args(fail_on=policy, min_severity=min_sev), report)
-        assert got == baseline, (policy, min_sev, report)
+        assert got == baseline, (policy, min_sev, [f.severity for f in report.findings])
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")

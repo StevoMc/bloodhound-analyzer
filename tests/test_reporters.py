@@ -568,8 +568,53 @@ def test_csv_summary_only_when_no_findings(tmp_path: Path, empty_summary):
         ["run_selection_only", "", "0", "", "", "", "", ""],
         ["run_selection_skip", "", "0", "", "", "", "", ""],
     ]
-    assert [r[1] for r in rows[10:]] == ["missing_laps", "protected_users"]
-    assert len(rows) == 12
+    # Then the authoritative run-level per-tier totals (from ReportSummary's
+    # totals), one row per tier plus the grand total. Every other summary
+    # artifact states these; without them a consumer summing the per-query
+    # columns undercounts a dropped zero-count row.
+    assert rows[10:16] == [
+        ["run_totals", "critical", "2", "", "", "", "", ""],
+        ["run_totals", "high", "0", "", "", "", "", ""],
+        ["run_totals", "medium", "0", "", "", "", "", ""],
+        ["run_totals", "low", "0", "", "", "", "", ""],
+        ["run_totals", "info", "1", "", "", "", "", ""],
+        ["run_totals", "total", "3", "", "", "", "", ""],
+    ]
+    assert [r[1] for r in rows[16:]] == ["missing_laps", "protected_users"]
+    assert len(rows) == 18
+
+
+def test_csv_summary_carries_authoritative_per_tier_totals(tmp_path: Path):
+    """``summary.csv`` states run-level per-tier totals equal to the sink
+    counts, so a consumer summing the per-query columns — which omit a dropped
+    zero-count query's row — has an explicit figure to cross-check against.
+
+    The ``drifted`` query recorded a critical but its ``count`` drifted to 0, so
+    its per-query row is dropped; the ``run_totals`` rows must still count it.
+    """
+    findings = [
+        Finding(query="drifted", severity="critical", title="hidden"),
+        Finding(query="normal", severity="critical", title="shown"),
+        Finding(query="q3", severity="info", title="i"),
+    ]
+    summary = ReportSummary.from_counts(
+        rows=[("drifted", "critical", 0), ("normal", "critical", 1), ("q3", "info", 1)],
+        findings=findings,
+    )
+    CsvReporter().write(summary, _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "summary.csv")
+
+    totals = {r[1]: r[2] for r in rows if r[0] == "run_totals"}
+    assert totals["critical"] == "2"  # includes the dropped-row query's finding
+    assert totals["info"] == "1"
+    assert totals["total"] == "3"
+
+    # The surviving per-query rows (severity token in column 0) undercount the
+    # critical tier on their own; the run_totals row is the authoritative figure.
+    query_critical = sum(
+        int(r[3]) for r in rows if r[0] in ("critical", "high", "medium", "low", "info")
+    )
+    assert query_critical == 1 < int(totals["critical"])
 
 
 def test_csv_huge_cell_roundtrips_with_raised_field_limit(tmp_path: Path):

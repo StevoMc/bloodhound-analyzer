@@ -105,6 +105,42 @@ def test_fingerprint_prefers_objectid_over_attacker_controlled_names():
     assert f1.fingerprint == f2.fingerprint
 
 
+def test_fingerprint_objectid_identity_is_scoped_to_the_query():
+    """Two DIFFERENT queries that key on the SAME principal's objectid are
+    distinct findings and must NOT collide.
+
+    ``adcs_escalation`` and ``tier_zero_reach`` both set a bare
+    ``extra['objectid']`` = the source SID; if identity were the objectid alone
+    an external consumer deduping/diffing by the CSV fingerprint column would
+    silently drop one. Identity is ``(query, objectid)``.
+    """
+    esc = Finding(
+        query="adcs_escalation",
+        severity="critical",
+        title="t",
+        source="SVC@CORP",
+        extra={"objectid": "S-1-5-21-1-2-3-1105"},
+    )
+    reach = Finding(
+        query="tier_zero_reach",
+        severity="critical",
+        title="t",
+        source="SVC@CORP",
+        extra={"objectid": "S-1-5-21-1-2-3-1105"},
+    )
+    assert esc.fingerprint != reach.fingerprint
+
+    # ...while same query + same objectid stays stable across a source rename.
+    renamed = Finding(
+        query="adcs_escalation",
+        severity="critical",
+        title="t",
+        source="RENAMED@CORP",
+        extra={"objectid": "S-1-5-21-1-2-3-1105"},
+    )
+    assert esc.fingerprint == renamed.fingerprint
+
+
 def test_fingerprint_falls_back_to_query_source_target_domain_when_objectid_absent():
     """(d) No objectid -> identity is the (query, source, target, domain) tuple.
 
@@ -260,3 +296,16 @@ def test_as_dict_summary_carries_every_tier_total():
     assert summary["low_total"] == 1
     assert summary["info_total"] == 1
     assert summary["total"] == 5
+
+
+def test_as_dict_exposes_a_top_level_total():
+    """The back-compat top level exposes only ``critical_total`` and
+    ``info_total``; a v2 consumer summing those two would miss the three middle
+    tiers. ``total`` sits alongside them so the top level is not misleading."""
+    report = _report_of("critical", "high", "medium", "low", "info")
+    payload = report.as_dict()
+    assert payload["critical_total"] == 1
+    assert payload["info_total"] == 1
+    assert payload["total"] == 5
+    # The two back-compat tier keys no longer add up to every finding.
+    assert payload["critical_total"] + payload["info_total"] != payload["total"]
