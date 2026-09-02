@@ -1181,3 +1181,27 @@ Live parity gate (`bhqc -H --no-limit` on the BHCE ref forest): branch vs master
 counts equal; **0 credential leak**. Offline gate re-run by the orchestrator: suite 3074 → **3078** (+4 pins);
 ruff + ruff format clean; `mypy .` clean; `mypy --strict` prod 0/46; D9 intact. Merged ff-only → master
 `c7ae112`, pushed. Backlog remaining (not started): L1, L3, L5, L6, L8, L9, L10.
+
+## Architecture-review backlog batch 2 — L1/L3/L5/L6/L8/L9/L10 (2026-09-02)
+
+The remaining seven backlog items from the 2026-09-02 architecture review (`c7ae112` shipped M1/M2/L2/L4/L7).
+Two-builder gauntlet (`wf_da699a06-007`, split by domain: builder A = L1/L5/L10 non-reporter, builder B =
+L3/L6/L8/L9 reporters; sequential in one tree, uncommitted) → blind critic (mutation proofs, OVERALL PASS) →
+orchestrator independent re-verify + live parity gate. All behavior-preserving (L10 only adds gates; L9 only
+reorganizes tests). User chose real .css/.js asset files for L3 and complexity+strict-prod (no bandit) for L10.
+
+| Item | Change |
+| --- | --- |
+| **L1** | main.py hardening/tee/argv-redaction → new `utils/hardening.py` (verbatim, typed); secret-before-logging + redact-before-transcript ordering and the test monkeypatch surface preserved via `import … as …` re-export |
+| **L3** | `_CSS`/`_JS` → `utils/reporters/assets/report.{css,js}`, inlined at render via `importlib.resources`; rendered HTML byte-identical (runtime `_CSS`/`_JS` == master); wheel ships the assets (hatchling default under `utils/`); broken-install guard test |
+| **L5** | collapsed 11 `if not results:` guards across 9 query modules to `process_rows(on_empty=)`; **left `protected_users`** (trailing summary line runs only when the early return is NOT taken) **and `stats`** (no `process_rows` call at all) — collapsing either would change output |
+| **L6** | one `reporters.base.join_stripped(parts, sep, *, transform=strip_ansi)` replaces the duplicated strip-before-join flag joins in csv/md/txt; txt passes `transform=_one_line` to keep its flatten defence |
+| **L8** | `CsvReporter.write` (CC19) → CC-3 orchestrator over typed helpers (`_build_summary_rows`/`_write_*`); CSV output byte-identical |
+| **L9** | split the 3548-line `test_reporters.py` into 7 per-format files + `tests/_reporter_helpers.py` + conftest fixtures; **307 tests preserved exactly, 0 lost** (AST-based splitter); sarif not split (already has its own file) |
+| **L10** | `xenon --max-absolute C` complexity gate (blocks any rank-D fn like the old `main()`) + explicit `mypy --strict` prod step added to Makefile `check` and `ci.yml`; pinned by `test_project_gates::test_ci_runs_the_complexity_and_strict_prod_gates` |
+
+Live parity gate (`bhqc -H --no-limit -r all` on the BHCE ref forest): all six report formats **+ 460 findings
+byte-identical to master** (only timestamps / duration / the test output-dir path differ); **0 credential leak**.
+Offline gate re-run by the orchestrator: suite 3079 → **3085** (+6 pins); ruff + ruff format clean; `mypy .`
+clean (94 files); `mypy --strict` prod 0/47; xenon exit 0; wheel ships the L3 assets. Merged ff-only → master
+`ccc7a0c`, pushed. **The architecture-review backlog is now fully cleared** (M1/M2/L1–L10 all shipped).
