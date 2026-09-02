@@ -11,9 +11,16 @@ rather than ``False``, and duplicate rows for one principal are common.
 
 from __future__ import annotations
 
+import contextlib
+import io
+
 import pytest
 
-from queries.acl_analysis import ACLAnalysisQuery, _is_high_severity_edge
+from queries.acl_analysis import (
+    _BROAD_CONTROL_TARGETS,
+    ACLAnalysisQuery,
+    _is_high_severity_edge,
+)
 from queries.constants import CRITICAL_ACL_EDGES, OWNED_TAG_LABEL, WELL_KNOWN_NOISE_SID_RE
 from tests.conftest import neo4j_record
 
@@ -558,12 +565,21 @@ def test_a_row_with_no_domain_records_an_empty_domain_not_the_word_none(run_quer
     assert sink.all()[0].domain == ""
 
 
-def test_duplicate_rows_for_one_principal_are_each_recorded(run_query_class):
-    """Multiple ``MemberOf`` paths make duplicates common; the statement asks
-    for ``DISTINCT`` and the renderer must not second-guess what it gets."""
-    _, sink, _ = run_query_class(ACLAnalysisQuery, [GROUP_ROW, GROUP_ROW], [])
+def test_duplicate_rows_for_one_pair_collapse_into_one_finding(run_query_class):
+    """One ``(source, target)`` pair is ONE finding, however many rows carried
+    it.
 
-    assert len(sink.all()) == 2
+    Multiple ``MemberOf`` paths make duplicates common and ``allShortestPaths``
+    can hand the same relation back more than once (a diamond in the graph).
+    This test previously asserted the opposite — ``len(sink.all()) == 2``, one
+    finding per row — which is the shape that turned one over-permissioned
+    service account into ~7,000 report lines.
+    """
+    query, sink, _ = run_query_class(ACLAnalysisQuery, [GROUP_ROW, GROUP_ROW], [])
+
+    (finding,) = sink.all()
+    assert finding.extra["relations"] == ["WriteDacl"]
+    assert query.finding_count == 1
 
 
 def test_the_relationship_type_survives_into_detail_and_extra(run_query_class):
@@ -688,3 +704,480 @@ def test_the_group_source_exclude_uses_the_noise_sid_superset(run_query_class):
     group_q, _ = connection.queries
 
     assert f'dagroup.objectid =~ "{WELL_KNOWN_NOISE_SID_RE}"' in group_q
+
+
+# ===========================================================================
+# Output aggregation (Obs 3): relation collapse, breadth roll-up, promotion.
+#
+# The Cypher ``UNWIND``s every relation of every ``allShortestPaths`` edge, so
+# one misconfiguration arrives as one row per (relation, target). On a real
+# engagement a single non-privileged service account holding Owns / OwnsRaw /
+# AllExtendedRights / WriteAccountRestrictions over ~1,750 computers produced
+# ~7,000 of that run's ~8,000 findings and buried ``tier_zero_reach``'s two.
+# ===========================================================================
+
+SVC_SID = "S-1-5-21-1111111111-2222222222-3333333333-1104"
+#: The four relations the engagement's service account held over every host.
+ENGAGEMENT_RELATIONS = ("Owns", "OwnsRaw", "AllExtendedRights", "WriteAccountRestrictions")
+
+
+def group_row(
+    source,
+    target,
+    relation,
+    *,
+    admincount=None,
+    domain="CORP.LOCAL",
+    source_owned=None,
+    target_owned=None,
+    target_objectid=None,
+    target_tier0=False,
+    source_objectid=None,
+):
+    """One GROUP-section row, all ten columns that section's Cypher RETURNs.
+
+    The tenth (``g.objectid``, the SOURCE principal's SID) is what the roll-up
+    keys on; it is read defensively, so the eight-column rows the tests above
+    use still render.
+    """
+    return (
+        source,
+        target,
+        relation,
+        admincount,
+        domain,
+        source_owned,
+        target_owned,
+        target_objectid,
+        target_tier0,
+        source_objectid,
+    )
+
+
+def user_row(
+    source,
+    target,
+    relation,
+    *,
+    admincount=None,
+    domain="CORP.LOCAL",
+    source_owned=None,
+    target_owned=None,
+    target_objectid=None,
+    target_tier0=False,
+    source_objectid=None,
+):
+    """One USER-section row — the same values in that section's different
+    order (``u1.owned, u2.owned, u1.domain`` where the group section has
+    ``g.domain, g.owned, u.owned``)."""
+    return (
+        source,
+        target,
+        relation,
+        admincount,
+        source_owned,
+        target_owned,
+        domain,
+        target_objectid,
+        target_tier0,
+        source_objectid,
+    )
+
+
+def broad_rows(count, *, source="SVC_COMPUTERJOIN@CORP.LOCAL", relation="Owns", **kwargs):
+    """``count`` rows of one source controlling ``count`` distinct targets."""
+    return [group_row(source, f"HOST{i:03d}.CORP.LOCAL", relation, **kwargs) for i in range(count)]
+
+
+def test_both_statements_return_the_source_objectid(run_query_class):
+    """The roll-up keys on the SOURCE principal's SID, so that column has to
+    travel on every row. Dropping it from either RETURN silently falls the
+    accumulator back to the forgeable display name."""
+    _, _, connection = run_query_class(ACLAnalysisQuery, [], [])
+    group_q, user_q = connection.queries
+
+    assert ",g.objectid" in group_q
+    assert ",u1.objectid" in user_q
+
+
+# ---------------------------------------------------------------------------
+# A. Relation collapse
+# ---------------------------------------------------------------------------
+
+
+def test_four_relations_over_one_target_are_one_finding(run_query_class):
+    """The engagement's exact shape: four relations, one target. Four rows in,
+    ONE finding out, carrying all four relations."""
+    rows = [group_row("SVC@CORP.LOCAL", "HOST1.CORP.LOCAL", rel) for rel in ENGAGEMENT_RELATIONS]
+
+    query, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    (finding,) = sink.all()
+    assert finding.extra["relations"] == sorted(ENGAGEMENT_RELATIONS)
+    assert query.finding_count == 1
+
+
+def test_a_collapsed_pair_takes_the_most_severe_relations_tier(run_query_class):
+    """A collapse must never DOWNGRADE. ``GenericAll``/``WriteDacl`` are info
+    on an ordinary target and ``DCSync`` is high (``CRITICAL_ACL_EDGES``); the
+    one finding they collapse into is high, whatever order they arrive in."""
+    rows = [
+        group_row("SVC@CORP.LOCAL", "DST@CORP.LOCAL", "GenericAll"),
+        group_row("SVC@CORP.LOCAL", "DST@CORP.LOCAL", "DCSync"),
+        group_row("SVC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl"),
+    ]
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    (finding,) = sink.all()
+    assert finding.severity == "high"
+    assert finding.extra["label"] == "ACL abuse path"
+    assert finding.extra["relations"] == ["DCSync", "GenericAll", "WriteDacl"]
+
+
+def test_a_collapsed_pair_of_only_info_relations_stays_info(run_query_class):
+    """The other direction: collapsing does not INVENT severity either."""
+    rows = [
+        group_row("SVC@CORP.LOCAL", "DST@CORP.LOCAL", "GenericAll"),
+        group_row("SVC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl"),
+    ]
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    (finding,) = sink.all()
+    assert finding.severity == "info"
+    assert finding.extra["label"] == "ACL exposure"
+
+
+def test_the_collapsed_relation_string_is_sorted_and_deterministic(run_query_class):
+    """``extra['relation']`` discriminates the fingerprint's names branch, so
+    it must not depend on the order the server happened to return the rows in."""
+    forward = [group_row("SVC@C", "DST@C", rel) for rel in ("Owns", "WriteDacl")]
+    reverse = list(reversed(forward))
+
+    _, first, _ = run_query_class(ACLAnalysisQuery, forward, [])
+    _, second, _ = run_query_class(ACLAnalysisQuery, reverse, [])
+
+    assert first.all()[0].extra["relation"] == "Owns, WriteDacl"
+    assert first.all()[0].fingerprint == second.all()[0].fingerprint
+
+
+def test_two_targets_of_one_source_stay_two_findings(run_query_class):
+    """The collapse is per PAIR, not per source: below the breadth threshold
+    the individual target is still where the finding is."""
+    rows = [
+        group_row("SVC@CORP.LOCAL", "HOST1.CORP.LOCAL", "Owns"),
+        group_row("SVC@CORP.LOCAL", "HOST2.CORP.LOCAL", "Owns"),
+    ]
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    findings = sink.all()
+    assert [f.target for f in findings] == ["HOST1.CORP.LOCAL", "HOST2.CORP.LOCAL"]
+    assert len({f.fingerprint for f in findings}) == 2
+
+
+def test_two_targets_sharing_a_display_name_stay_two_findings(run_query_class):
+    """Pairs are keyed on the target's unforgeable ``objectid`` where the row
+    carried one, so a duplicated (or forged) display name does not merge two
+    distinct targets into a single finding."""
+    rows = [
+        group_row("SVC@C", "HOST.C", "Owns", target_objectid="S-1-5-21-1-2-3-1201"),
+        group_row("SVC@C", "HOST.C", "Owns", target_objectid="S-1-5-21-1-2-3-1202"),
+    ]
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    findings = sink.all()
+    assert len(findings) == 2
+    assert len({f.fingerprint for f in findings}) == 2
+
+
+def test_two_sources_sharing_a_display_name_stay_two_findings(run_query_class):
+    """Same lesson on the SOURCE side: the accumulator keys on ``g.objectid``,
+    never ``g.name``. Two distinct principals holding the same relation over
+    the same target are two findings; keying on the forgeable display name
+    merges them into one and loses a whole attack path.
+    """
+    rows = [
+        group_row("SVC@C", "HOST.C", "Owns", source_objectid=SVC_SID),
+        group_row("SVC@C", "HOST.C", "Owns", source_objectid="S-1-5-21-1-2-3-9999"),
+    ]
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    findings = sink.all()
+    assert len(findings) == 2
+    assert len({f.fingerprint for f in findings}) == 2
+
+
+def test_the_rollup_threshold_is_counted_per_sid_not_per_display_name(run_query_class):
+    """Two principals sharing a name, each under the threshold, must stay two
+    sets of per-pair findings: merging them on the name invents a roll-up
+    (and a ``high``) out of two unremarkable delegated grants."""
+    half = _BROAD_CONTROL_TARGETS // 2 + 1
+    rows = [
+        group_row("SVC@C", f"A{i:03d}.C", "Owns", source_objectid=SVC_SID) for i in range(half)
+    ] + [
+        group_row("SVC@C", f"B{i:03d}.C", "Owns", source_objectid="S-1-5-21-1-2-3-9999")
+        for i in range(half)
+    ]
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    findings = sink.all()
+    assert len(findings) == 2 * half
+    assert {f.title for f in findings} == {"ACL"}
+
+
+# ---------------------------------------------------------------------------
+# B. Breadth roll-up
+# ---------------------------------------------------------------------------
+
+
+def test_a_source_at_exactly_the_threshold_is_rolled_up(run_query_class):
+    """The boundary is pinned explicitly: ``>=``, not ``>``."""
+    rows = broad_rows(_BROAD_CONTROL_TARGETS, source_objectid=SVC_SID)
+
+    query, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    (finding,) = sink.all()
+    assert finding.title == "Broad object control"
+    assert finding.extra["target_count"] == _BROAD_CONTROL_TARGETS
+    assert query.finding_count == 1
+
+
+def test_one_target_below_the_threshold_keeps_its_per_pair_findings(run_query_class):
+    """The other side of the same boundary: a small source keeps per-target
+    detail, because that is where the individual target still matters."""
+    rows = broad_rows(_BROAD_CONTROL_TARGETS - 1, source_objectid=SVC_SID)
+
+    query, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    findings = sink.all()
+    assert len(findings) == _BROAD_CONTROL_TARGETS - 1
+    assert {f.title for f in findings} == {"ACL"}
+    assert query.finding_count == len(findings)
+
+
+def test_the_engagement_shape_collapses_from_thousands_to_one(run_query_class):
+    """~1,750 targets x 4 relations produced ~7,000 findings. One
+    misconfiguration is one finding, and the relations it used are on it."""
+    rows = [
+        group_row("SVC_COMPUTERJOIN@CORP.LOCAL", f"HOST{i:04d}.CORP.LOCAL", rel)
+        for i in range(200)
+        for rel in ENGAGEMENT_RELATIONS
+    ]
+
+    query, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    (finding,) = sink.all()
+    assert len(rows) == 800
+    assert finding.extra["target_count"] == 200
+    assert finding.extra["relations"] == sorted(ENGAGEMENT_RELATIONS)
+    assert query.finding_count == 1
+
+
+def test_the_rollup_carries_a_capped_sorted_target_sample_and_a_count(run_query_class):
+    """The full target list can be thousands of computer accounts; the count
+    is the finding, and the sample only starts the operator's triage."""
+    rows = broad_rows(30)
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    (finding,) = sink.all()
+    expected = sorted(f"HOST{i:03d}.CORP.LOCAL" for i in range(30))[:10]
+    assert finding.extra["targets"] == expected
+    assert finding.extra["target_count"] == 30
+    assert "30 objects" in finding.detail
+    assert finding.domain == "CORP.LOCAL"
+
+
+def test_the_rollup_badges_owned_only_once(run_query_class):
+    """Source and target can both be OWNED; one finding must not carry the
+    badge twice."""
+    rows = broad_rows(_BROAD_CONTROL_TARGETS, source_owned=True, target_owned=True)
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    assert sink.all()[0].flags == ("OWNED",)
+
+
+def test_the_user_section_rolls_up_on_its_own_source_sid_column(run_query_class):
+    """The user section returns the same ten values in a different order; its
+    source SID is ``u1.objectid``, read from the same trailing column."""
+    rows = [
+        user_row(
+            "JD@PHANTOM.CORP",
+            f"HOST{i:03d}.PHANTOM.CORP",
+            "Owns",
+            domain="PHANTOM.CORP",
+            source_objectid=SVC_SID,
+        )
+        for i in range(_BROAD_CONTROL_TARGETS)
+    ]
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [], rows)
+
+    (finding,) = sink.all()
+    assert finding.title == "Broad object control"
+    assert finding.source == "JD@PHANTOM.CORP"
+    assert finding.domain == "PHANTOM.CORP"
+    assert finding.extra["objectid"] == SVC_SID
+
+
+# ---------------------------------------------------------------------------
+# C. Promotion by breadth AND target value
+# ---------------------------------------------------------------------------
+
+
+def test_a_broad_source_reaching_a_tier0_target_is_critical(run_query_class):
+    """ "One non-privileged principal controls N objects, some of them Tier-0"
+    has to rank WITH ``tier_zero_reach``, not under thousands of info rows. The
+    Tier-0 signal is the same ``_target_tier0`` column the per-edge logic uses."""
+    rows = broad_rows(_BROAD_CONTROL_TARGETS - 1, source_objectid=SVC_SID)
+    rows.append(
+        group_row(
+            "SVC_COMPUTERJOIN@CORP.LOCAL",
+            "DC01.CORP.LOCAL",
+            "Owns",
+            target_tier0=True,
+            source_objectid=SVC_SID,
+        )
+    )
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    (finding,) = sink.all()
+    assert finding.severity == "critical"
+    assert finding.extra["tier0_target_count"] == 1
+    assert finding.extra["target_count"] == _BROAD_CONTROL_TARGETS
+
+
+def test_a_broad_source_with_no_tier0_target_is_high(run_query_class):
+    """Breadth alone is high — still far above the ``info`` the same edges
+    earned one row at a time, and below the Tier-0 case."""
+    rows = broad_rows(_BROAD_CONTROL_TARGETS, source_objectid=SVC_SID)
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    assert sink.all()[0].severity == "high"
+
+
+def test_the_rollup_outranks_the_info_rows_it_replaces(run_query_class):
+    """The point of the change: the same edges that produced N ``info`` rows
+    produce one finding the ``--fail-on high`` gate can actually see."""
+    rows = broad_rows(_BROAD_CONTROL_TARGETS, relation="GenericAll")
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+
+    (finding,) = sink.all()
+    assert finding.severity == "high"
+    assert _is_high_severity_edge("GenericAll", "HOST000.CORP.LOCAL", None, None, False) is False
+
+
+# ---------------------------------------------------------------------------
+# Fingerprints and counting
+# ---------------------------------------------------------------------------
+
+
+def test_the_rollup_fingerprint_keys_on_the_source_sid(run_query_class):
+    """One over-permissioned principal is ONE identity across runs: a rename,
+    or a target gained between collections, must not fork the finding."""
+    first = broad_rows(_BROAD_CONTROL_TARGETS, source_objectid=SVC_SID)
+    later = broad_rows(
+        _BROAD_CONTROL_TARGETS + 3, source="RENAMED@CORP.LOCAL", source_objectid=SVC_SID
+    )
+
+    _, before, _ = run_query_class(ACLAnalysisQuery, first, [])
+    _, after, _ = run_query_class(ACLAnalysisQuery, later, [])
+
+    assert before.all()[0].fingerprint == after.all()[0].fingerprint
+
+
+def test_no_duplicate_fingerprints_across_a_mixed_result_set(run_query_class):
+    """Pair findings, a roll-up and a second section in one run: every finding
+    keeps its own identity."""
+    group_rows = [
+        group_row("HELPDESK@CORP.LOCAL", "HOST1.CORP.LOCAL", "Owns"),
+        group_row("HELPDESK@CORP.LOCAL", "HOST1.CORP.LOCAL", "WriteDacl"),
+        group_row("HELPDESK@CORP.LOCAL", "HOST2.CORP.LOCAL", "Owns"),
+        group_row("DNSADMINS@CORP.LOCAL", "HOST1.CORP.LOCAL", "Owns"),
+        *broad_rows(_BROAD_CONTROL_TARGETS, source_objectid=SVC_SID),
+    ]
+    user_rows = [
+        user_row("JD@CORP.LOCAL", "SVC@CORP.LOCAL", "GenericAll"),
+        *[
+            user_row("BROAD@CORP.LOCAL", f"U{i:03d}@CORP.LOCAL", "Owns")
+            for i in range(_BROAD_CONTROL_TARGETS)
+        ],
+    ]
+
+    query, sink, _ = run_query_class(ACLAnalysisQuery, group_rows, user_rows)
+
+    findings = sink.all()
+    fingerprints = [f.fingerprint for f in findings]
+    assert len(set(fingerprints)) == len(fingerprints)
+    # 3 helpdesk/dnsadmins pairs + 1 roll-up + 1 user pair + 1 user roll-up
+    assert len(findings) == 6
+    assert query.finding_count == len(findings)
+
+
+def test_the_recorded_count_matches_the_sink_for_every_shape(run_query_class):
+    """``finding_count`` feeds the per-query summary row; a roll-up emitted
+    after ``process_rows`` returns must still be counted exactly once, and a
+    row that renders nothing must not be counted at all."""
+    group_rows = [
+        group_row(None, "DST@CORP.LOCAL", "Owns"),
+        group_row("SVC@CORP.LOCAL", "HOST1.CORP.LOCAL", "Owns"),
+        group_row("SVC@CORP.LOCAL", "HOST1.CORP.LOCAL", "WriteDacl"),
+        *broad_rows(_BROAD_CONTROL_TARGETS, source="BROAD@CORP.LOCAL"),
+    ]
+
+    query, sink, _ = run_query_class(ACLAnalysisQuery, group_rows, [])
+
+    assert query.finding_count == len(sink.all()) == 2
+
+
+def test_the_display_limit_still_caps_the_aggregated_output(run_query_class, capsys):
+    """``--limit`` caps DISPLAY only, and the aggregation moved rendering out
+    of the row handler — so the cap has to be re-applied where the findings are
+    now printed. Without it the run announces "display truncated" and then
+    prints every finding anyway, on the noisiest query in the tool.
+    """
+    rows = [group_row("SVC@CORP.LOCAL", f"HOST{i}.CORP.LOCAL", "Owns") for i in range(4)]
+
+    query, sink, _ = run_query_class(ACLAnalysisQuery, rows, [], limit=2)
+
+    out = capsys.readouterr().out
+    assert out.count("[+] ACL :") == 2
+    assert query.truncated is True
+    # Capped on screen, never in the data.
+    assert len(sink.all()) == query.finding_count == 4
+
+
+def test_one_unrenderable_name_costs_one_finding_not_the_whole_query(run_query_class):
+    """A principal whose name the terminal cannot encode must cost ONE finding.
+
+    Aggregation moved rendering out of the ``process_rows`` row handler and into
+    the post-scan emit, which is *outside* the (ValueError, TypeError,
+    IndexError) allow-list that handler runs under. ``UnicodeEncodeError`` is a
+    ``ValueError`` subclass, so a single unencodable name — the norm on a
+    localized DC, and reachable under ``PYTHONIOENCODING=ascii`` or a legacy
+    console — aborted ``execute()`` and lost BOTH sections, including the
+    roll-up this aggregation exists to produce. Master contained it to one row;
+    this pins that containment back.
+
+    Contained is not silent: the loss lands in ``failures``, which ``core``
+    turns into a ``QueryError`` so the run is incomplete (exit 3) and a short
+    list is never read as a clean one.
+    """
+    ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict")
+    bad = ("DOMÄNEN-ADMINS@C", "DST1@C", "GenericAll", None, "C", None, None, None, False)
+    good = ("PLAIN@C", "DST2@C", "GenericAll", None, "C", None, None, None, False)
+    with contextlib.redirect_stdout(ascii_out):
+        query, sink, _ = run_query_class(ACLAnalysisQuery, [bad, good], [])
+    titles = {f.source for f in sink.all()}
+    assert "PLAIN@C" in titles, "the encodable finding survived its neighbour"
+    assert query.failures, "the lost finding is recorded, never silent"
+    assert query.failures[0][0] == "rows"
