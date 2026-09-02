@@ -453,3 +453,21 @@ def test_missing_laps_excludes_domain_controllers_and_rodcs() -> None:
     # enabled / FQDN gates are untouched.
     assert "c.haslaps = FALSE" in statement
     assert len(statements(MissingLAPSQuery)) == 1
+
+
+def test_spn_all_section_excludes_privileged_members_to_avoid_double_emit() -> None:
+    """A Domain-Admin/Administrators member holding an SPN belongs in the
+    privileged section; without the exclusion it is emitted AGAIN in the all-SPN
+    list (ADMINISTRATOR@PHANTOM appeared twice on the live graph). The all-SPN
+    section drops members of the 512/544 privileged groups via a ``NOT EXISTS``
+    subquery keyed on the unforgeable RID, and the privileged section keys on the
+    same shared ``_SPN_PRIV_GROUP_RE`` constant — so a privileged SPN account is
+    reported exactly once. Dropping the exclusion reinstates the double-emit.
+    """
+    from queries.spn_privileges import _SPN_PRIV_GROUP_RE, SPNPrivilegesQuery
+
+    priv_section, all_section = statements(SPNPrivilegesQuery)
+    assert _SPN_PRIV_GROUP_RE in priv_section
+    assert "NOT EXISTS" in all_section
+    assert _SPN_PRIV_GROUP_RE in all_section
+    assert "MemberOf" in all_section
