@@ -7,6 +7,7 @@ import pytest
 
 from utils.findings import FindingSink
 from utils.formatting import (
+    admincount_owned_flags,
     flag_is_set,
     print_critical,
     print_finding,
@@ -138,6 +139,28 @@ def test_it_returns_a_real_bool_so_extra_fields_stay_json_clean() -> None:
     """``extra["target_admincount"]`` is serialised into every report format."""
     assert type(flag_is_set(1)) is bool
     assert type(flag_is_set("x")) is bool
+
+
+# ---------------------------------------------------------------------------
+# admincount_owned_flags — the target-flags idiom shared by six query modules
+# ---------------------------------------------------------------------------
+
+
+def test_admincount_owned_flags_neither_set() -> None:
+    assert admincount_owned_flags(False, False) == []
+
+
+def test_admincount_owned_flags_admincount_only() -> None:
+    assert admincount_owned_flags(True, False) == ["AdminCount"]
+
+
+def test_admincount_owned_flags_owned_only() -> None:
+    assert admincount_owned_flags(False, True) == ["OWNED"]
+
+
+def test_admincount_owned_flags_both_set_admincount_first() -> None:
+    """ "AdminCount" is appended before "OWNED" — order matches every site."""
+    assert admincount_owned_flags(True, True) == ["AdminCount", "OWNED"]
 
 
 # ---------------------------------------------------------------------------

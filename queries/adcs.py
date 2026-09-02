@@ -56,7 +56,12 @@ from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import _is_tier0
 from utils.colors import C
-from utils.formatting import flag_is_set, format_flags, print_relationship_row
+from utils.formatting import (
+    admincount_owned_flags,
+    flag_is_set,
+    format_flags,
+    print_relationship_row,
+)
 
 # Precomputed at import so the escalation body interpolates only module-level
 # constants and ``self.domain_filter`` (the D9 invariant). A source ``g`` that
@@ -133,11 +138,7 @@ class _ADCSQuery(BaseQuery):
             # miscounted row — the same guard laps.py/read_secret.py make.
             raise ValueError("ADCS edge with a null principal or relationship type")
         source_flags = ["OWNED"] if flag_is_set(g_owned) else None
-        target_flags: list[str] = []
-        if flag_is_set(admincount):
-            target_flags.append("AdminCount")
-        if flag_is_set(u_owned):
-            target_flags.append("OWNED")
+        target_flags = admincount_owned_flags(admincount, u_owned)
         # severity is passed explicitly, as read_secret/acl_analysis do for their
         # critical edges: the finding's tier is fixed at the call site rather
         # than inherited from the query, so it cannot be silently demoted.
@@ -276,11 +277,7 @@ class ADCSEscalationQuery(_ADCSQuery):
     def _emit_principal(self, acc: _EscalationAccumulator) -> None:
         g_name = acc.g_name
         source_flags = ["OWNED"] if flag_is_set(acc.g_owned) else None
-        target_flags: list[str] = []
-        if acc.target_admincount:
-            target_flags.append("AdminCount")
-        if acc.target_owned:
-            target_flags.append("OWNED")
+        target_flags = admincount_owned_flags(acc.target_admincount, acc.target_owned)
         techniques = ", ".join(acc.techniques)
         targets = ", ".join(acc.targets)
         extra: dict[str, object] = {

@@ -211,6 +211,26 @@ def flag_is_set(value: object) -> bool:
     return False
 
 
+def admincount_owned_flags(admincount: object, owned: object) -> list[str]:
+    """Build the ``["AdminCount"?, "OWNED"?]`` target-flags list.
+
+    The identical idiom repeated verbatim across query modules::
+
+        target_flags: list[str] = []
+        if flag_is_set(admincount): target_flags.append("AdminCount")
+        if flag_is_set(owned): target_flags.append("OWNED")
+
+    ``"AdminCount"`` first, then ``"OWNED"`` — same labels, same order,
+    starting from an empty list.
+    """
+    flags: list[str] = []
+    if flag_is_set(admincount):
+        flags.append("AdminCount")
+    if flag_is_set(owned):
+        flags.append("OWNED")
+    return flags
+
+
 def status_label(enabled: bool | None) -> tuple[str, str]:
     """Return ``(label, name_color)`` for a tri-state ``enabled`` field.
 

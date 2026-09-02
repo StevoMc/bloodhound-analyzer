@@ -20,7 +20,7 @@ from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import _is_tier0
 from utils.colors import C
-from utils.formatting import flag_is_set, print_relationship_row
+from utils.formatting import admincount_owned_flags, flag_is_set, print_relationship_row
 
 # Precomputed at import so the statements below interpolate only module-level
 # constants and ``self.domain_filter`` (the D9 invariant). ``sync_laps`` and
@@ -88,11 +88,7 @@ class _ReadSecretQuery(BaseQuery):
             # miscounted row — the same guard laps.py makes.
             raise ValueError("read-secret edge with a null principal or relationship type")
         source_flags = ["OWNED"] if flag_is_set(g_owned) else None
-        target_flags: list[str] = []
-        if flag_is_set(admincount):
-            target_flags.append("AdminCount")
-        if flag_is_set(u_owned):
-            target_flags.append("OWNED")
+        target_flags = admincount_owned_flags(admincount, u_owned)
         # severity is passed explicitly, as acl_analysis does for its critical
         # edges: the finding's tier is fixed at the call site rather than
         # inherited from the query, so it cannot be silently demoted.

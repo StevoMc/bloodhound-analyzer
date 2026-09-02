@@ -5,7 +5,7 @@ from __future__ import annotations
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
 from queries.constants import DOMAIN_ADMIN_RIDS_RE
-from utils.formatting import flag_is_set, print_status_row
+from utils.formatting import admincount_owned_flags, print_status_row
 
 
 @register_query("asrep_roast")
@@ -57,11 +57,7 @@ class ASRepRoastQuery(BaseQuery):
         # AS-REP roastable account from every report.
         if name is None:
             return
-        flags: list[str] = []
-        if flag_is_set(admincount):
-            flags.append("AdminCount")
-        if flag_is_set(owned):
-            flags.append("OWNED")
+        flags = admincount_owned_flags(admincount, owned)
         print_status_row(
             kind,
             name,

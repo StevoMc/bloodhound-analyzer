@@ -8,7 +8,7 @@ from typing import Any
 from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import KRBTGT_RID_RE
-from utils.formatting import flag_is_set, print_status_row
+from utils.formatting import admincount_owned_flags, print_status_row
 
 # Privileged-SPN groups: Domain Admins (512) + built-in Administrators (544).
 # A module-level constant (D9-safe) shared by the privileged section and the
@@ -70,11 +70,7 @@ class SPNPrivilegesQuery(BaseQuery):
             admincount, owned = False, row[2]
         if name is None:
             return
-        flags: list[str] = []
-        if flag_is_set(admincount):
-            flags.append("AdminCount")
-        if flag_is_set(owned):
-            flags.append("OWNED")
+        flags = admincount_owned_flags(admincount, owned)
         # ``record()`` rejects a non-str principal and ``_capture`` suppresses the
         # rejection, so an uncoerced name printed on screen and reached no report.
         print_status_row(kind, str(name), enabled=enabled, flags=flags, severity="high")
