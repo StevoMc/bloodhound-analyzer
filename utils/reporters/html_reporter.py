@@ -35,6 +35,7 @@ from utils.findings import SCOPE_MATCHED, Finding, ReportContext, ReportSummary,
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
+    join_stripped,
     json_safe,
     strip_ansi,
 )
@@ -167,10 +168,10 @@ def _search_blob(f: Finding) -> str:
         f.target,
         f.domain,
         f.detail,
-        " ".join(strip_ansi(flag) for flag in f.flags),
+        join_stripped(f.flags, sep=" "),
         _extra_json(f.extra),
     ]
-    return " ".join(strip_ansi(p) for p in parts if p).lower()
+    return join_stripped((p for p in parts if p), sep=" ").lower()
 
 
 # ---------------------------------------------------------------------------
@@ -526,9 +527,7 @@ def _findings_section(findings: tuple[Finding, ...]) -> str:
             # lone ESC otherwise swallowed the "\x1f" that separates it from the
             # next, merging two fields into one ambiguous key.
             fkey = _esc(
-                "\x1f".join(
-                    strip_ansi(v) for v in (f.query, f.severity, f.title, f.source, f.target)
-                )
+                join_stripped((f.query, f.severity, f.title, f.source, f.target), sep="\x1f")
             )
             rows.append(
                 f"<tr data-sev='{_esc(f.severity)}' data-search='{blob}' "

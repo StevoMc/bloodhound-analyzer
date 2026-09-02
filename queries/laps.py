@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from utils.formatting import flag_is_set, print_relationship_row
+from utils.formatting import admincount_owned_flags, flag_is_set, print_relationship_row
 
 
 @register_query("laps")
@@ -44,11 +44,7 @@ class LAPSQuery(BaseQuery):
             # because a silent return still runs BaseQuery.process_rows' counter.
             raise ValueError("LAPS edge with a null principal or relationship type")
         source_flags = ["OWNED"] if flag_is_set(g_owned) else None
-        target_flags: list[str] = []
-        if flag_is_set(admincount):
-            target_flags.append("AdminCount")
-        if flag_is_set(u_owned):
-            target_flags.append("OWNED")
+        target_flags = admincount_owned_flags(admincount, u_owned)
         print_relationship_row(
             "[+] LAPS ACL",
             g_name,

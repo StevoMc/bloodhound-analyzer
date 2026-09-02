@@ -15,7 +15,11 @@ from queries.constants import (
     _wellknown_noise,
 )
 from utils.colors import C
-from utils.formatting import flag_is_set, print_relationship_row
+from utils.formatting import (
+    admincount_owned_flags,
+    flag_is_set,
+    print_relationship_row,
+)
 
 _PRIV_GROUP_CLAUSE = f"({_is_tier0('g1')}) OR " + " OR ".join(
     f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE
@@ -163,11 +167,7 @@ def _render_acl_edge(
     visual_label = "[!] CRITICAL ACL" if high else "[+] ACL"
     structured_label = "ACL abuse path" if high else "ACL exposure"
     src_flags = ["OWNED"] if flag_is_set(source_owned) else None
-    tgt_flags: list[str] = []
-    if flag_is_set(admincount):
-        tgt_flags.append("AdminCount")
-    if flag_is_set(target_owned):
-        tgt_flags.append("OWNED")
+    tgt_flags = admincount_owned_flags(admincount, target_owned)
     print_relationship_row(
         visual_label,
         # ``record()`` rejects a non-str principal, and ``_capture`` suppresses

@@ -7,6 +7,7 @@ from queries.base import BaseQuery, Row
 from queries.constants import DC_GROUP_SID_RE
 from utils.colors import C
 from utils.formatting import (
+    admincount_owned_flags,
     capture_finding,
     flag_is_set,
     format_flags,
@@ -103,11 +104,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
         # measured recovery.
         if name is None:
             return
-        flags: list[str] = []
-        if flag_is_set(admincount):
-            flags.append("AdminCount")
-        if flag_is_set(owned):
-            flags.append("OWNED")
+        flags = admincount_owned_flags(admincount, owned)
         label, _ = _status(enabled)
         print_finding(
             "Unconstrained user",
