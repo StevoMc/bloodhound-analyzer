@@ -1,0 +1,508 @@
+"""CsvReporter tests: golden output, CSV-injection guarding, per-tier
+summary, basename layout, partial-run/scope rows.
+
+Split out of the former monolithic tests/test_reporters.py (L9).
+"""
+
+from __future__ import annotations
+
+import csv
+import dataclasses
+import json
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from tests._reporter_helpers import (
+    _LAPS_FLAGS_RENDERED,
+    _NON_FINITE_EXTRA,
+    _clean_summary,
+    _ctx,
+    _five_tier_summary,
+    _laps_finding,
+    _one_finding_summary,
+    _partial_summary,
+    _read_csv,
+    _scoped_summary,
+    _strict_constant,
+    _write_every_format,
+)
+from utils import findings
+from utils.findings import (
+    Finding,
+    QueryError,
+    QuerySummaryRow,
+    ReportContext,
+    ReportSummary,
+)
+from utils.reporters import CsvReporter
+from utils.reporters.base import strip_ansi
+
+
+def test_csv_reporter_writes_summary_and_per_query(tmp_path: Path, sample_summary):
+    written = CsvReporter().write(sample_summary, _ctx(tmp_path))
+    paths = {p.name for p in written}
+    assert "summary.csv" in paths
+    assert "missing_laps.csv" in paths
+    assert "protected_users.csv" in paths
+
+    # Summary content
+    summary_rows = _read_csv(tmp_path / "summary.csv")
+    assert summary_rows[0] == [
+        "severity",
+        "query",
+        "count",
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "info",
+    ]
+    assert any(r[:3] == ["critical", "missing_laps", "2"] for r in summary_rows[1:])
+
+
+def test_csv_reporter_guards_against_injection(tmp_path: Path, sample_summary):
+    written = CsvReporter().write(sample_summary, _ctx(tmp_path))
+    # Rolled-up findings file is always written when there are findings.
+    assert tmp_path / "findings.csv" in written
+    rows = _read_csv(tmp_path / "findings" / "missing_laps.csv")
+    # Find the row whose source originally started with "="
+    bait_rows = [r for r in rows if "cmd" in r[3]]
+    assert bait_rows, "expected the injection-bait row to be present"
+    assert bait_rows[0][3].startswith("'="), f"CSV injection guard missing; got {bait_rows[0][3]!r}"
+
+
+_INJECTION_BAIT = "=cmd|' /C calc'!A1"
+
+
+def test_csv_injection_prefix_survives_csv_reader_roundtrip(tmp_path: Path):
+    """C1/C5 [REG]: the leading-quote guard must survive real CSV parsing."""
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title=_INJECTION_BAIT,
+        source='=1+1"quoted"\nsecond line',
+        target="-2+3",
+        domain="@SUM(1)",
+        detail="\tTAB",
+        flags=("+plus",),
+    )
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert rows[0] == [
+        "severity",
+        "query",
+        "title",
+        "source",
+        "target",
+        "domain",
+        "flags",
+        "detail",
+        "extra_json",
+        "fingerprint",
+    ]
+    assert len(rows) == 2, "the embedded quote and newline must stay inside one record"
+    row = rows[1]
+    assert len(row) == len(rows[0])
+    assert row[2].startswith("'=")
+    assert row[3].startswith("'=") and "second line" in row[3]
+    assert row[4].startswith("'-")
+    assert row[5].startswith("'@")
+    assert row[6].startswith("'+")
+    assert row[7].startswith("'\t")
+
+
+def test_csv_findings_carry_the_fingerprint_column(tmp_path: Path):
+    """The fingerprint reaches ``findings.csv`` (and the per-query file), not
+    just ``Finding.fingerprint`` itself — pins the reporter wiring, not only
+    the model."""
+    from utils.reporters.csv_reporter import _FINDING_HEADER
+
+    finding = Finding(
+        query="missing_laps", severity="critical", title="t", source="A", target="B", domain="D"
+    )
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    idx = _FINDING_HEADER.index("fingerprint")
+
+    for path in (tmp_path / "findings.csv", tmp_path / "findings" / "missing_laps.csv"):
+        row = _read_csv(path)[1]
+        assert row[idx] == finding.fingerprint, path.name
+
+
+@pytest.mark.parametrize("lead", ["=", "+", "-", "@", "\t", "\r", "\n"])
+def test_csv_every_formula_lead_is_prefixed(lead: str):
+    """C2/C6 [REG + B2]: LF is an OWASP formula lead too and was missing."""
+    from utils.reporters.csv_reporter import _safe
+
+    assert _safe(lead + "1+1") == "'" + lead + "1+1"
+
+
+def test_csv_prefix_only_cell():
+    """C3 [REG]: a one-character cell must not fall off the guard."""
+    from utils.reporters.csv_reporter import _safe
+
+    assert _safe("=") == "'="
+    assert _safe("@") == "'@"
+
+
+def test_csv_none_vs_empty_vs_literal_none():
+    """C4: None must become an empty cell, never the literal string "None"."""
+    from utils.reporters.csv_reporter import _safe
+
+    assert _safe(None) == ""
+    assert _safe("") == ""
+    assert _safe("None") == "None"
+    assert _safe(0) == "0"
+
+
+def test_csv_accepted_scope_leads_are_documented_and_not_prefixed():
+    """C7: engines differ on these; we deliberately do not prefix them.
+
+    Recorded so the decision is a choice, not an oversight: bare ``|``, ``%``,
+    ``;``, a leading space before ``=`` and the fullwidth ``＝`` are out of
+    scope. Excel only evaluates a cell that *starts* with =/+/-/@.
+    """
+    from utils.reporters.csv_reporter import _safe
+
+    for payload in ("|cmd", "%x", ";=1+1", " =1+1", "＝1+1"):
+        assert not _safe(payload).startswith("'"), payload
+
+
+def test_csv_extra_cell_falls_back_to_str_on_unserialisable(tmp_path: Path):
+    """C10 (csv_reporter.py:53-54): a bad ``extra`` degrades one cell."""
+
+    class _Unserialisable:
+        def __repr__(self) -> str:
+            return "<unserialisable>"
+
+    # cast: deliberately breaks the Mapping[str, object] contract — the point
+    # is that a non-str key degrades one cell instead of aborting the report.
+    hostile = cast("Mapping[str, object]", {(1, 2): _Unserialisable()})
+    finding = Finding(query="q", severity="info", title="t", extra=hostile)
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert len(rows) == 2
+    assert "unserialisable" in rows[1][8]
+
+
+def test_csv_basename_layout(tmp_path: Path, sample_summary):
+    """C11 (csv_reporter.py:97,108,116): the ``-oA`` flattened layout."""
+    ctx = ReportContext(out_dir=tmp_path, transcript=None, basename="scan")
+    written = CsvReporter().write(sample_summary, ctx)
+    names = sorted(p.name for p in written)
+    assert names == [
+        "scan-findings.csv",
+        "scan-missing_laps.csv",
+        "scan-protected_users.csv",
+        "scan-summary.csv",
+    ]
+    assert not (tmp_path / "findings").exists(), "basename mode must stay flat"
+
+
+def test_csv_summary_only_when_no_findings(tmp_path: Path, empty_summary):
+    """C12 (103->125): a summary with zero findings writes exactly one file.
+
+    The row count this used to assert (3) is now spelled out cell by cell: the
+    header, the five run_status rows a complete run states positively, then the
+    two query rows. A bare count could not tell a missing status block from a
+    missing query row, which is the failure the status block exists to prevent.
+    """
+    written = CsvReporter().write(empty_summary, _ctx(tmp_path))
+    assert [p.name for p in written] == ["summary.csv"]
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert rows[0] == ["severity", "query", "count", "critical", "high", "medium", "low", "info"]
+    assert rows[1:6] == [
+        ["run_status", "complete", "1", "", "", "", "", ""],
+        ["run_status", "truncated", "0", "", "", "", "", ""],
+        ["run_status", "queries_attempted", "0", "", "", "", "", ""],
+        ["run_status", "queries_succeeded", "0", "", "", "", "", ""],
+        ["run_status", "queries_failed", "0", "", "", "", "", ""],
+    ]
+    # The two scope rows follow, stated even for a whole-graph run: a row that
+    # appears only when --domain was given cannot be told from a reporter that
+    # stopped writing it, and this file carries no metadata to fall back on.
+    # The two --only/--skip selection rows follow the same rule.
+    assert rows[6:10] == [
+        ["run_scope", "", "1", "", "", "", "", ""],
+        ["run_scope_state", "unfiltered", "1", "", "", "", "", ""],
+        ["run_selection_only", "", "0", "", "", "", "", ""],
+        ["run_selection_skip", "", "0", "", "", "", "", ""],
+    ]
+    # Then the authoritative run-level per-tier totals (from ReportSummary's
+    # totals), one row per tier plus the grand total. Every other summary
+    # artifact states these; without them a consumer summing the per-query
+    # columns undercounts a dropped zero-count row.
+    assert rows[10:16] == [
+        ["run_totals", "critical", "2", "", "", "", "", ""],
+        ["run_totals", "high", "0", "", "", "", "", ""],
+        ["run_totals", "medium", "0", "", "", "", "", ""],
+        ["run_totals", "low", "0", "", "", "", "", ""],
+        ["run_totals", "info", "1", "", "", "", "", ""],
+        ["run_totals", "total", "3", "", "", "", "", ""],
+    ]
+    assert [r[1] for r in rows[16:]] == ["missing_laps", "protected_users"]
+    assert len(rows) == 18
+
+
+def test_csv_summary_carries_authoritative_per_tier_totals(tmp_path: Path):
+    """``summary.csv`` states run-level per-tier totals equal to the sink
+    counts, so a consumer summing the per-query columns — which omit a dropped
+    zero-count query's row — has an explicit figure to cross-check against.
+
+    The ``drifted`` query recorded a critical but its ``count`` drifted to 0, so
+    its per-query row is dropped; the ``run_totals`` rows must still count it.
+    """
+    findings = [
+        Finding(query="drifted", severity="critical", title="hidden"),
+        Finding(query="normal", severity="critical", title="shown"),
+        Finding(query="q3", severity="info", title="i"),
+    ]
+    summary = ReportSummary.from_counts(
+        rows=[("drifted", "critical", 0), ("normal", "critical", 1), ("q3", "info", 1)],
+        findings=findings,
+    )
+    CsvReporter().write(summary, _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "summary.csv")
+
+    totals = {r[1]: r[2] for r in rows if r[0] == "run_totals"}
+    assert totals["critical"] == "2"  # includes the dropped-row query's finding
+    assert totals["info"] == "1"
+    assert totals["total"] == "3"
+
+    # The surviving per-query rows (severity token in column 0) undercount the
+    # critical tier on their own; the run_totals row is the authoritative figure.
+    query_critical = sum(
+        int(r[3]) for r in rows if r[0] in ("critical", "high", "medium", "low", "info")
+    )
+    assert query_critical == 1 < int(totals["critical"])
+
+
+def test_csv_huge_cell_roundtrips_with_raised_field_limit(tmp_path: Path):
+    """C8: a 200 000-character detail must be written and parse back intact."""
+    payload = "A" * 200_000
+    finding = Finding(query="q", severity="info", title="t", detail=payload)
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    previous = csv.field_size_limit(sys.maxsize)
+    try:
+        rows = _read_csv(tmp_path / "findings.csv")
+    finally:
+        csv.field_size_limit(previous)
+    assert rows[1][7] == payload
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x0b", "\x0c"])
+def test_csv_value_with_unicode_line_separators_roundtrips(tmp_path: Path, sep: str):
+    """C9: these split under ``str.splitlines()`` but not under ``csv.reader``."""
+    finding = Finding(query="q", severity="info", title=f"before{sep}after")
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert len(rows) == 2, "csv.reader must see exactly one data record"
+    assert rows[1][2] == f"before{sep}after"
+    # The naive parse the two legacy tests use would have corrupted this row.
+    assert len((tmp_path / "findings.csv").read_text(encoding="utf-8").splitlines()) > 2
+
+
+def test_csv_nel_is_stripped_as_a_c1_control(tmp_path: Path):
+    """U+0085 also splits under ``splitlines()`` but it is a C1 line control,
+    so the ANSI guard removes it rather than round-tripping it."""
+    finding = Finding(query="q", severity="info", title="before\x85after")
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert rows[1][2] == "beforeafter"
+
+
+def test_csv_report_is_terminal_safe(tmp_path: Path):
+    """C13 / ruling section 5: ``cat findings.csv`` must not hijack the terminal."""
+    esc = "\x1b[2J\x1b[H"
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title=esc + "T",
+        source="\x1b\n[2JS",
+        target="\x1b]0;pwned\x07host",
+        domain=esc,
+        flags=(esc + "F",),
+        detail=esc + "D",
+        extra={esc + "k": esc + "v"},
+    )
+    summary = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow(esc + "q", "critical", 1),),
+        findings=(finding,),
+    )
+    CsvReporter().write(summary, _ctx(tmp_path))
+    for path in sorted(tmp_path.rglob("*.csv")):
+        text = path.read_text(encoding="utf-8")
+        assert "\x1b" not in text, path
+        assert "\x07" not in text, path
+    rows = _read_csv(tmp_path / "findings.csv")
+    # Only the escape bytes are removed; the surrounding text survives.
+    assert rows[1][2] == "T"
+    assert rows[1][3] == "[2JS"
+
+
+def test_csv_formula_lead_behind_an_ansi_prefix_is_still_prefixed(tmp_path: Path):
+    """HIGH: ``_safe`` must strip ANSI *before* testing ``_INJECTION_LEAD``.
+
+    Every other ``_safe`` test feeds a payload whose first character already is
+    the formula lead, so all of them pass with the two steps reversed. This one
+    hides the lead behind an escape sequence: with the check done first, Excel
+    receives a bare ``=cmd|' /C calc'!A1`` from an AD display name.
+    """
+    from utils.reporters.csv_reporter import _safe
+
+    assert _safe("\x1b[0m" + _INJECTION_BAIT) == "'" + _INJECTION_BAIT
+    # Every prefix here is fully removed by strip_ansi. Excluded on purpose:
+    # an 8-bit CSI such as "\x9b0m", and — since round 4 stopped strip_ansi
+    # deleting an OSC body — "\x1b]0;title\x07" and "\x9d0;t\x9c" too. Those
+    # lose their control bytes only, so their "0;title"/"0;t" remains real data
+    # and the cell correctly no longer leads with a formula character.
+    for prefix in ("\x1b[0m", "\x1b\n", "\x07"):
+        for lead in ("=", "+", "-", "@", "\t", "\r", "\n"):
+            assert _safe(prefix + lead + "1+1") == "'" + lead + "1+1", (prefix, lead)
+
+    # The excluded prefixes need their own assertion, or nothing pins the
+    # mechanism that replaced them (round 5). An OSC body survives as inert
+    # text, so the cell leads with that text and Excel already treats it as a
+    # string — no quote needed, and adding one would corrupt the evidence.
+    for prefix in ("\x1b]0;title\x07", "\x9d0;t\x9c", "\x9b0m"):
+        for lead in ("=", "+", "-", "@", "\t", "\r", "\n"):
+            body = strip_ansi(prefix)
+            assert _safe(prefix + lead + "1+1") == body + lead + "1+1", (prefix, lead)
+            assert not _safe(prefix + lead + "1+1").startswith("'"), (prefix, lead)
+    assert _safe("\x1b]0;title\x07=1+1") == "0;title=1+1"
+    # An OSC with an empty body leaves nothing in front of the lead, so the
+    # cell does still start with "=" and the quote is still required.
+    assert _safe("\x1b]\x07=1+1") == "'=1+1"
+
+    finding = Finding(query="q", severity="critical", title="t", source="\x1b[0m" + _INJECTION_BAIT)
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert rows[1][3] == "'" + _INJECTION_BAIT
+
+
+def test_csv_extra_cell_is_json_safe(tmp_path: Path):
+    """MEDIUM 5 (csv_reporter.py:55): a bare ``Infinity`` token in the
+    ``extra_json`` cell is not JSON any strict parser will read."""
+    finding = Finding(query="q", severity="info", title="t", extra=_NON_FINITE_EXTRA)
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    cell = _read_csv(tmp_path / "findings.csv")[1][8]
+    assert "Infinity" not in cell
+    assert json.loads(cell, parse_constant=_strict_constant) == {"score": "inf"}
+
+
+def test_csv_extra_cell_keeps_both_colliding_keys(tmp_path: Path):
+    """LOW (base.py:75) end to end: the dropped entry was a whole ``extra``
+    field, i.e. evidence, missing from the artifact."""
+    hostile = cast("Mapping[str, object]", {b"a": "first-value", "b'a'": "second-value"})
+    finding = Finding(query="q", severity="info", title="t", extra=hostile)
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    cell = _read_csv(tmp_path / "findings.csv")[1][8]
+    assert "first-value" in cell and "second-value" in cell
+
+
+def test_csv_flags_are_stripped_before_they_are_joined(tmp_path: Path):
+    """HIGH (round 5): ``_safe(", ".join(f.flags))`` deleted the OWNED marker.
+
+    ``queries/missing_laps.py`` appends ``str(c.operatingsystem)`` to ``flags``
+    and ``"OWNED"`` on the next line, and its Cypher constrains ``haslaps``,
+    ``enabled`` and ``name`` — never the OS attribute. A computer account writes
+    its own ``operatingSystem`` and SharpHound collects it verbatim, so the
+    dangling ``\\x1b[`` is attacker-supplied. Stripping the *joined* string let
+    it eat ``", O"``: ``findings.csv`` and ``findings/missing_laps.csv`` read
+    ``ACTIVE, Windows 10WNED`` while ``report.txt``, ``report.json`` and
+    ``report.html`` all kept the marker. An analyst grepping the CSV deliverable
+    for OWNED misses an already-compromised host, and the six artifacts disagree
+    about the same finding.
+    """
+    from utils.reporters.csv_reporter import _FINDING_HEADER
+
+    CsvReporter().write(_one_finding_summary(_laps_finding()), _ctx(tmp_path))
+
+    for path in (tmp_path / "findings.csv", tmp_path / "findings" / "missing_laps.csv"):
+        cell = _read_csv(path)[1][_FINDING_HEADER.index("flags")]
+        assert cell == _LAPS_FLAGS_RENDERED, path.name
+        assert "OWNED" in cell, path.name
+
+
+def test_csv_status_rows_and_errors_file(tmp_path: Path):
+    written = CsvReporter().write(_partial_summary(), _ctx(tmp_path))
+    assert (tmp_path / "errors.csv") in written
+
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert rows[1] == ["run_status", "complete", "0", "", "", "", "", ""]
+    assert rows[5] == ["run_status", "queries_failed", "2", "", "", "", "", ""]
+
+    errors = _read_csv(tmp_path / "errors.csv")
+    assert errors[0] == ["query", "kind", "message"]
+    assert errors[1] == ["domain_admins", "network", "Neo4jNetworkError: cluster gone"]
+    assert errors[2] == ["acl_analysis", "statement", "ClientError: syntax error"]
+
+
+def test_csv_writes_no_errors_file_for_a_clean_run(tmp_path: Path):
+    written = CsvReporter().write(_clean_summary(), _ctx(tmp_path))
+    assert not any(p.name.endswith("errors.csv") for p in written)
+    assert _read_csv(tmp_path / "summary.csv")[1] == [
+        "run_status",
+        "complete",
+        "1",
+        "",
+        "",
+        "",
+        "",
+        "",
+    ]
+
+
+def test_csv_errors_file_follows_the_basename_layout(tmp_path: Path):
+    ctx = ReportContext(out_dir=tmp_path, transcript=None, basename="scan")
+    written = CsvReporter().write(_partial_summary(), ctx)
+    assert tmp_path / "scan-errors.csv" in written
+
+
+def test_csv_error_cells_are_injection_safe(tmp_path: Path):
+    """The message is built from a server-supplied exception string."""
+    summary = dataclasses.replace(
+        _partial_summary(),
+        errors=(QueryError(query="q", kind="statement", message='=cmd|" /C calc"!A1'),),
+    )
+    CsvReporter().write(summary, _ctx(tmp_path))
+    assert _read_csv(tmp_path / "errors.csv")[1][2] == '\'=cmd|" /C calc"!A1'
+
+
+def test_csv_scope_cell_defuses_a_formula_the_allow_list_permits(tmp_path: Path):
+    """Reachable today with no library caller at all: ``^[A-Za-z0-9._-]+$``
+    permits a leading ``-``, so ``--domain=-1-1`` is accepted by argparse and
+    lands in this cell. Without the quote prefix Excel evaluates it.
+    """
+    _write_every_format(_scoped_summary("-1-1", state=findings.SCOPE_UNKNOWN), tmp_path)
+
+    assert ["run_scope", "'-1-1", "0", "", "", "", "", ""] in _read_csv(tmp_path / "summary.csv")
+
+
+def test_csv_scope_state_cell_defuses_a_formula(tmp_path: Path):
+    """The state cell needs the same prefix as the filter cell. ``RunMeta`` does
+    not validate ``domain_filter_state``, so a library caller building one
+    reaches this cell directly; the test that covered the line used ``"wat"``,
+    which needs no escaping and therefore let ``_safe`` be deleted."""
+    hostile = "=cmd|'/c calc'!A1"
+    _write_every_format(_scoped_summary("WRAITH.CORP", state=hostile), tmp_path)
+
+    assert ["run_scope_state", "'" + hostile, "0", "", "", "", "", ""] in _read_csv(
+        tmp_path / "summary.csv"
+    )
+
+
+def test_csv_summary_surfaces_all_five_tiers(tmp_path: Path):
+    """summary.csv header names all five tiers and the per-query row carries the
+    full breakdown — dropping a tier column changes the row shape and fails."""
+    CsvReporter().write(_five_tier_summary(), _ctx(tmp_path))
+    rows = _read_csv(tmp_path / "summary.csv")
+    assert rows[0] == ["severity", "query", "count", "critical", "high", "medium", "low", "info"]
+    query_row = next(r for r in rows if r[1] == "mixed")
+    # count, then critical, high, medium, low, info — one column per tier.
+    assert query_row == ["critical", "mixed", "15", "5", "4", "3", "2", "1"]

@@ -73,6 +73,7 @@ dev = [
     "mypy>=1.0",
     "pyyaml>=6.0.3",
     "types-pyyaml>=6.0.12.20260815",
+    "xenon>=0.9.3",
 ]
 
 [tool.uv]

@@ -8,7 +8,7 @@ from queries.constants import (
     ESCALATION_EDGES_RE,
     _is_tier0,
 )
-from utils.formatting import flag_is_set, print_critical, print_no_findings
+from utils.formatting import flag_is_set, print_critical
 
 # Precomputed at import so the Cypher body below interpolates only module-level
 # constants and ``self.domain_filter`` — the invariant
@@ -58,9 +58,6 @@ class TierZeroReachQuery(BaseQuery):
         ORDER BY owned DESC, path_length ASC, s.name
         """
         results = self.run_query(query)
-        if not results:
-            print_no_findings("No principals can reach Tier-0")
-            return
 
         def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises
@@ -94,6 +91,6 @@ class TierZeroReachQuery(BaseQuery):
             results,
             handler,
             min_columns=7,
-            on_empty=None,
+            on_empty="No principals can reach Tier-0",
             context="tier0-reach row",
         )

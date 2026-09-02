@@ -4,7 +4,7 @@
 UV ?= uv
 
 .DEFAULT_GOAL := help
-.PHONY: help install sync lock upgrade run test cov lint fmt fmt-check typecheck check build clean distclean
+.PHONY: help install sync lock upgrade run test cov lint fmt fmt-check typecheck typecheck-strict complexity check build clean distclean
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*##"; printf "Targets:\n"} /^[a-zA-Z_-]+:.*##/ { printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -43,7 +43,13 @@ fmt-check: ## Verify formatting without rewriting files
 typecheck: ## Static type-check with mypy
 	$(UV) run mypy .
 
-check: lint fmt-check typecheck cov ## Run every quality gate
+typecheck-strict: ## Re-check the prod surface at --strict, independent of pyproject strict=true
+	$(UV) run mypy --strict cli.py core.py main.py queries utils
+
+complexity: ## Enforce cyclomatic-complexity ranks on the prod surface
+	$(UV) run xenon --max-absolute C --max-modules B --max-average A cli.py core.py main.py queries utils
+
+check: lint fmt-check typecheck typecheck-strict complexity cov ## Run every quality gate
 
 build: ## Build wheel + sdist into dist/
 	$(UV) build

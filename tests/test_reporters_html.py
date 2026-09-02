@@ -1,0 +1,605 @@
+"""HtmlReporter tests: escaping across every text/attribute/script
+context, embedded JSON payload safety, Copy-JSON row mapping, per-tier
+rendering, and (L3) the CSS/JS asset files it now loads at render time.
+
+Split out of the former monolithic tests/test_reporters.py (L9).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib.resources
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from tests._reporter_helpers import (
+    _NON_FINITE_EXTRA,
+    _clean_summary,
+    _ctx,
+    _finding_rows,
+    _one_finding_summary,
+    _parse_html,
+    _partial_summary,
+    _scoped_summary,
+    _strict_constant,
+    _write_every_format,
+)
+from utils import findings
+from utils.findings import Finding, QueryError, QuerySummaryRow, ReportSummary, RunMeta
+from utils.reporters import HtmlReporter
+from utils.reporters.base import strip_ansi
+
+
+def _html_for(summary: ReportSummary, tmp_path: Path) -> str:
+    HtmlReporter().write(summary, _ctx(tmp_path))
+    return (tmp_path / "report.html").read_text(encoding="utf-8")
+
+
+def test_html_escapes_all_text_contexts(tmp_path: Path):
+    """H1 [REG]: no data-derived start tag may survive the parse."""
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="<script>alert(1)</script>",
+        source="<img src=x onerror=alert(1)>",
+        target="</body><iframe src=x></iframe>",
+        domain="<svg/onload=alert(1)>",
+        flags=("<object data=x></object>",),
+        # Both payloads must yield a *forbidden* tag: the originals produced
+        # tr/td and no tag at all, so the two fields this test names were the
+        # two its structural assertion could not protect.
+        detail="</td></tr><tr><td><iframe src=x></iframe>",
+        extra={"<k>": "<embed src=x>"},
+    )
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    for tag, _attrs in _parse_html(text).tags:
+        assert tag not in {"img", "svg", "iframe", "object", "embed", "form"}, tag
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text
+
+
+def test_html_severity_cannot_inject_event_handler_attribute(tmp_path: Path):
+    """B3/H3: ``severity`` was interpolated raw into data-sev / data-sort while
+    the very next line escaped ``query``. One ``_esc`` closes the asymmetry."""
+    payload = "x' onmouseover='alert(1)"
+    finding = Finding(query="q", severity=payload, title="t")
+    summary = ReportSummary(
+        critical_total=0,
+        info_total=1,
+        queries=(QuerySummaryRow("q", payload, 1),),
+        findings=(finding,),
+    )
+    text = _html_for(summary, tmp_path)
+    for tag, attrs in _parse_html(text).tags:
+        for name, _value in attrs:
+            assert not name.startswith("on"), f"<{tag} {name}=...> from severity"
+    assert "onmouseover" not in text.lower() or "&#x27;" in text
+
+
+def test_html_no_user_field_reaches_href_or_src(tmp_path: Path):
+    """H4 [REG]: a javascript: URL in AD data must never become clickable."""
+    finding = Finding(
+        query="q",
+        severity="info",
+        title="javascript:alert(1)",
+        source="javascript:alert(1)",
+        target="data:text/html,<script>alert(1)</script>",
+        detail="javascript:alert(1)",
+    )
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    for _tag, attrs in _parse_html(text).tags:
+        for name, value in attrs:
+            if name in {"href", "src"} and value:
+                assert not value.lower().startswith(("javascript:", "data:")), value
+
+
+def test_html_query_name_cannot_break_out_of_id_or_href(tmp_path: Path):
+    """H5 [REG]: the anchor/id pair is built from the query name."""
+    payload = "q' id='x"
+    finding = Finding(query=payload, severity="info", title="t")
+    summary = ReportSummary(
+        critical_total=0,
+        info_total=1,
+        queries=(QuerySummaryRow(payload, "info", 1),),
+        findings=(finding,),
+    )
+    text = _html_for(summary, tmp_path)
+    for tag, attrs in _parse_html(text).tags:
+        names = [n for n, _ in attrs]
+        assert len(names) == len(set(names)), f"<{tag}> got a duplicated attribute"
+
+
+def test_html_embedded_json_neutralises_script_break_and_line_seps(tmp_path: Path):
+    """H2 [REG]: the ``#bha-data`` payload must stay inside its script tag."""
+    finding = Finding(
+        query="q",
+        severity="info",
+        title="t",
+        extra={"a": "</script><script>alert(1)</script>", "b": "<!-- -->    "},
+    )
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    marker = "<script type='application/json' id='bha-data'>"
+    start = text.index(marker) + len(marker)
+    blob = text[start : text.index("</script>", start)]
+    assert "</script>" not in blob
+    assert " " not in blob and " " not in blob
+    payload = json.loads(blob)
+    assert payload["findings"][0]["extra"]["a"] == "</script><script>alert(1)</script>"
+
+
+def test_html_extra_cell_degrades_on_unserialisable_extra(tmp_path: Path):
+    """H6 (html_reporter.py:670-671): a bad ``extra`` degrades one cell."""
+    bad_key = cast("Mapping[str, object]", {(1, 2): "value-kept"})
+    finding = Finding(query="q", severity="info", title="t", extra=bad_key)
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    assert "value-kept" in text
+
+
+def test_html_search_blob_degrades_on_unserialisable_extra(tmp_path: Path):
+    """B9 (html_reporter.py:686): ``_search_blob`` called ``json.dumps``
+    unguarded, so a bad ``extra`` aborted the whole HTML render while CSV
+    and Markdown degraded one cell."""
+    bad_key = cast("Mapping[str, object]", {(1, 2): "blobbed"})
+    finding = Finding(query="q", severity="info", title="t", extra=bad_key)
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    assert "data-search='" in text
+    assert "blobbed" in text
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [(0.85, "850 ms"), (6.34, "6.34 s"), (72.0, "1 m 12 s"), (3852.0, "1 h 04 m 12 s")],
+)
+def test_html_fmt_duration_branches(seconds: float, expected: str):
+    """H7 (html_reporter.py:762-767): the minute and hour branches."""
+    from utils.reporters.html_reporter import _fmt_duration
+
+    assert _fmt_duration(seconds) == expected
+
+
+@pytest.mark.parametrize("seconds", [float("nan"), float("inf"), float("-inf")])
+def test_html_fmt_duration_does_not_crash_on_nonfinite(seconds: float, tmp_path: Path):
+    """B5/H9: ``int(round(nan))`` raised and killed the entire HTML render."""
+    from utils.reporters.html_reporter import _fmt_duration
+
+    assert isinstance(_fmt_duration(seconds), str)
+    meta = RunMeta(tool_version="1.0.0", duration_seconds=seconds)
+    report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=meta)
+    written = HtmlReporter().write(report, _ctx(tmp_path))
+    assert written[0].exists()
+
+
+def test_html_time_el_empty_iso_emits_nothing(tmp_path: Path):
+    """H8 (html_reporter.py:774): an empty timestamp renders no <time>."""
+    from utils.reporters.html_reporter import _time_el
+
+    assert _time_el("") == ""
+    meta = RunMeta(tool_version="1.0.0", started_at="", finished_at="")
+    report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=meta)
+    text = _html_for(report, tmp_path)
+    assert "<time" not in text
+
+
+def test_html_empty_report_is_valid_parseable_html(tmp_path: Path):
+    """H11: no queries and no findings still yields a well-formed document."""
+    report = ReportSummary(critical_total=0, info_total=0, queries=(), findings=(), meta=None)
+    text = _html_for(report, tmp_path)
+    assert "No findings recorded." in text
+    tags = [t for t, _ in _parse_html(text).tags]
+    assert "html" in tags and "body" in tags
+    assert text.rstrip().endswith("</html>")
+
+
+def test_html_is_self_contained(tmp_path: Path, sample_summary):
+    """H12 [REG]: no remote asset may be referenced from the report."""
+    text = _html_for(sample_summary, tmp_path)
+    for _tag, attrs in _parse_html(text).tags:
+        for name, value in attrs:
+            if name in {"href", "src"} and value:
+                assert not value.lower().startswith(("http://", "https://", "//")), value
+    assert text.count("<style>") == 1
+
+
+_TAG_PAYLOAD = "<img src=x onerror=alert(1)>"
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["query", "severity", "title", "source", "target", "domain", "flags", "detail", "extra"],
+)
+def test_html_no_single_field_can_inject_a_tag_or_event_handler(tmp_path: Path, field: str):
+    """MEDIUM 1: one payload, one field at a time, so no other escaped field
+    can mask an unescaped one.
+
+    ``test_html_escapes_all_text_contexts`` routes payloads through every field
+    at once and asserts only that no forbidden tag survives — its ``detail``
+    payload yields ``tr``/``td`` and its ``extra`` payload yields no tag at all,
+    so dropping ``_esc`` from either of those two sites left the suite green.
+    """
+    kwargs: dict[str, object] = {"query": "q", "severity": "info", "title": "t"}
+    if field == "flags":
+        kwargs["flags"] = (_TAG_PAYLOAD,)
+    elif field == "extra":
+        kwargs["extra"] = {"k": _TAG_PAYLOAD}
+    else:
+        kwargs[field] = _TAG_PAYLOAD
+    finding = Finding(**kwargs)  # type: ignore[arg-type]  # field types checked above
+    summary = ReportSummary(
+        critical_total=0,
+        info_total=1,
+        queries=(QuerySummaryRow(finding.query, finding.severity, 1),),
+        findings=(finding,),
+    )
+    text = _html_for(summary, tmp_path)
+    for tag, attrs in _parse_html(text).tags:
+        assert tag != "img", f"{field} produced a live <img>"
+        for name, _value in attrs:
+            assert not name.startswith("on"), f"{field} produced <{tag} {name}=...>"
+    assert "<img" not in text.lower()
+
+
+def test_html_report_is_terminal_safe(tmp_path: Path):
+    """MEDIUM 3: ``_esc`` was ``html.escape`` only, so ``cat report.html``
+    cleared the operator's screen and rewrote the window title from purely
+    attacker-controlled AD fields. ``cat`` is as normal a workflow for the HTML
+    artifact as for ``report.md``, whose encoder already strips ANSI."""
+    esc = "\x1b[2J\x1b[H"
+    finding = Finding(
+        query=esc + "q",
+        severity=esc + "critical",
+        title=esc + "T",
+        source="\x1b]0;pwned\x07host",
+        target="\x9b2Jtgt",
+        domain=esc + "D",
+        flags=(esc + "F",),
+        detail=esc + "DET",
+        extra={esc + "k": "\x9d0;t\x9cv"},
+    )
+    summary = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow(esc + "q", esc + "critical", 1),),
+        findings=(finding,),
+        meta=RunMeta(tool_version=esc + "1.0", bolt_url="bolt://" + esc + "dc01"),
+    )
+    text = _html_for(summary, tmp_path)
+    assert "\x1b" not in text
+    assert "\x07" not in text
+    assert not any("\x80" <= ch <= "\x9f" for ch in text)
+    assert ">T<" in text and "host" in text
+
+
+def _bha_data(text: str) -> dict:
+    """The parsed ``#bha-data`` payload of a rendered report."""
+    marker = "<script type='application/json' id='bha-data'>"
+    start = text.index(marker) + len(marker)
+    return json.loads(text[start : text.index("</script>", start)])
+
+
+def test_html_embedded_json_keeps_escape_bytes_as_escaped_data(tmp_path: Path):
+    """MEDIUM 3, recorded decision: the rendered document is ANSI-stripped, but
+    the ``#bha-data`` payload is the machine-readable copy and keeps the bytes
+    as ``\\uXXXX`` escapes, exactly as ``report.json`` does. The file therefore
+    carries no live control byte while "Copy JSON" still yields the raw field.
+
+    Round 2 recorded only this half, and that omission was the round-2 HIGH: the
+    two representations *must* differ, so nothing may map a row onto a payload
+    entry by comparing their bytes. The mapping invariant is asserted by
+    :func:`test_html_copy_json_maps_every_row_onto_its_payload_entry`.
+    """
+    finding = Finding(query="q", severity="info", title="\x1b[2JT", detail="\x9b2JD")
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    marker = "<script type='application/json' id='bha-data'>"
+    start = text.index(marker) + len(marker)
+    blob = text[start : text.index("</script>", start)]
+    assert "\\u001b" in blob and "\\u009b" in blob
+    payload = _bha_data(text)
+    assert payload["findings"][0]["title"] == "\x1b[2JT"
+    assert payload["findings"][0]["detail"] == "\x9b2JD"
+    # The rendered row for the same finding is stripped — the divergence the
+    # byte-derived key silently tripped over.
+    assert _finding_rows(text)[0]["data-finding-key"].split("\x1f")[2] == "T"
+
+
+_COPY_JSON_HOSTILE = (
+    Finding(query="q", severity="info", title="clean", source="A", target="B"),
+    Finding(query="q", severity="info", title="\x1b[2Jscreen-clear", source="A", target="B"),
+    Finding(query="q", severity="info", title="span", source="A\x9dB\x9cC", target="B"),
+    Finding(query="q", severity="info", title="bell", source="A", target="\x07B"),
+    Finding(query="q\x1b]0;t\x07", severity="info", title="osc", source="A", target="B"),
+)
+
+
+def test_html_copy_json_maps_every_row_onto_its_payload_entry(tmp_path: Path):
+    """HIGH (round 2): "Copy JSON" silently dropped attacker-marked findings.
+
+    The button reconstructed a row key from the ``#bha-data`` fields and matched
+    it against ``data-finding-key``. Round 2 made ``_esc`` strip ANSI, so the
+    attribute lost the escape bytes while ``_safe_json`` only ``\\u``-escaped
+    them and ``JSON.parse`` handed the raw bytes back: 5 rows in, 1 match out,
+    4 findings gone from the clipboard with the toast reporting success.
+
+    Any escape byte in ``query``/``severity``/``title``/``source``/``target``
+    triggers it, and all five are attacker-controlled AD data. The mapping is
+    therefore positional and carries no field bytes at all: the payload keeps
+    the raw evidence, the DOM keeps the terminal-safe rendering, and neither
+    side has to agree with the other byte for byte.
+    """
+    summary = ReportSummary(
+        critical_total=0,
+        info_total=len(_COPY_JSON_HOSTILE),
+        queries=(QuerySummaryRow("q", "info", len(_COPY_JSON_HOSTILE)),),
+        findings=_COPY_JSON_HOSTILE,
+    )
+    text = _html_for(summary, tmp_path)
+    rows = _finding_rows(text)
+    payload_findings = _bha_data(text)["findings"]
+
+    assert len(rows) == len(_COPY_JSON_HOSTILE)
+    assert len(payload_findings) == len(_COPY_JSON_HOSTILE)
+
+    # What the click handler does: collect the visible rows' indices, keep the
+    # payload entries at those positions.
+    indices = [int(r["data-finding-index"]) for r in rows]
+    assert sorted(indices) == list(range(len(_COPY_JSON_HOSTILE)))
+    copied = [f for i, f in enumerate(payload_findings) if i in set(indices)]
+    assert len(copied) == len(rows), "every visible row must copy exactly one finding"
+
+    # And each row really does address its own finding: the rendered key is the
+    # ANSI-stripped form of the payload entry it points at.
+    for row, position in zip(rows, indices, strict=True):
+        entry = payload_findings[position]
+        raw = (entry["query"], entry["severity"], entry["title"], entry["source"], entry["target"])
+        assert row["data-finding-key"] == "\x1f".join(strip_ansi(v) for v in raw)
+
+
+def test_html_copy_json_never_matches_rows_by_payload_bytes(tmp_path: Path):
+    """HIGH (round 2), the other half: the invariant above holds for the Python
+    side, so the browser side must not reintroduce a byte comparison. Pinned as
+    source text because the suite has no JS engine and must not gain one."""
+    from utils.reporters.html_reporter import _JS
+
+    assert "r.dataset.findingIndex" in _JS
+    assert "(_f, i) => want.has(i)" in _JS
+    assert "dataset.findingKey" not in _JS
+    assert "${f.query}" not in _JS
+    # A short copy must never render as a plain success.
+    assert "Copied ${got} of ${visibleRows.length} finding(s)" in _JS
+    # Two more source-text pins (round 4). Both mutants survive the whole suite
+    # because nothing here executes the JS. Only the first is a *silent* error:
+    # dropping ":not(.hidden)" makes Copy JSON ignore the active filter and copy
+    # *more* than the analyst sees, which the shortfall toast above can never
+    # catch — visibleRows is the sole source of both `want` and that denominator,
+    # so an over-copy still reports got === visibleRows.length. `want.add(i)`
+    # without Number() stores the dataset string, which never equals the numeric
+    # filter index, so the clipboard gets 0 findings — loudly, via the shortfall
+    # toast ("Copied 0 of 1 finding(s)"); the pin keeps it from regressing at all.
+    assert "tbody tr:not(.hidden)" in _JS
+    assert "want.add(Number(i))" in _JS
+
+
+def test_html_extra_cell_and_embedded_payload_are_json_safe(tmp_path: Path):
+    """MEDIUM 5 (html_reporter.py:649 and :683): a bare ``Infinity`` inside
+    ``#bha-data`` makes the report's own "Copy JSON" button throw a
+    ``SyntaxError`` in the browser."""
+    finding = Finding(query="q", severity="info", title="t", extra=_NON_FINITE_EXTRA)
+    text = _html_for(_one_finding_summary(finding), tmp_path)
+    assert "Infinity" not in text
+    marker = "<script type='application/json' id='bha-data'>"
+    start = text.index(marker) + len(marker)
+    blob = text[start : text.index("</script>", start)]
+    payload = json.loads(blob, parse_constant=_strict_constant)
+    assert payload["findings"][0]["extra"] == {"score": "inf"}
+
+
+def test_html_search_blob_is_stripped_before_it_is_joined(tmp_path: Path):
+    """MEDIUM (round 5): ``_search_blob`` joins nine fields with " " — 0x20, a
+    CSI *intermediate* byte — and stripped the whole blob once.
+
+    With a title ending in ``\\x1b[`` the separator and the first character of
+    ``source`` were eaten, so ``data-search`` lost the ``w`` of ``ws01``. The
+    Source cell still rendered ``WS01.CORP.LOCAL``, but an analyst typing
+    ``ws01`` into the filter matched nothing, ``filterRows`` added ``.hidden``,
+    and Copy JSON then correctly omitted a row the analyst could see.
+    """
+    finding = Finding(
+        query="kerberoast",
+        severity="critical",
+        title="Kerberoastable\x1b[",
+        source="WS01.CORP.LOCAL",
+        domain="CORP.LOCAL",
+    )
+    row = _finding_rows(_html_for(_one_finding_summary(finding), tmp_path))[0]
+
+    assert "ws01.corp.local" in row["data-search"]
+    assert "kerberoastable" in row["data-search"]
+    # The rendered cell and the search index must agree about the same row.
+    assert "WS01.CORP.LOCAL" in _html_for(_one_finding_summary(finding), tmp_path)
+
+
+def test_html_finding_key_keeps_every_field_separator(tmp_path: Path):
+    """Round 5, the fourth site: ``"\\x1f".join((query, severity, title, source,
+    target))`` was stripped after joining.
+
+    ``\\x1f`` is neither a CSI parameter nor an intermediate byte, so no value
+    can be eaten across the boundary — but the ``\\x1b[\\s\\S]?`` alternative
+    matches ESC plus *any* single character, so a field ending in a lone ESC
+    swallowed the separator itself. ``title="TITLE\\x1b"`` with ``source="SRC"``
+    then produced the same key as ``title="TITLESRC"`` with an empty source:
+    two different findings, one identity.
+    """
+    finding = Finding(query="q", severity="critical", title="TITLE\x1b", source="SRC", target="TGT")
+    row = _finding_rows(_html_for(_one_finding_summary(finding), tmp_path))[0]
+
+    assert row["data-finding-key"] == "\x1f".join(("q", "critical", "TITLE", "SRC", "TGT"))
+    assert row["data-finding-key"].count("\x1f") == 4
+
+
+def test_html_banner_marks_a_partial_run(tmp_path: Path):
+    HtmlReporter().write(_partial_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text(encoding="utf-8")
+
+    assert "class='run-status bad'" in text
+    assert "Run status: INCOMPLETE" in text
+    assert "<code>domain_admins</code>" in text
+    assert "Neo4jNetworkError: cluster gone" in text
+    # Above the summary panel, and never mistakable for a finding row.
+    assert text.index("run-status bad") < text.index("summary-h")
+    assert "data-finding-key" not in text.split("</section>")[0]
+
+
+def test_html_banner_marks_a_clean_run(tmp_path: Path):
+    HtmlReporter().write(_clean_summary(), _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "class='run-status'" in text
+    assert "run-status bad" not in text
+    assert "Run status: complete" in text
+
+
+def test_html_banner_escapes_a_hostile_error_message(tmp_path: Path):
+    """The message is server-supplied and reaches the document verbatim."""
+    summary = dataclasses.replace(
+        _partial_summary(),
+        errors=(QueryError(query="<img src=x>", kind="k", message="<script>alert(1)</script>"),),
+    )
+    HtmlReporter().write(summary, _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "<script>alert(1)</script>" not in text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in text
+    assert "&lt;img src=x&gt;" in text
+
+
+def test_html_scope_banner_escapes_the_filter_value(tmp_path: Path):
+    hostile = '<script>alert(1)</script>&"x'
+    _write_every_format(_scoped_summary(hostile, state=findings.SCOPE_UNKNOWN), tmp_path)
+
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    banner = html[html.index("run-scope") : html.index("</section>", html.index("run-scope"))]
+    assert "<script>" not in banner
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;&amp;&quot;x" in banner
+
+
+def test_html_renders_a_chip_for_every_tier(tmp_path: Path):
+    """The filter toolbar must offer all five tiers so a viewer can narrow to
+    high/medium/low, not only critical/info."""
+    html = _html_for(_one_finding_summary(Finding(query="q", severity="high", title="t")), tmp_path)
+    for tier in ("critical", "high", "medium", "low", "info"):
+        assert f"data-sev='{tier}'" in html
+
+
+def test_html_sev_tag_class_is_tier_specific(tmp_path: Path):
+    for tier, css in (
+        ("critical", "sev-critical"),
+        ("high", "sev-high"),
+        ("medium", "sev-medium"),
+        ("low", "sev-low"),
+        ("info", "sev-info"),
+    ):
+        html = _html_for(
+            _one_finding_summary(Finding(query="q", severity=tier, title="t")), tmp_path
+        )
+        assert css in html
+        # ...and each tier defines its own colour token, not a shared one.
+        assert f".{css}" in html
+
+
+def test_html_summary_has_a_column_per_tier(tmp_path: Path):
+    report = ReportSummary(
+        critical_total=1,
+        high_total=1,
+        medium_total=1,
+        low_total=1,
+        info_total=1,
+        queries=(QuerySummaryRow("q", "critical", 5, critical=1, high=1, medium=1, low=1, info=1),),
+        findings=(Finding(query="q", severity="critical", title="t"),),
+    )
+    html = _html_for(report, tmp_path)
+    for label in ("High", "Medium", "Low"):
+        assert f"data-label='{label}'" in html
+    # the hero total counts every tier, not just critical+info
+    assert "Total findings" in html
+
+
+def test_html_finding_sev_tag_class_is_applied_per_tier(tmp_path: Path):
+    """7b(i): _sev_class must tag the *rendered* finding span with a tier-
+    specific class. ``.sev-high {`` sits in the static <style> for every tier,
+    so only the applied ``class='sev sev-high'`` form bites a mutation that
+    collapses a tier to 'info'/'critical' in ``_SEV_SUFFIX``."""
+    applied = {
+        "critical": "sev-critical",
+        "high": "sev-high",
+        "medium": "sev-medium",
+        "low": "sev-low",
+        "info": "sev-info",
+    }
+    for tier, css in applied.items():
+        html = _html_for(
+            _one_finding_summary(Finding(query="q", severity=tier, title="t")), tmp_path
+        )
+        assert f"class='sev {css}'" in html, tier
+        # No other tier's applied tag may appear for a single-tier report.
+        for other_tier, other_css in applied.items():
+            if other_tier == tier:
+                continue
+            assert f"class='sev {other_css}'" not in html, (tier, other_css)
+
+
+def test_html_summary_bar_class_is_tier_specific(tmp_path: Path):
+    """7b(ii): the per-row Share bar keys its colour off _sev_short. ``.bar.high``
+    sits in the static <style> for every tier, so only the applied
+    ``class='bar high'`` form bites a mutation collapsing a tier in
+    ``_SEV_SHORT``."""
+    applied = {
+        "critical": "crit",
+        "high": "high",
+        "medium": "med",
+        "low": "low",
+        "info": "info",
+    }
+    for tier, short in applied.items():
+        html = _html_for(
+            _one_finding_summary(Finding(query="q", severity=tier, title="t")), tmp_path
+        )
+        assert f"class='bar {short}'" in html, tier
+        for other_tier, other_short in applied.items():
+            if other_tier == tier:
+                continue
+            assert f"class='bar {other_short}'" not in html, (tier, other_short)
+
+
+# ---------------------------------------------------------------------------
+# L3 — CSS/JS moved to sibling utils/reporters/assets/*.py data files, loaded
+# via importlib.resources. These guard against a broken install: a wheel (or
+# an editable install) that ships without the assets directory, or a stray
+# duplicate/renamed asset, must fail loudly rather than silently rendering a
+# style-less, script-less report.
+# ---------------------------------------------------------------------------
+
+
+def test_installed_package_exposes_html_report_assets():
+    """The installed ``utils.reporters`` package carries both asset files,
+    reachable exactly as html_reporter.py loads them at render time."""
+    assets = importlib.resources.files("utils.reporters").joinpath("assets")
+    css = assets.joinpath("report.css").read_text(encoding="utf-8")
+    js = assets.joinpath("report.js").read_text(encoding="utf-8")
+    # Non-trivial content, not an empty file a broken packaging step left behind.
+    assert len(css) > 1000
+    assert len(js) > 1000
+    assert ":root" in css
+    assert "(() =>" in js
+
+
+def test_html_report_still_contains_the_css_and_js(tmp_path: Path):
+    """The rendered report embeds the exact asset content, unchanged from when
+    it was a triple-quoted literal in html_reporter.py — a distinctive
+    selector from report.css and a distinctive token from report.js must both
+    survive the importlib.resources round trip into the ``<style>``/``<script>``
+    elements."""
+    html = _html_for(_one_finding_summary(Finding(query="q", severity="info", title="t")), tmp_path)
+    assert "<style>\n:root {" in html
+    assert "section.panel {" in html
+    assert "<script>\n(() => {" in html
+    assert "readHash();\n  wrappedApply();\n})();\n</script>" in html

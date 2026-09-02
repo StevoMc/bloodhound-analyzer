@@ -11,6 +11,7 @@ from utils.reporters.base import (
     atomic_write_text,
     flatten_line_breaks,
     group_by_query,
+    join_stripped,
     json_safe,
     strip_ansi,
 )
@@ -202,7 +203,7 @@ def _findings_section(findings: tuple[Finding, ...]) -> list[str]:
             # joined string let a trailing CSI introducer in one flag consume the
             # ", " separator plus the head of the next one, deleting the OWNED
             # evidence marker from the table while report.json still carried it.
-            flags = ", ".join(strip_ansi(flag) for flag in f.flags)
+            flags = join_stripped(f.flags)
             lines.append(
                 f"| {_esc(f.severity)} | {_esc(f.title)} | {_esc(f.source)} "
                 f"| {_esc(f.target)} | {_esc(f.domain)} "

@@ -26,7 +26,7 @@ from typing import Any
 
 from queries._registry import register_query
 from queries.base import BaseQuery
-from utils.formatting import flag_is_set, print_critical, print_finding, print_no_findings
+from utils.formatting import flag_is_set, print_critical, print_finding
 
 # Fragments naming a Windows release that can no longer receive a security
 # update on any programme. Dated 2026-08-29, last update each one could get:
@@ -252,9 +252,6 @@ class UnsupportedOSQuery(BaseQuery):
         # longer means "no findings" — the cursor now returns supported hosts
         # too — so "no findings" is zero EOL/ESU survivors, not an empty cursor.
         flagged = [row for row in rows if tier(row) is not None]
-        if not flagged:
-            print_no_findings("No active computers on unsupported or ESU-only OS found")
-            return
 
         def handler(row: Any) -> None:
             name, os_name, owned = row[0], row[1], row[2]
@@ -288,6 +285,6 @@ class UnsupportedOSQuery(BaseQuery):
             flagged,
             handler,
             min_columns=3,
-            on_empty=None,
+            on_empty="No active computers on unsupported or ESU-only OS found",
             context="unsupported-OS row",
         )
