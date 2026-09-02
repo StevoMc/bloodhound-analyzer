@@ -47,25 +47,39 @@ class Finding:
     def fingerprint(self) -> str:
         """Deterministic identity hash for this finding.
 
-        Prefers ``extra['objectid']`` when present and truthy: an AD
-        objectid (GUID/SID) is unforgeable and stable across a rename or a
-        differently-localized display name. Identity is then ``(query,
-        objectid)``, not the objectid alone: two different queries that key on
-        the same principal's SID (e.g. ``adcs_escalation`` and
-        ``tier_zero_reach``) are distinct findings, so a consumer deduping by
-        this fingerprint must not collide them into one. Falls back to the
-        tuple ``(query, source, target, domain)`` otherwise — the only identity
-        available when no objectid was captured, but attacker-controlled
-        NAMES a rename or a DC-locale change can shift out from under a
-        consumer diffing two runs. Same lesson as the well-known-group RID
-        match: key on the unforgeable value, not the display string.
+        Two identity regimes:
+
+        * When ``extra['objectid']`` is present and truthy the finding is
+          one-per-principal (``adcs_escalation`` / ``tier_zero_reach``); identity
+          is ``(query, objectid)`` — the query is included so two queries keying
+          on the same principal's SID stay distinct, and the SID keeps it stable
+          across a rename or a differently-localized display name.
+        * Otherwise identity is
+          ``(query, source-id, target-id, domain, title, relation)``. Source and
+          target prefer their captured objectid (``extra['source_objectid']`` /
+          ``extra['target_objectid']``) over the display name, so the key stays
+          stable across a rename; ``title`` and ``extra['relation']`` are the
+          discriminators that keep several distinct findings about the same
+          source->target pair (an ACL source holding GetChanges *and* DCSync, an
+          account that is both stale-DA and stale-service, RBCD over two targets
+          sharing a display name) from collapsing onto one fingerprint. Same
+          lesson as the well-known-group RID match: key on the unforgeable value,
+          not the display string.
         """
-        objectid = self.extra.get("objectid") if self.extra else None
+        extra = self.extra or {}
+        objectid = extra.get("objectid")
         if objectid:
             basis = f"{self.query}\x1fobjectid\x1f{objectid}"
         else:
-            basis = "names\x1f" + "\x1f".join((self.query, self.source, self.target, self.domain))
-        return hashlib.sha256(basis.encode("utf-8")).hexdigest()
+            src_id = extra.get("source_objectid") or self.source
+            tgt_id = extra.get("target_objectid") or self.target
+            relation = extra.get("relation") or ""
+            basis = "names\x1f" + "\x1f".join(
+                (self.query, str(src_id), str(tgt_id), self.domain, self.title, str(relation))
+            )
+        # surrogatepass: a hostile AD name can carry a lone surrogate (see the
+        # reporter surrogate tests); it must hash deterministically, not raise.
+        return hashlib.sha256(basis.encode("utf-8", "surrogatepass")).hexdigest()
 
     def as_dict(self, *, drop_empty: bool = False) -> dict[str, object]:
         """Return a plain dict suitable for json/csv serialisation.

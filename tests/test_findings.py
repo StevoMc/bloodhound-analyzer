@@ -37,16 +37,19 @@ def test_fingerprint_is_a_full_sha256_hex_digest():
 def test_fingerprint_stable_across_separate_constructions_of_same_logical_finding():
     """(a) Two independently-built objects for the same logical finding agree.
 
-    Severity and title deliberately differ between the two constructions: the
-    fingerprint identifies *what* the finding is about (query/source/target/
-    domain), not how it was classified or worded, so those two fields must not
-    perturb it.
+    Severity deliberately differs between the two constructions: the fingerprint
+    identifies *what* the finding is about, not how it was classified, so a
+    re-tiering must not perturb it. Title is held equal: unlike severity, a
+    title here is a stable code-defined label that encodes the finding's *type*
+    (``SPN`` vs ``SPN DA``, ``Stale Domain Admin`` vs ``Stale Service Account``),
+    so it participates in identity — see
+    ``test_fingerprint_fallback_discriminators_split_same_source_target_findings``.
     """
     f1 = Finding(
-        query="acl_analysis", severity="critical", title="T1", source="A", target="B", domain="D"
+        query="acl_analysis", severity="critical", title="T", source="A", target="B", domain="D"
     )
     f2 = Finding(
-        query="acl_analysis", severity="info", title="T2", source="A", target="B", domain="D"
+        query="acl_analysis", severity="info", title="T", source="A", target="B", domain="D"
     )
     assert f1 is not f2
     assert f1.fingerprint == f2.fingerprint
@@ -170,6 +173,68 @@ def test_fingerprint_falls_back_to_query_source_target_domain_when_objectid_abse
         varied_domain.fingerprint,
     }
     assert len(fingerprints) == 5, "each of query/source/target/domain must shift the fingerprint"
+
+
+def test_fingerprint_fallback_discriminators_split_same_source_target_findings():
+    """No bare objectid -> several distinct findings about the SAME
+    source->target pair must not collapse to one fingerprint.
+
+    Live-observed collisions before this: an ACL source holding GetChanges and
+    DCSync (differ by ``extra['relation']``), an account that is both a stale DA
+    and a stale service account (differ by ``title``), and RBCD over two targets
+    that share a display name (differ by ``extra['target_objectid']``).
+    """
+
+    def mk(title: str, extra: dict[str, object] | None = None) -> Finding:
+        return Finding(
+            query="q",
+            severity="high",
+            title=title,
+            source="S@CORP",
+            target="T@CORP",
+            domain="CORP",
+            extra=extra or {},
+        )
+
+    by_relation_a = mk("ACL", {"relation": "GetChanges"})
+    by_relation_b = mk("ACL", {"relation": "DCSync"})
+    by_title_a = mk("Stale Domain Admin")
+    by_title_b = mk("Stale Service Account")
+    by_target_a = mk("RBCD", {"target_objectid": "GUID-A"})
+    by_target_b = mk("RBCD", {"target_objectid": "GUID-B"})
+    fps = {
+        by_relation_a.fingerprint,
+        by_relation_b.fingerprint,
+        by_title_a.fingerprint,
+        by_title_b.fingerprint,
+        by_target_a.fingerprint,
+        by_target_b.fingerprint,
+    }
+    assert len(fps) == 6, "relation, title and target_objectid must each split the fingerprint"
+
+
+def test_fingerprint_fallback_prefers_source_and_target_objectid_for_rename_stability():
+    """When the fallback branch has captured SIDs it keys on them, so a display
+    rename (or a DC-locale change) does not shift identity out from under a diff."""
+    renamed = Finding(
+        query="rbcd",
+        severity="high",
+        title="Can configure RBCD",
+        source="OLDNAME@CORP",
+        target="OLDTARGET@CORP",
+        domain="CORP",
+        extra={"source_objectid": "S-1-5-21-9-9-9-1", "target_objectid": "GUID-T"},
+    )
+    after = Finding(
+        query="rbcd",
+        severity="high",
+        title="Can configure RBCD",
+        source="NEWNAME@CORP",
+        target="NEWTARGET@CORP",
+        domain="CORP",
+        extra={"source_objectid": "S-1-5-21-9-9-9-1", "target_objectid": "GUID-T"},
+    )
+    assert renamed.fingerprint == after.fingerprint
 
 
 def test_fingerprint_treats_falsy_objectid_as_absent():
