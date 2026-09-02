@@ -17,6 +17,7 @@ from utils.reporters.base import (
     Reporter,
     atomic_write_text,
     group_by_query,
+    join_stripped,
     json_safe,
     safe_filename,
     strip_ansi,
@@ -116,7 +117,7 @@ def _finding_row(f: Finding) -> list[str]:
         # joined string let a trailing CSI introducer in one flag consume the
         # ", " separator plus the head of the next one — "ACTIVE, Windows\x1b[, OWNED"
         # became "ACTIVE, Windows 10WNED", deleting the OWNED evidence marker.
-        _safe(", ".join(strip_ansi(flag) for flag in f.flags)),
+        _safe(join_stripped(f.flags)),
         _safe(f.detail),
         # _safe cannot fire on today's _extra_cell — json.dumps always leads
         # with "{" and ensure_ascii escapes every control byte — but it is one
@@ -139,6 +140,141 @@ def _render_csv(header: list[str], rows: list[list[str]]) -> str:
     return buf.getvalue()
 
 
+def _build_summary_rows(report: ReportSummary) -> list[list[str]]:
+    """The reserved run-level rows (status/scope/selection/totals) plus one
+    row per query — everything ``summary.csv`` carries, in write order."""
+    status = report.run_status()
+    # int() over both shapes: the two booleans become 1/0, the three counts
+    # stay themselves, so the ``count`` column holds one numeric type.
+    rows = [
+        [_STATUS_SEVERITY, key, _safe(int(status[key])), *_EMPTY_TIER_CELLS] for key in _STATUS_KEYS
+    ]
+    scope_filter = report.meta.domain_filter if report.meta is not None else ""
+    # _safe is load-bearing here and reachable without any library caller: the
+    # allow-list permits a leading "-", so ``--domain=-1-1`` lands in this cell
+    # and Excel evaluates it as a formula unless the quote prefix goes on.
+    rows.append(
+        [
+            _SCOPE_SEVERITY,
+            _safe(scope_filter),
+            _safe(int(report.scope_matched)),
+            *_EMPTY_TIER_CELLS,
+        ]
+    )
+    rows.append(
+        [
+            _SCOPE_STATE_SEVERITY,
+            _safe(report.scope_state),
+            _safe(int(report.scope_matched)),
+            *_EMPTY_TIER_CELLS,
+        ]
+    )
+    # strip_ansi per element, then join, matching every other reporter's
+    # "strip each element, then join" rule (test_no_reporter_strips_after_
+    # joining_unstripped_fields) — even though a registry query name is
+    # not attacker-controlled AD data, unlike every other joined field here.
+    only_names = join_stripped(report.meta.only) if report.meta is not None else ""
+    skip_names = join_stripped(report.meta.skip) if report.meta is not None else ""
+    rows.append(
+        [
+            _SELECTION_ONLY_SEVERITY,
+            _safe(only_names),
+            _safe(int(bool(only_names))),
+            *_EMPTY_TIER_CELLS,
+        ]
+    )
+    rows.append(
+        [
+            _SELECTION_SKIP_SEVERITY,
+            _safe(skip_names),
+            _safe(int(bool(skip_names))),
+            *_EMPTY_TIER_CELLS,
+        ]
+    )
+    # Authoritative run-level per-tier totals (from the sink, via
+    # ReportSummary), then the grand total. Tier columns stay blank, as on
+    # every other run-level row.
+    rows += [
+        [_TOTALS_SEVERITY, tier, _safe(count), *_EMPTY_TIER_CELLS]
+        for tier, count in report.severity_totals().items()
+    ]
+    rows.append([_TOTALS_SEVERITY, "total", _safe(report.total_findings), *_EMPTY_TIER_CELLS])
+    rows += [
+        [
+            _safe(r.severity),
+            _safe(r.query),
+            _safe(r.count),
+            _safe(r.critical),
+            _safe(r.high),
+            _safe(r.medium),
+            _safe(r.low),
+            _safe(r.info),
+        ]
+        for r in report.queries
+    ]
+    return rows
+
+
+def _write_summary(report: ReportSummary, ctx: ReportContext) -> Path:
+    """Always-produced ``summary.csv``: reserved run-level rows + per-query rows."""
+    if ctx.basename:
+        summary_path = ctx.out_dir / f"{ctx.basename}-summary.csv"
+    else:
+        summary_path = ctx.out_dir / "summary.csv"
+    atomic_write_text(summary_path, _render_csv(_SUMMARY_HEADER, _build_summary_rows(report)))
+    return summary_path
+
+
+def _write_errors(report: ReportSummary, ctx: ReportContext) -> Path | None:
+    """``errors.csv``, written only for a partial run. ``None`` on a clean one."""
+    if not report.errors:
+        return None
+    # The status rows in summary.csv say *that* the run was partial; the kind
+    # and message that json/md/html/txt all carry need their own five-column
+    # -free file to stay machine-readable.
+    if ctx.basename:
+        errors_path = ctx.out_dir / f"{ctx.basename}-errors.csv"
+    else:
+        errors_path = ctx.out_dir / "errors.csv"
+    atomic_write_text(
+        errors_path,
+        _render_csv(
+            _ERROR_HEADER,
+            [[_safe(e.query), _safe(e.kind), _safe(e.message)] for e in report.errors],
+        ),
+    )
+    return errors_path
+
+
+def _write_rollup_findings(report: ReportSummary, ctx: ReportContext) -> Path | None:
+    """Rolled-up ``findings.csv`` — one row per finding across all queries."""
+    if not report.findings:
+        return None
+    all_rows = [_finding_row(f) for f in report.findings]
+    if ctx.basename:
+        rollup_path = ctx.out_dir / f"{ctx.basename}-findings.csv"
+    else:
+        rollup_path = ctx.out_dir / "findings.csv"
+    atomic_write_text(rollup_path, _render_csv(_FINDING_HEADER, all_rows))
+    return rollup_path
+
+
+def _write_per_query_findings(report: ReportSummary, ctx: ReportContext) -> list[Path]:
+    """One ``findings/<query>.csv`` (or ``<basename>-<query>.csv``) per query."""
+    written: list[Path] = []
+    for query, items in group_by_query(report.findings).items():
+        if ctx.basename:
+            target = ctx.out_dir / f"{ctx.basename}-{safe_filename(query)}.csv"
+        else:
+            target = ctx.out_dir / "findings" / f"{safe_filename(query)}.csv"
+        atomic_write_text(
+            target,
+            _render_csv(_FINDING_HEADER, [_finding_row(f) for f in items]),
+        )
+        written.append(target)
+    return written
+
+
 class CsvReporter(Reporter):
     """Write ``summary.csv`` plus one ``findings/<query>.csv`` per query.
 
@@ -149,128 +285,15 @@ class CsvReporter(Reporter):
     """
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
-        written: list[Path] = []
+        written: list[Path] = [_write_summary(report, ctx)]
 
-        status = report.run_status()
-        # int() over both shapes: the two booleans become 1/0, the three counts
-        # stay themselves, so the ``count`` column holds one numeric type.
-        summary_rows = [
-            [_STATUS_SEVERITY, key, _safe(int(status[key])), *_EMPTY_TIER_CELLS]
-            for key in _STATUS_KEYS
-        ]
-        scope_filter = report.meta.domain_filter if report.meta is not None else ""
-        # _safe is load-bearing here and reachable without any library caller: the
-        # allow-list permits a leading "-", so ``--domain=-1-1`` lands in this cell
-        # and Excel evaluates it as a formula unless the quote prefix goes on.
-        summary_rows.append(
-            [
-                _SCOPE_SEVERITY,
-                _safe(scope_filter),
-                _safe(int(report.scope_matched)),
-                *_EMPTY_TIER_CELLS,
-            ]
-        )
-        summary_rows.append(
-            [
-                _SCOPE_STATE_SEVERITY,
-                _safe(report.scope_state),
-                _safe(int(report.scope_matched)),
-                *_EMPTY_TIER_CELLS,
-            ]
-        )
-        # strip_ansi per element, then join, matching every other reporter's
-        # "strip each element, then join" rule (test_no_reporter_strips_after_
-        # joining_unstripped_fields) — even though a registry query name is
-        # not attacker-controlled AD data, unlike every other joined field here.
-        only_names = (
-            ", ".join(strip_ansi(n) for n in report.meta.only) if report.meta is not None else ""
-        )
-        skip_names = (
-            ", ".join(strip_ansi(n) for n in report.meta.skip) if report.meta is not None else ""
-        )
-        summary_rows.append(
-            [
-                _SELECTION_ONLY_SEVERITY,
-                _safe(only_names),
-                _safe(int(bool(only_names))),
-                *_EMPTY_TIER_CELLS,
-            ]
-        )
-        summary_rows.append(
-            [
-                _SELECTION_SKIP_SEVERITY,
-                _safe(skip_names),
-                _safe(int(bool(skip_names))),
-                *_EMPTY_TIER_CELLS,
-            ]
-        )
-        # Authoritative run-level per-tier totals (from the sink, via
-        # ReportSummary), then the grand total. Tier columns stay blank, as on
-        # every other run-level row.
-        summary_rows += [
-            [_TOTALS_SEVERITY, tier, _safe(count), *_EMPTY_TIER_CELLS]
-            for tier, count in report.severity_totals().items()
-        ]
-        summary_rows.append(
-            [_TOTALS_SEVERITY, "total", _safe(report.total_findings), *_EMPTY_TIER_CELLS]
-        )
-        summary_rows += [
-            [
-                _safe(r.severity),
-                _safe(r.query),
-                _safe(r.count),
-                _safe(r.critical),
-                _safe(r.high),
-                _safe(r.medium),
-                _safe(r.low),
-                _safe(r.info),
-            ]
-            for r in report.queries
-        ]
-        if ctx.basename:
-            summary_path = ctx.out_dir / f"{ctx.basename}-summary.csv"
-        else:
-            summary_path = ctx.out_dir / "summary.csv"
-        atomic_write_text(summary_path, _render_csv(_SUMMARY_HEADER, summary_rows))
-        written.append(summary_path)
-
-        if report.errors:
-            # The status rows above say *that* the run was partial; the kind and
-            # message that json/md/html/txt all carry need their own five-column
-            # -free file to stay machine-readable.
-            if ctx.basename:
-                errors_path = ctx.out_dir / f"{ctx.basename}-errors.csv"
-            else:
-                errors_path = ctx.out_dir / "errors.csv"
-            atomic_write_text(
-                errors_path,
-                _render_csv(
-                    _ERROR_HEADER,
-                    [[_safe(e.query), _safe(e.kind), _safe(e.message)] for e in report.errors],
-                ),
-            )
+        errors_path = _write_errors(report, ctx)
+        if errors_path is not None:
             written.append(errors_path)
 
-        if report.findings:
-            # Rolled-up findings file (always produced) — one row per
-            # finding across all queries.
-            all_rows = [_finding_row(f) for f in report.findings]
-            if ctx.basename:
-                rollup_path = ctx.out_dir / f"{ctx.basename}-findings.csv"
-            else:
-                rollup_path = ctx.out_dir / "findings.csv"
-            atomic_write_text(rollup_path, _render_csv(_FINDING_HEADER, all_rows))
+        rollup_path = _write_rollup_findings(report, ctx)
+        if rollup_path is not None:
             written.append(rollup_path)
-
-            for query, items in group_by_query(report.findings).items():
-                if ctx.basename:
-                    target = ctx.out_dir / f"{ctx.basename}-{safe_filename(query)}.csv"
-                else:
-                    target = ctx.out_dir / "findings" / f"{safe_filename(query)}.csv"
-                atomic_write_text(
-                    target,
-                    _render_csv(_FINDING_HEADER, [_finding_row(f) for f in items]),
-                )
-                written.append(target)
+            written.extend(_write_per_query_findings(report, ctx))
 
         return written

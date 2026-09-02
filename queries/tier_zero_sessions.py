@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from utils.formatting import flag_is_set, print_critical, print_no_findings
+from utils.formatting import flag_is_set, print_critical
 
 
 @register_query("tier_zero_sessions", critical=True)
@@ -29,9 +29,6 @@ class TierZeroSessionsQuery(BaseQuery):
         ORDER BY u.name ASC, c.name ASC
         """
         results = self.run_query(query)
-        if not results:
-            print_no_findings("No Tier Zero sessions exposed")
-            return
 
         def handler(row: Row) -> None:
             # tuple() first: a py2neo Record raises TypeError when sliced, and
@@ -63,6 +60,6 @@ class TierZeroSessionsQuery(BaseQuery):
             results,
             handler,
             min_columns=5,
-            on_empty=None,
+            on_empty="No Tier Zero sessions exposed",
             context="T0 session row",
         )

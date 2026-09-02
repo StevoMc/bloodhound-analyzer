@@ -10,6 +10,7 @@ from utils.reporters.base import (
     atomic_write_text,
     flatten_line_breaks,
     group_by_query,
+    join_stripped,
     strip_ansi,
 )
 
@@ -36,7 +37,7 @@ def _format_finding_line(f: Finding) -> str:
     if f.domain:
         parts.append(f"domain={_one_line(f.domain)}")
     if f.flags:
-        parts.append(f"flags=[{', '.join(_one_line(flag) for flag in f.flags)}]")
+        parts.append(f"flags=[{join_stripped(f.flags, transform=_one_line)}]")
     if f.detail:
         parts.append(_one_line(f.detail))
     if f.extra:

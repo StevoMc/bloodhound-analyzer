@@ -160,6 +160,18 @@ def test_ci_runs_the_gate_of_record():
     assert "uv sync --locked" in runs
 
 
+def test_ci_runs_the_complexity_and_strict_prod_gates():
+    """xenon and mypy --strict must run as CI steps in their own right.
+
+    ``make check`` already runs both (see the Makefile), but the whole point of
+    a dedicated CI step is that it cannot be dropped by a future edit to the
+    Makefile's ``check`` target alone — CI has to keep enforcing it directly.
+    """
+    runs = [str(s.get("run", "")) for s in _workflow()["jobs"]["check"]["steps"]]
+    assert any("xenon" in r for r in runs), "no CI step runs the xenon complexity gate"
+    assert any("mypy --strict" in r for r in runs), "no CI step runs the mypy --strict prod gate"
+
+
 def test_the_bare_flag_detector_actually_detects():
     """Assert the construction before trusting its verdict.
 

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
 from queries.constants import MIN_VALID_LASTLOGON_TS
-from utils.formatting import flag_is_set, print_critical, print_no_findings
+from utils.formatting import flag_is_set, print_critical
 from utils.timestamp import describe_lastlogon
 
 # Domain Controllers (RID 516) and Read-Only Domain Controllers (RID 521)
@@ -57,9 +57,6 @@ class MissingLAPSQuery(BaseQuery):
         ORDER BY c.lastlogontimestamp DESC
         """
         results = self.run_query(query)
-        if not results:
-            print_no_findings("All enabled computers have LAPS deployed")
-            return
 
         def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
@@ -88,6 +85,6 @@ class MissingLAPSQuery(BaseQuery):
             results,
             handler,
             min_columns=4,
-            on_empty=None,
+            on_empty="All enabled computers have LAPS deployed",
             context="missing-LAPS row",
         )

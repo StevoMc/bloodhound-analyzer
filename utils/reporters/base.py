@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,22 @@ _ANSI_RE = re.compile(
 def strip_ansi(text: str) -> str:
     """Remove ANSI escape sequences from ``text``."""
     return _ANSI_RE.sub("", text)
+
+
+def join_stripped(
+    parts: Iterable[str], sep: str = ", ", *, transform: Callable[[str], str] = strip_ansi
+) -> str:
+    """Join ``parts`` after applying ``transform`` to each one individually.
+
+    Each element must be sanitised *before* the join, not the joined string
+    after: a trailing ANSI introducer (or any other per-element boundary
+    ``transform`` neutralises) can otherwise eat the separator plus the start
+    of the next element, silently merging two fields into one. Centralises
+    the ``sep.join(strip_ansi(x) for x in parts)`` pattern every reporter
+    that lists multiple values in one cell (flags, ``--only``/``--skip``)
+    used to reimplement individually.
+    """
+    return sep.join(transform(p) for p in parts)
 
 
 # Every code point ``str.splitlines()`` treats as a line boundary — verified by

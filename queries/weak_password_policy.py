@@ -5,7 +5,7 @@ from __future__ import annotations
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
 from queries.constants import DOMAIN_ADMIN_RIDS_RE
-from utils.formatting import flag_is_set, print_critical, print_no_findings
+from utils.formatting import flag_is_set, print_critical
 
 
 @register_query("weak_password_policy", critical=True)
@@ -55,10 +55,6 @@ class WeakPasswordPolicyQuery(BaseQuery):
         self._render_never_expires(self.run_query(query))
 
     def _render_weak(self, obj_type: str, results: list[Row]) -> None:
-        if not results:
-            print_no_findings(f"No {obj_type.lower()} accounts with weak password policy found")
-            return
-
         def handler(row: Row) -> None:
             # Indexed, never sliced: ``row[:4]`` raises TypeError on a real
             # py2neo.Record, and process_rows' allow-list swallows it — every
@@ -87,15 +83,11 @@ class WeakPasswordPolicyQuery(BaseQuery):
             results,
             handler,
             min_columns=4,
-            on_empty=None,
+            on_empty=f"No {obj_type.lower()} accounts with weak password policy found",
             context=f"{obj_type.lower()} weak-pwd row",
         )
 
     def _render_never_expires(self, results: list[Row]) -> None:
-        if not results:
-            print_no_findings("No accounts with password never expires found")
-            return
-
         def handler(row: Row) -> None:
             name, _pwdneverexpires, owned, admincount = row[0], row[1], row[2], row[3]
             if name is None:
@@ -117,6 +109,6 @@ class WeakPasswordPolicyQuery(BaseQuery):
             results,
             handler,
             min_columns=4,
-            on_empty=None,
+            on_empty="No accounts with password never expires found",
             context="pwd-never-expires row",
         )

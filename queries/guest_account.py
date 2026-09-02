@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from utils.formatting import flag_is_set, print_critical, print_finding, print_no_findings
+from utils.formatting import flag_is_set, print_critical, print_finding
 
 
 @register_query("guest_account", critical=True)
@@ -26,9 +26,6 @@ class GuestAccountQuery(BaseQuery):
         ORDER BY u.domain ASC
         """
         results = self.run_query(query)
-        if not results:
-            print_no_findings("No Guest account found")
-            return
 
         def handler(row: Row) -> None:
             # tuple() first: a py2neo Record raises TypeError when sliced, and
@@ -68,6 +65,6 @@ class GuestAccountQuery(BaseQuery):
             results,
             handler,
             min_columns=4,
-            on_empty=None,
+            on_empty="No Guest account found",
             context="guest account row",
         )

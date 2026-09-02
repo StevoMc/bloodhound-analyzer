@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from utils.findings import FindingSink
+from utils.findings import Finding, FindingSink, QuerySummaryRow, ReportSummary
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
 
@@ -137,3 +137,65 @@ def run_query_class():
         return query, sink, connection
 
     return _run
+
+
+# ---------------------------------------------------------------------------
+# Reporter fixtures — shared by the tests/test_reporters_*.py split (moved
+# here from the former monolithic tests/test_reporters.py so every split
+# file gets them without a per-file import).
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def sample_findings():
+    return [
+        Finding(
+            query="missing_laps",
+            severity="critical",
+            title="Missing LAPS",
+            source="HOST01.CORP",
+            domain="CORP",
+            flags=("LAPS",),
+            detail="Windows Server 2019",
+        ),
+        Finding(
+            query="missing_laps",
+            severity="critical",
+            title="Missing LAPS",
+            source="=cmd|' /C calc'!A1",  # CSV-injection bait
+            domain="CORP",
+        ),
+        Finding(
+            query="protected_users",
+            severity="info",
+            title="T0 not in Protected Users",
+            source="ADMIN@CORP",
+            domain="CORP",
+        ),
+    ]
+
+
+@pytest.fixture
+def sample_summary(sample_findings):
+    return ReportSummary(
+        critical_total=2,
+        info_total=1,
+        queries=(
+            QuerySummaryRow("missing_laps", "critical", 2),
+            QuerySummaryRow("protected_users", "info", 1),
+        ),
+        findings=tuple(sample_findings),
+    )
+
+
+@pytest.fixture
+def empty_summary():
+    return ReportSummary(
+        critical_total=2,
+        info_total=1,
+        queries=(
+            QuerySummaryRow("missing_laps", "critical", 2),
+            QuerySummaryRow("protected_users", "info", 1),
+        ),
+        findings=(),
+    )
