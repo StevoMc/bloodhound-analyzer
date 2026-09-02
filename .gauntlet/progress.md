@@ -1237,3 +1237,27 @@ than ship a partial N2 (the same mistake the re-review had just caught in L6), v
 Live parity gate (`bhqc -H --no-limit -r all`): all six report formats + the **flags multiset** (11 AdminCount /
 1 OWNED) byte-identical to master; 0 credential leak. Offline: 3089 passed (+4); ruff + format clean; `mypy .`
 clean; `mypy --strict` prod 0/47; xenon exit 0. Merged ff-only → master `c6b14ce`, pushed.
+
+## Engagement feedback Obs 5 + Obs 2 (2026-09-03)
+
+First fixes from a real pentest engagement against a 14-domain forest (6 observations reported; the
+orchestrator verified each against the code + reference graph before acting — two of the reviewer's
+root-cause hypotheses were WRONG, see `.gauntlet/rounds/obs5-obs2-critic.md`). Gauntlet
+(`wf_7a8a2ce2-6f6`) → blind critic (9 verdicts, 4 mutation proofs) → orchestrator re-verify + live gate.
+
+| Item | Change |
+| --- | --- |
+| **Obs 5** (correctness, a FALSE CLEAN) | The scope probe was `MATCH (n) WHERE n.domain IS NOT NULL` — **any** node type — so a domain present only as cross-domain stubs (a lone `ENTERPRISE DOMAIN CONTROLLERS@` group) read as "collected" AND resolved to `SCOPE_MATCHED` → **exit 0 over 0 users / 0 computers**. Added `SCOPE_STUB_ONLY` (NOT in `_SCOPE_IN_SCOPE` → exit 3) + "NO ANALYZABLE OBJECTS" prose; one shared `_ANALYZABLE_DOMAIN_QUERY` now drives **both** the `--list-domains` marker and the scope probe (their divergence WAS the bug); stub check ordered before the `:Domain` lookup so it is never mis-filed "NO MATCH / check your spelling" |
+| **Obs 2** (signal-to-noise) | Every `ReadGMSAPassword` edge was hardcoded critical (66 by-design member-host reads buried the real findings). BHCE derives the edge from `msDS-GroupMSAMembership`, so every reader is authorized — the reader's **type** is the signal: Computer→`info`, Group→`high`, User/unclassifiable→`critical` (fails towards the finding). Added the `_TIER0_SOURCE` exclusion its two siblings already had; `extra["reader_type"]` makes the tier auditable |
+| **Obs 2 (orchestrator addition)** | The terminal still shouted `[!] CRITICAL` in red on rows filed high/info. The builder left it citing a fingerprint risk; the orchestrator **measured that claim and disproved it** — a static/per-row chrome yields an identical title and fingerprint (`de1fcd70…`). Fixed with the same visual/structured split `acl_analysis` uses, and mutation-proved. `sync_laps`/`dump_smsa` keep their CRITICAL chrome |
+
+Live gate (BHCE ref forest): **`-d phantom.corp` was exit 0 on master, is exit 3 here** (banner: NO ANALYZABLE
+OBJECTS), while `-d PHANTOM.CORP` still exits 0 — no over-correction. `read_gmsa_password` **7 critical → 6 high**
+(reader_type=Group) + 1 tautological tier-0 reader excluded; `critical_total` **37 → 30**; 0 credential leaks.
+Offline: 3089 → **3111** passed (+22); ruff + format clean; `mypy .` clean; `mypy --strict` prod 0/47; xenon 0.
+D9 allow-list NOT widened (`tests/test_base_query.py` untouched). Merged ff-only → master `de8ac5a`, pushed.
+
+**Accepted consequence (user-approved):** a gMSA population of only member-host reads now yields zero criticals,
+so such a run moves exit 2 → exit 0 under `--fail-on critical`. Findings remain in every report at `info` and
+`--fail-on any` still trips; this is the tier the finding is BORN with, not a display filter, so the
+"--min-severity never moves the exit code" invariant is untouched.
