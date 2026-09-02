@@ -13,9 +13,52 @@ from __future__ import annotations
 
 import pytest
 
-from queries.acl_analysis import ACLAnalysisQuery
+from queries.acl_analysis import ACLAnalysisQuery, _is_high_severity_edge
 from queries.constants import CRITICAL_ACL_EDGES, OWNED_TAG_LABEL
 from tests.conftest import neo4j_record
+
+
+def test_control_over_a_tier0_target_is_high_even_without_admincount(run_query_class):
+    """A non-privileged principal's control edge onto a Tier-0 asset (a DC, the
+    domain object, a CA / cert template) is HIGH — but ``admincount`` is set on
+    only 62 of 280 live Tier-0 nodes, so the target's Tier-0 status (the 9th
+    RETURN column) is what recovers the ~111 that ``admincount`` misses. Here
+    ``admincount`` is ``None`` yet the target carries the Tier-0 flag -> high."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "DC01@CORP.LOCAL",
+        "GenericAll",
+        None,  # admincount
+        "CORP.LOCAL",  # domain
+        None,  # source_owned
+        None,  # target_owned
+        None,  # target_objectid
+        True,  # target_tier0 (new column)
+    )
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+    (finding,) = sink.all()
+    assert finding.severity == "high"
+
+
+def test_a_non_tier0_non_admincount_target_stays_info(run_query_class):
+    """The Tier-0 signal lifts only genuine Tier-0 targets: a control edge onto
+    an ordinary object with neither ``admincount`` nor the Tier-0 flag stays
+    info, so the retier does not widen HIGH to every enumeration row."""
+    row = ("SRC@C", "DST@C", "GenericAll", None, "C", None, None, None, False)
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+    (finding,) = sink.all()
+    assert finding.severity == "info"
+
+
+def test_is_high_severity_edge_treats_a_tier0_target_as_high() -> None:
+    """Unit pin: the Tier-0-target argument alone lifts an otherwise-info edge,
+    and a false/None value does not. Only the literal ``True`` counts (the value
+    is a Cypher boolean), never an accidental truthy string."""
+    assert _is_high_severity_edge("GenericAll", "DC01", None, None, True) is True
+    assert _is_high_severity_edge("GenericAll", "DST", None, None, False) is False
+    assert _is_high_severity_edge("GenericAll", "DST", None, None, None) is False
+    assert _is_high_severity_edge("GenericAll", "DST", None, None, "True") is False
+
 
 # DNSADMINS@GHOST.CORP -[WriteDacl]-> MICROSOFTDNS@GHOST.CORP, as measured live.
 GROUP_ROW = (

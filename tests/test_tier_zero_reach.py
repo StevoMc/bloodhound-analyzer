@@ -206,6 +206,15 @@ def test_a_memberof_only_path_is_excluded_by_the_cypher() -> None:
     assert "any(rel IN relationships(p) WHERE type(rel) <> 'MemberOf')" in statement()
 
 
+def test_a_user_reaching_tier0_only_via_group_membership_is_deduplicated() -> None:
+    """Noise: a user whose only route to Tier-0 is membership in a group that is
+    ITSELF already reported (its first hop is ``MemberOf``) duplicates the group
+    finding and fans out to every member. The clause keeps Groups and keeps a
+    User only when its own first hop is a direct control edge (an independent
+    path). Dropping it reinstates the per-member fan-out (live: 40 -> 18)."""
+    assert "(s:Group OR type(relationships(p)[0]) <> 'MemberOf')" in statement()
+
+
 def test_the_tier0_predicate_gates_both_the_target_and_the_source_exclusion() -> None:
     """Mechanism: Tier-0 is defined by the BHE tag OR the built-in RID, applied
     to the target ``t`` and, negated, to exclude Tier-0 sources ``s``."""

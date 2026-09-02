@@ -9,6 +9,7 @@ from queries.constants import (
     CRITICAL_ACL_EDGES,
     PRIVILEGED_GROUP_NAMES_RE,
     PRIVILEGED_RIDS_RE,
+    TIER0_SYSTEM_TAG,
     WELL_KNOWN_SIDS_RE,
 )
 from utils.colors import C
@@ -29,6 +30,24 @@ _GROUP_RIDS_RE = r"(?i).*S-1-5-.*-(4|9|15|498|512|516|517|518|519|520|521|526|52
 # authoritative check, with the English name substring kept only as a
 # fallback for rows where ``objectid`` is unavailable.
 _TIER0_ADDMEMBER_RIDS = frozenset({512, 519, 544})
+
+
+def _target_tier0(alias: str) -> str:
+    """Cypher predicate: is the TARGET node a Tier-0 asset?
+
+    A control edge from a non-privileged source onto a Tier-0 asset (a DC, the
+    domain object, a CA / cert template, an Exchange security group) is a real
+    HIGH finding, but ``admincount`` — the previous sole signal — is set on only
+    62 of 280 live Tier-0 nodes, so ~111 of them were mis-tiered ``info``. Keys
+    on the CE Tier-0 label plus the ``system_tags`` marker (built from the
+    module constant ``TIER0_SYSTEM_TAG`` — D9-safe, no AD-derived value).
+    """
+    return f"({alias}:Tag_Tier_Zero OR coalesce({alias}.system_tags, '') CONTAINS '{TIER0_SYSTEM_TAG}')"
+
+
+# Precomputed at import so the Cypher below interpolates only module constants.
+_TIER0_TARGET_U = _target_tier0("u")
+_TIER0_TARGET_U2 = _target_tier0("u2")
 
 
 def _rid_from_objectid(objectid: object) -> int | None:
@@ -57,6 +76,7 @@ def _is_high_severity_edge(
     target_name: object,
     target_objectid: object,
     target_admincount: object,
+    target_tier0: object = None,
 ) -> bool:
     """HIGH: a non-privileged principal's control edge over a privileged /
     Tier-0 object.
@@ -87,6 +107,11 @@ def _is_high_severity_edge(
         return True
     if flag_is_set(target_admincount):
         return True
+    # A Tier-0 asset (DC / domain / CA / cert template / Exchange group) is a
+    # privileged target even when ``admincount`` was never collected on it —
+    # the ~111 nodes ``admincount`` misses. Bool from Cypher, so identity-true.
+    if target_tier0 is True:
+        return True
     if rel_type != "AddMember":
         return False
     if _rid_from_objectid(target_objectid) in _TIER0_ADDMEMBER_RIDS:
@@ -110,10 +135,11 @@ def _render_acl_edge(
     target_owned: bool | None,
     domain: str | None = None,
     target_objectid: object = None,
+    target_tier0: bool | None = None,
 ) -> None:
     if source is None or target is None or rel_type is None:
         return
-    high = _is_high_severity_edge(rel_type, target, target_objectid, admincount)
+    high = _is_high_severity_edge(rel_type, target, target_objectid, admincount, target_tier0)
     # On-screen prefix keeps the historic ``[+] ACL`` / ``[!] CRITICAL ACL``
     # chrome for readability (utils.formatting.print_critical's documented
     # top-severity marker survives a tier below "critical"); the structured
@@ -172,7 +198,7 @@ class ACLAnalysisQuery(BaseQuery):
                 WHERE NOT g.name = u.name AND NONE(rel in r WHERE type(rel)="MemberOf")
                 AND {_TARGET_EXCLUDE_CLAUSE}
             UNWIND r as rr
-            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,(g:Tag_Owned OR coalesce(g.owned, false) = true),(u:Tag_Owned OR coalesce(u.owned, false) = true),u.objectid
+            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,(g:Tag_Owned OR coalesce(g.owned, false) = true),(u:Tag_Owned OR coalesce(u.owned, false) = true),u.objectid,{_TIER0_TARGET_U}
             ORDER BY g.domain,g.name
         """
         self.process_rows(
@@ -186,6 +212,7 @@ class ACLAnalysisQuery(BaseQuery):
                 target_owned=row[6],
                 domain=row[4],
                 target_objectid=row[7],
+                target_tier0=(row[8] if len(row) > 8 else None),
             ),
             min_columns=8,
             context="group ACL row",
@@ -205,7 +232,7 @@ class ACLAnalysisQuery(BaseQuery):
                 WHERE NONE(rel in r WHERE type(rel)="MemberOf")
                 AND {_TARGET_EXCLUDE_CLAUSE.replace("u.name", "u2.name")}
             UNWIND r as rr
-            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,(u1:Tag_Owned OR coalesce(u1.owned, false) = true),(u2:Tag_Owned OR coalesce(u2.owned, false) = true),u1.domain,u2.objectid
+            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,(u1:Tag_Owned OR coalesce(u1.owned, false) = true),(u2:Tag_Owned OR coalesce(u2.owned, false) = true),u1.domain,u2.objectid,{_TIER0_TARGET_U2}
             ORDER BY u1.domain,u1.name
         """
         self.process_rows(
@@ -219,6 +246,7 @@ class ACLAnalysisQuery(BaseQuery):
                 target_owned=row[5],
                 domain=row[6],
                 target_objectid=row[7],
+                target_tier0=(row[8] if len(row) > 8 else None),
             ),
             min_columns=8,
             context="user ACL row",
