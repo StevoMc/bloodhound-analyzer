@@ -1205,3 +1205,16 @@ byte-identical to master** (only timestamps / duration / the test output-dir pat
 Offline gate re-run by the orchestrator: suite 3079 → **3085** (+6 pins); ruff + ruff format clean; `mypy .`
 clean (94 files); `mypy --strict` prod 0/47; xenon exit 0; wheel ships the L3 assets. Merged ff-only → master
 `ccc7a0c`, pushed. **The architecture-review backlog is now fully cleared** (M1/M2/L1–L10 all shipped).
+
+## Deferred C17 functions — decompose to rank A (2026-09-02)
+
+The two rank-C(17) functions the architecture review flagged and batch 2 deferred (they passed the new xenon
+rank-C gate, so this was optional polish, not a fix). Single-builder gauntlet (`wf_72be33cc-6ec`) → blind critic
+(mutation proofs, OVERALL PASS) → orchestrator re-verify + live parity gate. Behavior-preserving.
+
+| Target | Change |
+| --- | --- |
+| **core.py `print_summary`** | C17 → **A(3)**. Extracted `_print_scope_and_errors` / `_print_tier_rows(threshold)->hidden` / `_print_totals`. Terminal output byte-identical; `--min-severity` stays display-only (totals / on-disk reports / `--fail-on` still see every finding) |
+| **utils/neo4j.py `Neo4jConnection.__init__`** | C17 → **A(1)**. Extracted `_validate_init_args` / `_prepare_driver_url` / `_connect_with_retry`. The **lockout-avoidance invariant is character-identical** (`error_cls is Neo4jNetworkError and attempt < self.max_retries` — only a network fault retries; auth/protocol never); `driver.close`-on-failed-verify, credential masking and the `preflight=False` lazy path unchanged; constructor signature unchanged |
+
+Critic mutation proofs: making auth retry (drop the `Neo4jNetworkError` guard) → `test_an_auth_failure_is_never_retried[wrong_password/lockout]` + `test_a_protocol_error_is_never_retried` FAIL (call_count 3≠1) — the lockout defence is load-bearing and intact; breaking the min_severity threshold → a `test_core` display test fails. Live parity gate (`bhqc -H --no-limit -r all` on the BHCE forest): the transcript (carrying `print_summary`'s Summary block) + all six report formats + 460 findings **byte-identical to master**; connection succeeded (exercises the `__init__` happy path); 0 credential leak. Offline gate: 3085 passed; ruff + format clean; `mypy .` clean; `mypy --strict` prod 0/47; xenon exit 0; radon confirms both targets now rank A (helpers top out at B8). Merged ff-only → master `fb9ca0b`, pushed. **The architecture review is now fully closed — no follow-ups remain.**
