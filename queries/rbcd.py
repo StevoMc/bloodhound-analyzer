@@ -20,7 +20,9 @@ _PRIV_GROUP_CLAUSE = " OR ".join(f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_N
 _NOISE_EXCLUDE_CLAUSE = " AND ".join(f'NOT m.name =~ "{n}"' for n in BUILTIN_NOISE_NAMES_RE)
 
 
-def _object_ids(source_objectid: object, target_objectid: object) -> dict[str, str] | None:
+def _object_ids(
+    source_objectid: object, target_objectid: object, relation: object = None
+) -> dict[str, str] | None:
     """Carry each end's ``objectid`` into the structured record.
 
     ``name`` is not a key on this graph: 97 nodes share ``WRAITH@WRAITH.CORP``,
@@ -35,6 +37,10 @@ def _object_ids(source_objectid: object, target_objectid: object) -> dict[str, s
         for key, value in (
             ("source_objectid", source_objectid),
             ("target_objectid", target_objectid),
+            # relation discriminates the several distinct control edges a source
+            # may hold over one target (WriteOwner vs WriteDacl vs GenericAll):
+            # without it they collapse onto one fingerprint (source+target only).
+            ("relation", relation),
         )
         if value is not None
     }
@@ -113,7 +119,7 @@ class RBCDQuery(BaseQuery):
             # impersonate any principal to the target.
             severity="high",
             detail="AllowedToAct",
-            extra=_object_ids(row[4], row[5]),
+            extra=_object_ids(row[4], row[5], relation="AllowedToAct"),
             increment=False,
         )
 
@@ -145,6 +151,6 @@ class RBCDQuery(BaseQuery):
             # configured yet, unlike the "abuse" section above.
             severity="info",
             detail=str(rel_type) if rel_type else "",
-            extra=_object_ids(row[5], row[6]),
+            extra=_object_ids(row[5], row[6], relation=rel_type),
             increment=False,
         )

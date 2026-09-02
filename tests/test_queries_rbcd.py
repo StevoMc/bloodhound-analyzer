@@ -121,7 +121,7 @@ def test_a_null_object_id_is_omitted_not_written_as_the_word_none(run_query_clas
     _, sink, _ = run_query_class(RBCDQuery, [], [(*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, None)])
 
     (finding,) = sink.all()
-    assert finding.extra == {"source_objectid": CERT_PUBLISHERS_SID}
+    assert finding.extra == {"source_objectid": CERT_PUBLISHERS_SID, "relation": "GenericAll"}
 
 
 def test_a_non_string_object_id_still_reaches_the_reports(run_query_class):
