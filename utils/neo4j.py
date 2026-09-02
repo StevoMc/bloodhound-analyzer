@@ -177,14 +177,7 @@ class Neo4jConnection:
                 any argument is missing or out of range. ``Neo4jAuthError``,
                 ``Neo4jProtocolError`` and ``Neo4jNetworkError`` narrow it.
         """
-        if not bolt_url or not username or not password:
-            raise Neo4jConnectionError("bolt_url, username, and password are required")
-        if max_retries < 1:
-            # range(0) used to leave a connection object with _driver=None and no
-            # exception, so every later query silently returned no findings.
-            raise Neo4jConnectionError(f"max_retries must be >= 1, got {max_retries}")
-        if connect_timeout <= 0:
-            raise Neo4jConnectionError(f"connect_timeout must be > 0, got {connect_timeout}")
+        self._validate_init_args(bolt_url, username, password, max_retries, connect_timeout)
 
         self._driver: Any = None
         self.max_retries = max_retries
@@ -197,11 +190,44 @@ class Neo4jConnection:
         # a clean domain's shape, so without this the containment leaves no
         # trace anywhere an operator can reach.
         self.last_statement_error: tuple[str, str] | None = None
-        # Every message built below uses this form; the raw URL may embed the
-        # password as userinfo and must never reach a log or an exception. Both
-        # credentials this connection knows are handed over, because locating a
-        # userinfo span by value is the only way to find one whose password
-        # contains "/" — no parse of the URL can see it.
+
+        safe_url, driver_url, secrets_for_mask = self._prepare_driver_url(bolt_url, password)
+        # Kept for run_query, which formats third-party text the same way.
+        self._secrets = secrets_for_mask
+
+        self._driver = self._connect_with_retry(
+            driver_url, username, password, safe_url=safe_url, preflight=preflight
+        )
+
+    @staticmethod
+    def _validate_init_args(
+        bolt_url: str,
+        username: str,
+        password: str,
+        max_retries: int,
+        connect_timeout: float,
+    ) -> None:
+        """Raise the exact, load-bearing message for each invalid constructor arg."""
+        if not bolt_url or not username or not password:
+            raise Neo4jConnectionError("bolt_url, username, and password are required")
+        if max_retries < 1:
+            # range(0) used to leave a connection object with _driver=None and no
+            # exception, so every later query silently returned no findings.
+            raise Neo4jConnectionError(f"max_retries must be >= 1, got {max_retries}")
+        if connect_timeout <= 0:
+            raise Neo4jConnectionError(f"connect_timeout must be > 0, got {connect_timeout}")
+
+    @staticmethod
+    def _prepare_driver_url(bolt_url: str, password: str) -> tuple[str, str, tuple[str, ...]]:
+        """Derive the loggable URL, the driver-facing URL, and the mask secrets.
+
+        Returns ``(safe_url, driver_url, secrets_for_mask)``. Every message built
+        from these uses this form; the raw URL may embed the password as userinfo
+        and must never reach a log or an exception. Both credentials this
+        connection knows are handed over, because locating a userinfo span by
+        value is the only way to find one whose password contains "/" — no parse
+        of the URL can see it.
+        """
         secrets = (password, userinfo_password(bolt_url))
         safe_url = sanitize_url(bolt_url, secrets) or MASK
         # The URL handed to the driver carries no userinfo: the official driver
@@ -210,20 +236,37 @@ class Neo4jConnection:
         # cannot be located (an ambiguous shape ``cli`` already refuses) falls
         # back to the raw value, where the driver's own rejection classifies it.
         driver_url = sanitize_url(bolt_url, secrets) or bolt_url
-        # Kept for run_query, which formats third-party text the same way.
-        self._secrets = tuple(dict.fromkeys(s for s in secrets if maskable(s)))
+        secrets_for_mask = tuple(dict.fromkeys(s for s in secrets if maskable(s)))
+        return safe_url, driver_url, secrets_for_mask
 
-        for attempt in range(1, max_retries + 1):
+    def _connect_with_retry(
+        self,
+        driver_url: str,
+        username: str,
+        password: str,
+        *,
+        safe_url: str,
+        preflight: bool,
+    ) -> Any:
+        """Run the connect-with-retry loop and return the connected driver.
+
+        Only a ``Neo4jNetworkError`` short of the last attempt retries — the
+        lockout-avoidance invariant this class exists to keep: retrying a
+        rejected password walks the account into a lockout, and retrying a
+        protocol mismatch is pure delay. Every other failure, and the final
+        attempt of any kind, raises the classified error instead.
+        """
+        for attempt in range(1, self.max_retries + 1):
             driver = None
             try:
-                logger.debug(f"Attempting Neo4j connection (attempt {attempt}/{max_retries})")
+                logger.debug(f"Attempting Neo4j connection (attempt {attempt}/{self.max_retries})")
                 driver = GraphDatabase.driver(
                     driver_url,
                     auth=(username, password),
-                    connection_timeout=connect_timeout,
+                    connection_timeout=self.connect_timeout,
                     # Bounds the Bolt handshake read against a silent peer at
                     # ``connect_timeout`` instead of the driver's 60s default.
-                    connection_acquisition_timeout=connect_timeout,
+                    connection_acquisition_timeout=self.connect_timeout,
                 )
                 if preflight:
                     driver.verify_connectivity()
@@ -237,10 +280,10 @@ class Neo4jConnection:
                 # Only a reachability failure can come good on a retry. Retrying
                 # a rejected password walks the account into a lockout, and
                 # retrying a protocol mismatch is pure delay.
-                if error_cls is Neo4jNetworkError and attempt < max_retries:
+                if error_cls is Neo4jNetworkError and attempt < self.max_retries:
                     wait_time = 2 ** (attempt - 1)  # Exponential backoff
                     logger.warning(
-                        f"Connection failed (attempt {attempt}/{max_retries}), "
+                        f"Connection failed (attempt {attempt}/{self.max_retries}), "
                         f"retrying in {wait_time}s: {detail}"
                     )
                     sleep(wait_time)
@@ -252,9 +295,11 @@ class Neo4jConnection:
                 logger.error(error_msg)
                 raise error_cls(error_msg) from e
             else:
-                self._driver = driver
                 logger.info(f"Successfully connected to Neo4j at {safe_url}")
-                return
+                return driver
+        # Unreachable: max_retries >= 1 (validated above), so the loop body
+        # always either raises or returns on its final iteration.
+        raise AssertionError("unreachable: the retry loop always returns or raises")
 
     def close(self) -> None:
         """Close the driver opened by the constructor. Idempotent.

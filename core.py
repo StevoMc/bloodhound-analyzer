@@ -558,6 +558,33 @@ class BloodHoundAnalyzer:
         report = self.summary_data()
 
         print_title("Summary")
+        self._print_scope_and_errors(report)
+        if not report.queries:
+            print("[+] No findings recorded.")
+            return
+
+        # report.queries is already sorted by severity rank, so iterating the
+        # tiers most-severe-first and emitting each tier's rows presents the run
+        # grouped Critical -> Informational. Rows below --min-severity are held
+        # back from the screen; ``hidden`` counts them so the operator is told a
+        # filter is in effect rather than shown a silently short list.
+        threshold = (
+            SEVERITY_ORDER.index(min_severity)
+            if min_severity in SEVERITY_ORDER
+            else len(SEVERITY_ORDER)
+        )
+        hidden = self._print_tier_rows(report, threshold)
+        self._print_totals(report, hidden=hidden, min_severity=min_severity)
+
+    # ------------------------------------------------------------------
+    def _print_scope_and_errors(self, report: ReportSummary) -> None:
+        """Print the scope banner and the incomplete-run error block.
+
+        Split out of :meth:`print_summary` as one cohesive "what's wrong with
+        this run" section, printed — in this order — before anything about the
+        findings themselves: the scope banner (if the filter did not cleanly
+        match) then the error block (if any query failed).
+        """
         if self.domain_filter_state not in (SCOPE_UNFILTERED, SCOPE_MATCHED):
             # Repeated here, not only where the probe ran: the warning is
             # seventeen query sections above this line, and "[+] No findings
@@ -576,20 +603,15 @@ class BloodHoundAnalyzer:
             for err in errors:
                 print(f"  {C.RED}!{C.RESET} {err.query} [{err.kind}]: {err.message}")
             print()
-        if not report.queries:
-            print("[+] No findings recorded.")
-            return
 
-        # report.queries is already sorted by severity rank, so iterating the
-        # tiers most-severe-first and emitting each tier's rows presents the run
-        # grouped Critical -> Informational. Rows below --min-severity are held
-        # back from the screen; ``hidden`` counts them so the operator is told a
-        # filter is in effect rather than shown a silently short list.
-        threshold = (
-            SEVERITY_ORDER.index(min_severity)
-            if min_severity in SEVERITY_ORDER
-            else len(SEVERITY_ORDER)
-        )
+    # ------------------------------------------------------------------
+    def _print_tier_rows(self, report: ReportSummary, threshold: int) -> int:
+        """Print each severity tier's rows, Critical -> Informational.
+
+        Rows in a tier ranked below ``threshold`` (a :data:`SEVERITY_ORDER`
+        index) are counted into the returned ``hidden`` total instead of being
+        printed — a display-only filter that never touches ``report`` itself.
+        """
         hidden = 0
         for rank, tier in enumerate(SEVERITY_ORDER):
             tier_rows = [r for r in report.queries if r.severity == tier]
@@ -602,6 +624,16 @@ class BloodHoundAnalyzer:
             label = tier.upper()
             for row in tier_rows:
                 print(f"  {color}{label:<8}{C.RESET}  {row.query:<28} {row.count:>4} finding(s)")
+        return hidden
+
+    # ------------------------------------------------------------------
+    def _print_totals(self, report: ReportSummary, *, hidden: int, min_severity: str) -> None:
+        """Print the hidden-count note (if any) and the always-true totals line.
+
+        Totals are the run's truth and are never subject to --min-severity:
+        critical and informational are always named (the exit-code contract
+        the operator reads), and the middle tiers are appended when non-zero.
+        """
         if hidden:
             print(
                 f"  {C.GRAY}({hidden} finding(s) below --min-severity "
@@ -609,9 +641,6 @@ class BloodHoundAnalyzer:
                 f"unaffected){C.RESET}"
             )
         print()
-        # Totals are the run's truth and are never subject to --min-severity:
-        # critical and informational are always named (the exit-code contract
-        # the operator reads), and the middle tiers are appended when non-zero.
         parts = [f"{C.RED}{report.critical_total} critical{C.RESET}"]
         for tier, word in (("high", "high"), ("medium", "medium"), ("low", "low")):
             n = report.severity_totals()[tier]
