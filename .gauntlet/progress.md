@@ -1160,3 +1160,24 @@ Live re-audit: total **466 → 460**; acl 187 → 181 (6 tier-0-source tautologi
 Admins, Cert Publishers, T0_ADMINS no longer flagged as attacking sources); tagged Exchange/DnsAdmins now
 excluded by tag (locale-proof); critical_total 37 unchanged; reconcile holds; 0 leak; master untouched
 (`bca2340`). Suite 3069 → **3074**; ruff/mypy clean; D9 intact.
+
+## Architecture-review backlog — M1/M2/L2/L4/L7 (2026-09-02)
+
+Follows the 2026-09-02 architecture review (15-agent workflow `wf_14840cc4-a19`, verdict **A-**, no rework needed,
+report artifact `a5db5c24`). User picked five backlog items to implement in one gauntlet loop; for M2 chose FULL
+strict over the bounded ratchet. Builder (`wf_19b74ac1-3c8`, uncommitted) → blind critic (mutation proofs, OVERALL
+PASS) → orchestrator independent re-verify + live parity gate. All five behavior-preserving.
+
+| Item | Change |
+| --- | --- |
+| **M1** | `main()` (radon CC=D21) → thin orchestrator + annotated `_RunConfig` / `_run_analysis_within` / `_finalize_run`; register-secret-before-logging, redact-before-transcript, and the 0/1/2/3 exit map preserved |
+| **M2** | prod `mypy --strict` **46 → 0**; `strict=true` in pyproject with a bounded `tests.*` carve-out (untyped-def family only) + an `implicit_reexport` carve-out for 6 prod modules (test monkeypatch reach-through); `Row = Sequence[Any]` on ~15 handlers (real alias, not `Any`) |
+| **L2** | TYPE_CHECKING `Capturable` Protocol types formatting.py's ContextVar/getattr capture bridge; no cycle, no runtime change |
+| **L4** | rbcd + unconstrained_delegation route the sink push through `capture_finding` (single source of truth); `adcs._emit_principal` roll-up DELIBERATELY left (records `increment=True` + dedups OWNED flag — collapsing would change count/flags) |
+| **L7** | `_DOMAIN_FILTER_RE` (a baseline defence, was duplicated cli.py + queries/base.py) single-sourced to `queries.constants.DOMAIN_FILTER_RE`; byte-identical pattern, both `.fullmatch`; identity + trailing-newline regression test so it cannot drift |
+
+Live parity gate (`bhqc -H --no-limit` on the BHCE ref forest): branch vs master findings **byte-identical** —
+**460** findings, severity summary equal (37 crit / 176 high / 24 med / 109 low / 114 info), all 21 per-query
+counts equal; **0 credential leak**. Offline gate re-run by the orchestrator: suite 3074 → **3078** (+4 pins);
+ruff + ruff format clean; `mypy .` clean; `mypy --strict` prod 0/46; D9 intact. Merged ff-only → master
+`c7ae112`, pushed. Backlog remaining (not started): L1, L3, L5, L6, L8, L9, L10.
