@@ -13,6 +13,7 @@ from queries.base import BaseQuery
 from utils.colors import C
 from utils.findings import (
     SCOPE_MATCHED,
+    SCOPE_STUB_ONLY,
     SCOPE_UNCOLLECTED,
     SCOPE_UNFILTERED,
     SCOPE_UNKNOWN,
@@ -167,6 +168,21 @@ class BloodHoundAnalyzer:
     _COLLECTED_DOMAIN_QUERY = (
         "MATCH (n) WHERE n.domain IS NOT NULL RETURN DISTINCT n.domain ORDER BY n.domain ASC"
     )
+    # ...but "some node carries this domain value" is still not "the detections
+    # can see something here": a collection of a *sibling* domain drags in that
+    # domain's cross-domain reference stubs (an ``ENTERPRISE DOMAIN
+    # CONTROLLERS@<domain>`` Group, foreign security principals), and every
+    # detection selects :User/:Computer. Measured on the reference forest,
+    # ``phantom.corp`` and ``wraith.corp`` hold exactly one such Group node and
+    # zero users/computers each, so the broad probe above reported them
+    # collected, matched and exit 0 over an all-zero Statistics table — a false
+    # clean. This is the single source of truth for "has analyzable objects",
+    # asked by both ``check_domain_scope`` and ``list_domains`` so the listing
+    # and ``-d`` can never disagree. A literal constant: nothing interpolated.
+    _ANALYZABLE_DOMAIN_QUERY = (
+        "MATCH (n) WHERE (n:User OR n:Computer) AND n.domain IS NOT NULL "
+        "RETURN DISTINCT n.domain ORDER BY n.domain ASC"
+    )
 
     @staticmethod
     def _domain_name(row: Any, key: str = "d.name") -> Any:
@@ -223,12 +239,21 @@ class BloodHoundAnalyzer:
         spellings there that exit 0 — advice that could not resolve the warning
         that produced it.
 
+        The marker is decided by :attr:`_ANALYZABLE_DOMAIN_QUERY`, the same
+        predicate ``check_domain_scope`` matches on, so the listing and ``-d``
+        cannot disagree: a domain present only as cross-domain reference stubs
+        printed here unmarked while ``-d`` called it matched, and that pair is
+        how the false clean was reported. The two empty answers are marked
+        apart because they mean different things — a domain whose only nodes
+        are reference stubs, versus a :Domain node with nothing collected.
+
         Returns ``False`` when the listing could not be produced, so ``main``
         can exit non-zero: swallowing the failure and returning normally made
         ``--list-domains`` exit 0 against a dead connection.
         """
         print_title("Enumerating domains")
         try:
+            analyzable = self._domain_values(self._ANALYZABLE_DOMAIN_QUERY, "n.domain")
             collected = self._domain_values(self._COLLECTED_DOMAIN_QUERY, "n.domain")
             named = self._domain_values(self._DOMAIN_NAME_QUERY, "d.name")
         except Exception as exc:  # noqa: BLE001
@@ -241,7 +266,12 @@ class BloodHoundAnalyzer:
             return True
 
         for domain_name in sorted(collected | named):
-            note = "" if domain_name in collected else "  (no collected objects)"
+            if domain_name in analyzable:
+                note = ""
+            elif domain_name in collected:
+                note = "  (no collected users/computers)"
+            else:
+                note = "  (no collected objects)"
             print(f"[+] Domain name: {C.GREEN}{domain_name}{C.RESET}{note}")
         return True
 
@@ -249,20 +279,35 @@ class BloodHoundAnalyzer:
     def check_domain_scope(self) -> str:
         """Classify what ``--domain`` actually selected.
 
-        A typo, the wrong case, a domain the collector never visited and a real
-        clean domain are otherwise the same observation: zero findings and
-        exit 0. The property namespace decides whether the run saw anything at
-        all; the :Domain names only decide which of the two empty answers to
-        give, and are asked for only when the first probe missed. The values are
-        compared in Python, never interpolated into Cypher, so this probe adds
-        no injection surface.
+        A typo, the wrong case, a domain the collector never visited, a domain
+        that exists here only as another domain's cross-domain reference stubs,
+        and a real clean domain are otherwise the same observation: zero
+        findings and exit 0. The probes are asked cheapest-decision first and
+        each is asked only when the one before it missed:
+
+        * :attr:`_ANALYZABLE_DOMAIN_QUERY` — the only ``matched`` answer, because
+          it is the population every detection actually selects from;
+        * :attr:`_COLLECTED_DOMAIN_QUERY` — nodes carry the value but none is a
+          user or a computer: ``stub_only``, an empty scope with an exit 3;
+        * :attr:`_DOMAIN_NAME_QUERY` — the :Domain names only decide which of
+          the two *remaining* empty answers to give.
+
+        The values are compared in Python, never interpolated into Cypher, so
+        this probe adds no injection surface.
         """
         if not self.domain_filter:
             return SCOPE_UNFILTERED
         try:
-            if self.domain_filter in self._domain_values(self._COLLECTED_DOMAIN_QUERY, "n.domain"):
+            if self.domain_filter in self._domain_values(self._ANALYZABLE_DOMAIN_QUERY, "n.domain"):
                 return SCOPE_MATCHED
-            named = self._domain_values(self._DOMAIN_NAME_QUERY, "d.name")
+            # Asked before the :Domain lookup: the reference forest's stub-only
+            # domains have no :Domain node at all, so asking that first files
+            # them as ``unknown`` — "check your spelling" over a name that is
+            # spelled right.
+            stub = self.domain_filter in self._domain_values(
+                self._COLLECTED_DOMAIN_QUERY, "n.domain"
+            )
+            named = () if stub else self._domain_values(self._DOMAIN_NAME_QUERY, "d.name")
         except Exception as exc:  # noqa: BLE001
             # "The queries that follow surface the same fault" is false for a
             # fault only the probe hits, and the probe is the run's heaviest
@@ -283,7 +328,10 @@ class BloodHoundAnalyzer:
             )
             logger.warning("Could not verify the domain filter: %s", exc)
             return SCOPE_UNVERIFIED
-        state = SCOPE_UNCOLLECTED if self.domain_filter in named else SCOPE_UNKNOWN
+        if stub:
+            state = SCOPE_STUB_ONLY
+        else:
+            state = SCOPE_UNCOLLECTED if self.domain_filter in named else SCOPE_UNKNOWN
         self._print_scope_banner(state)
         logger.warning("Domain filter %r resolved to scope state %r", self.domain_filter, state)
         return state

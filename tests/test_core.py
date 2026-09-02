@@ -595,14 +595,26 @@ def test_list_domains_returns_true_for_a_genuinely_empty_database(fake_connectio
 # ---------------------------------------------------------------------------
 
 
-def _two_namespaces(collected: list[str | None], named: list[str | None]):
-    """Answer the collected-property probe and the :Domain-name probe apart.
+def _two_namespaces(
+    collected: list[str | None],
+    named: list[str | None],
+    analyzable: list[str | None] | None = None,
+):
+    """Answer the three probes apart.
 
-    The whole of Wave 3 HIGH 2 is that these two are different sets, so a fake
-    that returns one list for every query cannot express the bug being fixed.
+    The whole of Wave 3 HIGH 2 is that the ``domain``-property and :Domain-name
+    sets are different sets, so a fake that returns one list for every query
+    cannot express the bug being fixed. ``analyzable`` is the third: the
+    :User/:Computer subset of ``collected``, which is what actually decides a
+    match. It defaults to ``collected`` — every collected domain also holds
+    analyzable objects — so a case that is not about stub-only domains reads
+    exactly as it did before that distinction existed.
     """
+    users = collected if analyzable is None else analyzable
 
     def answer(query: str, *_a, **_kw):
+        if query == core.BloodHoundAnalyzer._ANALYZABLE_DOMAIN_QUERY:
+            return [[name] for name in users]
         if query == core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY:
             return [[name] for name in collected]
         return [[name] for name in named]
@@ -646,6 +658,152 @@ def test_a_domain_node_with_no_collected_objects_is_not_a_match(fake_connection,
     assert "NO MATCH" not in out
 
 
+def test_a_domain_of_nothing_but_reference_stubs_is_not_a_match(fake_connection, capsys):
+    """OBS 5, the engagement report, at its source. ``phantom.corp`` exists on
+    the reference forest only as a single ``ENTERPRISE DOMAIN
+    CONTROLLERS@PHANTOM.CORP`` Group — a cross-domain reference stub a sibling
+    domain's collection dragged in — with zero users and zero computers. It
+    carries a ``domain`` property, so the broad "any node with a .domain" probe
+    called it matched: exit 0 and "[+] No findings recorded." over a domain
+    nothing had ever been collected for, which is the false clean.
+
+    It has no :Domain node either, so the stub check must be asked *before* the
+    :Domain lookup or the answer is ``unknown`` — "check your spelling" over a
+    name that is spelled right.
+    """
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP", "phantom.corp"],
+        named=["WRAITH.CORP"],
+        analyzable=["WRAITH.CORP"],
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="phantom.corp"
+    )
+
+    state = analyzer.check_domain_scope()
+
+    assert state == findings.SCOPE_STUB_ONLY
+    assert core.RunMeta(domain_filter_state=state).domain_filter_matched is False
+    out = capsys.readouterr().out
+    assert "NO ANALYZABLE OBJECTS" in out
+    assert "phantom.corp" in out
+    assert "not a clean domain" in out
+    # ...and it is neither of the two empty answers that already existed.
+    assert "NO MATCH" not in out
+    assert "NO OBJECTS COLLECTED" not in out
+
+
+def test_a_domain_stub_only_in_the_property_namespace_is_never_exit_zero(
+    fake_connection, monkeypatch
+):
+    """The exit code is the whole point of OBS 5: the operator's evidence that
+    the run said nothing about the domain they named. Pinned through the same
+    ``RunMeta`` -> ``main._exit_code_for`` channel a real run uses, because the
+    state alone is only a string until something refuses to certify on it."""
+    import argparse
+
+    import main
+
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["phantom.corp"], named=[], analyzable=[]
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="phantom.corp"
+    )
+    _stub_executes(analyzer, monkeypatch)
+
+    analyzer.run_analysis(heavy=False)
+    report = analyzer.summary_data(meta=core.RunMeta())
+
+    assert analyzer.domain_filter_state == findings.SCOPE_STUB_ONLY
+    assert report.scope_state == findings.SCOPE_STUB_ONLY
+    assert report.scope_matched is False
+    # Nothing failed — the run is complete, it just looked at an empty scope.
+    assert report.complete is True
+    assert main._exit_code_for(argparse.Namespace(fail_on="critical"), report) == 3
+
+
+def test_a_domain_with_users_or_computers_still_matches_and_can_exit_zero(
+    fake_connection, monkeypatch
+):
+    """The counterweight, and the half a too-eager fix breaks: a domain that
+    does hold collected users/computers must still be ``matched`` and must still
+    be able to certify a clean 0."""
+    import argparse
+
+    import main
+
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP", "phantom.corp"],
+        named=["WRAITH.CORP"],
+        analyzable=["WRAITH.CORP"],
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+    _stub_executes(analyzer, monkeypatch)
+
+    analyzer.run_analysis(heavy=False)
+    report = analyzer.summary_data(meta=core.RunMeta())
+
+    assert analyzer.domain_filter_state == findings.SCOPE_MATCHED
+    assert report.scope_matched is True
+    assert main._exit_code_for(argparse.Namespace(fail_on="critical"), report) == 0
+
+
+def test_the_analyzable_probe_statement_is_what_the_run_needs_it_to_be():
+    """Structural, for the same reason its two siblings are pinned structurally:
+    the label filter and the ``DISTINCT`` are the *server's* semantics and
+    nothing in this process can observe them, yet this statement is the one that
+    decides whether ``--domain`` matched at all.
+
+    * without ``n:User OR n:Computer`` it is the broad probe again, and every
+      stub-only domain goes back to reporting a false clean;
+    * without ``DISTINCT`` the heaviest unbounded statement of the run returns a
+      row per node instead of a row per domain.
+    """
+    analyzable = core.BloodHoundAnalyzer._ANALYZABLE_DOMAIN_QUERY
+
+    assert "(n:User OR n:Computer)" in analyzable
+    assert "n.domain IS NOT NULL" in analyzable
+    assert "RETURN DISTINCT n.domain" in analyzable
+    # One predicate, one source of truth: the listing marker and the scope
+    # verdict must be the same question, or they can disagree — and that
+    # disagreement is exactly what the engagement reported.
+    assert analyzable != core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY
+
+
+def test_list_domains_marks_a_stub_only_domain_apart_from_both_others(fake_connection, capsys):
+    """The listing is where the banner sends the operator, so it must tell the
+    three apart: a domain with analyzable objects (no marker), one that is only
+    cross-domain reference stubs, and a :Domain node with nothing collected.
+    Marking the first two the same way is the divergence OBS 5 reported —
+    ``-d phantom.corp`` exited 0 while this listing showed it as collected.
+    """
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP", "phantom.corp"],
+        named=["WRAITH.CORP", "CHILD.WRAITH.CORP"],
+        analyzable=["WRAITH.CORP"],
+    )
+
+    assert _analyzer().list_domains() is True
+
+    import re
+
+    printed = [
+        re.sub(r"\033\[[0-9;]*m", "", line)
+        for line in capsys.readouterr().out.splitlines()
+        if "Domain name: " in line
+    ]
+    lines = {line.split("Domain name: ")[1].split("  (")[0]: line for line in printed}
+    assert set(lines) == {"WRAITH.CORP", "phantom.corp", "CHILD.WRAITH.CORP"}
+    assert "(no collected" not in lines["WRAITH.CORP"]
+    assert "(no collected users/computers)" in lines["phantom.corp"]
+    assert "(no collected objects)" in lines["CHILD.WRAITH.CORP"]
+    # The two empty answers do not read as each other.
+    assert "(no collected objects)" not in lines["phantom.corp"]
+
+
 def test_a_domain_value_with_no_domain_node_is_still_a_match(fake_connection, capsys):
     """The converse, also measured: ``wraith.corp`` has no :Domain node and one
     live principal carrying it, so every query can select that principal. Round
@@ -665,6 +823,11 @@ def test_the_probe_asks_the_namespace_the_queries_filter_on(fake_connection):
     """``queries/base.py`` builds ``{domain: "<value>"}`` — a node *property*.
     A probe that asks ``MATCH (d:Domain) RETURN d.name`` answers for a different
     set of nodes, and the first question asked must be the deciding one.
+
+    The deciding question is now the :User/:Computer subset of that property
+    namespace: "some node carries this value" is not "a detection can see
+    something here" (see the stub-only tests below), and a match must be nothing
+    weaker than the population the detections select from.
     """
     fake_connection.run_query.side_effect = _two_namespaces(
         collected=["WRAITH.CORP"], named=["WRAITH.CORP"]
@@ -676,8 +839,8 @@ def test_the_probe_asks_the_namespace_the_queries_filter_on(fake_connection):
     assert analyzer.check_domain_scope() == findings.SCOPE_MATCHED
 
     asked = [call.args[0] for call in fake_connection.run_query.call_args_list]
-    assert asked == [core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY]
-    assert "n.domain" in core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY
+    assert asked == [core.BloodHoundAnalyzer._ANALYZABLE_DOMAIN_QUERY]
+    assert "n.domain" in core.BloodHoundAnalyzer._ANALYZABLE_DOMAIN_QUERY
 
 
 def test_a_matching_domain_filter_is_silent(fake_connection, capsys):
@@ -889,6 +1052,7 @@ def test_the_domain_probe_interpolates_nothing_into_cypher(fake_connection):
         assert sent in (
             core.BloodHoundAnalyzer._DOMAIN_NAME_QUERY,
             core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY,
+            core.BloodHoundAnalyzer._ANALYZABLE_DOMAIN_QUERY,
         )
         assert "WRAITH" not in sent
 
@@ -944,8 +1108,11 @@ def test_each_probe_reads_the_column_its_own_statement_returns(fake_connection):
             bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
         )
 
-    fake_connection.run_query.side_effect = only(core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY)
+    fake_connection.run_query.side_effect = only(core.BloodHoundAnalyzer._ANALYZABLE_DOMAIN_QUERY)
     assert analyzer().check_domain_scope() == findings.SCOPE_MATCHED
+
+    fake_connection.run_query.side_effect = only(core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY)
+    assert analyzer().check_domain_scope() == findings.SCOPE_STUB_ONLY
 
     fake_connection.run_query.side_effect = only(core.BloodHoundAnalyzer._DOMAIN_NAME_QUERY)
     assert analyzer().check_domain_scope() == findings.SCOPE_UNCOLLECTED
@@ -999,7 +1166,10 @@ def test_the_probe_reads_mapping_shaped_driver_rows(fake_connection, capsys):
     """
 
     def answer(query: str, *_a, **_kw):
-        if query == core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY:
+        if query in (
+            core.BloodHoundAnalyzer._ANALYZABLE_DOMAIN_QUERY,
+            core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY,
+        ):
             return [{"n.domain": "WRAITH.CORP"}]
         return [{"d.name": "WRAITH.CORP"}]
 

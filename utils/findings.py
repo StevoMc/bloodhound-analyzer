@@ -154,7 +154,14 @@ SCHEMA_VERSION = 3
 # never collected has a :Domain node and no objects, and a principal recorded
 # under a differently-cased domain value has objects and no :Domain node.
 SCOPE_UNFILTERED = "unfiltered"  # no --domain: the whole graph is in scope
-SCOPE_MATCHED = "matched"  # objects carry this domain value; queries see them
+SCOPE_MATCHED = "matched"  # analyzable objects carry this domain value
+# Nodes carry the value, but none of them is a :User or a :Computer — the domain
+# is present only as the cross-domain reference stubs a collection of a *sibling*
+# domain drags in (an ``ENTERPRISE DOMAIN CONTROLLERS@<domain>`` Group, a foreign
+# security principal). Every detection selects users/computers, so the run sees
+# nothing; before this state existed the broad "any node with a .domain" probe
+# read those stubs as collected and exited 0 over an all-zero table.
+SCOPE_STUB_ONLY = "stub_only"
 SCOPE_UNCOLLECTED = "uncollected"  # a :Domain node exists, but nothing was collected for it
 SCOPE_UNKNOWN = "unknown"  # neither namespace has it: a typo or a wrong case
 SCOPE_UNVERIFIED = "unverified"  # the probe itself could not run
@@ -179,6 +186,13 @@ _SCOPE_PROSE: dict[str, tuple[str, str]] = {
     SCOPE_MATCHED: (
         "matched",
         "--domain {scope} selected collected objects in this database.",
+    ),
+    SCOPE_STUB_ONLY: (
+        "NO ANALYZABLE OBJECTS",
+        "--domain {scope} names a domain present in this database only as "
+        "cross-domain references (trust stubs / well-known principals), with no "
+        "collected users or computers, so these totals describe an empty scope, "
+        "not a clean domain.",
     ),
     SCOPE_UNCOLLECTED: (
         "NO OBJECTS COLLECTED",
