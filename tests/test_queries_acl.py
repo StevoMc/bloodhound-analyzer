@@ -14,7 +14,7 @@ from __future__ import annotations
 import pytest
 
 from queries.acl_analysis import ACLAnalysisQuery, _is_high_severity_edge
-from queries.constants import CRITICAL_ACL_EDGES, OWNED_TAG_LABEL
+from queries.constants import CRITICAL_ACL_EDGES, OWNED_TAG_LABEL, WELL_KNOWN_NOISE_SID_RE
 from tests.conftest import neo4j_record
 
 
@@ -660,3 +660,31 @@ def test_both_owned_columns_recognise_the_ce_tag_owned_label(run_query_class):
         assert f"({alias}:{OWNED_TAG_LABEL} OR coalesce({alias}.owned, false) = true)" in group_q
     for alias in ("u1", "u2"):
         assert f"({alias}:{OWNED_TAG_LABEL} OR coalesce({alias}.owned, false) = true)" in user_q
+
+
+def test_the_target_exclusion_carries_the_locale_independent_sid_backstop(run_query_class):
+    """The English name list only fires on an English graph, so each section's
+    target is ALSO excluded by its unforgeable ``objectid`` SID suffix — the
+    key a localized (German) DC cannot defeat by translating ``name``.
+
+    The group section keys the target ``u``; the user section keys ``u2`` (the
+    ``u.name -> u2.name`` name-clause .replace cannot rewrite ``objectid``, so
+    the SID exclusion is a separate per-alias predicate). Dropping either
+    ``NOT (coalesce(<alias>.objectid ...))`` fails here.
+    """
+    _, _, connection = run_query_class(ACLAnalysisQuery, [], [])
+    group_q, user_q = connection.queries
+
+    assert f'NOT (coalesce(u.objectid, "") =~ "{WELL_KNOWN_NOISE_SID_RE}")' in group_q
+    assert f'NOT (coalesce(u2.objectid, "") =~ "{WELL_KNOWN_NOISE_SID_RE}")' in user_q
+
+
+def test_the_group_source_exclude_uses_the_noise_sid_superset(run_query_class):
+    """The exclude-set-building ``dagroup`` MATCH ORs the noise-SID regex, the
+    superset of the old ``-4/-9/-15`` ``WELL_KNOWN_SIDS_RE`` — so a well-known
+    source group (Everyone / Authenticated Users) is dropped by SID, not name.
+    """
+    _, _, connection = run_query_class(ACLAnalysisQuery, [], [])
+    group_q, _ = connection.queries
+
+    assert f'dagroup.objectid =~ "{WELL_KNOWN_NOISE_SID_RE}"' in group_q
