@@ -1142,3 +1142,21 @@ remain in acl/rbcd; tier_zero_reach 18 / adcs 12 / priv_esc 5 UNCHANGED (label==
 reconcile holds; 0 leak; master untouched (`56f3adb`). Suite 3038 → **3069**; ruff/mypy clean; D9 intact. Commit
 `1084a90`. Non-blocking backlog: the structural `.name→.objectid` guard is coarser than its docstring (per-site
 pins are the real protection); `PRIVILEGED_GROUP_NAMES_RE` (Exchange/DnsAdmins) stays name-based (no fixed RID).
+
+## Exchange/DnsAdmins — tag-backstop the privileged-source exclusion (2026-09-02)
+
+Backlog item from the multi-language work. `PRIVILEGED_GROUP_NAMES_RE` (Exchange groups + DnsAdmins) excluded
+these as already-privileged SOURCE groups by NAME — locale-fragile, and unavoidable for these product-installer
+groups (no fixed well-known RID). Verified live: DnsAdmins / Exchange Windows Permissions / Exchange Trusted
+Subsystem / Exchange-Admins ARE `:Tag_Tier_Zero`; Organization Management + Exchange Servers are NOT.
+
+Fix (`2bc44c2`, user chose the tag-backstop over document-only): OR the CE-native `_is_tier0(alias)` predicate
+(`:Tag_Tier_Zero` OR system_tags OR DA-RID) into each privileged-source exclusion — `_PRIV_GROUP_CLAUSE` (g1)
+in acl/rbcd/dcsync and `_GROUP_EXCLUDE_CLAUSE` (dagroup) in acl. D9-safe (module constants). Names kept as the
+fallback for the 2 untagged Exchange groups + documenting comment. Verified myself (builder → orchestrator suite
++ live re-audit; no separate critic for this one-clause DRY reuse).
+
+Live re-audit: total **466 → 460**; acl 187 → 181 (6 tier-0-source tautologies dropped — Print Operators, Key
+Admins, Cert Publishers, T0_ADMINS no longer flagged as attacking sources); tagged Exchange/DnsAdmins now
+excluded by tag (locale-proof); critical_total 37 unchanged; reconcile holds; 0 leak; master untouched
+(`bca2340`). Suite 3069 → **3074**; ruff/mypy clean; D9 intact.
