@@ -470,7 +470,12 @@ def test_escalation_flags_are_derived_from_ownership_and_admincount() -> None:
         ADCSEscalationQuery,
         [esc_row(ESC_EDGES[0], admincount=True, g_owned=True, u_owned=True)],
     )
-    assert set(findings[0].flags) == {"OWNED", "AdminCount"}
+    flags = findings[0].flags
+    # Both source and target are OWNED, but "OWNED" must appear exactly once:
+    # a plain concat of source + target flags badged it twice. ``set(...)``
+    # would have masked the duplicate, so assert the raw sequence has none.
+    assert list(flags) == ["OWNED", "AdminCount"]
+    assert len(flags) == len(set(flags))
 
 
 def test_escalation_a_truthy_string_badges_nothing() -> None:
@@ -565,6 +570,26 @@ def test_distinct_source_principals_still_yield_distinct_findings() -> None:
     assert len(findings) == 2
     assert query.finding_count == 2
     assert {f.source for f in findings} == {"ALICE@CORP.LOCAL", "BOB@CORP.LOCAL"}
+
+
+def test_same_display_name_different_objectid_yields_two_findings() -> None:
+    """Forgeable-name lesson: the roll-up keys on the stable ``g.objectid``, not
+    the attacker-controlled display name. Two distinct principals sharing a
+    display name must NOT merge into one finding."""
+    rows = [
+        esc_row("ADCSESC1", g_name="SVC@CORP.LOCAL", g_objectid="S-1-5-21-1-1-1-1201"),
+        esc_row("ADCSESC1", g_name="SVC@CORP.LOCAL", g_objectid="S-1-5-21-1-1-1-1202"),
+    ]
+    query, findings, _ = run(ADCSEscalationQuery, rows)
+
+    assert len(findings) == 2
+    assert query.finding_count == 2
+    assert {f.extra["objectid"] for f in findings} == {
+        "S-1-5-21-1-1-1-1201",
+        "S-1-5-21-1-1-1-1202",
+    }
+    # The display name is preserved on both (identity is the SID, not the name).
+    assert {f.source for f in findings} == {"SVC@CORP.LOCAL"}
 
 
 def test_a_repeated_technique_for_one_principal_is_not_duplicated() -> None:

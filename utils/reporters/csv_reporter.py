@@ -65,6 +65,14 @@ _SCOPE_STATE_SEVERITY = "run_scope_state"
 # already refuse to have.
 _SELECTION_ONLY_SEVERITY = "run_selection_only"
 _SELECTION_SKIP_SEVERITY = "run_selection_skip"
+# Run-level per-tier finding totals, one row per tier plus a ``total`` grand
+# total, under the same reserved-token idiom as the rows above (token in the
+# severity column, key in the query column, count in ``count``). Parity with the
+# meta.json/md/txt totals: every other summary artifact states an authoritative
+# run-level total, so a consumer summing the per-query ``critical..info`` columns
+# — which omit a dropped zero-count query's row — has an explicit figure to
+# cross-check against and cannot silently undercount.
+_TOTALS_SEVERITY = "run_totals"
 _STATUS_KEYS = (
     "complete",
     "truncated",
@@ -195,6 +203,16 @@ class CsvReporter(Reporter):
                 _safe(int(bool(skip_names))),
                 *_EMPTY_TIER_CELLS,
             ]
+        )
+        # Authoritative run-level per-tier totals (from the sink, via
+        # ReportSummary), then the grand total. Tier columns stay blank, as on
+        # every other run-level row.
+        summary_rows += [
+            [_TOTALS_SEVERITY, tier, _safe(count), *_EMPTY_TIER_CELLS]
+            for tier, count in report.severity_totals().items()
+        ]
+        summary_rows.append(
+            [_TOTALS_SEVERITY, "total", _safe(report.total_findings), *_EMPTY_TIER_CELLS]
         )
         summary_rows += [
             [

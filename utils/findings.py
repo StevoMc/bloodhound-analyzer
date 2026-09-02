@@ -49,8 +49,12 @@ class Finding:
 
         Prefers ``extra['objectid']`` when present and truthy: an AD
         objectid (GUID/SID) is unforgeable and stable across a rename or a
-        differently-localized display name. Falls back to the tuple
-        ``(query, source, target, domain)`` otherwise — the only identity
+        differently-localized display name. Identity is then ``(query,
+        objectid)``, not the objectid alone: two different queries that key on
+        the same principal's SID (e.g. ``adcs_escalation`` and
+        ``tier_zero_reach``) are distinct findings, so a consumer deduping by
+        this fingerprint must not collide them into one. Falls back to the
+        tuple ``(query, source, target, domain)`` otherwise — the only identity
         available when no objectid was captured, but attacker-controlled
         NAMES a rename or a DC-locale change can shift out from under a
         consumer diffing two runs. Same lesson as the well-known-group RID
@@ -58,7 +62,7 @@ class Finding:
         """
         objectid = self.extra.get("objectid") if self.extra else None
         if objectid:
-            basis = f"objectid\x1f{objectid}"
+            basis = f"{self.query}\x1fobjectid\x1f{objectid}"
         else:
             basis = "names\x1f" + "\x1f".join((self.query, self.source, self.target, self.domain))
         return hashlib.sha256(basis.encode("utf-8")).hexdigest()
@@ -509,13 +513,15 @@ class ReportSummary:
             )
         )
 
-        # Per-tier totals from the query rows, falling back to a direct scan of
-        # the findings when no rows carried a breakdown (the same guard the two
-        # tiers used before, now generalised to five).
+        # Per-tier totals are authoritative from the actual findings, never
+        # reconstructed from the per-query rows: a query whose ``count`` drifted
+        # from its sink (a record-then-raise handler, or a zero-count row that
+        # gets dropped above) still recorded findings, and summing the surviving
+        # rows would undercount them the moment any other row contributed to the
+        # same tier. ``total_findings`` and the five ``*_total`` fields must
+        # equal the true sink counts. The per-query rows above still carry their
+        # own breakdown into the QuerySummaryRow columns.
         def _tier_total(tier: str) -> int:
-            from_rows = sum(getattr(r, tier) for r in query_rows)
-            if from_rows:
-                return from_rows
             return sum(
                 1
                 for f in all_findings
@@ -557,8 +563,12 @@ class ReportSummary:
         }
         # Backward-compat top-level keys (older tests/consumers may still
         # read ``critical_total`` / ``info_total`` / ``queries`` directly).
+        # ``total`` joins them so a v2 consumer reading only the top level is not
+        # misled into summing two of the five tiers: ``critical_total`` and
+        # ``info_total`` no longer add up to every finding.
         out["critical_total"] = self.critical_total
         out["info_total"] = self.info_total
+        out["total"] = self.total_findings
         out["queries"] = [r.as_dict() for r in self.queries]
         return out
 

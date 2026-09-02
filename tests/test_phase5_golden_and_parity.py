@@ -433,6 +433,36 @@ def test_count_parity_invariant() -> None:
         assert row.count == row.critical + row.info
 
 
+def test_per_tier_totals_are_authoritative_over_dropped_query_rows() -> None:
+    """The run-level per-tier totals count the actual sink findings, never a
+    reconstruction from the surviving per-query rows.
+
+    A query whose passed-in ``count`` drifted to 0 (a record-then-raise
+    handler) still recorded findings in the sink, but its zero-count row is
+    dropped from the per-query table. The old ``if from_rows: return from_rows``
+    shortcut then undercounted the tier the moment another query contributed to
+    it. ``critical_total`` / ``total_findings`` must equal the true sink counts.
+    """
+    findings = [
+        Finding(query="drifted", severity="critical", title="hidden"),
+        Finding(query="normal", severity="critical", title="shown"),
+        Finding(query="q3", severity="info", title="i"),
+    ]
+    summary = ReportSummary.from_counts(
+        rows=[("drifted", "critical", 0), ("normal", "critical", 1), ("q3", "info", 1)],
+        findings=findings,
+    )
+    # The drifted query's row is dropped (count 0)...
+    assert {r.query for r in summary.queries} == {"normal", "q3"}
+    # ...yet the authoritative totals still count its sink finding.
+    assert summary.critical_total == 2
+    assert summary.info_total == 1
+    assert summary.total_findings == 3
+    # Summing the surviving per-query critical columns would undercount (1),
+    # which is exactly why the totals must not be reconstructed from the rows.
+    assert sum(r.critical for r in summary.queries) == 1
+
+
 def test_findings_sorted_critical_first() -> None:
     """Findings emitted by ``from_counts`` must be sorted deterministically."""
     findings = [

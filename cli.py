@@ -413,8 +413,10 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         default="info",
         metavar="LEVEL",
         help=(
-            "hide terminal findings below this tier (default: info = show all). "
-            "Display only: on-disk reports and --fail-on always see every finding."
+            "hide rows below this tier in the end-of-run Summary roll-up "
+            "(default: info = show all); the live per-query finding lines "
+            "printed during the scan are not filtered. Display only: on-disk "
+            "reports and --fail-on always see every finding."
         ),
     )
     # Hidden legacy flag — kept for backward compatibility, deprecated.

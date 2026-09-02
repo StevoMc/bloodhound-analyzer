@@ -152,14 +152,19 @@ class _ADCSQuery(BaseQuery):
 class _EscalationAccumulator:
     """Every ESC* edge seen so far for one source principal.
 
-    One accumulator per distinct source (``g.name``), built while the raw
-    rows stream in and rendered as a single finding once the scan completes —
-    the roll-up that turns ~91 (principal x technique) rows into ~18
-    per-principal findings without losing which techniques fired.
+    One accumulator per distinct source principal, keyed on its stable
+    ``g.objectid`` (SID) — never on ``g.name``, which is an attacker-forgeable
+    display value two distinct principals can share; keying on the name would
+    merge them into one finding (the project's own forgeable-name lesson).
+    ``g_name`` is retained only for the display line. Built while the raw rows
+    stream in and rendered as a single finding once the scan completes — the
+    roll-up that turns ~91 (principal x technique) rows into ~18 per-principal
+    findings without losing which techniques fired.
     """
 
     g_owned: object
     g_objectid: object
+    g_name: str
     techniques: list[str] = field(default_factory=list)
     targets: list[str] = field(default_factory=list)
     target_admincount: bool = False
@@ -237,11 +242,15 @@ class ADCSEscalationQuery(_ADCSQuery):
             u_objectid, g_objectid = row[6], row[7]
             if g_name is None or u_name is None or rel_type is None:
                 raise ValueError("ADCS escalation edge with a null principal or relationship type")
-            acc = principals.get(g_name)
+            # Accumulate per SID, falling back to the name only when the row
+            # carried no objectid: two distinct principals sharing a forged
+            # display name stay two findings.
+            key = str(g_objectid) if g_objectid is not None else str(g_name)
+            acc = principals.get(key)
             if acc is None:
-                acc = _EscalationAccumulator(g_owned=g_owned, g_objectid=g_objectid)
-                principals[g_name] = acc
-                order.append(g_name)
+                acc = _EscalationAccumulator(g_owned=g_owned, g_objectid=g_objectid, g_name=g_name)
+                principals[key] = acc
+                order.append(key)
             acc.add(rel_type, u_name, admincount, u_owned, u_objectid)
 
         self.process_rows(
@@ -253,10 +262,11 @@ class ADCSEscalationQuery(_ADCSQuery):
         # One finding per source principal, emitted after the scan completes
         # (not from inside the row handler above) so ``record()`` counts one
         # finding per principal rather than one per raw edge.
-        for g_name in order:
-            self._emit_principal(g_name, principals[g_name])
+        for key in order:
+            self._emit_principal(principals[key])
 
-    def _emit_principal(self, g_name: str, acc: _EscalationAccumulator) -> None:
+    def _emit_principal(self, acc: _EscalationAccumulator) -> None:
+        g_name = acc.g_name
         source_flags = ["OWNED"] if flag_is_set(acc.g_owned) else None
         target_flags: list[str] = []
         if acc.target_admincount:
@@ -284,11 +294,14 @@ class ADCSEscalationQuery(_ADCSQuery):
         # count — true for every other query in this module, but not for this
         # roll-up, whose one finding per principal is built and recorded
         # *after* ``process_rows`` (over the raw edges) has already returned.
+        # Dedup preserving order: source and target can both be OWNED, which
+        # would otherwise badge "OWNED" twice on the one finding.
+        flags = list(dict.fromkeys((source_flags or []) + target_flags))
         self.record(
             "ADCS escalation",  # chrome-stripped form of self.LABEL, as _capture would produce
             source=g_name,
             target=targets,
-            flags=(source_flags or []) + target_flags,
+            flags=flags,
             severity="critical",
             detail=techniques,
             extra=extra,
@@ -302,7 +315,9 @@ class ADCSEscalationQuery(_ADCSQuery):
 
 @register_query("adcs_control", critical=True)
 class ADCSControlQuery(_ADCSQuery):
-    title = "Critical: ADCS Control Primitives"
+    # Not "Critical:" — every finding this query emits is HIGH (a control
+    # primitive chained *into* an escalation, not the confirmed escalation).
+    title = "ADCS Control Primitives"
     LABEL = "[!] CRITICAL ADCS control"
     #: HIGH, not CRITICAL: a single control primitive (ManageCA etc.) is a
     #: step toward an ESC path, not the confirmed, already-abusable escalation

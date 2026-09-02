@@ -123,6 +123,11 @@ class HighPrivilegeChainQuery(BaseQuery):
             computer, target, owned = row[0], row[1], row[2]
             if computer is None or target is None:
                 return
+            # Deliberately CRITICAL (no severity= override, so it inherits the
+            # query's registered critical tier): a computer with local-admin
+            # rights over another computer is a lateral-movement primitive that
+            # yields SYSTEM on the target and, chained, domain compromise. This
+            # is not 5-tier severity drift — it is meant to stay CRITICAL.
             print_critical(
                 "AdminTo relationship",
                 source=computer,
