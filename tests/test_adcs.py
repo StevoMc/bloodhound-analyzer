@@ -256,7 +256,11 @@ def test_the_source_is_untyped_and_the_filter_lands_on_both_ends(
     unfiltered = statement(cls)
     assert "MATCH (g)\n" in unfiltered
     assert "MATCH (u)\n" in unfiltered
-    assert "(g:" not in unfiltered
+    # No node LABEL on the source in any MATCH/path pattern (a ``:User`` here
+    # drops computer-sourced paths). The Tier-0 exclusion's ``(g:Tag_Tier_Zero
+    # OR ...)`` is a WHERE label test, not a pattern label, so it is allowed.
+    assert "MATCH (g:" not in unfiltered
+    assert "((g:" not in unfiltered
     assert "(u:" not in unfiltered
 
     filtered = statement(cls, domain_filter="CORP.LOCAL")
@@ -671,7 +675,7 @@ def test_escalation_excludes_a_tier0_source_principal() -> None:
     domain". The escalation statement must drop a source ``g`` that is Tier-0 by
     tag or built-in RID; the control statement must NOT carry this exclusion."""
     esc = statement(ADCSEscalationQuery)
-    assert "AND NOT (coalesce(g.system_tags, '') CONTAINS 'admin_tier_0'" in esc
+    assert "AND NOT (g:Tag_Tier_Zero OR coalesce(g.system_tags, '') CONTAINS 'admin_tier_0'" in esc
     assert "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)')" in esc
     assert "system_tags" not in statement(ADCSControlQuery)
 

@@ -352,7 +352,9 @@ def test_chain_excludes_a_tier0_source_user() -> None:
     section (index 0) must drop a source ``u`` that is Tier-0 by tag or by
     built-in RID; removing the negation reinstates all 21."""
     chain = statements()[0]
-    assert "AND NOT (coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'" in chain
+    assert (
+        "AND NOT (u:Tag_Tier_Zero OR coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'" in chain
+    )
     assert "coalesce(u.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)')" in chain
 
 

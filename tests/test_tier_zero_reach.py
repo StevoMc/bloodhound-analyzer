@@ -216,14 +216,18 @@ def test_a_user_reaching_tier0_only_via_group_membership_is_deduplicated() -> No
 
 
 def test_the_tier0_predicate_gates_both_the_target_and_the_source_exclusion() -> None:
-    """Mechanism: Tier-0 is defined by the BHE tag OR the built-in RID, applied
-    to the target ``t`` and, negated, to exclude Tier-0 sources ``s``."""
+    """Mechanism: Tier-0 is defined by the CE ``:Tag_Tier_Zero`` label OR the BHE
+    tag OR the built-in RID, applied to the target ``t`` and, negated, to
+    exclude Tier-0 sources ``s``."""
     stmt = statement()
+    # CE-native Tier-0 label, OR-ed in ahead of the tag/RID checks on both ends.
+    assert "t:Tag_Tier_Zero OR " in stmt
+    assert "s:Tag_Tier_Zero OR " in stmt
     assert "coalesce(t.system_tags, '') CONTAINS 'admin_tier_0'" in stmt
     assert "coalesce(s.system_tags, '') CONTAINS 'admin_tier_0'" in stmt
     # The RID fallback keys on the unforgeable SID tail (512/519/544).
     assert "t.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)'" in stmt
-    assert re.search(r"NOT \(coalesce\(s\.system_tags", stmt)
+    assert re.search(r"NOT \(s:Tag_Tier_Zero OR coalesce\(s\.system_tags", stmt)
 
 
 def test_the_statement_carries_no_server_side_limit() -> None:

@@ -11,13 +11,18 @@ from queries.constants import (
     BUILTIN_NOISE_NAMES_RE,
     PRIVILEGED_GROUP_NAMES_RE,
     PRIVILEGED_RIDS_RE,
-    WELL_KNOWN_SIDS_RE,
+    WELL_KNOWN_NOISE_SID_RE,
+    _wellknown_noise,
 )
 from utils.colors import C
 from utils.formatting import flag_is_set, format_flags
 
 _PRIV_GROUP_CLAUSE = " OR ".join(f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE)
 _NOISE_EXCLUDE_CLAUSE = " AND ".join(f'NOT m.name =~ "{n}"' for n in BUILTIN_NOISE_NAMES_RE)
+# Locale-independent backstop to the English-only ``_NOISE_EXCLUDE_CLAUSE``:
+# exclude the noise principal ``m`` by unforgeable SID suffix too. Precomputed
+# at module scope so the Cypher interpolates only module constants (D9).
+_NOISE_SID_M = _wellknown_noise("m")
 
 
 def _object_ids(
@@ -76,12 +81,12 @@ class RBCDQuery(BaseQuery):
         query = f"""
         MATCH (admins{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
         WHERE g1.objectid =~ "{PRIVILEGED_RIDS_RE}"
-                OR g1.objectid =~ "{WELL_KNOWN_SIDS_RE}"
+                OR g1.objectid =~ "{WELL_KNOWN_NOISE_SID_RE}"
                 OR {_PRIV_GROUP_CLAUSE}
                 WITH COLLECT(admins) AS exclude
         MATCH p=(m{self.domain_filter})-[r:AddAllowedToAct|GenericAll|GenericWrite|Owns|WriteAccountRestrictions|WriteDacl|WriteOwner|AllExtendedRights]->(n:Computer{self.domain_filter})
         WHERE NOT m IN exclude
-        AND {_NOISE_EXCLUDE_CLAUSE}
+        AND {_NOISE_EXCLUDE_CLAUSE} AND NOT ({_NOISE_SID_M})
         UNWIND r as rr
         RETURN DISTINCT m.name,n.name,m.owned,n.owned,type(rr),m.objectid,n.objectid
         ORDER BY m.name,n.name

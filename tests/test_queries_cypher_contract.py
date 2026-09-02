@@ -24,11 +24,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from queries.acl_analysis import ACLAnalysisQuery
 from queries.base import BaseQuery
+from queries.dcsync import DCSyncQuery
 from queries.domain_admins import DomainAdminsQuery
 from queries.krbtgt_password import KrbtgtPasswordQuery
 from queries.missing_laps import MissingLAPSQuery
 from queries.privilege_escalation import HighPrivilegeChainQuery
+from queries.rbcd import RBCDQuery
 from queries.stale_accounts import StaleAccountsQuery
 from queries.unconstrained_delegation import UnconstrainedDelegationQuery
 from tests.test_queries_record_rows import run_sections
@@ -471,3 +474,36 @@ def test_spn_all_section_excludes_privileged_members_to_avoid_double_emit() -> N
     assert "NOT EXISTS" in all_section
     assert _SPN_PRIV_GROUP_RE in all_section
     assert "MemberOf" in all_section
+
+
+# ---------------------------------------------------------------------------
+# Structural guard (sibling to D9): every name-regex EXCLUSION carries an
+# objectid SID/RID backstop on the SAME alias, so a localized (German) DC that
+# translates ``name`` cannot defeat a noise/privileged filter.
+# ---------------------------------------------------------------------------
+
+_NAME_REGEX_RE = re.compile(r"(\w+)\.name =~")
+_OBJECTID_RE = re.compile(r"(\w+)\.objectid")
+
+
+@pytest.mark.parametrize(
+    "query_cls",
+    [ACLAnalysisQuery, RBCDQuery, DCSyncQuery],
+    ids=lambda c: c.__name__,
+)
+def test_every_name_regex_filter_has_an_objectid_backstop_on_the_same_alias(
+    query_cls: type[BaseQuery],
+) -> None:
+    """Any alias filtered by ``<alias>.name =~`` (a noise or privileged-group
+    match, forgeable by a DC locale) must ALSO be keyed by ``<alias>.objectid``
+    (the unforgeable SID/RID) in the same statement. Adding a future name-only
+    exclusion without its SID backstop fails here.
+    """
+    for stmt in statements(query_cls):
+        name_aliases = set(_NAME_REGEX_RE.findall(stmt))
+        objectid_aliases = set(_OBJECTID_RE.findall(stmt))
+        missing = name_aliases - objectid_aliases
+        assert not missing, (
+            f"{query_cls.__name__}: alias(es) {sorted(missing)} filtered by "
+            f".name =~ without a .objectid backstop"
+        )

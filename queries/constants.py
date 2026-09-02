@@ -26,6 +26,57 @@ DC_GROUP_SID_RE = r"S-1-5-.*-516"
 # Pre-Windows 2000 / well-known token holders.
 WELL_KNOWN_SIDS_RE = r"(?i).*S-1-5.*(-4|-9|-15)"
 
+# Leaf well-known / pseudo-principal SIDs behind ``BUILTIN_NOISE_NAMES_RE`` —
+# the universal principals AD assigns ACLs to but that are never actionable as
+# attacker-controlled. SharpHound stores these with an ENGLISH ``name`` (e.g.
+# ``EVERYONE@PHANTOM.CORP``) but a domain-prefixed ``objectid`` of the form
+# ``<DOMAIN>-<SID>`` (``PHANTOM.CORP-S-1-1-0``), so a ``$``-anchored SID-SUFFIX
+# match on the unforgeable ``objectid`` is the locale-independent key a
+# localized (e.g. German) DC cannot defeat by translating the ``name``.
+#
+# ``S-1-5-9`` (Enterprise Domain Controllers) is included so this set stays a
+# SUPERSET of ``WELL_KNOWN_SIDS_RE`` (-4/-9/-15): -4 == ``S-1-5-4`` (Interactive),
+# -9 == ``S-1-5-9``, -15 == ``S-1-5-15`` (This Organization) are all present, so
+# no exclusion the -4/-9/-15 matcher makes on an AD graph is dropped.
+WELL_KNOWN_NOISE_SIDS = (
+    "S-1-1-0",  # Everyone
+    "S-1-3-0",  # Creator Owner
+    "S-1-5-2",  # Network
+    "S-1-5-4",  # Interactive (WELL_KNOWN_SIDS_RE -4)
+    "S-1-5-7",  # Anonymous
+    "S-1-5-9",  # Enterprise Domain Controllers (WELL_KNOWN_SIDS_RE -9)
+    "S-1-5-10",  # Principal Self
+    "S-1-5-11",  # Authenticated Users
+    "S-1-5-15",  # This Organization (WELL_KNOWN_SIDS_RE -15)
+    "S-1-5-18",  # Local System
+    "S-1-5-19",  # Local Service
+    "S-1-5-20",  # Network Service
+    "S-1-5-65-1",  # This Organization Certificate
+)
+
+# ``=~`` predicate body keyed on the SID tail. The trailing ``$`` is
+# LOAD-BEARING: it disambiguates SIDs that are prefixes of one another
+# (``S-1-5-2`` vs ``S-1-5-20``, ``S-1-5-1x``, ``S-1-5-9`` vs a RID ending in 9)
+# and keeps an ordinary domain RID (``…-1104``) from matching. Plain
+# alternation is safe because every alternative is fully ``S-1-…``-qualified,
+# so no bare RID number collides — verified in ``tests/test_constants_regex``.
+# The ``(?i)`` is at the START, so unlike ``DOMAIN_ADMIN_RIDS_RE`` /
+# ``KRBTGT_RID_RE`` this one IS Python-``re``-compilable.
+WELL_KNOWN_NOISE_SID_RE = "(?i).*(" + "|".join(WELL_KNOWN_NOISE_SIDS) + ")$"
+
+
+def _wellknown_noise(alias: str) -> str:
+    """Cypher predicate: does ``alias``'s ``objectid`` end in a well-known noise
+    SID?
+
+    Built solely from the module constant above, so it carries no AD-derived
+    text: a caller precomputes it at module scope and interpolates that
+    constant, keeping ``tests/test_base_query.py`` D9 green. The positive
+    (matches-noise) form; exclusion call sites wrap it as ``NOT (...)``.
+    """
+    return f'coalesce({alias}.objectid, "") =~ "{WELL_KNOWN_NOISE_SID_RE}"'
+
+
 # Names of high-privilege Exchange / DNS groups that should be treated as
 # admin-tier.
 PRIVILEGED_GROUP_NAMES_RE = (
@@ -44,7 +95,10 @@ BUILTIN_NOISE_NAMES_RE = (
     "EVERYONE@.*",
     "AUTHENTICATED USERS@.*",
     "INTERACTIVE@.*",
-    "ANONYMOUS LOGON@.*",
+    # SharpHound records the anonymous principal as ``ANONYMOUS@…`` (S-1-5-7),
+    # not ``ANONYMOUS LOGON@…`` — the old string matched 0 live nodes and let
+    # Anonymous leak past this filter. The SID backstop (S-1-5-7) covers it too.
+    "ANONYMOUS@.*",
     "NETWORK@.*",
     "NETWORK SERVICE@.*",
     "LOCAL SERVICE@.*",
@@ -99,18 +153,22 @@ TIER0_SYSTEM_TAG = "admin_tier_0"
 def _is_tier0(alias: str) -> str:
     """Cypher predicate: is node ``alias`` a Tier-0 principal?
 
-    A node is Tier-0 when BHE has tagged it (``system_tags`` CONTAINS the
-    tag string — ``CONTAINS`` not equality, the field holds several tags)
-    or when its ``objectid`` RID is a built-in Tier-0 group (512/519/544).
-    The RID fallback keys on the unforgeable SID tail, so a renamed or
-    localized ``name`` cannot hide the target.
+    A node is Tier-0 when it carries the BloodHound CE ``:Tag_Tier_Zero`` node
+    label, when BHE has tagged it (``system_tags`` CONTAINS the tag string —
+    ``CONTAINS`` not equality, the field holds several tags), or when its
+    ``objectid`` RID is a built-in Tier-0 group (512/519/544). The label is the
+    CE-native representation (verified identical to the ``admin_tier_0`` tag on
+    the live graph); the RID fallback keys on the unforgeable SID tail, so a
+    renamed or localized ``name`` cannot hide the target.
 
-    Built solely from the two module constants above, so a value it produces
-    carries no AD-derived text: a caller precomputes it at module scope and
-    interpolates that constant, keeping ``tests/test_base_query.py`` D9 green.
+    Built solely from the two module constants above plus the literal label, so
+    a value it produces carries no AD-derived text: a caller precomputes it at
+    module scope and interpolates that constant, keeping
+    ``tests/test_base_query.py`` D9 green.
     """
     return (
-        f"coalesce({alias}.system_tags, '') CONTAINS '{TIER0_SYSTEM_TAG}' "
+        f"{alias}:Tag_Tier_Zero "
+        f"OR coalesce({alias}.system_tags, '') CONTAINS '{TIER0_SYSTEM_TAG}' "
         f"OR coalesce({alias}.objectid, '') =~ '{DOMAIN_ADMIN_RIDS_RE}'"
     )
 

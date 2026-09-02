@@ -10,7 +10,8 @@ from queries.constants import (
     PRIVILEGED_GROUP_NAMES_RE,
     PRIVILEGED_RIDS_RE,
     TIER0_SYSTEM_TAG,
-    WELL_KNOWN_SIDS_RE,
+    WELL_KNOWN_NOISE_SID_RE,
+    _wellknown_noise,
 )
 from utils.colors import C
 from utils.formatting import flag_is_set, print_relationship_row
@@ -21,6 +22,15 @@ _GROUP_EXCLUDE_NAMES = (
 )
 _GROUP_EXCLUDE_CLAUSE = " OR ".join(f'dagroup.name =~ "{n}"' for n in _GROUP_EXCLUDE_NAMES)
 _TARGET_EXCLUDE_CLAUSE = " AND ".join(f'NOT u.name =~ "{n}"' for n in BUILTIN_NOISE_NAMES_RE)
+# Locale-independent backstop to the name-based ``_TARGET_EXCLUDE_CLAUSE``: the
+# name list only fires on an English graph, so the SID-suffix predicate is
+# added (as ``NOT (...)``) for the target alias in each section. Precomputed per
+# alias at module scope so the Cypher below interpolates only module constants
+# (D9). The ``u.name -> u2.name`` .replace on the name clause cannot rewrite
+# ``objectid``, so the SID exclusion is a separate per-alias constant, not
+# folded into ``_TARGET_EXCLUDE_CLAUSE``.
+_NOISE_SID_U = _wellknown_noise("u")
+_NOISE_SID_U2 = _wellknown_noise("u2")
 _GROUP_RIDS_RE = r"(?i).*S-1-5-.*-(4|9|15|498|512|516|517|518|519|520|521|526|527|544|548)"
 
 # Tier-0 RIDs an ``AddMember`` onto is always critical: Domain Admins (512),
@@ -188,7 +198,7 @@ class ACLAnalysisQuery(BaseQuery):
         print("\n[*] relationships - testing which group can do what to others (all)")
         query = f"""
         MATCH (dagroup:Group{self.domain_filter}) WHERE dagroup.objectid =~ "{_GROUP_RIDS_RE}"
-            OR dagroup.objectid =~ "{WELL_KNOWN_SIDS_RE}"
+            OR dagroup.objectid =~ "{WELL_KNOWN_NOISE_SID_RE}"
             OR {_GROUP_EXCLUDE_CLAUSE}
             WITH COLLECT(dagroup) AS exclude
 
@@ -196,7 +206,7 @@ class ACLAnalysisQuery(BaseQuery):
                 WHERE NOT g IN exclude
             MATCH (u{self.domain_filter}) MATCH p=allShortestPaths((g)-[r]->(u))
                 WHERE NOT g.name = u.name AND NONE(rel in r WHERE type(rel)="MemberOf")
-                AND {_TARGET_EXCLUDE_CLAUSE}
+                AND {_TARGET_EXCLUDE_CLAUSE} AND NOT ({_NOISE_SID_U})
             UNWIND r as rr
             RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,(g:Tag_Owned OR coalesce(g.owned, false) = true),(u:Tag_Owned OR coalesce(u.owned, false) = true),u.objectid,{_TIER0_TARGET_U}
             ORDER BY g.domain,g.name
@@ -230,7 +240,7 @@ class ACLAnalysisQuery(BaseQuery):
                 WHERE NOT u1.name = u2.name AND NOT u1 IN exclude
             MATCH p=allShortestPaths((u1)-[r]->(u2))
                 WHERE NONE(rel in r WHERE type(rel)="MemberOf")
-                AND {_TARGET_EXCLUDE_CLAUSE.replace("u.name", "u2.name")}
+                AND {_TARGET_EXCLUDE_CLAUSE.replace("u.name", "u2.name")} AND NOT ({_NOISE_SID_U2})
             UNWIND r as rr
             RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,(u1:Tag_Owned OR coalesce(u1.owned, false) = true),(u2:Tag_Owned OR coalesce(u2.owned, false) = true),u1.domain,u2.objectid,{_TIER0_TARGET_U2}
             ORDER BY u1.domain,u1.name

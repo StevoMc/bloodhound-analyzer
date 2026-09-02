@@ -12,6 +12,7 @@ import re
 
 import pytest
 
+from queries.constants import WELL_KNOWN_NOISE_SID_RE
 from queries.rbcd import RBCDQuery
 from tests.conftest import neo4j_record
 
@@ -266,3 +267,24 @@ def test_can_configure_target_is_restricted_to_a_computer(run_query_class):
     # The abuse section still matches the untyped AllowedToAct target.
     assert "-[r:AllowedToAct]->(n" in abuse
     assert "]->(n:Computer" not in abuse
+
+
+def test_can_configure_noise_exclusion_carries_the_sid_backstop(run_query_class):
+    """The can-configure source ``m`` is excluded not only by English name but
+    by its unforgeable ``objectid`` SID suffix, so a localized (German) DC's
+    well-known principal (Everyone / Authenticated Users / Anonymous) is still
+    dropped. Dropping ``NOT (coalesce(m.objectid ...))`` fails here.
+    """
+    _, _, connection = run_query_class(RBCDQuery, [], [])
+    _, configure = connection.queries
+
+    assert f'NOT (coalesce(m.objectid, "") =~ "{WELL_KNOWN_NOISE_SID_RE}")' in configure
+
+
+def test_can_configure_group_priv_exclude_uses_the_noise_sid_superset(run_query_class):
+    """The privileged-group exclude-set MATCH ORs the noise-SID regex — the
+    superset of the old ``-4/-9/-15`` ``WELL_KNOWN_SIDS_RE`` it replaced."""
+    _, _, connection = run_query_class(RBCDQuery, [], [])
+    _, configure = connection.queries
+
+    assert f'g1.objectid =~ "{WELL_KNOWN_NOISE_SID_RE}"' in configure
