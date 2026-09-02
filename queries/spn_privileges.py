@@ -10,6 +10,12 @@ from queries.base import BaseQuery
 from queries.constants import KRBTGT_RID_RE
 from utils.formatting import flag_is_set, print_status_row
 
+# Privileged-SPN groups: Domain Admins (512) + built-in Administrators (544).
+# A module-level constant (D9-safe) shared by the privileged section and the
+# all-SPN section's de-dup exclusion so a DA/Admin with an SPN is reported once
+# (in the privileged section) rather than again in the all-SPN list.
+_SPN_PRIV_GROUP_RE = r".*(?i)S-1-5-.*-(512|544)"
+
 
 @register_query("spn_privileges")
 class SPNPrivilegesQuery(BaseQuery):
@@ -20,7 +26,7 @@ class SPNPrivilegesQuery(BaseQuery):
         print("\n[*] Enumerating privileges SPN")
         query = f"""
         MATCH p=(n:Group{self.domain_filter})<-[:MemberOf*1..]-(m{self.domain_filter})
-        WHERE n.objectid =~ ".*(?i)S-1-5-.*-(512|544)" AND m.hasspn = TRUE
+        WHERE n.objectid =~ "{_SPN_PRIV_GROUP_RE}" AND m.hasspn = TRUE
         RETURN DISTINCT m.name,m.enabled,m.owned
         ORDER BY m.enabled DESC,m.name
         """
@@ -37,6 +43,10 @@ class SPNPrivilegesQuery(BaseQuery):
         query = f"""
         MATCH (u:User{self.domain_filter})
         WHERE u.hasspn = TRUE AND NOT u.objectid =~ "{KRBTGT_RID_RE}"
+        AND NOT EXISTS {{
+            MATCH (u)-[:MemberOf*1..]->(g:Group)
+            WHERE g.objectid =~ "{_SPN_PRIV_GROUP_RE}"
+        }}
         RETURN u.name,u.enabled,u.admincount,u.owned
         ORDER BY u.enabled DESC,u.name
         """
