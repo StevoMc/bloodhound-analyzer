@@ -1121,3 +1121,24 @@ master untouched (`1e60ec1`). Suite 3033 → **3038**; ruff/format/mypy clean; D
 (spn) + `93f966e` (tier_zero + acl). Blind-critic note: the dedup can shift a retained user CRITICAL→HIGH
 (reports its independent route, not the via-group one) — defensible. Backlog: spn privileged-section RID set
 omits 519 (Enterprise Admins) — pre-existing, symmetric (no double-emit).
+
+## Multi-language AD — locale-independent noise filters + Tier-0 label (2026-09-02)
+
+Preceded by a 5-agent research pass (workflow `wf_c054e9fa-43e`, sourced to [MS-DTYP] / SharpHound / BloodHound
+source) → reference guide (artifact 5050dce8) + memory `multilang-ad-detection`. Live-verified the open
+questions first: SharpHound stores universal well-known principals with ENGLISH names + objectid `<DOMAIN>-<SID>`;
+bhqc's `ANONYMOUS LOGON@` filter was DEAD (0 matches — the node is `ANONYMOUS@`, S-1-5-7 — leaking in English);
+`:Tag_Tier_Zero` == `system_tags admin_tier_0` (280=280). Builder → blind critic (PASS) → live re-audit.
+
+| Change | Effect |
+| --- | --- |
+| `WELL_KNOWN_NOISE_SIDS` (13 leaf SIDs) + end-anchored `WELL_KNOWN_NOISE_SID_RE`; D9-safe `_wellknown_noise(alias)` | SID-suffix key, locale-proof |
+| BACKSTOP acl target (u/u2) + rbcd source (m) name-exclusions with the SID predicate; swap the too-narrow `WELL_KNOWN_SIDS_RE` (-4/-9/-15) for the superset | noise excluded by SID regardless of DC language |
+| repair dead `ANONYMOUS LOGON@` → `ANONYMOUS@` | Anonymous no longer leaks (English too) |
+| `_is_tier0()` OR-in `:Tag_Tier_Zero` label (CE-native; BloodHound deprecates system_tags inspection) | forward-compatible, behaviourally identical |
+
+Live re-audit: total **478 → 466** (well-known noise shed, rbcd 19→7); **0** Everyone/Auth-Users/Anonymous rows
+remain in acl/rbcd; tier_zero_reach 18 / adcs 12 / priv_esc 5 UNCHANGED (label==tag); critical_total 37 unchanged;
+reconcile holds; 0 leak; master untouched (`56f3adb`). Suite 3038 → **3069**; ruff/mypy clean; D9 intact. Commit
+`1084a90`. Non-blocking backlog: the structural `.name→.objectid` guard is coarser than its docstring (per-site
+pins are the real protection); `PRIVILEGED_GROUP_NAMES_RE` (Exchange/DnsAdmins) stays name-based (no fixed RID).

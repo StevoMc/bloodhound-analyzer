@@ -401,3 +401,13 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
 - Verified live only: a first-principles audit (cross-checks independent of the detection) cut 604 → 501
   findings (103 FP/tautological) that the 3033-test offline suite could not see. Related:
   [[validate-detections-on-live-graph]], [[verify-from-first-principles]].
+
+## Locale-independence — key on SID, never a display name (do not regress)
+
+- Detections must key on the objectid SID suffix / RID and on BloodHound tags, never a localized display name.
+  A DC's UI language renames built-in groups (Domänen-Admins = RID 512); SharpHound hardcodes the ~14 universal
+  well-known SIDs to English but domain built-ins are LDAP-localized. `WELL_KNOWN_NOISE_SIDS` +
+  end-anchored `WELL_KNOWN_NOISE_SID_RE` (the `$` disambiguates S-1-5-2 vs S-1-5-20) backstop every name-based
+  noise exclusion (acl/rbcd) via `_wellknown_noise(alias)` — module constants only (D9). Tier-0 = `:Tag_Tier_Zero`
+  label OR `system_tags CONTAINS 'admin_tier_0'`. A structural pin (`tests/test_queries_cypher_contract.py`)
+  requires every `.name =~` exclusion carry an `.objectid` reference on the same alias. See [[multilang-ad-detection]].
