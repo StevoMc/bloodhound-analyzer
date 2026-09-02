@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import DOMAIN_ADMIN_RIDS_RE
 from utils.formatting import flag_is_set, print_critical, print_no_findings
 from utils.timestamp import _now, describe_lastlogon
@@ -75,12 +75,12 @@ class StaleAccountsQuery(BaseQuery):
         """
         self._render("Computer", self.run_query(query))
 
-    def _render(self, obj_type: str, results: list) -> None:
+    def _render(self, obj_type: str, results: list[Row]) -> None:
         if not results:
             print_no_findings(f"No stale {obj_type.lower()} accounts found")
             return
 
-        def handler(row) -> None:
+        def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
             name, lastlogon, _enabled, owned = row[0], row[1], row[2], row[3]
             if name is None:

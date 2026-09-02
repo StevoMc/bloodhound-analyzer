@@ -244,9 +244,9 @@ def test_domain_filter_rejects_invalid(value):
 def test_domain_filter_is_anchored_at_both_ends():
     """Kills the revert-to-``.match`` mutant directly, and the drop-``^``
     mutant with it: neither anchor may be load-bearing alone."""
-    assert cli._DOMAIN_FILTER_RE.pattern.startswith("^")
-    assert cli._DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL")
-    assert cli._DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL\n") is None
+    assert cli.DOMAIN_FILTER_RE.pattern.startswith("^")
+    assert cli.DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL")
+    assert cli.DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL\n") is None
 
 
 def test_both_allowlist_layers_agree(monkeypatch):

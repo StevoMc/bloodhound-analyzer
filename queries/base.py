@@ -5,11 +5,11 @@ from __future__ import annotations
 import contextlib
 import io
 import logging
-import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
+from queries.constants import DOMAIN_FILTER_RE
 from utils.findings import SEVERITY_ORDER as _findings_severity_order
 from utils.findings import Finding, FindingSink
 from utils.formatting import print_debug
@@ -18,10 +18,17 @@ from utils.row_processor import process_rows
 
 logger = logging.getLogger(__name__)
 
+# One row of a Cypher result, handed to a ``process_rows`` render callback.
+# Rows are read positionally (``row[0]``, ``row[8]``) because a neo4j ``Record``
+# rejects slicing; a ``Sequence`` alias — not ``Any`` — keeps that indexing
+# typed while accepting both the driver's ``Record`` and the plain tuples
+# ``utils.neo4j.run_query`` falls back to.
+Row = Sequence[Any]
+
 # Defense-in-depth domain validator. ``cli.py`` validates --domain at
 # parse time, but BaseQuery is also used directly from tests and from
-# library callers, so we re-validate here. Identical regex.
-_DOMAIN_FILTER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+# library callers, so we re-validate here against the SAME shared object
+# (``queries.constants.DOMAIN_FILTER_RE``) so the two allow-lists cannot drift.
 
 # Severity tiers understood by ``utils.findings._SEVERITY_RANK``. Anything else
 # sorts last and is counted as informational, so ``severity="CRITICAL"`` would
@@ -111,7 +118,7 @@ class BaseQuery(ABC):
         # inside a string literal. The allow-list must enforce its own alphabet.
         if not value:
             return ""
-        if not _DOMAIN_FILTER_RE.fullmatch(value):
+        if not DOMAIN_FILTER_RE.fullmatch(value):
             raise ValueError(
                 "Invalid domain filter: only letters, digits, '.', '_' and '-' are allowed."
             )
@@ -151,7 +158,7 @@ class BaseQuery(ABC):
         flags: Sequence[str] | None = None,
         detail: str = "",
         severity: str | None = None,
-        extra: dict | None = None,
+        extra: dict[str, object] | None = None,
         increment: bool = True,
     ) -> None:
         """Record a finding into the bound :class:`FindingSink`.

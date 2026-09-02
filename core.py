@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from collections.abc import Iterator
 from typing import Any
 
 import queries  # noqa: F401 - import for registry side-effects
@@ -505,7 +506,7 @@ class BloodHoundAnalyzer:
         self._run_guarded(_STATS_QUERY)
 
     # ------------------------------------------------------------------
-    def _iter_query_counts(self):
+    def _iter_query_counts(self) -> Iterator[tuple[str, str, int]]:
         """Yield ``(name, severity, count)`` for every non-stats query."""
         critical_set = set(critical_queries())
         for name, query in self.queries.items():

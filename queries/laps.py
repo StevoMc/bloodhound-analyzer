@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from utils.formatting import flag_is_set, print_relationship_row
 
 
@@ -30,7 +30,7 @@ class LAPSQuery(BaseQuery):
         )
 
     @staticmethod
-    def _render(row) -> None:
+    def _render(row: Row) -> None:
         # Indexed, never sliced: a real py2neo.Record raises TypeError on
         # ``row[:6]`` and process_rows' allow-list swallows it, so every LAPS
         # edge was dropped whenever utils.neo4j fell back to ``list(cursor)``.

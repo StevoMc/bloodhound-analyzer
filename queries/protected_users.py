@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from utils.formatting import flag_is_set, print_critical, print_finding, print_no_findings
 
 
@@ -38,7 +38,7 @@ class ProtectedUsersQuery(BaseQuery):
         in_count = 0
         out_count = 0
 
-        def handler(row) -> None:
+        def handler(row: Row) -> None:
             nonlocal in_count, out_count
             # tuple() first: a py2neo Record raises TypeError when sliced, and
             # process_rows' allow-list swallows that into a dropped row.

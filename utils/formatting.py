@@ -16,9 +16,41 @@ from __future__ import annotations
 import contextlib
 import re
 from collections.abc import Mapping, Sequence
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
+from typing import TYPE_CHECKING
 
 from utils.colors import C
+
+if TYPE_CHECKING:
+    from typing import Protocol
+
+    class Capturable(Protocol):
+        """Structural type of the auto-capture target bound via
+        :func:`set_active_query`.
+
+        Only the surface :func:`_capture` reaches for is required — the
+        :meth:`~queries.base.BaseQuery.record` sink-push (signature mirrored
+        exactly) and the :attr:`~queries.base.BaseQuery.failures` list it
+        appends a capture loss to. Declared under ``TYPE_CHECKING`` and mirrored
+        on :mod:`queries._registry`'s pattern so no import cycle is introduced.
+        """
+
+        failures: list[tuple[str, str]]
+
+        def record(
+            self,
+            title: str,
+            *,
+            source: str = ...,
+            target: str = ...,
+            domain: str = ...,
+            flags: Sequence[str] | None = ...,
+            detail: str = ...,
+            severity: str | None = ...,
+            extra: dict[str, object] | None = ...,
+            increment: bool = ...,
+        ) -> None: ...
+
 
 # Tokens that are visual chrome only and must never appear in structured
 # fields (title/source/target). Helpers strip them from any caller-supplied
@@ -40,18 +72,18 @@ def _clean_label(text: str) -> str:
 # Auto-capture plumbing
 # ---------------------------------------------------------------------------
 
-_active_query: ContextVar[object | None] = ContextVar("_active_query", default=None)
+_active_query: ContextVar[Capturable | None] = ContextVar("_active_query", default=None)
 
 
-def set_active_query(query: object) -> object:
+def set_active_query(query: Capturable) -> Token[Capturable | None]:
     """Bind ``query`` as the auto-capture target. Returns a reset token."""
     return _active_query.set(query)
 
 
-def reset_active_query(token: object) -> None:
+def reset_active_query(token: Token[Capturable | None]) -> None:
     """Restore the previous auto-capture binding from :func:`set_active_query`."""
     with contextlib.suppress(ValueError, LookupError):
-        _active_query.reset(token)  # type: ignore[arg-type]
+        _active_query.reset(token)
 
 
 def _capture(

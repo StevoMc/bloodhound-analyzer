@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import DOMAIN_ADMIN_RIDS_RE
 from utils.formatting import flag_is_set, print_status_row
 
@@ -44,7 +44,7 @@ class ASRepRoastQuery(BaseQuery):
         )
 
     @staticmethod
-    def _render(row, *, kind: str, with_admincount: bool) -> None:
+    def _render(row: Row, *, kind: str, with_admincount: bool) -> None:
         # tuple() first: a py2neo Record raises TypeError when sliced, and
         # process_rows' allow-list swallows that into a dropped row.
         values = tuple(row)

@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import DC_GROUP_SID_RE
 from utils.colors import C
-from utils.formatting import flag_is_set, format_flags, print_finding, status_label
+from utils.formatting import (
+    capture_finding,
+    flag_is_set,
+    format_flags,
+    print_finding,
+    status_label,
+)
 
 
 def _status(enabled: bool | None) -> tuple[str, str]:
@@ -85,7 +91,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
         )
 
     @staticmethod
-    def _render_user(row) -> None:
+    def _render_user(row: Row) -> None:
         # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
         name, enabled, admincount, owned = row[0], row[1], row[2], row[3]
         # Only ``name`` is load-bearing. ``enabled`` is a real tri-state, and
@@ -121,7 +127,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
 
     def _render_computer(
         self,
-        row,
+        row: Row,
         *,
         os_color: str,
         os_brackets: bool = False,
@@ -148,8 +154,11 @@ class UnconstrainedDelegationQuery(BaseQuery):
             f"[+] Unconstrained computer ({label}) \t: {name_color}{name}{C.RESET}"
             f"{os_chunk}{format_flags(flags)}{trailing}"
         )
-        # Capture into the structured sink (the print_* helpers can't be
-        # used here because of the OS chunk between name and flags).
+        # Capture into the structured sink through the formatting-layer bridge
+        # (single source of truth for the sink push; the print_* row helpers
+        # can't render the custom OS chunk between name and flags, so the line
+        # above stays bespoke while ``capture_finding`` owns the record — it
+        # forces ``increment=False`` because ``process_rows`` already counts).
         # The tri-state verbatim, plus the word: ``bool(enabled)`` recorded
         # ``false`` for a DC whose ``enabled`` the collector never returned, so
         # every report asserted "disabled" about a row the data says nothing
@@ -160,12 +169,11 @@ class UnconstrainedDelegationQuery(BaseQuery):
             extra["operating_system"] = str(operatingsystem)
         if suffix:
             extra["note"] = suffix.strip(" []")
-        self.record(
+        capture_finding(
             "Unconstrained computer",
             source=str(name),
             flags=flags,
             severity=severity,
             detail=str(operatingsystem) if operatingsystem else "",
             extra=extra,
-            increment=False,
         )

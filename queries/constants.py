@@ -4,6 +4,16 @@ Centralizing these regexes prevents subtle drift between modules that all
 need to identify "privileged" SIDs and "interesting" group names.
 """
 
+import re
+
+# Allow-list for the --domain filter before it is interpolated into Cypher in
+# ``queries/base.py`` (CWE-89 defense-in-depth, regardless of downstream
+# quoting). Single-sourced here so ``cli.py`` (parse-time validation) and
+# ``queries/base.py`` (library-caller re-validation) share one object and cannot
+# drift apart. Call sites use ``.fullmatch()`` deliberately: ``$`` also matches
+# *before* a trailing newline, so ``re.match`` would accept "CORP.LOCAL\n".
+DOMAIN_FILTER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
 # Built-in privileged group RIDs (Domain Admins, Schema Admins, Enterprise
 # Admins, Administrators, Backup Operators, Print Operators, Server
 # Operators, Account Operators).

@@ -84,7 +84,7 @@ def _apply(enabled: bool) -> None:
 _apply(_enabled)
 
 
-def configure(mode: str, *, stream) -> None:
+def configure(mode: str, *, stream: object) -> None:
     """Set runtime colour state from ``--color`` and rebind ``C.*``.
 
     ``mode`` is ``"auto"`` (TTY-detect ``stream``), ``"always"``, or
