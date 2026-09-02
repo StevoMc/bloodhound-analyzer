@@ -1218,3 +1218,22 @@ rank-C gate, so this was optional polish, not a fix). Single-builder gauntlet (`
 | **utils/neo4j.py `Neo4jConnection.__init__`** | C17 → **A(1)**. Extracted `_validate_init_args` / `_prepare_driver_url` / `_connect_with_retry`. The **lockout-avoidance invariant is character-identical** (`error_cls is Neo4jNetworkError and attempt < self.max_retries` — only a network fault retries; auth/protocol never); `driver.close`-on-failed-verify, credential masking and the `preflight=False` lazy path unchanged; constructor signature unchanged |
 
 Critic mutation proofs: making auth retry (drop the `Neo4jNetworkError` guard) → `test_an_auth_failure_is_never_retried[wrong_password/lockout]` + `test_a_protocol_error_is_never_retried` FAIL (call_count 3≠1) — the lockout defence is load-bearing and intact; breaking the min_severity threshold → a `test_core` display test fails. Live parity gate (`bhqc -H --no-limit -r all` on the BHCE forest): the transcript (carrying `print_summary`'s Summary block) + all six report formats + 460 findings **byte-identical to master**; connection succeeded (exercises the `__init__` happy path); 0 credential leak. Offline gate: 3085 passed; ruff + format clean; `mypy .` clean; `mypy --strict` prod 0/47; xenon exit 0; radon confirms both targets now rank A (helpers top out at B8). Merged ff-only → master `fb9ca0b`, pushed. **The architecture review is now fully closed — no follow-ups remain.**
+
+## Re-review follow-ups N2 + N3 (2026-09-03)
+
+Two low-severity items the 2026-09-02 architecture re-review surfaced (`wf_fdda3674-53b`). Single-builder
+gauntlet (`wf_c62bf643-748`) → blind critic (mutation proofs, PASS) → orchestrator re-verify + live parity gate.
+Behavior-preserving.
+
+| Item | Change |
+| --- | --- |
+| **N2** | New `utils.formatting.admincount_owned_flags(admincount, owned) -> list[str]` (`["AdminCount"]` then `"OWNED"`, from empty list) beside `flag_is_set`; **all 9** identical `AdminCount`-then-`OWNED` target-flag sites routed through it (asrep_roast, constrained_delegation, spn_privileges, laps, read_secret, adcs ×2, unconstrained_delegation, acl_analysis). **Left:** `weak_password_policy` (`OWNED`/`"ADMIN"` — different label AND order) and the `None`-returning `source_flags` one-liners. +4 helper unit tests |
+| **N3** | html_reporter.py's 3 hand-rolled strip-then-join sites (`~171`/`~174`/`~530`, incl. the `if p` filter, `.lower()`, and `sep="\x1f"`) routed through the shared `utils.reporters.base.join_stripped` (default transform IS `strip_ansi`, so HTML byte-identical). **This finishes L6**, which the re-review had downgraded to *partial* for missing html_reporter |
+
+Process note: the blind critic caught the builder stopping short — it collapsed 7 of 9 N2 sites, missing
+`unconstrained_delegation`/`acl_analysis` (not in the candidate list). The orchestrator completed those 2 rather
+than ship a partial N2 (the same mistake the re-review had just caught in L6), verified byte-identical on live data.
+
+Live parity gate (`bhqc -H --no-limit -r all`): all six report formats + the **flags multiset** (11 AdminCount /
+1 OWNED) byte-identical to master; 0 credential leak. Offline: 3089 passed (+4); ruff + format clean; `mypy .`
+clean; `mypy --strict` prod 0/47; xenon exit 0. Merged ff-only → master `c6b14ce`, pushed.
