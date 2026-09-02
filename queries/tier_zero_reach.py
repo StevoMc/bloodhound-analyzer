@@ -50,6 +50,7 @@ class TierZeroReachQuery(BaseQuery):
           AND coalesce(s.enabled, true) = true
           AND NOT ({_TIER0_SOURCE})
           AND any(rel IN relationships(p) WHERE type(rel) <> 'MemberOf')
+          AND (s:Group OR type(relationships(p)[0]) <> 'MemberOf')
         WITH s, min(length(p)) AS path_length, head(collect(DISTINCT t)) AS reached,
              (s:Tag_Owned OR coalesce(s.owned, false) = true) AS owned,
              s.objectid AS sid, labels(s) AS lbls, s.domain AS dom
