@@ -1,6 +1,37 @@
-"""ACL analysis (heavy) - Group/User -> arbitrary ACL paths."""
+"""ACL analysis (heavy) - Group/User -> arbitrary ACL paths.
+
+The Cypher below returns one row per **relation** on every
+``allShortestPaths`` edge, which is the right shape to *match* on and the wrong
+shape to *report* on. Two aggregations sit between the rows and the findings,
+and neither changes what the statements match:
+
+* **relation collapse** - one finding per ``(source, target)`` pair carrying the
+  SET of relations, not one per relation. Nothing is lost: the relations travel
+  in ``extra['relations']`` and the pair's severity is the most severe any single
+  relation would have earned, so a collapse can never downgrade a finding.
+* **breadth roll-up** - a source controlling ``_BROAD_CONTROL_TARGETS`` or more
+  distinct targets is reported as ONE finding about that principal instead of
+  hundreds about its targets, promoted by breadth (and by whether any target is
+  Tier-0). On a real engagement one non-privileged service account holding
+  ``Owns``/``OwnsRaw``/``AllExtendedRights``/``WriteAccountRestrictions`` over
+  ~1,750 computers emitted ~7,000 rows - 87% of the whole run - and buried the
+  two ``tier_zero_reach`` findings under them.
+
+Both accumulate on the source's stable ``objectid`` (its SID), never on
+``g.name``: a display value is forgeable and two distinct principals can share
+one, and keying on it would merge them into a single finding. Same lesson as
+the well-known-group RID match. ``queries.adcs`` rolls its ESC edges up the
+same way, for the same reason.
+"""
 
 from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import redirect_stdout
+from dataclasses import dataclass, field
+from functools import partial
+from io import StringIO
 
 from queries._registry import register_query
 from queries.base import BaseQuery
@@ -18,7 +49,7 @@ from utils.colors import C
 from utils.formatting import (
     admincount_owned_flags,
     flag_is_set,
-    print_relationship_row,
+    format_flags,
 )
 
 _PRIV_GROUP_CLAUSE = f"({_is_tier0('g1')}) OR " + " OR ".join(
@@ -144,50 +175,208 @@ def _is_high_severity_edge(
     return "DOMAIN ADMINS@" in str(target_name).upper()
 
 
-def _render_acl_edge(
-    source: str | None,
-    target: str | None,
-    rel_type: str | None,
-    *,
-    admincount: bool | None,
-    source_owned: bool | None,
-    target_owned: bool | None,
-    domain: str | None = None,
-    target_objectid: object = None,
-    target_tier0: bool | None = None,
+# ---------------------------------------------------------------------------
+# Output aggregation
+# ---------------------------------------------------------------------------
+
+#: Distinct targets one SOURCE principal must control before its per-pair
+#: findings are replaced by a single roll-up about the principal itself.
+#:
+#: A principal with ACL control over this many objects is ONE misconfiguration,
+#: not N findings — and N findings is how it drowns everything else in the run:
+#: measured on a real engagement, a single non-privileged service account
+#: (``admincount=false``) holding Owns / OwnsRaw / AllExtendedRights /
+#: WriteAccountRestrictions over ~1,750 computer objects produced ~7,000 of the
+#: run's ~8,000 findings, one per relation per target, and buried the two
+#: ``tier_zero_reach`` findings under them. 25 sits well above the handful of
+#: targets a legitimate delegated-admin grant covers — where the individual
+#: target IS the finding, so those keep their per-pair detail — and far below
+#: the runaway case. On the reference graph only the domain-wide
+#: ``DOMAIN USERS`` grant (36 rows) comes near it, which is itself exactly the
+#: one-misconfiguration shape this rolls up.
+_BROAD_CONTROL_TARGETS = 25
+
+#: How many target names a roll-up carries verbatim. The full list can be
+#: thousands of computer accounts; the count is the finding and the sample is
+#: only there to start the operator's triage.
+_BROAD_CONTROL_SAMPLE = 10
+
+#: Low-cardinality title for the roll-up, deliberately distinct from the
+#: per-edge ``"ACL"`` title so a reporter can tell the two apart.
+_BROAD_CONTROL_TITLE = "Broad object control"
+
+
+def _print_edge(
+    label: str,
+    label_color: str,
+    source: str,
+    source_flags: Sequence[str] | None,
+    relation: str,
+    target: str,
+    target_flags: Sequence[str] | None,
 ) -> None:
-    if source is None or target is None or rel_type is None:
-        return
-    high = _is_high_severity_edge(rel_type, target, target_objectid, admincount, target_tier0)
-    # On-screen prefix keeps the historic ``[+] ACL`` / ``[!] CRITICAL ACL``
-    # chrome for readability (utils.formatting.print_critical's documented
-    # top-severity marker survives a tier below "critical"); the structured
-    # capture uses a clean low-cardinality title and moves the relation type
-    # into ``detail`` / ``extra``.
-    visual_label = "[!] CRITICAL ACL" if high else "[+] ACL"
-    structured_label = "ACL abuse path" if high else "ACL exposure"
-    src_flags = ["OWNED"] if flag_is_set(source_owned) else None
-    tgt_flags = admincount_owned_flags(admincount, target_owned)
-    print_relationship_row(
-        visual_label,
-        # ``record()`` rejects a non-str principal, and ``_capture`` suppresses
-        # that rejection: an AD object whose ``name`` is not a string printed on
-        # screen and reached no report at all. Coerced here, as ``rbcd`` does.
-        str(source),
-        rel_type,
-        str(target),
-        source_flags=src_flags,
-        target_flags=tgt_flags or None,
-        label_color=C.RED if high else "",
-        severity="high" if high else "info",
-        detail=str(rel_type),
-        domain=str(domain) if domain else "",
-        extra={
-            "relation": str(rel_type),
-            "label": structured_label,
-            "target_admincount": flag_is_set(admincount),
-        },
+    """Print one ``<label> : <source> --> <relation> --> <target>`` line.
+
+    Byte-for-byte the line :func:`utils.formatting.print_relationship_row`
+    renders, but without its auto-capture: both findings below are built
+    *after* ``process_rows`` has returned, and that helper's capture always
+    passes ``increment=False`` on the assumption a row handler is tallying the
+    count. ``queries.adcs._emit_principal`` splits the two for the same reason.
+    """
+    prefix = f"{label_color}{label}{C.RESET}" if label_color else label
+    print(
+        f"{prefix} : {C.GREEN}{source}{C.RESET}{format_flags(source_flags)}"
+        f" --> {C.PURPLE}{relation}{C.RESET} -->"
+        f" {C.GREEN}{target}{C.RESET}{format_flags(target_flags)}"
     )
+
+
+@dataclass
+class _TargetControl:
+    """Every ACL relation one source principal holds over ONE target object.
+
+    The Cypher ``UNWIND``s each path's relationships, so a source that Owns a
+    computer *and* holds AllExtendedRights over it arrives as separate rows;
+    they belong to one finding about one pair. Target attributes are OR-ed
+    across those rows, which can only raise the pair's severity, never lower it.
+    """
+
+    target: str
+    target_objectid: object = None
+    relations: list[str] = field(default_factory=list)
+    admincount: bool = False
+    owned: bool = False
+    tier0: bool = False
+
+    def add(
+        self,
+        rel_type: object,
+        admincount: object,
+        target_owned: object,
+        target_tier0: object,
+    ) -> None:
+        rel = str(rel_type)
+        if rel not in self.relations:
+            self.relations.append(rel)
+        self.admincount = self.admincount or flag_is_set(admincount)
+        self.owned = self.owned or flag_is_set(target_owned)
+        # Identity-true, as ``_is_high_severity_edge`` reads it: the value is a
+        # Cypher boolean, and a truthy string must not stand in for Tier-0.
+        self.tier0 = self.tier0 or target_tier0 is True
+
+    @property
+    def sorted_relations(self) -> list[str]:
+        """The relation set, sorted so a re-run produces the same finding."""
+        return sorted(self.relations)
+
+    @property
+    def high(self) -> bool:
+        """The most severe tier any single relation on this pair would earn.
+
+        ``any``, not "the last one wins": collapsing four relations into one
+        finding must never downgrade the one of them that was HIGH.
+        """
+        return any(
+            _is_high_severity_edge(
+                rel, self.target, self.target_objectid, self.admincount, self.tier0
+            )
+            for rel in self.relations
+        )
+
+
+@dataclass
+class _SourceControl:
+    """Every (target, relation) one SOURCE principal holds, within one section.
+
+    Keyed by :class:`_SectionRollup` on the source's ``objectid`` (its SID);
+    ``source`` is retained for the display line and the finding's ``source``
+    field only.
+    """
+
+    source: str
+    source_objectid: object = None
+    domain: str = ""
+    owned: bool = False
+    targets: dict[str, _TargetControl] = field(default_factory=dict)
+
+    def add(
+        self,
+        target: object,
+        rel_type: object,
+        *,
+        admincount: object,
+        source_owned: object,
+        target_owned: object,
+        domain: object,
+        target_objectid: object,
+        target_tier0: object,
+    ) -> None:
+        self.owned = self.owned or flag_is_set(source_owned)
+        if not self.domain and domain:
+            # ``str(...)``: ``g.domain`` is AD data of unpromised type, and
+            # ``record()`` rejects a non-str field while ``_capture`` swallows
+            # the rejection — an uncoerced value printed on screen and reached
+            # no report at all. Falsy stays "" rather than the word "None".
+            self.domain = str(domain)
+        # Pairs are keyed on the target's unforgeable SID where the row carried
+        # one, so two targets sharing a forged display name stay two findings.
+        key = str(target_objectid) if target_objectid is not None else str(target)
+        control = self.targets.get(key)
+        if control is None:
+            control = _TargetControl(target=str(target), target_objectid=target_objectid)
+            self.targets[key] = control
+        control.add(rel_type, admincount, target_owned, target_tier0)
+
+
+class _SectionRollup:
+    """Accumulator for one ACL section, keyed on the SOURCE principal's SID.
+
+    ``dict`` preserves insertion order, so findings are emitted in the order
+    the server returned their first row — the section's ``ORDER BY`` survives
+    the aggregation.
+    """
+
+    def __init__(self) -> None:
+        self.sources: dict[str, _SourceControl] = {}
+
+    def add(
+        self,
+        source: object,
+        target: object,
+        rel_type: object,
+        *,
+        admincount: object,
+        source_owned: object,
+        target_owned: object,
+        domain: object,
+        target_objectid: object,
+        target_tier0: object,
+        source_objectid: object,
+    ) -> None:
+        if source is None or target is None or rel_type is None:
+            # 18 of 1520 live nodes have a null ``name``; there is no edge to
+            # report, and no accumulator to open for one.
+            return
+        # NEVER ``g.name``: a display value is forgeable and two distinct
+        # principals can share one, which would merge them into one finding.
+        key = str(source_objectid) if source_objectid is not None else str(source)
+        accumulator = self.sources.get(key)
+        if accumulator is None:
+            accumulator = _SourceControl(source=str(source), source_objectid=source_objectid)
+            self.sources[key] = accumulator
+        accumulator.add(
+            target,
+            rel_type,
+            admincount=admincount,
+            source_owned=source_owned,
+            target_owned=target_owned,
+            domain=domain,
+            target_objectid=target_objectid,
+            target_tier0=target_tier0,
+        )
+
+
+logger = logging.getLogger(__name__)
 
 
 @register_query("acl_analysis", heavy=True)
@@ -199,6 +388,9 @@ class ACLAnalysisQuery(BaseQuery):
         # ``:Tag_Owned`` node label (how BloodHound CE records owned; see
         # constants.OWNED_TAG_LABEL) OR the legacy ``owned = true`` property.
         # ``Tag_Owned`` is a literal, so no AD-derived value is interpolated.
+        # The trailing ``g.objectid`` / ``u1.objectid`` column is the SOURCE
+        # principal's SID, which the roll-up keys on; both are read defensively
+        # so a driver handing back the historic 8-column shape still renders.
         # Group ACL paths
         print("\n[*] relationships - testing which group can do what to others (all)")
         query = f"""
@@ -213,12 +405,13 @@ class ACLAnalysisQuery(BaseQuery):
                 WHERE NOT g.name = u.name AND NONE(rel in r WHERE type(rel)="MemberOf")
                 AND {_TARGET_EXCLUDE_CLAUSE} AND NOT ({_NOISE_SID_U})
             UNWIND r as rr
-            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,(g:Tag_Owned OR coalesce(g.owned, false) = true),(u:Tag_Owned OR coalesce(u.owned, false) = true),u.objectid,{_TIER0_TARGET_U}
+            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,(g:Tag_Owned OR coalesce(g.owned, false) = true),(u:Tag_Owned OR coalesce(u.owned, false) = true),u.objectid,{_TIER0_TARGET_U},g.objectid
             ORDER BY g.domain,g.name
         """
+        groups = _SectionRollup()
         self.process_rows(
             self.run_query(query),
-            lambda row: _render_acl_edge(
+            lambda row: groups.add(
                 row[0],
                 row[1],
                 row[2],
@@ -228,10 +421,12 @@ class ACLAnalysisQuery(BaseQuery):
                 domain=row[4],
                 target_objectid=row[7],
                 target_tier0=(row[8] if len(row) > 8 else None),
+                source_objectid=(row[9] if len(row) > 9 else None),
             ),
             min_columns=8,
             context="group ACL row",
         )
+        self._emit_section(groups)
 
         # User ACL paths
         print("\n[*] relationships - testing which (non admins) users can do what to others (all)")
@@ -247,12 +442,13 @@ class ACLAnalysisQuery(BaseQuery):
                 WHERE NONE(rel in r WHERE type(rel)="MemberOf")
                 AND {_TARGET_EXCLUDE_CLAUSE.replace("u.name", "u2.name")} AND NOT ({_NOISE_SID_U2})
             UNWIND r as rr
-            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,(u1:Tag_Owned OR coalesce(u1.owned, false) = true),(u2:Tag_Owned OR coalesce(u2.owned, false) = true),u1.domain,u2.objectid,{_TIER0_TARGET_U2}
+            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,(u1:Tag_Owned OR coalesce(u1.owned, false) = true),(u2:Tag_Owned OR coalesce(u2.owned, false) = true),u1.domain,u2.objectid,{_TIER0_TARGET_U2},u1.objectid
             ORDER BY u1.domain,u1.name
         """
+        users = _SectionRollup()
         self.process_rows(
             self.run_query(query),
-            lambda row: _render_acl_edge(
+            lambda row: users.add(
                 row[0],
                 row[1],
                 row[2],
@@ -262,7 +458,174 @@ class ACLAnalysisQuery(BaseQuery):
                 domain=row[6],
                 target_objectid=row[7],
                 target_tier0=(row[8] if len(row) > 8 else None),
+                source_objectid=(row[9] if len(row) > 9 else None),
             ),
             min_columns=8,
             context="user ACL row",
+        )
+        self._emit_section(users)
+
+    # ------------------------------------------------------------------
+    # Emission (after the scan, so ``record()`` counts findings, not rows)
+    # ------------------------------------------------------------------
+
+    def _emit_section(self, rollup: _SectionRollup) -> None:
+        """Turn one section's accumulated rows into findings.
+
+        Every ``record()`` below runs *after* ``process_rows`` has returned, so
+        it increments :attr:`~queries.base.BaseQuery.finding_count` itself —
+        the per-query count in the summary stays equal to the number of
+        findings the reports actually hold.
+
+        ``self.limit`` is re-applied here because the row handler no longer
+        prints: ``process_rows`` capped the *rows*, and with rendering moved
+        behind the aggregation a limited run would announce a truncation and
+        then print every finding anyway. As there, the cap bounds DISPLAY only
+        — every finding is recorded whether or not its line is shown.
+        """
+        printed = 0
+        for emit in self._pending(rollup):
+            try:
+                if self.limit is not None and printed >= self.limit:
+                    # Single-threaded by construction, as ``process_rows`` notes.
+                    with redirect_stdout(StringIO()):
+                        emit()
+                    continue
+                emit()
+                printed += 1
+            except (ValueError, TypeError, IndexError) as exc:
+                # Contain one bad finding, not the whole query — the same
+                # allow-list ``process_rows`` applies to a row handler. Emitting
+                # moved out from behind that guard when rendering moved behind
+                # the aggregation, and a single unencodable principal name
+                # (``UnicodeEncodeError`` IS a ``ValueError``) then aborted
+                # BOTH sections, losing the very roll-up this exists to produce
+                # — measured against master, which contained it to one row.
+                # Recorded, never silent: a ``failures`` entry makes the run
+                # incomplete (exit 3), so a short list is never read as a clean
+                # one. Non-ASCII principal names are the norm on a localized DC.
+                logger.warning("Error emitting ACL finding: %s", exc)
+                self.failures.append(("rows", f"{type(exc).__name__}: {exc}"))
+
+    def _pending(self, rollup: _SectionRollup) -> Iterator[Callable[[], None]]:
+        """One zero-argument emitter per finding this section will record."""
+        for accumulator in rollup.sources.values():
+            if len(accumulator.targets) >= _BROAD_CONTROL_TARGETS:
+                yield partial(self._emit_broad_control, accumulator)
+                continue
+            for control in accumulator.targets.values():
+                yield partial(self._emit_pair, accumulator, control)
+
+    def _emit_pair(self, accumulator: _SourceControl, control: _TargetControl) -> None:
+        """One finding for one (source, target) pair, carrying its relations."""
+        high = control.high
+        relations = control.sorted_relations
+        relation = ", ".join(relations)
+        source_flags = ["OWNED"] if accumulator.owned else None
+        target_flags = admincount_owned_flags(control.admincount, control.owned)
+        # ``relation`` is the sorted, joined relation set: the fingerprint's
+        # names branch discriminates on it, so it has to be deterministic and
+        # to differ between two pairs of the same source.
+        extra: dict[str, object] = {
+            "relation": relation,
+            "relations": relations,
+            "label": "ACL abuse path" if high else "ACL exposure",
+            "target_admincount": control.admincount,
+        }
+        self._add_objectids(extra, accumulator, control)
+        self.record(
+            # Chrome-stripped form of the on-screen label, as
+            # ``utils.formatting._capture`` would have produced it.
+            "ACL",
+            source=accumulator.source,
+            target=control.target,
+            domain=accumulator.domain,
+            flags=(source_flags or []) + target_flags,
+            severity="high" if high else "info",
+            detail=relation,
+            extra=extra,
+        )
+        # On-screen prefix keeps the historic ``[+] ACL`` / ``[!] CRITICAL ACL``
+        # chrome for readability (utils.formatting.print_critical's documented
+        # top-severity marker survives a tier below "critical"); the structured
+        # capture uses a clean low-cardinality title and moves the relation
+        # types into ``detail`` / ``extra``.
+        _print_edge(
+            "[!] CRITICAL ACL" if high else "[+] ACL",
+            C.RED if high else "",
+            accumulator.source,
+            source_flags,
+            relation,
+            control.target,
+            target_flags or None,
+        )
+
+    @staticmethod
+    def _add_objectids(
+        extra: dict[str, object], accumulator: _SourceControl, control: _TargetControl
+    ) -> None:
+        """Carry both SIDs when the rows had them: ``Finding.fingerprint``
+        prefers them over the display names, so a rename does not fork a pair
+        finding into a second one."""
+        if accumulator.source_objectid is not None:
+            extra["source_objectid"] = str(accumulator.source_objectid)
+        if control.target_objectid is not None:
+            extra["target_objectid"] = str(control.target_objectid)
+
+    def _emit_broad_control(self, accumulator: _SourceControl) -> None:
+        """One finding for a source that controls too many objects to list.
+
+        Promoted by breadth AND by target value: *critical* when any controlled
+        target is Tier-0 — the same ``_target_tier0`` signal the per-edge logic
+        trusts — else *high*. "One non-privileged principal controls N objects,
+        some of them Tier-0" then ranks with ``tier_zero_reach`` instead of
+        under thousands of info rows.
+        """
+        controls = list(accumulator.targets.values())
+        relations = sorted({rel for control in controls for rel in control.relations})
+        relation = ", ".join(relations)
+        tier0_targets = [control.target for control in controls if control.tier0]
+        admincount = any(control.admincount for control in controls)
+        target_count = len(controls)
+        sample = sorted(control.target for control in controls)[:_BROAD_CONTROL_SAMPLE]
+        source_flags = ["OWNED"] if accumulator.owned else None
+        target_flags = admincount_owned_flags(admincount, any(c.owned for c in controls))
+        detail = f"controls {target_count} objects via {relation}"
+        extra: dict[str, object] = {
+            "relation": relation,
+            "relations": relations,
+            "label": _BROAD_CONTROL_TITLE,
+            "target_count": target_count,
+            "targets": sample,
+            "tier0_target_count": len(tier0_targets),
+            "target_admincount": admincount,
+        }
+        if accumulator.source_objectid is not None:
+            # SOURCE sid: ``Finding.fingerprint`` prefers ``extra['objectid']``,
+            # so one over-permissioned principal is one stable identity however
+            # many targets it gains or loses between runs.
+            extra["objectid"] = str(accumulator.source_objectid)
+        self.record(
+            _BROAD_CONTROL_TITLE,
+            source=accumulator.source,
+            target=", ".join(sample),
+            domain=accumulator.domain,
+            # Deduped preserving order: source and target can both be OWNED,
+            # which would otherwise badge "OWNED" twice on the one finding.
+            flags=list(dict.fromkeys((source_flags or []) + target_flags)),
+            severity="critical" if tier0_targets else "high",
+            detail=detail,
+            extra=extra,
+        )
+        summary = f"{target_count} objects"
+        if tier0_targets:
+            summary = f"{summary} ({len(tier0_targets)} tier-0)"
+        _print_edge(
+            "[!] CRITICAL broad object control",
+            C.RED,
+            accumulator.source,
+            source_flags,
+            relation,
+            summary,
+            target_flags or None,
         )
