@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from utils.formatting import flag_is_set, print_critical, print_finding, print_no_findings
 
 
@@ -30,7 +30,7 @@ class GuestAccountQuery(BaseQuery):
             print_no_findings("No Guest account found")
             return
 
-        def handler(row) -> None:
+        def handler(row: Row) -> None:
             # tuple() first: a py2neo Record raises TypeError when sliced, and
             # process_rows' allow-list swallows that into a dropped row.
             name, domain, enabled, owned = tuple(row)[:4]

@@ -244,23 +244,48 @@ def test_d3_the_allowlist_is_ascii_by_construction(mock_neo4j_connection, value)
 def test_d8b_the_compiled_pattern_is_safe_even_when_applied_with_match_or_search():
     """The anchors are not made redundant by ``fullmatch``.
 
-    ``cli.py:69`` compiles the *identical* regex and applies it with
-    ``re.match`` (that module is out of scope for this wave), and any future
-    caller may use ``.search``. So the pattern itself has to be anchored, not
-    merely the one call site that was fixed here.
+    ``cli.py`` applies the *same shared* regex with ``re.match``, and any
+    future caller may use ``.search``. So the pattern itself has to be
+    anchored, not merely the one call site that was fixed here.
     """
-    from queries.base import _DOMAIN_FILTER_RE
+    from queries.constants import DOMAIN_FILTER_RE
 
     # Without `^`, .search() finds a legal substring inside a hostile string.
-    assert _DOMAIN_FILTER_RE.search('EVIL"} OR 1=1 //CORP') is None
-    assert _DOMAIN_FILTER_RE.search("\x1b[31mCORP") is None
+    assert DOMAIN_FILTER_RE.search('EVIL"} OR 1=1 //CORP') is None
+    assert DOMAIN_FILTER_RE.search("\x1b[31mCORP") is None
     # Without `$`, .match() accepts a legal prefix of a hostile string.
-    assert _DOMAIN_FILTER_RE.match("CORP\x00EVIL") is None
-    assert _DOMAIN_FILTER_RE.match('CORP"} OR 1=1 //') is None
+    assert DOMAIN_FILTER_RE.match("CORP\x00EVIL") is None
+    assert DOMAIN_FILTER_RE.match('CORP"} OR 1=1 //') is None
     # And the legal case still matches under all three call styles.
-    assert _DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL")
-    assert _DOMAIN_FILTER_RE.match("CORP.LOCAL")
-    assert _DOMAIN_FILTER_RE.search("CORP.LOCAL")
+    assert DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL")
+    assert DOMAIN_FILTER_RE.match("CORP.LOCAL")
+    assert DOMAIN_FILTER_RE.search("CORP.LOCAL")
+
+
+def test_l7_domain_filter_regex_is_single_sourced_and_shared():
+    """L7: cli.py and queries/base.py must reference ONE shared allow-list.
+
+    Extracting the pattern into ``queries.constants`` removed a duplicated
+    ``re.compile`` that could silently drift. These assertions pin (a) the
+    exact pattern string, (b) that cli and base resolve to the SAME object
+    (so any future divergence is a test failure, not a live defect), and
+    (c) that the shared object still rejects a trailing newline.
+    """
+    import cli
+    from queries import base
+    from queries.constants import DOMAIN_FILTER_RE
+
+    # (a) exact pattern — a change to the alphabet is a deliberate decision.
+    assert DOMAIN_FILTER_RE.pattern == r"^[A-Za-z0-9._-]+$"
+
+    # (b) identity: both call sites bind the one shared object.
+    assert cli.DOMAIN_FILTER_RE is DOMAIN_FILTER_RE
+    assert base.DOMAIN_FILTER_RE is DOMAIN_FILTER_RE
+
+    # (c) a trailing newline is still rejected (the `$`-before-LF gap that
+    #     `.fullmatch()` closes at both call sites).
+    assert DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL\n") is None
+    assert DOMAIN_FILTER_RE.fullmatch("CORP.LOCAL") is not None
 
 
 @pytest.mark.parametrize(

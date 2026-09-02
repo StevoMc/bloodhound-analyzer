@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import MIN_VALID_LASTLOGON_TS
 from utils.formatting import flag_is_set, print_critical, print_no_findings
 from utils.timestamp import describe_lastlogon
@@ -61,7 +61,7 @@ class MissingLAPSQuery(BaseQuery):
             print_no_findings("All enabled computers have LAPS deployed")
             return
 
-        def handler(row) -> None:
+        def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
             name, os_name, lastlogon, owned = row[0], row[1], row[2], row[3]
             if name is None:

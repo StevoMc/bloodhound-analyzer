@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from utils.formatting import flag_is_set, print_critical, print_no_findings
 
 
@@ -33,7 +33,7 @@ class TierZeroSessionsQuery(BaseQuery):
             print_no_findings("No Tier Zero sessions exposed")
             return
 
-        def handler(row) -> None:
+        def handler(row: Row) -> None:
             # tuple() first: a py2neo Record raises TypeError when sliced, and
             # process_rows' allow-list swallows that into a dropped row.
             user_name, comp_name, os_name, u_owned, c_owned = tuple(row)[:5]

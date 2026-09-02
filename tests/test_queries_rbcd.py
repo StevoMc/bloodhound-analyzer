@@ -288,3 +288,34 @@ def test_can_configure_group_priv_exclude_uses_the_noise_sid_superset(run_query_
     _, configure = connection.queries
 
     assert f'g1.objectid =~ "{WELL_KNOWN_NOISE_SID_RE}"' in configure
+
+
+def test_l4_findings_route_through_the_capture_bridge_to_the_sink(run_query_class, capsys):
+    """L4: after collapsing the dual describe-the-finding pattern, each RBCD
+    finding must still reach the sink exactly once (count + identity) AND still
+    print its bespoke on-screen line.
+
+    The sink push now flows through ``utils.formatting.capture_finding`` (the
+    formatting-layer bridge) instead of a direct ``self.record`` call, so this
+    pins that the migration lost none of the sink entries and duplicated none.
+    """
+    query, sink, _ = run_query_class(RBCDQuery, [ABUSE_ROW], [CONFIGURE_ROW])
+
+    findings = sink.all()
+    # Count: exactly the two findings, one per section — none lost, none doubled.
+    assert len(findings) == 2
+    assert query.finding_count == 2
+    # Identity: title / severity / detail unchanged by the bridge migration.
+    abuse, configure = findings
+    assert (abuse.title, abuse.severity, abuse.detail) == ("RBCD abuse", "high", "AllowedToAct")
+    assert (configure.title, configure.severity, configure.detail) == (
+        "Can configure RBCD",
+        "info",
+        "GenericAll",
+    )
+    # The custom on-screen lines still render (the bridge records; print stays).
+    out = capsys.readouterr().out
+    assert "[+] RBCD : from" in out
+    assert "[+] Can configure RBCD:" in out
+    # No spurious capture failure was recorded on the migrated path.
+    assert query.failures == []

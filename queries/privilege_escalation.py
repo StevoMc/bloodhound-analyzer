@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import _is_tier0
 from utils.formatting import flag_is_set, print_critical, print_no_findings
 
@@ -102,12 +102,12 @@ class HighPrivilegeChainQuery(BaseQuery):
         """
         self._render_nested(self.run_query(query))
 
-    def _render_chain(self, chain_type: str, results: list) -> None:
+    def _render_chain(self, chain_type: str, results: list[Row]) -> None:
         if not results:
             print_no_findings(f"No short attack paths found for {chain_type}")
             return
 
-        def handler(row) -> None:
+        def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
             user_name, path_length, target = row[0], row[1], row[2]
             if user_name is None or target is None:
@@ -131,12 +131,12 @@ class HighPrivilegeChainQuery(BaseQuery):
             results, handler, min_columns=3, on_empty=None, context="attack chain row"
         )
 
-    def _render_admin_to(self, results: list) -> None:
+    def _render_admin_to(self, results: list[Row]) -> None:
         if not results:
             print_no_findings("No computer-to-computer admin paths found")
             return
 
-        def handler(row) -> None:
+        def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
             computer, target, owned = row[0], row[1], row[2]
             if computer is None or target is None:
@@ -155,12 +155,12 @@ class HighPrivilegeChainQuery(BaseQuery):
 
         self.process_rows(results, handler, min_columns=3, on_empty=None, context="AdminTo row")
 
-    def _render_generic_all(self, results: list) -> None:
+    def _render_generic_all(self, results: list[Row]) -> None:
         if not results:
             print_no_findings("No users with GenericAll over privileged objects found")
             return
 
-        def handler(row) -> None:
+        def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
             user, target, _target_type, owned = row[0], row[1], row[2], row[3]
             if user is None or target is None:
@@ -175,12 +175,12 @@ class HighPrivilegeChainQuery(BaseQuery):
 
         self.process_rows(results, handler, min_columns=4, on_empty=None, context="GenericAll row")
 
-    def _render_nested(self, results: list) -> None:
+    def _render_nested(self, results: list[Row]) -> None:
         if not results:
             print_no_findings("No dangerous nested group memberships found")
             return
 
-        def handler(row) -> None:
+        def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
             user, group, depth = row[0], row[1], row[2]
             if user is None or group is None:

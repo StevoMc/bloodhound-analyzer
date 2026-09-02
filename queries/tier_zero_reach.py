@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import (
     ESCALATION_EDGES_RE,
     _is_tier0,
@@ -62,7 +62,7 @@ class TierZeroReachQuery(BaseQuery):
             print_no_findings("No principals can reach Tier-0")
             return
 
-        def handler(row) -> None:
+        def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises
             # TypeError. tuple() first so a Record unpacks cleanly.
             name, path_length, reached, owned, sid, lbls, dom = tuple(row)[:7]

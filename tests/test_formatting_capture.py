@@ -21,6 +21,7 @@ class _StubQuery:
         self.query_name = "stub"
         self.severity = "critical"
         self.finding_count = 0
+        self.failures: list[tuple[str, str]] = []
 
     def record(
         self,

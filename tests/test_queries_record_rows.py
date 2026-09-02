@@ -236,6 +236,30 @@ def test_unconstrained_computer_site_renders_a_record_row(shape: str) -> None:
     assert query.rows_failed == 0
 
 
+@pytest.mark.parametrize("shape", SHAPES)
+def test_l4_unconstrained_computer_routes_through_the_capture_bridge(shape: str) -> None:
+    """L4: the computer handler now pushes its finding to the sink through
+    ``utils.formatting.capture_finding`` (the formatting-layer bridge) rather
+    than a direct ``self.record`` — pin that no sink entry was lost or doubled
+    and the count is unchanged, while the bespoke on-screen line still prints.
+    """
+    query, findings, stdout = run_sections(
+        UnconstrainedDelegationQuery, unconstrained_sections(shape)
+    )
+    computers = [f for f in findings if f.title == "Unconstrained computer"]
+    # Count: exactly the DC + non-DC rows reached the sink, none doubled.
+    assert len(computers) == 2
+    # finding_count tallies the user row plus the two computer rows.
+    assert query.finding_count == 3
+    # Identity survives the bridge migration (source + the OS/status extras).
+    assert [f.source for f in computers] == ["DC01.CORP", "WS01.CORP"]
+    assert computers[0].extra["operating_system"] == "Windows Server 2019"
+    assert computers[0].extra["status"] == "enabled"
+    # The custom line (OS chunk between name and flags) still renders.
+    assert "[+] Unconstrained computer (enabled)" in stdout
+    assert query.failures == []
+
+
 # ---------------------------------------------------------------------------
 # Cross-cutting: the two shapes must be indistinguishable everywhere.
 # ---------------------------------------------------------------------------

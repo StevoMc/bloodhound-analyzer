@@ -16,7 +16,7 @@ from queries.constants import (
     _wellknown_noise,
 )
 from utils.colors import C
-from utils.formatting import flag_is_set, format_flags
+from utils.formatting import capture_finding, flag_is_set, format_flags
 
 _PRIV_GROUP_CLAUSE = f"({_is_tier0('g1')}) OR " + " OR ".join(
     f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE
@@ -123,7 +123,12 @@ class RBCDQuery(BaseQuery):
             f"[+] RBCD : from {C.GREEN}{m_name}{C.RESET}{src_flags}"
             f" to {C.GREEN}{n_name}{C.RESET}{tgt_flags}"
         )
-        self.record(
+        # Single source of truth: the custom on-screen line above and the sink
+        # entry are no longer two independent describe-the-finding calls — the
+        # sink push routes through the formatting-layer capture bridge (the same
+        # one the print_* helpers use), which owns ``increment=False`` because
+        # ``process_rows`` already counts this row.
+        capture_finding(
             "RBCD abuse",
             source=str(m_name),
             target=str(n_name),
@@ -133,7 +138,6 @@ class RBCDQuery(BaseQuery):
             severity="high",
             detail="AllowedToAct",
             extra=_object_ids(row[4], row[5], relation="AllowedToAct"),
-            increment=False,
         )
 
     def _render_can_configure(self, row: Sequence[Any]) -> None:
@@ -155,7 +159,8 @@ class RBCDQuery(BaseQuery):
             f"[+] Can configure RBCD: {C.GREEN}{m_name}{C.RESET}{src_flags}"
             f" -[{rel_type}]-> {C.GREEN}{n_name}{C.RESET}{tgt_flags}"
         )
-        self.record(
+        # Single source of truth for the sink push — see ``_render_abuse``.
+        capture_finding(
             "Can configure RBCD",
             source=str(m_name),
             target=str(n_name),
@@ -165,5 +170,4 @@ class RBCDQuery(BaseQuery):
             severity="info",
             detail=str(rel_type) if rel_type else "",
             extra=_object_ids(row[5], row[6], relation=rel_type),
-            increment=False,
         )

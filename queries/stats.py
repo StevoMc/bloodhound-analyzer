@@ -76,7 +76,7 @@ _USER_COUNT_KEYS: tuple[str, ...] = (
 
 
 # Declarative table layout. Adding/removing rows requires no other changes.
-_STAT_SPECS: tuple = (
+_STAT_SPECS: tuple[_StatRow, ...] = (
     _StatRow("All users", "users_all"),
     _StatRow("All users (enabled)", "users_enabled", "users_all"),
     _StatRow("All users (disabled)", "users_disabled", "users_all"),

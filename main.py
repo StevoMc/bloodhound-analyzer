@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import dataclasses
 import datetime as _dt
@@ -19,7 +20,7 @@ import time
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import unquote
 
 from cli import __version__ as _CLI_VERSION
@@ -53,7 +54,7 @@ logging.getLogger().setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-def _write_degrading(stream, text: str) -> None:
+def _write_degrading(stream: TextIO, text: str) -> None:
     """Write ``text``, escaping only what ``stream``'s code page cannot encode.
 
     Reachable on any non-UTF-8 stdout, which in practice means a Windows
@@ -91,11 +92,11 @@ def _write_degrading(stream, text: str) -> None:
 class _TeeStdout(io.TextIOBase):
     """Write-only tee that redacts once, then fans output to two text streams."""
 
-    def __init__(self, primary, secondary):
+    def __init__(self, primary: TextIO | None, secondary: TextIO | None) -> None:
         self._primary = primary
         self._secondary = secondary
 
-    def write(self, data):
+    def write(self, data: str) -> int:
         # The terminal is the last artefact channel with no scrubber on it.
         # ``--debug`` echoes the generated Cypher, which embeds ``--domain``'s
         # value verbatim, and a Neo4j password is legal under that allow-list, so
@@ -130,7 +131,7 @@ class _TeeStdout(io.TextIOBase):
             raise failure
         return len(data)
 
-    def flush(self):
+    def flush(self) -> None:
         # Still blanket, unlike ``write``: nothing in the run calls this, so it
         # is reached only from ``IOBase.close()``/``__del__`` at teardown, where
         # the terminal may already be closed and a ``ValueError`` would be noise
@@ -140,13 +141,13 @@ class _TeeStdout(io.TextIOBase):
                 with contextlib.suppress(Exception):
                     s.flush()
 
-    def isatty(self):
+    def isatty(self) -> bool:
         return bool(self._primary and getattr(self._primary, "isatty", lambda: False)())
 
 
 def _make_stdout_redirect(
     *, quiet: bool, capture: bool
-) -> tuple[AbstractContextManager, io.StringIO | None]:
+) -> tuple[AbstractContextManager[Any], io.StringIO | None]:
     """Return a stdout redirector and the optional capture buffer.
 
     * ``quiet`` — silence the terminal entirely; everything is captured.
@@ -164,7 +165,7 @@ def _make_stdout_redirect(
     return contextlib.redirect_stdout(_TeeStdout(None if quiet else sys.stdout, sink)), sink
 
 
-def _exit_code_for(args, report: ReportSummary) -> int:
+def _exit_code_for(args: argparse.Namespace, report: ReportSummary) -> int:
     """Map the run to a process exit code.
 
     | 0 | complete, in scope, nothing met the threshold               |
@@ -386,7 +387,7 @@ def _strip_secrets(token: str, secrets: Sequence[str]) -> str:
     return token
 
 
-def _resolved_secrets(args) -> list[str]:
+def _resolved_secrets(args: argparse.Namespace) -> list[str]:
     """Every credential this run actually resolved, longest first.
 
     Longest first so that a secret containing another is masked whole.
@@ -480,7 +481,7 @@ def _redact_meta(meta: RunMeta, secrets: Sequence[str]) -> RunMeta:
     return dataclasses.replace(meta, **scrubbed)
 
 
-def _build_run_meta(args, started_at: float) -> RunMeta:
+def _build_run_meta(args: argparse.Namespace, started_at: float) -> RunMeta:
     """Construct a :class:`RunMeta` for the current run."""
     started = _dt.datetime.fromtimestamp(started_at, tz=_dt.UTC)
     finished = _dt.datetime.now(tz=_dt.UTC)
@@ -506,7 +507,7 @@ def _build_run_meta(args, started_at: float) -> RunMeta:
     return _redact_meta(meta, secrets)
 
 
-def _resolve_report_dir(args) -> Path:
+def _resolve_report_dir(args: argparse.Namespace) -> Path:
     """Validate (and create) the report directory before the analysis runs.
 
     Doing this afterwards discarded every finding of a full 17-query run for a
@@ -534,7 +535,7 @@ def _write_reports(
     report: ReportSummary,
     transcript: str | None,
     out_dir: Path,
-    args,
+    args: argparse.Namespace,
 ) -> None:
     """Dispatch to all configured reporters in the pre-validated ``out_dir``."""
     written = ReportWriter(formats).write_all(
@@ -548,8 +549,134 @@ def _write_reports(
         logger.info("  - %s", p)
 
 
-def main():
-    """Main entry point for BloodHound analyzer."""
+@dataclasses.dataclass(frozen=True)
+class _RunConfig:
+    """Derived run flags, computed once from the parsed args.
+
+    Bundling them keeps the security-ordered setup in :func:`main` readable and
+    lets the analysis/reporting helpers take one typed value instead of four
+    loose booleans.
+    """
+
+    quiet: bool
+    legacy_json: bool
+    want_reports: bool
+    capture_for_txt: bool
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> _RunConfig:
+        # Backward compat: --format json implies --quiet and (if --report not
+        # given) keeps emitting the legacy stdout JSON payload.
+        legacy_json = args.format == "json"
+        return cls(
+            quiet=args.quiet or legacy_json,
+            legacy_json=legacy_json,
+            want_reports=bool(args.report),
+            # Capture stdout when quiet OR when txt-report is requested (so the
+            # txt reporter can write the ANSI-stripped transcript).
+            capture_for_txt="txt" in args.report,
+        )
+
+
+def _run_analysis_within(
+    ctx: AbstractContextManager[Any],
+    args: argparse.Namespace,
+    *,
+    quiet: bool,
+) -> int | BloodHoundAnalyzer:
+    """Run banner → connect → analysis → summary inside the capture ``ctx``.
+
+    Returns an ``int`` exit code only when ``--list-domains`` short-circuits the
+    run (0 on a successful listing, 1 on a dead connection); otherwise returns
+    the constructed :class:`BloodHoundAnalyzer` for the caller to report on. The
+    analyzer is built *inside* ``ctx`` so any banner it emits is teed/redirected
+    exactly like the rest of the run, and ``quiet`` only documents that the ctx
+    already governs suppression here.
+    """
+    with ctx:
+        print_banner()
+
+        if args.debug:
+            logging.getLogger().setLevel(logging.DEBUG)
+            logger.debug("Debug mode enabled")
+
+        analyzer = BloodHoundAnalyzer(
+            bolt_url=args.bolt,
+            username=args.username,
+            password=args.password,
+            domain_filter=args.domain,
+            debug=args.debug,
+            limit=args.limit,
+            connect_timeout=args.connect_timeout,
+        )
+
+        if args.list_domains:
+            # Non-zero when the listing failed: returning 0 on a dead
+            # connection reported an empty database as a fact.
+            return 0 if analyzer.list_domains() else 1
+
+        analyzer.run_analysis(
+            heavy=args.heavy,
+            only=args.only,
+            skip=args.skip,
+            gated=args.fail_on != "never",
+        )
+        analyzer.print_stats()
+        analyzer.print_summary(min_severity=getattr(args, "min_severity", "info"))
+
+    return analyzer
+
+
+def _finalize_run(
+    args: argparse.Namespace,
+    analyzer: BloodHoundAnalyzer,
+    cfg: _RunConfig,
+    out_dir: Path | None,
+    stdout_sink: io.StringIO | None,
+    started_at: float,
+) -> int:
+    """Emit the duration line, any legacy JSON and report files, and the code.
+
+    Runs after the capture context has closed, so the duration line prints to
+    the real terminal just as before, and the transcript is redacted at this one
+    point — the single seam where the captured stdout becomes an artefact.
+    """
+    meta = _build_run_meta(args, started_at)
+    if not cfg.quiet:
+        # The terminal summary above never showed how long the run took, even
+        # though duration_seconds is already computed for the JSON/report
+        # payload below — surface that same value here instead of timing the run
+        # a second time. Gated on the same ``quiet`` that silenced
+        # print_stats()/print_summary() via the redirect above, so this line
+        # disappears under --quiet exactly like they do.
+        print(f"  {C.GRAY}Duration: {meta.duration_seconds:.3f}s{C.RESET}")
+    report = analyzer.summary_data(meta=meta)
+
+    if cfg.legacy_json and not cfg.want_reports:
+        _emit_legacy_json(report)
+
+    if out_dir is not None:
+        # The transcript is captured stdout, and stdout is the one artefact
+        # channel no escaper or classifier sees: --domain is free-form user
+        # input that a print() echoes verbatim, and a Neo4j password is legal
+        # under its allow-list, so ``-d "$PW"`` wrote the credential into
+        # report.transcript.txt while _redact_meta scrubbed the very same field
+        # everywhere else. Redacted here, at the single point the capture
+        # becomes an artefact, so no second consumer can reopen it.
+        transcript = redact(stdout_sink.getvalue()) if stdout_sink is not None else None
+        _write_reports(args.report, report, transcript, out_dir, args)
+
+    return _exit_code_for(args, report)
+
+
+def main() -> int:
+    """Main entry point for BloodHound analyzer.
+
+    A thin orchestrator: it owns only the security-ordered setup that the
+    ``finally`` cleanup depends on — register every secret before anything can
+    log, then open the log file, then run — and delegates the analysis and the
+    reporting to :func:`_run_analysis_within` and :func:`_finalize_run`.
+    """
     started_at = time.time()
     secrets: list[str] = []
     log_handler: logging.Handler | None = None
@@ -575,11 +702,8 @@ def main():
         secrets = _resolved_secrets(args)
         for value in secrets:
             register_secret(value)
-        # Backward compat: --format json implies --quiet and (if --report not
-        # given) keeps emitting the legacy stdout JSON payload.
-        legacy_json = args.format == "json"
-        quiet = args.quiet or legacy_json
-        want_reports = bool(args.report)
+
+        cfg = _RunConfig.from_args(args)
         # Before the log file is opened (its path may sit inside this very
         # directory) and before we connect to anything. --list-domains returns
         # before any reporter runs, so the empty-directory guard must not govern
@@ -587,73 +711,18 @@ def main():
         # into a non-empty -o, and refusing to list into a directory nothing
         # will be written to is a regression — one hit by the very operator the
         # unmatched-scope warning has just sent to --list-domains.
-        out_dir = _resolve_report_dir(args) if want_reports and not args.list_domains else None
+        out_dir = _resolve_report_dir(args) if cfg.want_reports and not args.list_domains else None
 
         if args.log_file:
             log_handler = _attach_log_file(args.log_file)
 
-        # Capture stdout when quiet OR when txt-report is requested (so the
-        # txt reporter can write the ANSI-stripped transcript).
-        capture_for_txt = "txt" in args.report
-        ctx, stdout_sink = _make_stdout_redirect(quiet=quiet, capture=capture_for_txt)
+        ctx, stdout_sink = _make_stdout_redirect(quiet=cfg.quiet, capture=cfg.capture_for_txt)
 
-        with ctx:
-            print_banner()
-
-            if args.debug:
-                logging.getLogger().setLevel(logging.DEBUG)
-                logger.debug("Debug mode enabled")
-
-            analyzer = BloodHoundAnalyzer(
-                bolt_url=args.bolt,
-                username=args.username,
-                password=args.password,
-                domain_filter=args.domain,
-                debug=args.debug,
-                limit=args.limit,
-                connect_timeout=args.connect_timeout,
-            )
-
-            if args.list_domains:
-                # Non-zero when the listing failed: returning 0 on a dead
-                # connection reported an empty database as a fact.
-                return 0 if analyzer.list_domains() else 1
-
-            analyzer.run_analysis(
-                heavy=args.heavy,
-                only=args.only,
-                skip=args.skip,
-                gated=args.fail_on != "never",
-            )
-            analyzer.print_stats()
-            analyzer.print_summary(min_severity=getattr(args, "min_severity", "info"))
-
-        meta = _build_run_meta(args, started_at)
-        if not quiet:
-            # The terminal summary above never showed how long the run took,
-            # even though duration_seconds is already computed for the JSON/
-            # report payload below — surface that same value here instead of
-            # timing the run a second time. Gated on the same ``quiet`` that
-            # silenced print_stats()/print_summary() via the redirect above,
-            # so this line disappears under --quiet exactly like they do.
-            print(f"  {C.GRAY}Duration: {meta.duration_seconds:.3f}s{C.RESET}")
-        report = analyzer.summary_data(meta=meta)
-
-        if legacy_json and not want_reports:
-            _emit_legacy_json(report)
-
-        if out_dir is not None:
-            # The transcript is captured stdout, and stdout is the one artefact
-            # channel no escaper or classifier sees: --domain is free-form user
-            # input that a print() echoes verbatim, and a Neo4j password is legal
-            # under its allow-list, so ``-d "$PW"`` wrote the credential into
-            # report.transcript.txt while _redact_meta scrubbed the very same
-            # field everywhere else. Redacted here, at the single point the
-            # capture becomes an artefact, so no second consumer can reopen it.
-            transcript = redact(stdout_sink.getvalue()) if stdout_sink is not None else None
-            _write_reports(args.report, report, transcript, out_dir, args)
-
-        return _exit_code_for(args, report)
+        result = _run_analysis_within(ctx, args, quiet=cfg.quiet)
+        if isinstance(result, int):
+            # --list-domains short-circuited with its own exit code.
+            return result
+        return _finalize_run(args, result, cfg, out_dir, stdout_sink, started_at)
 
     except Neo4jConnectionError as e:
         # utils.neo4j already sanitises; redact again so a future raiser cannot regress this.

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import PRIVILEGED_GROUP_NAMES_RE, PRIVILEGED_RIDS_RE, _is_tier0
 from utils.colors import C
 from utils.formatting import flag_is_set, print_status_row
@@ -36,7 +36,7 @@ class DCSyncQuery(BaseQuery):
         )
 
     @staticmethod
-    def _render(row) -> None:
+    def _render(row: Row) -> None:
         # tuple() first: a py2neo Record raises TypeError when sliced, and
         # process_rows' allow-list swallows that into a dropped row.
         name, enabled, domain, owned = tuple(row)[:4]

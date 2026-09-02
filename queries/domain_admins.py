@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import DOMAIN_ADMIN_RIDS_RE
 from utils.formatting import flag_is_set, print_status_row
 from utils.timestamp import describe_lastlogon
@@ -32,7 +32,7 @@ class DomainAdminsQuery(BaseQuery):
         )
 
     @staticmethod
-    def _render(row) -> None:
+    def _render(row: Row) -> None:
         # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
         name, enabled, hasspn, dontreqpreauth, unconstrained, lastlogon, owned = (
             row[0],

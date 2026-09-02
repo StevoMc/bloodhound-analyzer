@@ -19,10 +19,11 @@ import sys
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TextIO
+from typing import TextIO, cast
 from urllib.parse import urlsplit
 
 from queries import all_queries
+from queries.constants import DOMAIN_FILTER_RE
 from utils.redaction import has_ambiguous_userinfo
 
 __all__ = ["CliError", "parse_args", "resolve_password"]
@@ -52,8 +53,9 @@ _BOLT_SCHEMES: tuple[str, ...] = (
 
 # Domain filter must be a plain AD/DNS-style identifier. The value is
 # interpolated into Cypher in queries/base.py, so an allow-list defends
-# against injection (CWE-89) regardless of the downstream quoting.
-_DOMAIN_FILTER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+# against injection (CWE-89) regardless of the downstream quoting. The pattern
+# is single-sourced in ``queries.constants.DOMAIN_FILTER_RE`` and shared with
+# ``queries/base.py`` so the two allow-lists cannot drift.
 _BOLT_SCHEME_RE = re.compile(
     r"^(?:" + "|".join(re.escape(s) for s in _BOLT_SCHEMES) + r")://",
     re.IGNORECASE,
@@ -71,7 +73,7 @@ def _domain_filter(value: str) -> str:
     # re.match accepted "CORP.LOCAL\n" and Neo4j takes a raw LF inside a string
     # literal. queries/base.py re-validates, but an allow-list that does not
     # enforce its own alphabet is one refactor from being the only one left.
-    if not _DOMAIN_FILTER_RE.fullmatch(value):
+    if not DOMAIN_FILTER_RE.fullmatch(value):
         raise argparse.ArgumentTypeError(
             "must contain only letters, digits, '.', '_' or '-'",
         )
@@ -534,7 +536,10 @@ def resolve_password(
     in_stream: TextIO | None = stdin if stdin is not None else sys.stdin
 
     if args.password:
-        return args.password
+        # argparse.Namespace attributes are ``Any``; the password is always a
+        # str here (a -p value or a resolved source), so narrow it explicitly
+        # rather than leak ``Any`` out of a ``-> str`` function.
+        return cast(str, args.password)
 
     if getattr(args, "password_stdin", False):
         if in_stream is None:

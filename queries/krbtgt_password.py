@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import MIN_VALID_LASTLOGON_TS
 from utils.formatting import print_critical, print_finding, print_no_findings
 from utils.timestamp import _now, describe_lastlogon
@@ -38,7 +38,7 @@ class KrbtgtPasswordQuery(BaseQuery):
             print_no_findings("No KRBTGT account found")
             return
 
-        def handler(row) -> None:
+        def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
             name, domain, pwdlastset = row[0], row[1], row[2]
             if name is None:
