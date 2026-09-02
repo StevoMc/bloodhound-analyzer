@@ -338,3 +338,32 @@ def test_generic_all_owned_recognises_tag_owned_label_and_legacy_property() -> N
     source ``u``: the ``:Tag_Owned`` label OR the legacy ``owned = true``."""
     generic_all = statements()[2]
     assert f"(u:{OWNED_TAG_LABEL} OR coalesce(u.owned, false) = true)" in generic_all
+
+
+# ---------------------------------------------------------------------------
+# FP audit: Tier-0 source exclusion (A1) and genuine privileged-group gate (A2)
+# ---------------------------------------------------------------------------
+
+
+def test_chain_excludes_a_tier0_source_user() -> None:
+    """A1: 21 of 23 live chain sources were already Tier-0/DA — 5 same-domain
+    tautologies and 16 that reach a cross-domain DA only via their own
+    Enterprise/Domain-Admins membership (forest admin by design). The chain
+    section (index 0) must drop a source ``u`` that is Tier-0 by tag or by
+    built-in RID; removing the negation reinstates all 21."""
+    chain = statements()[0]
+    assert "AND NOT (coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'" in chain
+    assert "coalesce(u.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)')" in chain
+
+
+def test_nested_gate_is_a_genuine_privileged_group_not_admincount() -> None:
+    """A2: ``g.admincount = TRUE`` over-selected — DOMAIN USERS (RID 513),
+    REPLICATORS, DNSUPDATEPROXY and RODCs carry the sticky AdminSDHolder bit, so
+    16 live rows flagged ordinary users as members of a "dangerous" group. The
+    target-group gate (index 3) is now the Tier-0 tag / built-in RID test; the
+    ``u.admincount = FALSE`` non-privileged-member side is kept."""
+    nested = statements()[3]
+    assert "g.admincount = TRUE" not in nested
+    assert "coalesce(g.system_tags, '') CONTAINS 'admin_tier_0'" in nested
+    assert "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)'" in nested
+    assert "u.admincount = FALSE" in nested

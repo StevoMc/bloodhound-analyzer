@@ -222,7 +222,9 @@ def test_both_ends_of_every_rbcd_edge_are_domain_filtered(run_query_class):
     assert f"(admins{selector})" in connection.queries[1]
     assert f"(g1:Group{selector})" in connection.queries[1]
     assert f"(m{selector})-[" in connection.queries[1]
-    assert f"]->(n{selector})" in connection.queries[1]
+    # The can-configure target is pinned to ``:Computer`` (RBCD lives only on a
+    # computer/gMSA resource), so the selector lands after the label.
+    assert f"]->(n:Computer{selector})" in connection.queries[1]
 
 
 def test_an_empty_domain_filter_adds_no_selector(run_query_class):
@@ -248,3 +250,19 @@ def test_neither_statement_carries_a_hardcoded_row_cap(run_query_class):
     _, _, connection = run_query_class(RBCDQuery, [], [])
 
     assert all("LIMIT" not in statement for statement in connection.queries)
+
+
+def test_can_configure_target_is_restricted_to_a_computer(run_query_class):
+    """FP audit (B1): RBCD (``msDS-AllowedToActOnBehalfOfOtherIdentity``) exists
+    only on a computer/gMSA resource, so the can-configure target ``n`` is pinned
+    to ``:Computer``. Without it ~40 of 58 live rows targeted Containers / CAs /
+    GPOs / non-gMSA Users that cannot hold RBCD — a false capability. The abuse
+    section's target is deliberately left untouched (it already targets real
+    computers via the actual ``AllowedToAct`` edge)."""
+    _, _, connection = run_query_class(RBCDQuery, [], [])
+    abuse, configure = connection.queries
+
+    assert "]->(n:Computer" in configure
+    # The abuse section still matches the untyped AllowedToAct target.
+    assert "-[r:AllowedToAct]->(n" in abuse
+    assert "]->(n:Computer" not in abuse

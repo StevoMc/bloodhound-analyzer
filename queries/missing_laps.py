@@ -10,6 +10,13 @@ from queries.constants import MIN_VALID_LASTLOGON_TS
 from utils.formatting import flag_is_set, print_critical, print_no_findings
 from utils.timestamp import describe_lastlogon
 
+# Domain Controllers (RID 516) and Read-Only Domain Controllers (RID 521)
+# group SIDs. LAPS does not manage a DC's local administrator, so a DC/RODC
+# without LAPS is not a finding — key on the unforgeable RID tail, not a name.
+# CYPHER/JAVA-REGEX ONLY (interpolated into ``=~``), never passed to Python
+# ``re``; a module-level constant so the Cypher body stays D9-clean.
+_DC_RODC_SID_RE = r"S-1-5-.*-(516|521)"
+
 
 @register_query("missing_laps", critical=True)
 class MissingLAPSQuery(BaseQuery):
@@ -30,11 +37,19 @@ class MissingLAPSQuery(BaseQuery):
 
         # Skip uningested partial records (no FQDN) and tombstoned/sentinel
         # lastlogontimestamps to keep noise out of multi-domain datasets.
+        # Domain Controllers and RODCs are collected first (membership of the
+        # RID-516/521 groups) and excluded: LAPS never manages a DC's local
+        # admin, so a DC without LAPS is expected, not a finding. Same
+        # collect-then-exclude shape unconstrained_delegation.py uses for DCs.
         query = f"""
+        MATCH (dc:Computer{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
+        WHERE g1.objectid =~ "{_DC_RODC_SID_RE}"
+        WITH COLLECT(dc) AS exclude
         MATCH (c:Computer{self.domain_filter})
         WHERE c.haslaps = FALSE
         AND c.enabled = TRUE
         AND c.name CONTAINS '.'
+        AND NOT c IN exclude
         RETURN c.name,
                c.operatingsystem,
                c.lastlogontimestamp,

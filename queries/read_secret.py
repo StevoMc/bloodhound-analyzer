@@ -18,8 +18,16 @@ from typing import Any
 
 from queries._registry import register_query
 from queries.base import BaseQuery
+from queries.constants import _is_tier0
 from utils.colors import C
 from utils.formatting import flag_is_set, print_relationship_row
+
+# Precomputed at import so the statements below interpolate only module-level
+# constants and ``self.domain_filter`` (the D9 invariant). ``sync_laps`` and
+# ``dump_smsa`` add this as a source exclusion: their flagged readers are all
+# Tier-0 built-ins/DCs for which the read right is expected (DC01 reading its
+# own sMSA, Administrators reading LAPS), so a Tier-0 source is not exposure.
+_TIER0_SOURCE = _is_tier0("g")
 
 
 def _edge_extra(rel_type: object, admincount: object, target_objectid: object) -> dict[str, object]:
@@ -136,6 +144,7 @@ class SyncLAPSPasswordQuery(_ReadSecretQuery):
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
+        AND NOT ({_TIER0_SOURCE})
         UNWIND r as rr
         RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid
         """
@@ -156,6 +165,7 @@ class DumpSMSAPasswordQuery(_ReadSecretQuery):
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
+        AND NOT ({_TIER0_SOURCE})
         UNWIND r as rr
         RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid
         """

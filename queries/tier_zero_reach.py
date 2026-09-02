@@ -5,27 +5,10 @@ from __future__ import annotations
 from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import (
-    DOMAIN_ADMIN_RIDS_RE,
     ESCALATION_EDGES_RE,
-    TIER0_SYSTEM_TAG,
+    _is_tier0,
 )
 from utils.formatting import flag_is_set, print_critical, print_no_findings
-
-
-def _is_tier0(alias: str) -> str:
-    """Cypher predicate: is node ``alias`` a Tier-0 principal?
-
-    A node is Tier-0 when BHE has tagged it (``system_tags`` CONTAINS the
-    tag string — ``CONTAINS`` not equality, the field holds several tags)
-    or when its ``objectid`` RID is a built-in Tier-0 group (512/519/544).
-    The RID fallback keys on the unforgeable SID tail, so a renamed or
-    localized ``name`` cannot hide the target.
-    """
-    return (
-        f"coalesce({alias}.system_tags, '') CONTAINS '{TIER0_SYSTEM_TAG}' "
-        f"OR coalesce({alias}.objectid, '') =~ '{DOMAIN_ADMIN_RIDS_RE}'"
-    )
-
 
 # Precomputed at import so the Cypher body below interpolates only module-level
 # constants and ``self.domain_filter`` — the invariant

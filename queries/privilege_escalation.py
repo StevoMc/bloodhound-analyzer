@@ -4,7 +4,17 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery
+from queries.constants import _is_tier0
 from utils.formatting import flag_is_set, print_critical, print_no_findings
+
+# Tier-0 predicates precomputed at import so the Cypher bodies below interpolate
+# only module-level constants and ``self.domain_filter`` — the invariant
+# ``tests/test_base_query.py::test_d9...`` enforces. ``_TIER0_U`` drops a source
+# user that is already Tier-0/DA (the chain then reports only genuine
+# non-privileged escalations); ``_TIER0_G`` is the genuine privileged-group test
+# that replaces the over-selecting ``g.admincount = TRUE`` AdminSDHolder bit.
+_TIER0_U = _is_tier0("u")
+_TIER0_G = _is_tier0("g")
 
 
 @register_query("privilege_escalation", critical=True)
@@ -36,6 +46,7 @@ class HighPrivilegeChainQuery(BaseQuery):
         MATCH p=(u:User{self.domain_filter})-[r:MemberOf|AdminTo|CanPSRemote|CanRDP|ExecuteDCOM|AllowedToDelegate|AddMember|GenericAll|GenericWrite|WriteOwner|WriteDacl|ForceChangePassword|AllowedToAct*2..3]->(da)
         WHERE u.enabled = TRUE
         AND NOT u IN existing_das
+        AND NOT ({_TIER0_U})
         WITH u, da, min(length(p)) AS path_length
         RETURN DISTINCT u.name, path_length, da.name AS target
         ORDER BY path_length ASC, u.name
@@ -72,11 +83,18 @@ class HighPrivilegeChainQuery(BaseQuery):
         """
         self._render_generic_all(self.run_query(query))
 
-        # Dangerous nested group memberships
+        # Dangerous nested group memberships.
+        # The target-group gate is a GENUINE privileged-group test, not
+        # ``g.admincount = TRUE``: admincount is a sticky AdminSDHolder bit that
+        # DOMAIN USERS (RID 513), REPLICATORS, DNSUPDATEPROXY and READ-ONLY
+        # DOMAIN CONTROLLERS also carry on the live graph, so gating on it flags
+        # every ordinary user as a "dangerous nested admin group" member of
+        # DOMAIN USERS. ``_TIER0_G`` keys on the Tier-0 tag or the unforgeable
+        # built-in RID (512/519/544) instead, keeping only real tier-0/DA nests.
         print("\n[*] Dangerous nested group memberships")
         query = f"""
         MATCH p=(u:User{self.domain_filter})-[r:MemberOf*1..3]->(g:Group{self.domain_filter})
-        WHERE g.admincount = TRUE
+        WHERE ({_TIER0_G})
         AND u.admincount = FALSE
         AND u.enabled = TRUE
         RETURN DISTINCT u.name, g.name, length(p) as nested_depth
