@@ -79,6 +79,18 @@ def _wellknown_noise(alias: str) -> str:
 
 # Names of high-privilege Exchange / DNS groups that should be treated as
 # admin-tier.
+#
+# This stays NAME-based (not RID-based) on purpose: these are product-installer
+# groups (Exchange setup, the DNS server role) with NO fixed well-known RID —
+# each install assigns a variable domain RID, so there is no unforgeable SID tail
+# to key on the way ``PRIVILEGED_RIDS_RE`` does for the built-ins. On the live
+# graph DnsAdmins / Exchange Windows Permissions / Exchange Trusted Subsystem /
+# Exchange-Admins ARE ``:Tag_Tier_Zero``-tagged, so the ``_is_tier0`` tag
+# backstop now excludes them locale-independently; but Organization Management
+# and Exchange Servers carry NO tag (and no fixed RID), so their NAME is the only
+# key left for those two. Installer group names are not AD-localized in practice
+# (unlike the built-in ``Domain Admins`` a DC translates), so the residual
+# locale risk from keeping the name fallback is low.
 PRIVILEGED_GROUP_NAMES_RE = (
     "EXCHANGE WINDOWS PERMISSIONS@.*",
     "EXCHANGE ORGANIZATION ADMINISTRATORS@.*",

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery
-from queries.constants import PRIVILEGED_GROUP_NAMES_RE, PRIVILEGED_RIDS_RE
+from queries.constants import PRIVILEGED_GROUP_NAMES_RE, PRIVILEGED_RIDS_RE, _is_tier0
 from utils.colors import C
 from utils.formatting import flag_is_set, print_status_row
 
-_PRIV_GROUP_CLAUSE = " OR ".join(f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE)
+_PRIV_GROUP_CLAUSE = f"({_is_tier0('g1')}) OR " + " OR ".join(
+    f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE
+)
 
 
 @register_query("dcsync")
