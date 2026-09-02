@@ -1101,3 +1101,23 @@ GetChangesAll via group) and left intact — a caught false-alarm. 0 credential 
 Documented latent caveats (verified harmless on this graph, backlog): unanchored RID regexes used as
 exclusions (0 over-match live, 15=15 A/B); A2 needs BHE tier-0 tags (narrower on a tag-less CE graph);
 B1 `:Computer` vs a gMSA RBCD target (0 dropped live).
+
+## Minor-noise cleanup — spn de-dup, tier_zero_reach fan-out, acl Tier-0 recovery (2026-09-02)
+
+The audit's "class C" remainder, triaged against ACTUAL output (not candidate queries). On inspection most
+was not clean noise: stale_accounts already excludes disabled DAs (the "4 disabled" were a candidate
+artifact), its never-logged-in stubs are indistinguishable from real never-used boxes, and tier_zero_reach's
+per-member rows are the feature. Three genuine items fixed (builder → blind critic PASS → live re-audit):
+
+| Fix | Query | Before → After |
+| --- | --- | --- |
+| de-dup a privileged SPN account across both sections | spn_privileges | 3 → 2 |
+| suppress a user reaching Tier-0 ONLY via an already-flagged group (keep direct-path users + all groups) | tier_zero_reach | 40 → 18 |
+| recover Tier-0 targets admincount misses (DCs/domain/CAs/templates → HIGH) | acl_analysis | high 17 → 113, info 170 → 74 |
+
+Total findings **501 → 478**. Live re-audit: tier_zero_reach dropped 22 fan-out members (kept 18 groups +
+direct-edge users), acl surfaced ~111 real Tier-0-target control edges from info, reconcile holds, 0 leak,
+master untouched (`1e60ec1`). Suite 3033 → **3038**; ruff/format/mypy clean; D9 intact. Commits `e6fbe8f`
+(spn) + `93f966e` (tier_zero + acl). Blind-critic note: the dedup can shift a retained user CRITICAL→HIGH
+(reports its independent route, not the via-group one) — defensible. Backlog: spn privileged-section RID set
+omits 519 (Enterprise Admins) — pre-existing, symmetric (no double-emit).
