@@ -507,3 +507,67 @@ def test_every_name_regex_filter_has_an_objectid_backstop_on_the_same_alias(
             f"{query_cls.__name__}: alias(es) {sorted(missing)} filtered by "
             f".name =~ without a .objectid backstop"
         )
+
+
+# ---------------------------------------------------------------------------
+# Locale-independent tier-0 backstop on the privileged-SOURCE exclusion.
+#
+# The Exchange/DnsAdmins groups excluded as already-privileged SOURCE groups
+# (``PRIVILEGED_GROUP_NAMES_RE``) have no fixed well-known RID, so the exclusion
+# is name-based and locale-fragile. The five that ARE ``:Tag_Tier_Zero``-tagged
+# on the live graph are now excluded locale-independently by OR-ing the
+# CE-native ``_is_tier0`` predicate onto the same alias; the names remain as a
+# fallback for the two untagged groups (Organization Management, Exchange
+# Servers). These pins fail if the ``_is_tier0`` prefix is dropped.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("query_cls", "index"),
+    [(ACLAnalysisQuery, 1), (RBCDQuery, 1), (DCSyncQuery, 0)],
+    ids=["acl_user", "rbcd_configure", "dcsync"],
+)
+def test_priv_group_source_exclusion_carries_the_tier0_tag_backstop(
+    query_cls: type[BaseQuery], index: int
+) -> None:
+    """Every ``_PRIV_GROUP_CLAUSE``-using section OR-s the ``_is_tier0('g1')``
+    predicate onto the SAME alias it excludes by name, so the tier-0-tagged
+    Exchange/DnsAdmins groups are dropped on a localized DC that has translated
+    their ``name``. The exact ``({_is_tier0('g1')}) OR `` prefix is pinned, so
+    removing it (reverting to the name-only join) fails here; ``:Tag_Tier_Zero``
+    is asserted separately so gutting the tag branch of ``_is_tier0`` is caught
+    too.
+    """
+    from queries.constants import _is_tier0
+
+    stmt = statements(query_cls)[index]
+    assert f"({_is_tier0('g1')}) OR " in stmt
+    assert "g1:Tag_Tier_Zero" in stmt
+
+
+def test_acl_group_source_exclusion_carries_the_tier0_tag_backstop() -> None:
+    """The acl GROUP-section source exclude (``_GROUP_EXCLUDE_CLAUSE``, alias
+    ``dagroup``) OR-s ``_is_tier0('dagroup')`` too — this is where the 10 other
+    tier-0-tagged source tautologies (Print Operators, Key Admins, Cert
+    Publishers, ...) get excluded locale-independently alongside the tagged
+    Exchange/DnsAdmins groups. Dropping the ``_is_tier0('dagroup')`` prefix fails
+    here.
+    """
+    from queries.constants import _is_tier0
+
+    group_stmt = statements(ACLAnalysisQuery)[0]
+    assert f"({_is_tier0('dagroup')}) OR " in group_stmt
+    assert "dagroup:Tag_Tier_Zero" in group_stmt
+
+
+def test_privileged_group_names_keep_the_two_untagged_fallback_names() -> None:
+    """The tag backstop does NOT let the name list be trimmed: Organization
+    Management and Exchange Servers carry no tier-0 tag and no fixed RID on the
+    live graph, so their NAME is the only key that excludes them. Both must
+    remain in ``PRIVILEGED_GROUP_NAMES_RE`` or those two privileged sources leak
+    back in as findings.
+    """
+    from queries.constants import PRIVILEGED_GROUP_NAMES_RE
+
+    assert "ORGANIZATION MANAGEMENT@.*" in PRIVILEGED_GROUP_NAMES_RE
+    assert "EXCHANGE SERVERS@.*" in PRIVILEGED_GROUP_NAMES_RE

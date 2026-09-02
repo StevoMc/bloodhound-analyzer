@@ -12,12 +12,15 @@ from queries.constants import (
     PRIVILEGED_GROUP_NAMES_RE,
     PRIVILEGED_RIDS_RE,
     WELL_KNOWN_NOISE_SID_RE,
+    _is_tier0,
     _wellknown_noise,
 )
 from utils.colors import C
 from utils.formatting import flag_is_set, format_flags
 
-_PRIV_GROUP_CLAUSE = " OR ".join(f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE)
+_PRIV_GROUP_CLAUSE = f"({_is_tier0('g1')}) OR " + " OR ".join(
+    f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE
+)
 _NOISE_EXCLUDE_CLAUSE = " AND ".join(f'NOT m.name =~ "{n}"' for n in BUILTIN_NOISE_NAMES_RE)
 # Locale-independent backstop to the English-only ``_NOISE_EXCLUDE_CLAUSE``:
 # exclude the noise principal ``m`` by unforgeable SID suffix too. Precomputed

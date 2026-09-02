@@ -11,16 +11,21 @@ from queries.constants import (
     PRIVILEGED_RIDS_RE,
     TIER0_SYSTEM_TAG,
     WELL_KNOWN_NOISE_SID_RE,
+    _is_tier0,
     _wellknown_noise,
 )
 from utils.colors import C
 from utils.formatting import flag_is_set, print_relationship_row
 
-_PRIV_GROUP_CLAUSE = " OR ".join(f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE)
+_PRIV_GROUP_CLAUSE = f"({_is_tier0('g1')}) OR " + " OR ".join(
+    f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE
+)
 _GROUP_EXCLUDE_NAMES = (
     PRIVILEGED_GROUP_NAMES_RE + ("EXCHANGE TRUSTED SUBSYSTEM@.*",) + BUILTIN_NOISE_NAMES_RE
 )
-_GROUP_EXCLUDE_CLAUSE = " OR ".join(f'dagroup.name =~ "{n}"' for n in _GROUP_EXCLUDE_NAMES)
+_GROUP_EXCLUDE_CLAUSE = f"({_is_tier0('dagroup')}) OR " + " OR ".join(
+    f'dagroup.name =~ "{n}"' for n in _GROUP_EXCLUDE_NAMES
+)
 _TARGET_EXCLUDE_CLAUSE = " AND ".join(f'NOT u.name =~ "{n}"' for n in BUILTIN_NOISE_NAMES_RE)
 # Locale-independent backstop to the name-based ``_TARGET_EXCLUDE_CLAUSE``: the
 # name list only fires on an English graph, so the SID-suffix predicate is
