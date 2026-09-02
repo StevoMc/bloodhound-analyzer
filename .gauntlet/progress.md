@@ -1073,3 +1073,31 @@ top-level total; ADCS one-per-principal (30, 0 dups); krbtgt fix latent here (st
 `--fail-on high` → exit 2; **0 credential leak**; `master` untouched (`25edc8a`). Suite 3016 → **3024**;
 ruff/format/mypy clean. Not a regression: the 44 collisions pre-existed in the names-fallback and only
 bite a fingerprint-diff consumer (the deferred baseline/`--fail-on-new` feature).
+
+## Output-quality audit — false positives & tautological findings (2026-09-02)
+
+User asked, pointedly, whether any false positives / unnecessary findings remained after the 5-tier
+work. A first-principles precision audit (workflow `wf_92ed6028-b34`: 8 blind critics by attack category
+designed 52 read-only graph cross-checks, independent of the detection logic; orchestrator ran them all
+live). Answer: **no, not clean** — real FPs + tautologies survived, concentrated in a few detections.
+Fixed (builder → blind critic PASS → orchestrator live re-audit).
+
+| Fix | Query | Before → After | Nature |
+| --- | --- | --- | --- |
+| A1 | privilege_escalation chain | 40 → 5 | excluded Tier-0/DA sources (21/23 were DA/EA members — tautology) |
+| A2 | privilege_escalation nested | (part of →5) | gate on genuine privileged group, not sticky `admincount` (Domain Users noise) |
+| A3 | adcs_escalation | 30 → 12 | excluded Tier-0 sources (18/30 already owned the domain; 56/58 same-domain) |
+| A4 | sync_laps / dump_smsa | 2 / 1 → 0 | excluded Tier-0 sources (DC reading own sMSA / built-ins reading LAPS = expected) |
+| B1 | rbcd can-configure | 59 → 19 | target pinned `:Computer` (~40 rows targeted Containers/CAs/GPOs that can't hold RBCD) |
+| B2 | missing_laps | 31 → 25 | excluded DCs/RODCs (LAPS doesn't manage a DC) |
+| B3 | adcs_control | 31 → 30 | excluded disabled source (disabled GUEST holding ManageCA) |
+
+Total findings **604 → 501**. Every removed row verified tautological/invalid; every survivor verified
+genuine (universal-group ADCS ESC, service-account→DA, real-computer RBCD, member-server LAPS). The audit's
+proposed `dcsync` FP was **re-verified a TRUE positive** by the orchestrator (composite DCSync edge +
+GetChangesAll via group) and left intact — a caught false-alarm. 0 credential leak; `master` untouched
+(`db347b2`). Suite 3016 → **3033**; ruff/mypy clean; D9 intact. Commit `60a2b34`.
+
+Documented latent caveats (verified harmless on this graph, backlog): unanchored RID regexes used as
+exclusions (0 over-match live, 15=15 A/B); A2 needs BHE tier-0 tags (narrower on a tag-less CE graph);
+B1 `:Computer` vs a gMSA RBCD target (0 dropped live).

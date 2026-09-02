@@ -386,3 +386,18 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
 - A query that emits several findings per (source,target) MUST carry a stable discriminator
   (`extra['relation']` = the edge/technique, e.g. rbcd's WriteOwner/WriteDacl) or a distinct `title`.
   Verified live: 0 duplicate fingerprints across 604 findings. Related: [[match-wellknown-ad-groups-by-rid]].
+
+## Detections must exclude already-Tier-0 sources (do not regress)
+
+- A finding that reports an already-Tier-0/domain-owning principal as an *attacker* is tautological noise
+  ("a Domain Admin can compromise the domain"). Detections that name an attacking SOURCE must exclude
+  Tier-0 sources with the shared `constants._is_tier0(alias)` predicate (`system_tags CONTAINS
+  'admin_tier_0' OR objectid =~ DOMAIN_ADMIN_RIDS_RE`, module constants only — D9-safe). Applied to
+  tier_zero_reach, privilege_escalation, adcs_escalation, sync_laps_password, dump_smsa_password.
+- "Privileged group" for a nested-membership check means the tier-0 tag or a DA RID — NOT `admincount`
+  (a sticky AdminSDHolder bit; Domain Users/Replicators/DnsUpdateProxy carried it on the ref graph and
+  produced 16 tautological rows). Capability findings must key on the resource type: RBCD only on
+  `:Computer`/gMSA; LAPS/missing_laps not on DCs (RID 516/521). Exclude disabled sources — they can't act.
+- Verified live only: a first-principles audit (cross-checks independent of the detection) cut 604 → 501
+  findings (103 FP/tautological) that the 3033-test offline suite could not see. Related:
+  [[validate-detections-on-live-graph]], [[verify-from-first-principles]].
