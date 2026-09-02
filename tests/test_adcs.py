@@ -656,3 +656,31 @@ def test_escalation_fingerprint_is_keyed_on_the_source_principal_sid() -> None:
 def test_escalation_omits_the_source_objectid_when_the_row_carried_none() -> None:
     _, findings, _ = run(ADCSEscalationQuery, [esc_row(ESC_EDGES[0], g_objectid=None)])
     assert "objectid" not in findings[0].extra
+
+
+# ---------------------------------------------------------------------------
+# FP audit: escalation Tier-0 source exclusion (A3) and control disabled-source
+# exclusion (B3) — statement-shape contracts (the filters are server-side)
+# ---------------------------------------------------------------------------
+
+
+def test_escalation_excludes_a_tier0_source_principal() -> None:
+    """A3: 18 of 30 live ESC sources were Tier-0-tagged domain owners (DOMAIN
+    ADMINS, ENTERPRISE ADMINS, DOMAIN CONTROLLERS, ...) and 56/58 of their edges
+    were same-domain — tautological "the domain owner can escalate in its own
+    domain". The escalation statement must drop a source ``g`` that is Tier-0 by
+    tag or built-in RID; the control statement must NOT carry this exclusion."""
+    esc = statement(ADCSEscalationQuery)
+    assert "AND NOT (coalesce(g.system_tags, '') CONTAINS 'admin_tier_0'" in esc
+    assert "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)')" in esc
+    assert "system_tags" not in statement(ADCSControlQuery)
+
+
+def test_control_excludes_a_disabled_source_principal() -> None:
+    """B3: a disabled account (e.g. GUEST@WRAITH holding ManageCA) is not a live
+    control primitive. The control statement must require the source enabled
+    (``coalesce`` so a NULL ``enabled`` is treated as live, not dropped); the
+    escalation statement does not gain this clause."""
+    ctl = statement(ADCSControlQuery)
+    assert "coalesce(g.enabled, true) = true" in ctl
+    assert "coalesce(g.enabled, true) = true" not in statement(ADCSEscalationQuery)

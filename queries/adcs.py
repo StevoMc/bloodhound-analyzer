@@ -54,8 +54,15 @@ from typing import Any
 
 from queries._registry import register_query
 from queries.base import BaseQuery
+from queries.constants import _is_tier0
 from utils.colors import C
 from utils.formatting import flag_is_set, format_flags, print_relationship_row
+
+# Precomputed at import so the escalation body interpolates only module-level
+# constants and ``self.domain_filter`` (the D9 invariant). A source ``g`` that
+# is already Tier-0 owns the domain, so its ESC edge is tautological — this
+# drops it and keeps only genuine low-privilege ESC attackers.
+_TIER0_SOURCE = _is_tier0("g")
 
 
 def _edge_extra(
@@ -229,6 +236,7 @@ class ADCSEscalationQuery(_ADCSQuery):
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
+        AND NOT ({_TIER0_SOURCE})
         UNWIND r as rr
         RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,g.objectid
         """
@@ -340,6 +348,7 @@ class ADCSControlQuery(_ADCSQuery):
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
+        AND coalesce(g.enabled, true) = true
         RETURN g.name,u.name,type(r),u.admincount,g.owned,u.owned,u.objectid
         """
         self._scan(query)

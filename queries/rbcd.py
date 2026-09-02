@@ -66,7 +66,12 @@ class RBCDQuery(BaseQuery):
             context="RBCD abuse row",
         )
 
-        # Principals that can configure RBCD
+        # Principals that can configure RBCD.
+        # The target ``n`` is pinned to ``:Computer``: RBCD lives in a computer /
+        # gMSA resource's ``msDS-AllowedToActOnBehalfOfOtherIdentity`` attribute,
+        # so a write edge onto a Container / CA / GPO / non-gMSA User is not an
+        # RBCD-configuration primitive — matching any node reported ~40 of 58
+        # rows as a capability the target cannot hold.
         print("\n[*] Can configure Resource-Based Constrained Delegation")
         query = f"""
         MATCH (admins{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
@@ -74,7 +79,7 @@ class RBCDQuery(BaseQuery):
                 OR g1.objectid =~ "{WELL_KNOWN_SIDS_RE}"
                 OR {_PRIV_GROUP_CLAUSE}
                 WITH COLLECT(admins) AS exclude
-        MATCH p=(m{self.domain_filter})-[r:AddAllowedToAct|GenericAll|GenericWrite|Owns|WriteAccountRestrictions|WriteDacl|WriteOwner|AllExtendedRights]->(n{self.domain_filter})
+        MATCH p=(m{self.domain_filter})-[r:AddAllowedToAct|GenericAll|GenericWrite|Owns|WriteAccountRestrictions|WriteDacl|WriteOwner|AllExtendedRights]->(n:Computer{self.domain_filter})
         WHERE NOT m IN exclude
         AND {_NOISE_EXCLUDE_CLAUSE}
         UNWIND r as rr

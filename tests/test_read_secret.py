@@ -310,3 +310,29 @@ def test_a_rejected_domain_filter_never_reaches_cypher(
 ) -> None:
     with pytest.raises(ValueError):
         statement(cls, domain_filter='EVIL"} OR 1=1 //')
+
+
+# ---------------------------------------------------------------------------
+# FP audit (A4): sync_laps and dump_smsa exclude a Tier-0 source; read_gmsa
+# is left unchanged. The filter is server-side, so it is pinned on the
+# statement (mutation-checkable: drop the negation and both asserts fail).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cls", [SyncLAPSPasswordQuery, DumpSMSAPasswordQuery], ids=["sync_laps", "dump_smsa"]
+)
+def test_sync_laps_and_dump_smsa_exclude_a_tier0_source(cls: type[BaseQuery]) -> None:
+    """Their only live readers are Tier-0 built-ins/DCs for which the read right
+    is expected (DC01 reading its own sMSA, Administrators reading LAPS), so a
+    Tier-0 source is not non-privileged exposure. The source ``g`` is dropped
+    when Tier-0 by tag or built-in RID."""
+    sent = statement(cls)
+    assert "AND NOT (coalesce(g.system_tags, '') CONTAINS 'admin_tier_0'" in sent
+    assert "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)')" in sent
+
+
+def test_read_gmsa_is_left_unchanged_by_the_fp_audit() -> None:
+    """Only sync_laps and dump_smsa gained the Tier-0 source exclusion; the gMSA
+    reader query must not (its readers are the genuine non-privileged case)."""
+    assert "system_tags" not in statement(ReadGMSAPasswordQuery)

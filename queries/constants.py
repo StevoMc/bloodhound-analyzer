@@ -95,6 +95,26 @@ CRITICAL_ACL_EDGES = frozenset(
 # ``CONTAINS`` — never equality — since the field can hold several tags.
 TIER0_SYSTEM_TAG = "admin_tier_0"
 
+
+def _is_tier0(alias: str) -> str:
+    """Cypher predicate: is node ``alias`` a Tier-0 principal?
+
+    A node is Tier-0 when BHE has tagged it (``system_tags`` CONTAINS the
+    tag string — ``CONTAINS`` not equality, the field holds several tags)
+    or when its ``objectid`` RID is a built-in Tier-0 group (512/519/544).
+    The RID fallback keys on the unforgeable SID tail, so a renamed or
+    localized ``name`` cannot hide the target.
+
+    Built solely from the two module constants above, so a value it produces
+    carries no AD-derived text: a caller precomputes it at module scope and
+    interpolates that constant, keeping ``tests/test_base_query.py`` D9 green.
+    """
+    return (
+        f"coalesce({alias}.system_tags, '') CONTAINS '{TIER0_SYSTEM_TAG}' "
+        f"OR coalesce({alias}.objectid, '') =~ '{DOMAIN_ADMIN_RIDS_RE}'"
+    )
+
+
 # BloodHound Community Edition records an "owned" principal as a node LABEL
 # ``:Tag_Owned`` — NOT the legacy ``owned = true`` property BloodHound Legacy
 # used. A CE graph carries ``owned`` as a property on zero nodes, so every read

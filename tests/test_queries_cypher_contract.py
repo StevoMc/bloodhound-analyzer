@@ -428,3 +428,28 @@ def test_min_columns_matches_the_arity_of_its_own_statement(query_cls: type[Base
     assert [n for _, n in pairs] == EXPECTED_MIN_COLUMNS[query_cls.__name__]
     for statement, min_columns in pairs:
         assert min_columns == return_arity(statement), statement
+
+
+# ---------------------------------------------------------------------------
+# FP audit (B2): missing_laps excludes Domain Controllers and RODCs
+# ---------------------------------------------------------------------------
+
+
+def test_missing_laps_excludes_domain_controllers_and_rodcs() -> None:
+    """LAPS does not manage a DC's local administrator, so a DC/RODC without
+    LAPS is expected, not a critical finding. The statement first collects the
+    members of the Domain Controllers (RID 516) and Read-Only DC (RID 521)
+    groups — keyed on the unforgeable RID tail, not a localizable name — then
+    excludes them, keeping ordinary member servers/workstations. Dropping either
+    the collect predicate or the ``NOT c IN exclude`` reinstates the ~6 DC/RODC
+    rows. The section stays a single statement (one ``process_rows`` call), so
+    the RETURN arity and ``min_columns`` sweeps above are unaffected.
+    """
+    statement = statements(MissingLAPSQuery)[0]
+    assert 'g1.objectid =~ "S-1-5-.*-(516|521)"' in statement
+    assert "WITH COLLECT(dc) AS exclude" in statement
+    assert "AND NOT c IN exclude" in statement
+    # Ordinary member servers/workstations are still in scope: the haslaps /
+    # enabled / FQDN gates are untouched.
+    assert "c.haslaps = FALSE" in statement
+    assert len(statements(MissingLAPSQuery)) == 1
