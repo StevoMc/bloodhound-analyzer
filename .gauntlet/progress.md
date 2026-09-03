@@ -1311,3 +1311,13 @@ Builder → blind critic (5/5 mutation kills) → orchestrator re-verify + live 
 24.97 s → 0.33 s (75×), heavy 26.09 s → 0.41 s (63×), findings byte-identical (278/397),
 0 leaks. Tool-wide pin: no statement may ever contain allShortestPaths again.
 Verdicts: `rounds/perf-cartesian-critic.md`.
+
+## perf/telemetry-timeout-params (2026-09-03) — MERGED `a9d5ffd`
+
+The perf backlog cleared: per-query duration+rows telemetry (zero-finding queries now appear in
+every report — the 4.7 s zero-row statements were previously invisible), opt-in `--query-timeout`
+(server-side, proven exit-3 live), `$domain` as a Bolt parameter (plan-cache win AND one fewer
+interpolation site), and a registry-swept pin allowing unbounded var-length walks only over
+MemberOf. `dcsync` measured and kept unbounded by name. SCHEMA_VERSION 3→4 + README migration.
+Live gate: findings byte-identical across 4 scenarios, exit codes unchanged, 0 leaks.
+Verdicts: `rounds/perf-backlog-critic.md`.
