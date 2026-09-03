@@ -210,10 +210,23 @@ class ReadGMSAPasswordQuery(_ReadSecretQuery):
         return _reader_tier(labels)
 
     def execute(self) -> None:
+        # One bounded var-length pattern, NOT allShortestPaths over two
+        # separately-MATCHed endpoints: allShortestPaths with both endpoints
+        # unbound makes the planner enumerate the full node-pair cartesian
+        # before it searches (measured live 2026-09-03: ~5.55M db_hits, ~4.7 s
+        # per statement on the 1,520-node reference forest, to find 7
+        # ReadGMSAPassword edges), while this shape starts from the tiny
+        # relationship set itself (~4.6K db_hits, 260x). ``*1..3`` and not a
+        # direct single hop because a chain of same-type edges is
+        # type-permissible for the gMSA/LAPS/sMSA edges, so the bound keeps the
+        # multi-hop detection a direct hop would drop. Semantic note: this
+        # returns ALL paths up to length 3 where allShortestPaths returned only
+        # shortest ones — on a graph where a pair has both a direct edge and a
+        # longer chain, the chain's hop rows are emitted too. Each UNWIND row
+        # is still one real edge of the graph, and the live gate measured
+        # identical findings on the reference forest.
         query = f"""
-        MATCH (g{self.domain_filter})
-        MATCH (u{self.domain_filter})
-        MATCH p=allShortestPaths((g)-[r:ReadGMSAPassword*1..]->(u))
+        MATCH p=(g{self.domain_filter})-[r:ReadGMSAPassword*1..3]->(u{self.domain_filter})
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
@@ -231,10 +244,11 @@ class SyncLAPSPasswordQuery(_ReadSecretQuery):
     LABEL = "[!] CRITICAL LAPS password sync"
 
     def execute(self) -> None:
+        # Same bounded var-length shape as ReadGMSAPasswordQuery.execute — see
+        # the WHY note there (allShortestPaths with unbound endpoints paid the
+        # full node-pair cartesian for 2 edges in the whole database).
         query = f"""
-        MATCH (g{self.domain_filter})
-        MATCH (u{self.domain_filter})
-        MATCH p=allShortestPaths((g)-[r:SyncLAPSPassword*1..]->(u))
+        MATCH p=(g{self.domain_filter})-[r:SyncLAPSPassword*1..3]->(u{self.domain_filter})
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
@@ -252,10 +266,11 @@ class DumpSMSAPasswordQuery(_ReadSecretQuery):
     LABEL = "[!] CRITICAL sMSA password dump"
 
     def execute(self) -> None:
+        # Same bounded var-length shape as ReadGMSAPasswordQuery.execute — see
+        # the WHY note there (allShortestPaths with unbound endpoints paid the
+        # full node-pair cartesian for 1 edge in the whole database).
         query = f"""
-        MATCH (g{self.domain_filter})
-        MATCH (u{self.domain_filter})
-        MATCH p=allShortestPaths((g)-[r:DumpSMSAPassword*1..]->(u))
+        MATCH p=(g{self.domain_filter})-[r:DumpSMSAPassword*1..3]->(u{self.domain_filter})
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL

@@ -12,10 +12,14 @@ class LAPSQuery(BaseQuery):
     title = "LAPS Readers"
 
     def execute(self) -> None:
+        # Same bounded var-length shape as queries/read_secret.py — see the WHY
+        # note on ReadGMSAPasswordQuery.execute (allShortestPaths with unbound
+        # endpoints paid a full node-pair enumeration for 1 edge; measured
+        # 120 ms -> ~1.3 ms live, identical rows). The ``:Computer`` anchor on
+        # the target is load-bearing semantics, not an optimisation: LAPS
+        # passwords live on computer accounts, so it stays.
         query = f"""
-        MATCH (g{self.domain_filter})
-        MATCH (u:Computer{self.domain_filter})
-        MATCH p=allShortestPaths((g)-[r:ReadLAPSPassword*1..]->(u))
+        MATCH p=(g{self.domain_filter})-[r:ReadLAPSPassword*1..3]->(u:Computer{self.domain_filter})
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL

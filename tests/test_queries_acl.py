@@ -173,7 +173,7 @@ def test_domain_compromise_edges_are_recorded_high_severity(run_query_class, edg
 def test_add_key_credential_link_edge_is_high_severity(run_query_class):
     """``AddKeyCredentialLink`` lets the source shadow-credential the target
     for Kerberos PKINIT — equivalent to a password reset. Rendered by the
-    same untyped ``allShortestPaths((g)-[r]->(u))`` sweep as every other ACL
+    same untyped one-hop ``(g)-[rr]->(u)`` sweep as every other ACL
     edge, so it must be in ``CRITICAL_ACL_EDGES`` or it renders as "info" and
     ``--fail-on high`` never trips on it."""
     row = (
@@ -569,8 +569,8 @@ def test_duplicate_rows_for_one_pair_collapse_into_one_finding(run_query_class):
     """One ``(source, target)`` pair is ONE finding, however many rows carried
     it.
 
-    Multiple ``MemberOf`` paths make duplicates common and ``allShortestPaths``
-    can hand the same relation back more than once (a diamond in the graph).
+    Parallel edges make duplicates common and the one-hop sweep can hand the
+    same relation type back more than once for a pair.
     This test previously asserted the opposite — ``len(sink.all()) == 2``, one
     finding per row — which is the shape that turned one over-permissioned
     service account into ~7,000 report lines.
@@ -605,9 +605,9 @@ def test_every_node_in_both_sections_is_domain_filtered(run_query_class):
     """``-d DOMAIN`` must constrain every node the statement binds.
 
     ``domain_admins.py:20`` filters one end of its relationship and not the
-    other, so ``-d`` there leaks cross-domain principals. Both ACL sections walk
-    ``allShortestPaths`` between two nodes and must pin both ends, plus the node
-    that builds the exclusion set.
+    other, so ``-d`` there leaks cross-domain principals. Both ACL sections
+    match a one-hop edge between two nodes and must pin both ends, plus the
+    node that builds the exclusion set.
     """
     _, _, connection = run_query_class(ACLAnalysisQuery, [], [], domain_filter="CORP.LOCAL")
 
@@ -709,7 +709,7 @@ def test_the_group_source_exclude_uses_the_noise_sid_superset(run_query_class):
 # ===========================================================================
 # Output aggregation (Obs 3): relation collapse, breadth roll-up, promotion.
 #
-# The Cypher ``UNWIND``s every relation of every ``allShortestPaths`` edge, so
+# The Cypher returns one row per matched one-hop relation, so
 # one misconfiguration arrives as one row per (relation, target). On a real
 # engagement a single non-privileged service account holding Owns / OwnsRaw /
 # AllExtendedRights / WriteAccountRestrictions over ~1,750 computers produced

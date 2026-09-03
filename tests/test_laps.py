@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-import re
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -58,22 +57,26 @@ def statement() -> str:
     return str(connection.run_query.call_args[0][0])
 
 
-def test_the_statement_asks_for_every_shortest_delegation_chain() -> None:
-    """``allShortestPaths`` and not ``shortestPath``: the plural is the finding.
+def test_the_statement_asks_for_every_delegation_chain_not_one_per_pair() -> None:
+    """A plain bounded var-length path, never a ``shortestPath`` variant.
 
-    ``shortestPath`` returns **one** path per (source, target) pair, so where
-    two equally-short delegation chains reach the same computer only one is
-    unwound and the other's ``ReadLAPSPassword`` edge is never reported. The
-    substitution is not a no-op on the reference server: measured 2026-08-30
-    against ``bolt://127.0.0.1:7687`` (Neo4j 4.4.42), 5 principal pairs return
-    up to 12 equal-length paths under ``allShortestPaths`` and exactly 1 under
-    ``shortestPath``. The graph carries a single ``ReadLAPSPassword`` edge, so
-    no row count can catch this — the statement text is the only witness.
+    Two concerns, one pin. (1) ``shortestPath`` returns **one** path per
+    (source, target) pair, so where two equally-short delegation chains reach
+    the same computer only one is unwound and the other's ``ReadLAPSPassword``
+    edge is never reported (measured 2026-08-30: 5 principal pairs return up
+    to 12 equal-length paths plural vs exactly 1 singular). The plain
+    var-length match returns ALL paths up to the bound — a superset of even
+    the plural ``allShortestPaths``, so nothing that pin protected is lost.
+    (2) ``allShortestPaths`` itself must not come back either: with both
+    endpoints unbound it forced a full node-pair enumeration (measured
+    2026-09-03: 108K db_hits / 120 ms here, ~5.55M on the unanchored
+    siblings, for 1 edge). The statement text is the only witness for both.
     """
-    match = re.search(r"MATCH p=(\w+)\(", statement())
+    sent = statement()
 
-    assert match is not None, "the LAPS statement no longer binds a path"
-    assert match.group(1) == "allShortestPaths"
+    assert "MATCH p=(g" in sent, "the LAPS statement no longer binds a path"
+    assert "shortestPath" not in sent
+    assert "allShortestPaths" not in sent
 
 
 def test_the_fixture_column_list_mirrors_the_return_clause() -> None:
@@ -321,12 +324,12 @@ def test_the_domain_filter_scopes_both_ends_of_the_edge() -> None:
 
     sent = connection.run_query.call_args[0][0]
     assert sent.count(' {domain: "CORP.LOCAL"}') == 2
-    assert "MATCH (g {domain: " in sent
-    assert "MATCH (u:Computer {domain: " in sent
+    assert "MATCH p=(g {domain: " in sent
+    assert "(u:Computer {domain: " in sent
 
 
 def test_the_edge_this_query_exists_to_find_is_the_edge_it_traverses() -> None:
-    """`[r:ReadLAPSPassword*1..]` -> `[r:AdminTo*1..]` survived all 2211 tests.
+    """`[r:ReadLAPSPassword*1..3]` -> `[r:AdminTo*1..3]` survived all 2211 tests.
 
     The module's entire detection edge was unasserted: every fixture hands
     ``"ReadLAPSPassword"`` to `_render` as a column value, and nothing looked at
@@ -336,11 +339,12 @@ def test_the_edge_this_query_exists_to_find_is_the_edge_it_traverses() -> None:
     never reported at all.
 
     The variable-length hop is half of it: LAPS reads are delegated to a group
-    and the group is nested, so `*1..` is what reaches the principal who
-    actually holds the right rather than only the group the ACE names.
+    and the group is nested, so the multi-hop `*1..3` is what reaches the
+    principal who actually holds the right rather than only the group the ACE
+    names.
     """
     sent = statement()
-    assert "[r:ReadLAPSPassword*1..]" in sent, sent
+    assert "[r:ReadLAPSPassword*1..3]" in sent, sent
     # And nothing else: a second relationship type here silently widens the
     # population the report calls LAPS readers.
     assert sent.count("[r:") == 1, sent

@@ -1,8 +1,7 @@
 """ACL analysis (heavy) - Group/User -> arbitrary ACL paths.
 
-The Cypher below returns one row per **relation** on every
-``allShortestPaths`` edge, which is the right shape to *match* on and the wrong
-shape to *report* on. Two aggregations sit between the rows and the findings,
+The Cypher below returns one row per matched one-hop ACL **relation**, which
+is the right shape to *match* on and the wrong shape to *report* on. Two aggregations sit between the rows and the findings,
 and neither changes what the statements match:
 
 * **relation collapse** - one finding per ``(source, target)`` pair carrying the
@@ -378,6 +377,19 @@ class ACLAnalysisQuery(BaseQuery):
     title = "ACL Analysis (Heavy - Groups and Users)"
 
     def execute(self) -> None:
+        # Both sections match their ACL edge as a plain one-hop pattern. They
+        # used to wrap ``allShortestPaths((g)-[r]->(u))`` around it with a
+        # separately-MATCHed, unbound ``(u)`` — but ``[r]`` carries no ``*``
+        # quantifier, so the wrapper was provably a no-op from the query text
+        # alone while still forcing the planner to enumerate the full node-pair
+        # cartesian (measured live 2026-09-03: group section 916 ms -> 51 ms,
+        # 831,162 -> 27,800 db_hits, the same 141 rows). ``rr`` is now bound
+        # directly by the pattern, so the old ``UNWIND r as rr`` disappears and
+        # the one-element ``NONE(rel in r WHERE type(rel)="MemberOf")`` guard
+        # becomes the equivalent ``type(rr) <> "MemberOf"`` — the MemberOf
+        # exclusion itself is load-bearing precision (pure membership is not an
+        # attack) and must stay.
+        #
         # Both sections RETURN a CE-aware owned boolean per principal: a
         # ``:Tag_Owned`` node label (how BloodHound CE records owned; see
         # constants.OWNED_TAG_LABEL) OR the legacy ``owned = true`` property.
@@ -395,10 +407,9 @@ class ACLAnalysisQuery(BaseQuery):
 
             MATCH (g:Group{self.domain_filter})
                 WHERE NOT g IN exclude
-            MATCH (u{self.domain_filter}) MATCH p=allShortestPaths((g)-[r]->(u))
-                WHERE NOT g.name = u.name AND NONE(rel in r WHERE type(rel)="MemberOf")
+            MATCH (g)-[rr]->(u{self.domain_filter})
+                WHERE NOT g.name = u.name AND type(rr) <> "MemberOf"
                 AND {_TARGET_EXCLUDE_CLAUSE} AND NOT ({_NOISE_SID_U})
-            UNWIND r as rr
             RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,(g:Tag_Owned OR coalesce(g.owned, false) = true),(u:Tag_Owned OR coalesce(u.owned, false) = true),u.objectid,{_TIER0_TARGET_U},g.objectid
             ORDER BY g.domain,g.name
         """
@@ -432,12 +443,10 @@ class ACLAnalysisQuery(BaseQuery):
             OR {_PRIV_GROUP_CLAUSE}
             WITH COLLECT(admins) AS exclude
             MATCH (u1:User{self.domain_filter})
-            MATCH (u2{self.domain_filter})
-                WHERE NOT u1.name = u2.name AND NOT u1 IN exclude
-            MATCH p=allShortestPaths((u1)-[r]->(u2))
-                WHERE NONE(rel in r WHERE type(rel)="MemberOf")
+                WHERE NOT u1 IN exclude
+            MATCH (u1)-[rr]->(u2{self.domain_filter})
+                WHERE NOT u1.name = u2.name AND type(rr) <> "MemberOf"
                 AND {_TARGET_EXCLUDE_CLAUSE.replace("u.name", "u2.name")} AND NOT ({_NOISE_SID_U2})
-            UNWIND r as rr
             RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,(u1:Tag_Owned OR coalesce(u1.owned, false) = true),(u2:Tag_Owned OR coalesce(u2.owned, false) = true),u1.domain,u2.objectid,{_TIER0_TARGET_U2},u1.objectid
             ORDER BY u1.domain,u1.name
         """
