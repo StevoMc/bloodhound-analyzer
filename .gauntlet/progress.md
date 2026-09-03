@@ -1279,3 +1279,26 @@ query (builder caught + fixed), and **fault containment had narrowed from one ro
 single unencodable principal name aborted both sections; the orchestrator refused to ship it as the critic's
 "advisory" and restored `process_rows`' allow-list with a recorded `failures` entry (mutation-proved).
 Residuals: the `--limit` banner counts rows while display caps findings; `adcs.py` has the same latent wart.
+
+## Engagement feedback Obs 1 / 1b / 4 / 6 + --limit residuals (2026-09-03)
+
+Closes the pentest engagement's report. Grounded on the live graph BEFORE building, which overturned two of the
+reporter's diagnoses and surfaced a symptom they had not reported.
+
+| Item | Change |
+| --- | --- |
+| **Obs 1** | DC test becomes `516-group membership OR coalesce(c.isdc,false)=true` (new shared `constants._is_dc`), both sections negating the identical disjunction. Measured: **neither signal is complete alone** (ref DC02 has the group but no `isdc`; the engagement's forest had the group edge for none of its 4 DCs), so the report's "replace the predicate" would have swapped one false-negative class for another |
+| **Obs 1b** | Same additive OR in `missing_laps`' DC/RODC exclusion — the same root cause's **second symptom, found here, not reported** (an uncollected edge made a DC a false "missing LAPS" finding) |
+| **Obs 4** | `OwnsRaw`/`WriteOwnerRaw` added **and** relations collapsed per (source,target). Measured 0 Raw-only pairs, so the Raw types alone would have doubled rows for zero coverage. The report's stated cause was wrong — those edges were already matched |
+| **Obs 6** | `queries/severity_basis.py` + `extra["severity_basis"]` at every context-modulated site. Severity variance is intentional context-scoring, not a bug; **no severity value changed** (proved by literal census, AST diff, and live finding-by-finding comparison) |
+| **R1 / R2** | Shared `BaseQuery.emit_findings()`: findings-unit display cap, accurate notice, and fault containment. **adcs really had the silent-loss gap** — measured on master, an unencodable name aborted that CRITICAL query with `failures` empty |
+
+**The loop caught an orchestrator spec error:** the brief said `c.isdc = TRUE`; the builder shipped
+`coalesce(c.isdc, false) = true` and escalated — under three-valued logic a NULL `isdc` makes both the DC
+predicate and its negation NULL, so the computer vanishes from both sections, and in `missing_laps` that would
+have dropped every computer with an uncollected `isdc` (a mass false negative). Critic confirmed + mutation-proved.
+
+Live gate: **385 findings common to both runs, 0 severity moved, 0 gained, 0 lost**; totals unchanged
+(31/130/24/109/103/397); 177 findings carry `severity_basis`; 0 leaks. Suite 3134 → **3194**; all gates green.
+Merged ff-only → master `c4995b4`. Backlog: rbcd fingerprint churn on multi-primitive pairs; the severity_basis
+sweep is prefix-based (convention, not a runtime assert); rbcd may want an acl-style breadth roll-up.
