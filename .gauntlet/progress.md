@@ -1302,3 +1302,12 @@ Live gate: **385 findings common to both runs, 0 severity moved, 0 gained, 0 los
 (31/130/24/109/103/397); 177 findings carry `severity_basis`; 0 leaks. Suite 3134 → **3194**; all gates green.
 Merged ff-only → master `c4995b4`. Backlog: rbcd fingerprint churn on multi-primitive pairs; the severity_basis
 sweep is prefix-based (convention, not a runtime assert); rbcd may want an acl-style breadth roll-up.
+
+## perf/cartesian-rewrites (2026-09-03) — MERGED `2aad6a3`
+
+The 2026-09-03 perf forensics implemented: variant-D bounded var-length at 5 sites
+(read_secret ×3, adcs_escalation, laps) + the acl_analysis one-hop collapse at 2 sites.
+Builder → blind critic (5/5 mutation kills) → orchestrator re-verify + live gate: default
+24.97 s → 0.33 s (75×), heavy 26.09 s → 0.41 s (63×), findings byte-identical (278/397),
+0 leaks. Tool-wide pin: no statement may ever contain allShortestPaths again.
+Verdicts: `rounds/perf-cartesian-critic.md`.
