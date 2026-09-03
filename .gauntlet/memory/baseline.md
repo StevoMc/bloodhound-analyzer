@@ -412,3 +412,40 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   noise exclusion (acl/rbcd) via `_wellknown_noise(alias)` — module constants only (D9). Tier-0 = `:Tag_Tier_Zero`
   label OR `system_tags CONTAINS 'admin_tier_0'`. A structural pin (`tests/test_queries_cypher_contract.py`)
   requires every `.name =~` exclusion carry an `.objectid` reference on the same alias. See [[multilang-ad-detection]].
+
+## Read-only is now enforced, not just intended (do not regress) — wave A, `ff08599`
+
+- **Every session opens `default_access_mode=READ_ACCESS`** (`utils/neo4j.py`), and a one-time startup probe
+  proves the *server* enforces it rather than trusting the flag: a write inside a READ transaction,
+  `.consume()`d so the server has actually answered, **always rolled back, never committed**. The rollback is
+  an explicit `tx.rollback()` in a `finally` — **not** `with session.begin_transaction()`, because
+  `TransactionBase._exit` **commits** on clean exit (driver 6.3.0, verified in source and empirically). A
+  future refactor to `with` would commit a write from a read-only tool.
+- **The accept-set check must stay BEFORE `_classify`.** A least-privilege *reader* role refuses the write
+  with `Neo.ClientError.Security.Forbidden`, whose `Security` category `_classify` maps to `Neo4jAuthError` —
+  reversed, the one account setup this probe exists to bless is reported to the operator as a bad password.
+  Accept set: `Statement.AccessMode` (what 4.4.42 CE actually returns, measured live), `Security.Forbidden`,
+  `General.ForbiddenOnReadOnlyDatabase`, `Cluster.NotALeader`.
+- **Fails closed.** A write that *succeeds*, or any code outside the accept set, closes the driver and raises
+  `Neo4jReadOnlyError` (exit 1). "Any `Neo4jError` means rejected" would let a syntax error in the probe
+  masquerade as enforcement. Neo4j 3.5 ignores access mode on single instances and therefore fails closed by
+  policy. The probe runs **outside** `_connect_with_retry`: one attempt, never sleeps, lockout invariant intact.
+- Mutation-proofed both ways; rollback is pinned on **both** outcomes (refusal and write-succeeds).
+
+## Stdout is owned per run, not per process (do not regress) — wave A, `ff08599`
+
+- `contextlib.redirect_stdout` mutated the process-global `sys.stdout`. **Measured** on the old
+  implementation from two Barrier-synchronised threads: the *loud* run printed nothing to the terminal and
+  **both transcripts held both runs' output** — a data bleed between two concurrent scans of different domains.
+  (Note the symptom: the quiet run does *not* leak, so a test asserting "the quiet marker never reaches the
+  terminal" passes on the broken code and proves nothing.)
+- One `_RunStdout` proxy is installed on `sys.stdout` and routes each write through a `ContextVar`, so a run
+  owns stdout for its own context only. Install idempotency is `isinstance`, **never** a module-level flag —
+  pytest's capture displaces the proxy every test phase and a flag would never reinstall it. The run's tee
+  primary is `proxy.fallback`, never `sys.stdout` (that recurses). The ContextVar binds in the context's
+  `__enter__`, not in `main()`: `_finalize_run` prints the duration line and the legacy JSON *after* the
+  context exits on purpose. Redaction stays exactly once per write, in `_TeeStdout.write`.
+- The display caps in `queries/base.py` use `muted_stdout()` (a second ContextVar), not a global redirect.
+- The proxy stays installed for the life of the process, so it delegates unknown attributes (`.buffer`,
+  `.reconfigure`, `.name`) to the real stream and answers `writable()` True; `fallback` is refused by name to
+  stop a half-built proxy recursing.
