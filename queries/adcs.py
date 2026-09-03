@@ -48,13 +48,12 @@ name is a false negative, never a false positive on attacker-controlled text.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import _is_tier0
 from utils.colors import C
 from utils.formatting import (
@@ -126,7 +125,7 @@ class _ADCSQuery(BaseQuery):
             context=f"{self.query_name} row",
         )
 
-    def _render(self, row: Sequence[Any]) -> None:
+    def _render(self, row: Row) -> None:
         # Indexed, never sliced: a real py2neo.Record raises TypeError on a
         # slice and process_rows' allow-list swallows it, so a slice would drop
         # every edge one at a time under utils.neo4j's ``list(cursor)`` fallback.
@@ -261,7 +260,7 @@ class ADCSEscalationQuery(_ADCSQuery):
         principals: dict[str, _EscalationAccumulator] = {}
         order: list[str] = []
 
-        def handler(row: Sequence[Any]) -> None:
+        def handler(row: Row) -> None:
             # Indexed, never sliced: see the shared ``_ADCSQuery._render`` note.
             g_name, u_name, rel_type = row[0], row[1], row[2]
             admincount, g_owned, u_owned = row[3], row[4], row[5]

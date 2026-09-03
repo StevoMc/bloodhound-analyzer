@@ -257,13 +257,23 @@ _BANNER_LINES = (
     "╚═══════════════════════════════════════════════════════════════╝",
 )
 
+# The four line markers a run prints, spelled exactly as the code emits them:
+# ``[+]`` from :func:`print_finding`/:func:`print_status_row`, ``[!]`` from
+# :func:`print_critical`, ``[-]`` from :func:`print_no_findings`, and ``[…]`` from
+# ``queries.base.BaseQuery._announce_truncation``. Text only — the colour is
+# resolved at print time, never stored here.
+_MARKER_LEGEND = "[+] finding   [!] critical   [-] none   […] truncated"
+
 
 def print_banner() -> None:
-    """Print the BloodHound QuickWin banner."""
+    """Print the BloodHound QuickWin banner and the marker legend beneath it."""
     print(f"\n{C.BOLD}{C.BLUE}")
     for line in _BANNER_LINES:
         print(line)
     print(C.RESET)
+    # Read here and not captured at module scope, because ``colors.configure()``
+    # rebinds every ``C.*`` attribute once --color/NO_COLOR/TTY is known.
+    print(f"{C.GRAY}{_MARKER_LEGEND}{C.RESET}")
 
 
 def print_title(title: str) -> None:

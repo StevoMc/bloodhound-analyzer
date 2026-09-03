@@ -19,16 +19,16 @@ from utils.findings import (
     SCOPE_UNFILTERED,
     SCOPE_UNKNOWN,
     SCOPE_UNVERIFIED,
-    SEVERITY_ORDER,
     FindingSink,
     QueryError,
     ReportSummary,
     RunMeta,
-    scope_prose,
 )
 from utils.formatting import print_title, reset_active_query, set_active_query
 from utils.neo4j import Neo4jAuthError, Neo4jConnection, Neo4jConnectionError
 from utils.redaction import redact
+from utils.terminal_summary import print_scope_banner
+from utils.terminal_summary import print_summary as _print_terminal_summary
 
 logger = logging.getLogger(__name__)
 
@@ -36,18 +36,6 @@ _STATS_QUERY = "stats"  # printed separately by ``print_stats``
 # The scope probe, named so a fault it hits is recorded like any other statement
 # the run issued rather than living only in the state it produced.
 _SCOPE_PROBE = "domain_scope_probe"
-
-# Terminal colour per severity tier for the end-of-run Summary. Values are
-# ``utils.colors.C`` attribute *names*, resolved via ``getattr(C, ...)`` at
-# print time — never the resolved escape, which ``configure()`` rebinds after
-# import (the same rule the flag renderer follows).
-_TIER_COLORS: dict[str, str] = {
-    "critical": "RED",
-    "high": "BRIGHT_RED",
-    "medium": "YELLOW",
-    "low": "BLUE",
-    "info": "GREEN",
-}
 
 
 class ScopeProbeError(Exception):
@@ -270,7 +258,7 @@ class BloodHoundAnalyzer:
             analyzable = self._domain_values(self._ANALYZABLE_DOMAIN_QUERY, "n.domain")
             collected = self._domain_values(self._COLLECTED_DOMAIN_QUERY, "n.domain")
             named = self._domain_values(self._DOMAIN_NAME_QUERY, "d.name")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.error("Failed to list domains: %s", exc)
             print("[-] Error listing domains. Run with --debug for details.")
             return False
@@ -322,7 +310,7 @@ class BloodHoundAnalyzer:
                 self._COLLECTED_DOMAIN_QUERY, "n.domain"
             )
             named = () if stub else self._domain_values(self._DOMAIN_NAME_QUERY, "d.name")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             # "The queries that follow surface the same fault" is false for a
             # fault only the probe hits, and the probe is the run's heaviest
             # statement: measured live at 18-of-18 queries succeeded while the
@@ -351,15 +339,13 @@ class BloodHoundAnalyzer:
         return state
 
     def _print_scope_banner(self, state: str) -> None:
-        """Print the scope verdict, redacted, in the wording every format uses.
+        """Print the scope verdict for ``state``, redacted by the one renderer.
 
-        ``redact`` because a password is legal under the ``--domain`` allow-list
-        and this line is captured verbatim into ``report.transcript.txt``; the
-        metadata copy of the same field has been scrubbed since round 1, and two
-        defences disagreeing about one field is how the credential reached disk.
+        Delegated rather than repeated so the ``redact`` on ``--domain`` has a
+        single site: two defences disagreeing about one field is how the
+        credential reached disk (see :func:`utils.terminal_summary`).
         """
-        headline, detail = scope_prose(state, redact(self.domain_filter))
-        print(f"  {C.YELLOW}[!] Domain scope: {headline}{C.RESET} {detail}")
+        print_scope_banner(state, self.domain_filter)
 
     # ------------------------------------------------------------------
     def _plan(
@@ -536,7 +522,7 @@ class BloodHoundAnalyzer:
                 # is rejected identically and a retry risks account lockout.
                 raise
             logger.error("Query %r could not execute; continuing", name)
-        except Exception as exc:  # noqa: BLE001 - recorded, never swallowed
+        except Exception as exc:
             # §5.1's second lawful disposition, after Neo4jConnectionError has
             # had its clause: contain, but write it down. One unguarded
             # conversion inside a query body (``int(row[i] or 0)`` on a float
@@ -635,117 +621,15 @@ class BloodHoundAnalyzer:
     def print_summary(self, *, min_severity: str = "info") -> None:
         """Print a final roll-up of findings, grouped by severity tier.
 
-        Rendered from the same :class:`ReportSummary` the reporters and
-        ``main._exit_code_for`` consume. Counting the rows again here bucketed a
-        whole query by its *registry* tier while the report used each finding's
-        own severity, so a query registered ``critical=True`` that records
-        informational rows (or the inverse) made the screen and the exit code
-        disagree — measured live at ``178 critical`` on screen against
-        ``critical_total: 201`` in ``report.json``.
-
-        ``min_severity`` (one of :data:`SEVERITY_ORDER`, default ``info`` = show
-        everything) hides the query rows below that tier from *this terminal
-        view only*. The totals line beneath the rows, the on-disk reports, and
-        ``--fail-on`` all still see every finding, so a display filter can never
-        turn a dirty run green.
+        The rendering itself lives in :mod:`utils.terminal_summary`; this method
+        stays the public entry point ``main`` calls and supplies the run facts —
+        the attempt count and the domain filter and its verdict — that the
+        renderer would otherwise have to reach back into the analyzer for.
         """
-        report = self.summary_data()
-
-        print_title("Summary")
-        self._print_scope_and_errors(report)
-        # ``report.queries`` now carries a count-0 row for every attempted
-        # query (the reports need them for the telemetry columns), so "did we
-        # find anything" is asked of the counts, not of the row list — the
-        # terminal tier table stays what it was: queries with findings only.
-        if not any(row.count for row in report.queries):
-            print("[+] No findings recorded.")
-            return
-
-        # report.queries is already sorted by severity rank, so iterating the
-        # tiers most-severe-first and emitting each tier's rows presents the run
-        # grouped Critical -> Informational. Rows below --min-severity are held
-        # back from the screen; ``hidden`` counts them so the operator is told a
-        # filter is in effect rather than shown a silently short list.
-        threshold = (
-            SEVERITY_ORDER.index(min_severity)
-            if min_severity in SEVERITY_ORDER
-            else len(SEVERITY_ORDER)
+        _print_terminal_summary(
+            self.summary_data(),
+            min_severity=min_severity,
+            attempted=len(self.attempted),
+            domain_filter_state=self.domain_filter_state,
+            domain_filter=self.domain_filter,
         )
-        hidden = self._print_tier_rows(report, threshold)
-        self._print_totals(report, hidden=hidden, min_severity=min_severity)
-
-    # ------------------------------------------------------------------
-    def _print_scope_and_errors(self, report: ReportSummary) -> None:
-        """Print the scope banner and the incomplete-run error block.
-
-        Split out of :meth:`print_summary` as one cohesive "what's wrong with
-        this run" section, printed — in this order — before anything about the
-        findings themselves: the scope banner (if the filter did not cleanly
-        match) then the error block (if any query failed).
-        """
-        if self.domain_filter_state not in (SCOPE_UNFILTERED, SCOPE_MATCHED):
-            # Repeated here, not only where the probe ran: the warning is
-            # seventeen query sections above this line, and "[+] No findings
-            # recorded." is the sentence the operator acts on.
-            self._print_scope_banner(self.domain_filter_state)
-            print()
-        errors = report.errors
-        if errors:
-            # Printed before the totals, because "[+] No findings recorded."
-            # under an outage is the exact sentence an operator acts on.
-            print(
-                f"  {C.RED}[!] INCOMPLETE RUN{C.RESET} — "
-                f"{len({e.query for e in errors})} of {len(self.attempted)} attempted "
-                f"quer(y/ies) failed; these totals are not a clean-domain result."
-            )
-            for err in errors:
-                print(f"  {C.RED}!{C.RESET} {err.query} [{err.kind}]: {err.message}")
-            print()
-
-    # ------------------------------------------------------------------
-    def _print_tier_rows(self, report: ReportSummary, threshold: int) -> int:
-        """Print each severity tier's rows, Critical -> Informational.
-
-        Rows in a tier ranked below ``threshold`` (a :data:`SEVERITY_ORDER`
-        index) are counted into the returned ``hidden`` total instead of being
-        printed — a display-only filter that never touches ``report`` itself.
-        """
-        hidden = 0
-        for rank, tier in enumerate(SEVERITY_ORDER):
-            # ``r.count`` gates the terminal table only: the count-0 rows the
-            # report formats render (for the duration/db_rows telemetry) would
-            # here be twenty lines of "0 finding(s)" burying the real ones.
-            tier_rows = [r for r in report.queries if r.severity == tier and r.count > 0]
-            if not tier_rows:
-                continue
-            if rank > threshold:
-                hidden += sum(r.count for r in tier_rows)
-                continue
-            color = getattr(C, _TIER_COLORS[tier])
-            label = tier.upper()
-            for row in tier_rows:
-                print(f"  {color}{label:<8}{C.RESET}  {row.query:<28} {row.count:>4} finding(s)")
-        return hidden
-
-    # ------------------------------------------------------------------
-    def _print_totals(self, report: ReportSummary, *, hidden: int, min_severity: str) -> None:
-        """Print the hidden-count note (if any) and the always-true totals line.
-
-        Totals are the run's truth and are never subject to --min-severity:
-        critical and informational are always named (the exit-code contract
-        the operator reads), and the middle tiers are appended when non-zero.
-        """
-        if hidden:
-            print(
-                f"  {C.GRAY}({hidden} finding(s) below --min-severity "
-                f"{min_severity} hidden; on-disk reports and --fail-on are "
-                f"unaffected){C.RESET}"
-            )
-        print()
-        parts = [f"{C.RED}{report.critical_total} critical{C.RESET}"]
-        for tier, word in (("high", "high"), ("medium", "medium"), ("low", "low")):
-            n = report.severity_totals()[tier]
-            if n:
-                parts.append(f"{getattr(C, _TIER_COLORS[tier])}{n} {word}{C.RESET}")
-        parts.append(f"{C.GREEN}{report.info_total} informational{C.RESET}")
-        print(f"  Total: {', '.join(parts)}")

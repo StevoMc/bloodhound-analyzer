@@ -9,7 +9,6 @@ import datetime as _dt
 import io
 import json
 import logging
-import os as os
 import socket
 import sys
 import time
@@ -18,7 +17,7 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
-from cli import __version__ as _CLI_VERSION
+from cli import __version__ as _CLI_VERSION  # noqa: N812 - a module constant
 from cli import parse_args
 from core import BloodHoundAnalyzer, list_queries
 from utils.colors import C

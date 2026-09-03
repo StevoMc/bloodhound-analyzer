@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 from time import sleep
 from typing import Any, ClassVar
 
-from neo4j import GraphDatabase, Query
+from neo4j import READ_ACCESS, GraphDatabase, Query
 from neo4j.exceptions import (
     AuthError,
     ConfigurationError,
@@ -79,6 +79,32 @@ class Neo4jNetworkError(Neo4jConnectionError):
     """The service could not be reached, or dropped mid-conversation."""
 
     kind: ClassVar[str] = "network"
+
+
+class Neo4jReadOnlyError(Neo4jConnectionError):
+    """The server did not refuse a write, so it does not enforce read-only."""
+
+    kind: ClassVar[str] = "readonly"
+
+
+# The only outcomes that PROVE the server refused the write. "Any ``Neo4jError``
+# means rejected" would let a syntax error in the probe itself masquerade as
+# enforcement, so the accept set is closed and named: the access-mode refusal
+# (verified live on Neo4j 4.4.42 CE over a non-routing ``bolt://``), the
+# permission refusal a least-privilege reader role raises, a database put into
+# read-only mode, and a cluster follower refusing to write.
+_WRITE_REFUSED_CODES = frozenset(
+    {
+        "Neo.ClientError.Statement.AccessMode",
+        "Neo.ClientError.Security.Forbidden",
+        "Neo.ClientError.General.ForbiddenOnReadOnlyDatabase",
+        "Neo.ClientError.Cluster.NotALeader",
+    }
+)
+
+# Written so a server that DOES let it through leaves nothing behind even if the
+# rollback below were to fail: the node is deleted by the statement itself.
+_READ_ONLY_PROBE = "CREATE (n:BhqcReadOnlyProbe) DELETE n RETURN 0"
 
 
 def _classify(exc: BaseException) -> type[Neo4jConnectionError]:
@@ -212,6 +238,8 @@ class Neo4jConnection:
         self._driver = self._connect_with_retry(
             driver_url, username, password, safe_url=safe_url, preflight=preflight
         )
+        if preflight:
+            self._require_read_only(self._driver, safe_url=safe_url)
 
     @staticmethod
     def _validate_init_args(
@@ -322,6 +350,62 @@ class Neo4jConnection:
         # always either raises or returns on its final iteration.
         raise AssertionError("unreachable: the retry loop always returns or raises")
 
+    def _require_read_only(self, driver: Any, *, safe_url: str) -> None:
+        """Refuse a server that does not enforce this connection's read-only mode.
+
+        ``default_access_mode=READ_ACCESS`` is a *request*. A server that ignores
+        it — Neo4j 3.5 does on a single instance — or an account carrying write
+        rights would still execute a write, so bhqc's central promise ("this tool
+        only reads your graph") would rest on an assumption. One probe
+        transaction, ``.consume()``d so the server has actually answered and
+        always rolled back, turns it into a checked fact.
+
+        Deliberately outside :meth:`_connect_with_retry`: it runs once, never
+        sleeps and never retries, so the lockout invariant — a rejected password
+        is never tried a second time — is exactly what it was.
+
+        The accept-set test comes BEFORE :func:`_classify`, and that order is the
+        whole point: a least-privilege *reader* role refuses the write with
+        ``Neo.ClientError.Security.Forbidden``, whose ``Security`` category
+        ``_classify`` maps to :class:`Neo4jAuthError` — so the one account setup
+        this check exists to bless would otherwise be reported as a bad password.
+
+        Fails closed. A write that SUCCEEDS, and any refusal outside the accept
+        set, both raise :class:`Neo4jReadOnlyError` after closing the driver.
+        """
+        try:
+            with driver.session(default_access_mode=READ_ACCESS) as session:
+                tx = session.begin_transaction(timeout=self.connect_timeout)
+                try:
+                    tx.run(_READ_ONLY_PROBE).consume()
+                finally:
+                    # Never commit, under either outcome.
+                    tx.rollback()
+        except Neo4jError as e:
+            if e.code in _WRITE_REFUSED_CODES:
+                logger.info(f"Server refused the read-only probe write [{e.code}]")
+                return
+            driver.close()
+            raise Neo4jReadOnlyError(
+                f"Refusing to query Neo4j at {safe_url}: the read-only probe was "
+                f"rejected with the unexpected code [{e.code}]: "
+                f"{_mask(str(e), self._secrets)}"
+            ) from e
+        except Exception as e:
+            driver.close()
+            error_cls = _classify(e)
+            error_msg = (
+                f"Failed to verify read-only access to Neo4j at {safe_url} "
+                f"[{error_cls.kind}]: {_mask(str(e), self._secrets)}"
+            )
+            logger.error(error_msg)
+            raise error_cls(error_msg) from e
+        driver.close()
+        raise Neo4jReadOnlyError(
+            f"Refusing to query Neo4j at {safe_url}: the server executed a write "
+            f"inside a read-mode transaction, so it does not enforce read-only access."
+        )
+
     def close(self) -> None:
         """Close the driver opened by the constructor. Idempotent.
 
@@ -420,7 +504,7 @@ class Neo4jConnection:
             # The comprehension either completes in full or raises: a failure
             # part-way through the result propagates and is contained, so a
             # half-drained result is never returned as if it were the whole one.
-            with driver.session() as session:
+            with driver.session(default_access_mode=READ_ACCESS) as session:
                 if parameters is None:
                     return [record.values() for record in session.run(statement)]
                 return [

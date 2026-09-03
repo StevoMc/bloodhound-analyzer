@@ -90,6 +90,16 @@ floor, or adding blanket `# pragma: no cover` / `# type: ignore`. Fix the cause.
 
 ## Style
 
-Ruff, line length 100, double quotes, target py312, rules `E,W,F,I,B,UP,SIM,C4`.
-Type annotations required on new code. Do not add docstrings or comments to code
-you did not change, and keep new comments to one line explaining *why*, not what.
+Ruff, line length 100, double quotes, target py312, rules
+`E,W,F,I,B,UP,SIM,C4,N,RUF`. Type annotations required on new code. Do not add
+docstrings or comments to code you did not change, and keep new comments to one
+line explaining *why*, not what.
+
+Two rule families are deliberate non-goals, not oversights:
+
+- **`C90` (mccabe)** — `xenon --max-absolute C --max-modules B --max-average A`
+  already gates complexity in `make check`, over two axes ruff has no equivalent
+  for (per-module and whole-tree averages); `C90` would only add a second,
+  differently calibrated per-function threshold on the same property.
+- **`D` (pydocstyle)** — this project has no docstring convention to enforce, and
+  the family reports 1,605 hits (356 `D103` alone): noise, not defects.

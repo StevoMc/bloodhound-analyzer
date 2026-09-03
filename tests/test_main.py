@@ -23,7 +23,7 @@ import pytest
 
 import cli
 import main
-from utils import findings
+from utils import findings, hardening
 from utils.findings import QueryError, ReportSummary, RunMeta
 from utils.redaction import clear_secrets, register_secret, unregister_secret
 
@@ -487,7 +487,7 @@ def _credential_argv_matrix() -> list[list[str]]:
     for option in _option_strings("bolt"):
         # A bolt-only argv still needs a resolvable password, or argparse errors
         # out before it can resolve anything at all.
-        cases += [form + ["-p", _SECRET] for form in _spellings(option, _SECRET_URL)]
+        cases += [[*form, "-p", _SECRET] for form in _spellings(option, _SECRET_URL)]
     return cases
 
 
@@ -874,6 +874,160 @@ def test_flush_suppresses_every_fault_on_each_stream_independently():
     secondary.flush.assert_called_once()
 
 
+def test_the_stdout_proxy_answers_stream_questions_from_the_stream_it_stands_in_for(tmp_path):
+    """The proxy stays installed as ``sys.stdout`` for the life of the process,
+    so with no run bound it has to answer every question the real stream would:
+    ``colors.configure()`` asks ``isatty()``, ``_write_degrading`` asks
+    ``encoding``, and anything handing stdout to a subprocess asks ``fileno()``.
+    Falling through to ``IOBase``'s own defaults instead would report a terminal
+    as encoding-less and raise ``UnsupportedOperation`` for its descriptor.
+    """
+    path = tmp_path / "stdout.txt"
+    with path.open("w", encoding="utf-8") as real:
+        proxy = hardening._RunStdout(real)
+
+        assert proxy.encoding == real.encoding == "utf-8"
+        assert proxy.errors == real.errors
+        assert proxy.isatty() == real.isatty()
+        assert proxy.fileno() == real.fileno()
+        assert proxy.write("straight through\n") == 17
+        proxy.flush()
+
+    assert path.read_text(encoding="utf-8") == "straight through\n"
+
+
+def test_the_stdout_proxy_forwards_the_attributes_it_does_not_implement(tmp_path):
+    """The proxy replaces ``sys.stdout`` permanently, so an embedder that reaches
+    past the methods above — ``.buffer`` to write bytes, ``.reconfigure`` to set
+    an encoding, ``.name`` in a traceback — must still land on the real stream.
+    Without the delegation those raise ``AttributeError`` on an object that is
+    pretending to be the process's stdout, and ``writable()`` inherits
+    ``IOBase``'s ``False`` while the stream it stands in for is writable.
+    """
+    path = tmp_path / "stdout.txt"
+    with path.open("w", encoding="utf-8") as real:
+        proxy = hardening._RunStdout(real)
+
+        assert proxy.writable() is True
+        assert proxy.name == real.name
+        assert proxy.buffer is real.buffer
+        assert proxy.line_buffering == real.line_buffering
+        # A name the real stream does not carry either still raises, rather than
+        # silently answering with something wrong.
+        with pytest.raises(AttributeError):
+            proxy.definitely_not_a_stream_attribute
+
+    # ``fallback`` is refused by name: on a proxy whose __init__ has not run,
+    # delegating it would re-enter _target and recurse until the stack ends.
+    half_built = hardening._RunStdout.__new__(hardening._RunStdout)
+    with pytest.raises(AttributeError):
+        half_built.fallback
+
+
+def test_two_overlapping_runs_never_take_each_others_output(tmp_path, monkeypatch, capsys):
+    """``redirect_stdout`` mutates the process-global ``sys.stdout``, so with two
+    ``main()`` calls in flight the last one to enter owned the stream for both.
+    Measured on master from these two Barrier-synchronised threads: the terminal
+    received nothing at all — the LOUD run's marker was lost — and *both*
+    ``report.transcript.txt`` files held *both* markers. For a scanner that is a
+    data bleed: two concurrent scans of different domains each write a
+    transcript containing the other domain's findings.
+
+    The fix is per-context ownership — ``utils.hardening._RunStdout`` installed
+    once on ``sys.stdout``, routing each write through the ``_run_stream``
+    ContextVar the calling thread bound — and reverting it to ``redirect_stdout``
+    fails this test. Deliberately NOT asserted: "the quiet marker never reaches
+    the terminal". That already held on master (the quiet tee entered last and
+    swallowed everything), so asserting it would prove nothing.
+    """
+    plans = {
+        "LOUD-RUN-MARKER": (tmp_path / "loud", ["-p", "loud-pw"]),
+        "QUIET-RUN-MARKER": (tmp_path / "quiet", ["-p", "quiet-pw", "--quiet"]),
+    }
+    barrier = threading.Barrier(2, timeout=5)
+    argv_by_thread: dict[int, list[str]] = {}
+    marker_by_thread: dict[int, str] = {}
+    codes: dict[str, int] = {}
+
+    def per_thread_parse_args():
+        # parse_args() defaults to sys.argv, which is one list for the whole
+        # process; only an explicit per-thread argv can tell the two runs apart.
+        return cli.parse_args(argv_by_thread[threading.get_ident()])
+
+    def build_analyzer(**_kwargs):
+        marker = marker_by_thread[threading.get_ident()]
+        analyzer = MagicMock()
+        analyzer.summary_data.return_value = _report()
+
+        def announce(**_kw):
+            # Both waits are load-bearing: the first puts both runs inside their
+            # capture contexts before either prints, the second stops either
+            # leaving its context — and so restoring ``sys.stdout`` — until both
+            # have. With only the first, the last thread released can finish and
+            # unwind before the other wakes, and the overlap never happens.
+            barrier.wait()
+            print(marker)
+            barrier.wait()
+
+        analyzer.print_summary.side_effect = announce
+        return analyzer
+
+    monkeypatch.setattr(main, "parse_args", per_thread_parse_args)
+    monkeypatch.setattr(main, "BloodHoundAnalyzer", build_analyzer)
+
+    def run(marker):
+        out_dir, argv = plans[marker]
+        argv_by_thread[threading.get_ident()] = [*argv, "--report", "txt", "-o", str(out_dir)]
+        marker_by_thread[threading.get_ident()] = marker
+        codes[marker] = main.main()
+
+    threads = [threading.Thread(target=run, args=(m,)) for m in plans]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert codes == {"LOUD-RUN-MARKER": 0, "QUIET-RUN-MARKER": 0}
+    assert "LOUD-RUN-MARKER" in capsys.readouterr().out
+    for marker, (out_dir, _argv) in plans.items():
+        transcript = (out_dir / "report.transcript.txt").read_text(encoding="utf-8")
+        other = next(m for m in plans if m != marker)
+        assert marker in transcript, marker
+        assert other not in transcript, marker
+
+
+def test_muting_stdout_in_one_context_leaves_another_context_printing(capsys):
+    """The display caps in ``queries/base.py`` used to mute by swapping the
+    process-global ``sys.stdout`` for a throwaway ``io.StringIO``, so any run
+    printing at that instant lost the line into the capped run's bin.
+    ``muted_stdout`` mutes the calling context only; reverting it to
+    ``redirect_stdout(io.StringIO())`` drops the loud line and fails here.
+    """
+    barrier = threading.Barrier(2, timeout=5)
+
+    def muted():
+        with hardening.muted_stdout():
+            barrier.wait()
+            print("MUTED-LINE")
+            # Hold the mute open until the other context has had its turn.
+            barrier.wait()
+
+    def loud():
+        barrier.wait()
+        print("VISIBLE-LINE")
+        barrier.wait()
+
+    threads = [threading.Thread(target=target) for target in (muted, loud)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    out = capsys.readouterr().out
+    assert "VISIBLE-LINE" in out
+    assert "MUTED-LINE" not in out
+
+
 # ---------------------------------------------------------------------------
 # main() wiring
 # ---------------------------------------------------------------------------
@@ -929,6 +1083,24 @@ def test_main_quiet_suppresses_the_duration_line(monkeypatch, capsys, stub_analy
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--quiet"])
     assert main.main() == 0
     assert capsys.readouterr().out == ""
+
+
+def test_the_marker_legend_reaches_a_loud_terminal_and_not_a_quiet_one(
+    monkeypatch, capsys, stub_analyzer
+):
+    """The legend is printed by ``print_banner()`` *inside* the capture context,
+    which is the only reason ``--quiet`` silences it along with everything else.
+    Moving it out to ``main()`` — before the context binds — would put a line on
+    a terminal the operator asked to keep clean. Both directions are asserted so
+    the quiet half cannot pass by the legend simply not existing.
+    """
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
+    assert main.main() == 0
+    assert "[+] finding" in capsys.readouterr().out
+
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--quiet"])
+    assert main.main() == 0
+    assert "[+] finding" not in capsys.readouterr().out
 
 
 def test_main_color_auto_emits_no_ansi_on_a_non_tty_stdout(monkeypatch, capsys, stub_analyzer):
@@ -1357,7 +1529,7 @@ def test_attach_log_file_aborts_when_the_mode_cannot_be_tightened(tmp_path, monk
     def refuse(*_args, **_kwargs):
         raise OSError(1, "Operation not permitted")
 
-    monkeypatch.setattr(main.os, "fchmod", refuse)
+    monkeypatch.setattr(hardening.os, "fchmod", refuse)
     with pytest.raises(SystemExit):
         main._attach_log_file(str(tmp_path / "run.log"))
 
@@ -1828,7 +2000,7 @@ def _attach_off_thread(path: str, timeout: float = 5.0) -> tuple[bool, BaseExcep
     def run() -> None:
         try:
             main._attach_log_file(path)
-        except BaseException as exc:  # noqa: BLE001 - re-asserted by the caller
+        except BaseException as exc:
             raised.append(exc)
 
     thread = threading.Thread(target=run, daemon=True)
@@ -2187,10 +2359,10 @@ def test_attach_log_file_refuses_a_regular_file_owned_by_someone_else(tmp_path, 
     """
     target = tmp_path / "run.log"
     target.write_text("", encoding="utf-8")
-    # Read before patching: main.os *is* os, so calling os.getuid() from the
-    # replacement would recurse into itself.
+    # Read before patching: utils.hardening.os *is* os, so calling os.getuid()
+    # from the replacement would recurse into itself.
     foreign = os.getuid() + 1
-    monkeypatch.setattr(main.os, "getuid", lambda: foreign)
+    monkeypatch.setattr(hardening.os, "getuid", lambda: foreign)
 
     with pytest.raises(SystemExit) as excinfo:
         main._attach_log_file(str(target))

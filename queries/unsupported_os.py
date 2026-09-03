@@ -162,7 +162,7 @@ def _normalise(value: str) -> str:
     (d) casefold folds case beyond ASCII upper/lower.
     (e) a second Cf/Mn drop: casefold emits marks (``'İ'.casefold()`` = ``i`` +
         U+0307), and the trailing drop yields ``i`` — closing ``WİNDOWS XP``.
-    """
+    """  # noqa: RUF002 - the fullwidth W above IS the example step (c) explains
     value = value[:_MATCH_CAP]  # (0)
     value = _STRIP.sub("", value)  # (a)
     value = "".join(  # (b)

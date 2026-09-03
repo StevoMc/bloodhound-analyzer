@@ -945,7 +945,7 @@ def test_l4_a_zero_or_negative_limit_is_rejected(mock_neo4j_connection, bad):
 def test_l5_the_limit_unit_is_one_process_rows_call(capsys):
     """L5/F5: a three-section query shows up to 3x limit. Undocumented before;
     pinned here so a change to per-query is a deliberate, visible one."""
-    query, sink = _rows_query(limit=1)
+    query, _sink = _rows_query(limit=1)
 
     for _ in range(3):
         query.process_rows(

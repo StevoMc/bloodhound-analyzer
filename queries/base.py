@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence, Sized
@@ -11,9 +9,10 @@ from time import perf_counter
 from typing import Any
 
 from queries.constants import DOMAIN_FILTER_RE
-from utils.findings import SEVERITY_ORDER as _findings_severity_order
+from utils.findings import SEVERITY_ORDER as _SEVERITY_ORDER
 from utils.findings import Finding, FindingSink
 from utils.formatting import print_debug
+from utils.hardening import muted_stdout
 from utils.neo4j import Neo4jConnection
 from utils.row_processor import process_rows
 
@@ -47,7 +46,7 @@ _DOMAIN_SELECTOR = " {domain: $domain}"
 # sorts last and is counted as informational, so ``severity="CRITICAL"`` would
 # quietly demote a critical finding and take ``--fail-on critical`` with it.
 # Kept in lock-step with ``utils.findings.SEVERITY_ORDER`` (the 5-tier model).
-_SEVERITY_TIERS = frozenset(_findings_severity_order)
+_SEVERITY_TIERS = frozenset(_SEVERITY_ORDER)
 
 
 class BaseQuery(ABC):
@@ -404,9 +403,7 @@ class BaseQuery(ABC):
             try:
                 if limit is not None and shown >= limit:
                     truncated = True
-                    # Single-threaded by construction (core runs queries
-                    # sequentially), so swapping sys.stdout here is safe.
-                    with contextlib.redirect_stdout(io.StringIO()):
+                    with muted_stdout():
                         handler(row)
                 else:
                     handler(row)
@@ -481,8 +478,7 @@ class BaseQuery(ABC):
             at_cap = self.limit is not None and printed >= self.limit
             try:
                 if at_cap:
-                    # Single-threaded by construction, as ``process_rows`` notes.
-                    with contextlib.redirect_stdout(io.StringIO()):
+                    with muted_stdout():
                         emit()
                     capped += 1
                 else:

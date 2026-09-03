@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from functools import partial
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import (
     BUILTIN_NOISE_NAMES_RE,
     CRITICAL_ACL_EDGES,
@@ -52,7 +52,9 @@ _PRIV_GROUP_CLAUSE = f"({_is_tier0('g1')}) OR " + " OR ".join(
     f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE
 )
 _GROUP_EXCLUDE_NAMES = (
-    PRIVILEGED_GROUP_NAMES_RE + ("EXCHANGE TRUSTED SUBSYSTEM@.*",) + BUILTIN_NOISE_NAMES_RE
+    *PRIVILEGED_GROUP_NAMES_RE,
+    "EXCHANGE TRUSTED SUBSYSTEM@.*",
+    *BUILTIN_NOISE_NAMES_RE,
 )
 _GROUP_EXCLUDE_CLAUSE = f"({_is_tier0('dagroup')}) OR " + " OR ".join(
     f'dagroup.name =~ "{n}"' for n in _GROUP_EXCLUDE_NAMES
@@ -414,9 +416,9 @@ class ACLAnalysisQuery(BaseQuery):
             ORDER BY g.domain,g.name
         """
         groups = _SectionRollup()
-        self.process_rows(
-            self.run_query(query),
-            lambda row: groups.add(
+
+        def add_group_row(row: Row) -> None:
+            groups.add(
                 row[0],
                 row[1],
                 row[2],
@@ -427,7 +429,11 @@ class ACLAnalysisQuery(BaseQuery):
                 target_objectid=row[7],
                 target_tier0=(row[8] if len(row) > 8 else None),
                 source_objectid=(row[9] if len(row) > 9 else None),
-            ),
+            )
+
+        self.process_rows(
+            self.run_query(query),
+            add_group_row,
             min_columns=8,
             context="group ACL row",
             # The handler only accumulates; ``_emit_section`` renders and caps.
@@ -451,9 +457,9 @@ class ACLAnalysisQuery(BaseQuery):
             ORDER BY u1.domain,u1.name
         """
         users = _SectionRollup()
-        self.process_rows(
-            self.run_query(query),
-            lambda row: users.add(
+
+        def add_user_row(row: Row) -> None:
+            users.add(
                 row[0],
                 row[1],
                 row[2],
@@ -464,7 +470,11 @@ class ACLAnalysisQuery(BaseQuery):
                 target_objectid=row[7],
                 target_tier0=(row[8] if len(row) > 8 else None),
                 source_objectid=(row[9] if len(row) > 9 else None),
-            ),
+            )
+
+        self.process_rows(
+            self.run_query(query),
+            add_user_row,
             min_columns=8,
             context="user ACL row",
             display=False,
