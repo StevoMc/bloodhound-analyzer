@@ -1261,3 +1261,21 @@ D9 allow-list NOT widened (`tests/test_base_query.py` untouched). Merged ff-only
 so such a run moves exit 2 → exit 0 under `--fail-on critical`. Findings remain in every report at `info` and
 `--fail-on any` still trips; this is the tier the finding is BORN with, not a display filter, so the
 "--min-severity never moves the exit code" invariant is untouched.
+
+## Engagement feedback Obs 3 — acl_analysis aggregation (2026-09-03)
+
+The biggest signal-to-noise item from the engagement: ~8,000 acl findings, ~7,000 of them one over-permissioned
+service account. Model A/B/C (relation-collapse → threshold roll-up at 25 targets → Tier-0/breadth promotion),
+built on `adcs._EscalationAccumulator`'s shape, keyed on unforgeable objectids. Cypher matching semantics
+untouched (two added RETURN columns only, verified by a mechanical statement diff).
+
+Live gate: acl_analysis **181 → 119**; the roll-up surfaces **DOMAIN USERS@WRAITH.CORP controlling 26 objects,
+23 of them Tier-0, as ONE CRITICAL finding** (previously ~36 scattered rows). Totals 459 → 397; 0 duplicate
+fingerprints; 0 leaks. Synthetic engagement shape: **7,000 → 1** critical, target_count=1750.
+Suite 3111 → **3134**; all gates green; acl_analysis coverage 100%. Merged ff-only → master `0e0ed8f`.
+
+Two repairs beyond the spec, both from moving rendering behind the aggregation: `--limit` stopped capping this
+query (builder caught + fixed), and **fault containment had narrowed from one row to the whole query** — a
+single unencodable principal name aborted both sections; the orchestrator refused to ship it as the critic's
+"advisory" and restored `process_rows`' allow-list with a recorded `failures` entry (mutation-proved).
+Residuals: the `--limit` banner counts rows while display caps findings; `adcs.py` has the same latent wart.
