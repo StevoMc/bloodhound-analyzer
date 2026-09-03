@@ -207,3 +207,59 @@ def test_owned_badge_is_yellow_like_other_flags_when_color_is_enabled() -> None:
         assert colors.C.YELLOW in other_out
     finally:
         colors.configure("always", stream=None)
+
+
+# ---------------------------------------------------------------------------
+# print_banner — the marker legend
+# ---------------------------------------------------------------------------
+
+
+def test_the_banner_explains_every_marker_a_run_prints(capsys) -> None:
+    """A run's lines are prefixed ``[+]``/``[!]``/``[-]``/``[…]`` and nothing on
+    screen ever said what they mean, so an operator had to infer the severity of
+    a line from its glyph. The legend is printed with the banner — inside the
+    same capture context — so it appears exactly once per run, above the output
+    it describes, and lands in ``report.transcript.txt`` with it.
+    """
+    from utils.formatting import print_banner
+
+    print_banner()
+
+    out = capsys.readouterr().out
+    banner, sep, legend = out.rpartition("╝")
+    # The legend is *beneath* the box, not inside it.
+    assert sep and banner, out
+    for marker, word in (
+        ("[+]", "finding"),
+        ("[!]", "critical"),
+        ("[-]", "none"),
+        ("[…]", "truncated"),
+    ):
+        assert f"{marker} {word}" in legend, marker
+
+
+def test_the_marker_legend_resolves_its_colour_at_print_time() -> None:
+    """Same freeze-at-import hazard as ``_FLAG_COLORS`` above, in the one line
+    printed before ``colors.configure()`` has even been consulted for most of a
+    run's output: storing ``C.GRAY``'s *value* in the module-level legend would
+    emit a raw escape under ``--color=never``/``NO_COLOR``, and emit none under
+    ``--color=always`` if the module happened to be imported with colour off.
+    Both directions are asserted, so either freeze fails here.
+    """
+    import utils.colors as colors
+    from utils.formatting import print_banner
+
+    def banner_text() -> str:
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            print_banner()
+        return buffer.getvalue()
+
+    try:
+        colors.configure("never", stream=io.StringIO())
+        assert "\033" not in banner_text()
+
+        colors.configure("always", stream=io.StringIO())
+        assert f"{colors.C.GRAY}[+] finding" in banner_text()
+    finally:
+        colors.configure("always", stream=None)

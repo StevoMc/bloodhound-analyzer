@@ -4,13 +4,18 @@ Two self-contained, state-free blocks extracted out of ``main.py`` so the
 entry-point module is left holding only orchestration:
 
 * the stdout-tee + redaction block (:func:`_write_degrading`,
-  :class:`_TeeStdout`, :func:`_make_stdout_redirect`) and the argv-redaction
-  helpers (:func:`_is_option_like` through :func:`_redact_argv`);
+  :class:`_TeeStdout`, :class:`_RunStdout`, :func:`_make_stdout_redirect`,
+  :func:`muted_stdout`) and the argv-redaction helpers
+  (:func:`_is_option_like` through :func:`_redact_argv`);
 * the private-log-file block (:func:`_open_log_dir`, :func:`_open_private_log`,
   :class:`_PrivateFileHandler`, :func:`_attach_log_file`).
 
-Nothing here holds process state of its own — every function takes what it
-needs as arguments and returns a value or a handler for the caller to own.
+The one piece of process state is the :class:`_RunStdout` proxy installed on
+``sys.stdout``; everything that decides what a write does is held in context
+variables, so two overlapping runs in one process each own their own output
+instead of the last one to start owning everybody's. Otherwise every function
+takes what it needs as arguments and returns a value or a handler for the caller
+to own.
 ``main.py`` re-exports these under their original names so the security
 ordering invariants it depends on (register every secret before anything can
 log; redact before anything reaches a transcript) are unchanged, and so any
@@ -28,10 +33,12 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 from urllib.parse import unquote
 
 from utils.redaction import MASK, RedactingFormatter, maskable, redact
@@ -132,6 +139,129 @@ class _TeeStdout(io.TextIOBase):
         return bool(self._primary and getattr(self._primary, "isatty", lambda: False)())
 
 
+# Which tee the *calling context* owns, and whether it is currently muted. Both
+# are ContextVars rather than module globals because a thread starts with a
+# fresh context: two overlapping ``main()`` calls therefore see only their own
+# values, which is the whole point of the proxy below.
+_run_stream: ContextVar[_TeeStdout | None] = ContextVar("_run_stream", default=None)
+_muted: ContextVar[int] = ContextVar("_muted", default=0)
+
+
+class _RunStdout(io.IOBase):
+    """The one ``sys.stdout`` stand-in, routing each write to its own context.
+
+    Derives from ``io.IOBase``, not ``io.TextIOBase``: typeshed declares
+    ``TextIOBase.encoding``/``.errors`` writeable, so the read-only properties
+    below are an override error under ``mypy --strict``.
+
+    ``contextlib.redirect_stdout`` mutates the process-global ``sys.stdout``, so
+    two overlapping runs interleaved: whichever entered last owned the terminal
+    for both, and each run's transcript collected the other run's findings —
+    a data bleed between two concurrent scans of different domains. Reproduced
+    from two Barrier-synchronised threads: the loud run printed nothing to the
+    terminal and both transcripts held both runs' output.
+
+    Everything the write actually depends on lives in a ContextVar, so this
+    object can stay installed for the life of the process: with no run bound it
+    is a transparent pass-through to ``fallback``, byte-for-byte what the
+    post-context writes did before.
+    """
+
+    def __init__(self, fallback: TextIO) -> None:
+        self.fallback = fallback
+
+    def _target(self) -> TextIO | _TeeStdout:
+        return _run_stream.get() or self.fallback
+
+    def write(self, data: str) -> int:
+        if _muted.get():
+            return len(data)
+        return self._target().write(data)
+
+    def flush(self) -> None:
+        self._target().flush()
+
+    def isatty(self) -> bool:
+        return self._target().isatty()
+
+    def fileno(self) -> int:
+        return self._target().fileno()
+
+    @property
+    def encoding(self) -> str:
+        return self._target().encoding
+
+    @property
+    def errors(self) -> str | None:
+        return self._target().errors
+
+    def writable(self) -> bool:
+        # IOBase answers False; the stream this stands in for is writable.
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        # The proxy stays installed for the life of the process, so anything
+        # type-sniffing sys.stdout (``.buffer``, ``.reconfigure``, ``.name`` …)
+        # must still reach the real stream. Only consulted when normal lookup
+        # fails, so the methods above keep winning. ``fallback`` is refused
+        # explicitly: reaching it here means __init__ has not run, and
+        # delegating would recurse through _target forever.
+        if name == "fallback":
+            raise AttributeError(name)
+        return getattr(self._target(), name)
+
+
+# Serialises the check-and-install below: two threads racing it would each take
+# the other's proxy as its ``fallback``, and a write would then recurse forever.
+_INSTALL_LOCK = threading.Lock()
+
+
+def _install_run_stdout() -> _RunStdout:
+    """Return the installed proxy, (re)installing it if something displaced it.
+
+    The check is ``isinstance``, never a module-level "already installed" flag:
+    pytest's capture reassigns ``sys.stdout`` around every test phase, which
+    silently displaces the proxy, and a flag would then never reinstall it — the
+    run's tee would be bound and never consulted. Whatever the proxy displaces
+    becomes that install's ``fallback``.
+    """
+    with _INSTALL_LOCK:
+        current = sys.stdout
+        if isinstance(current, _RunStdout):
+            return current
+        proxy = _RunStdout(current)
+        sys.stdout = cast(TextIO, proxy)
+        return proxy
+
+
+@contextlib.contextmanager
+def _bind_run_stream(tee: _TeeStdout) -> Iterator[_TeeStdout]:
+    """Own stdout for this context only, for this context's caller only."""
+    token = _run_stream.set(tee)
+    try:
+        yield tee
+    finally:
+        _run_stream.reset(token)
+
+
+@contextlib.contextmanager
+def muted_stdout() -> Iterator[None]:
+    """Drop everything written to stdout inside this context, for this context.
+
+    Replaces ``redirect_stdout(io.StringIO())`` at the display caps: that swapped
+    the process-global stream, so a concurrent run lost the output it was in the
+    middle of printing. Installs the proxy because a caller that never went
+    through :func:`_make_stdout_redirect` — a query driven straight from a test —
+    must still be muted.
+    """
+    _install_run_stdout()
+    token = _muted.set(_muted.get() + 1)
+    try:
+        yield
+    finally:
+        _muted.reset(token)
+
+
 def _make_stdout_redirect(
     *, quiet: bool, capture: bool
 ) -> tuple[AbstractContextManager[Any], io.StringIO | None]:
@@ -143,13 +273,19 @@ def _make_stdout_redirect(
 
     Every mode goes through :class:`_TeeStdout`, because the stream redaction
     lives there and the ``nullcontext()`` passthrough was the one mode with no
-    scrubber on it — the mode a plain ``bhqc --debug`` takes. ``sys.stdout``
-    rather than ``sys.__stdout__``: it is read before the redirect installs the
-    tee, so it is the stream this process was actually writing to, which is what
-    passthrough wrote to before.
+    scrubber on it — the mode a plain ``bhqc --debug`` takes. The tee's primary
+    is ``proxy.fallback`` — the stream the proxy displaced, which is what
+    passthrough wrote to before — and never ``sys.stdout``, which by now *is*
+    the proxy and would recurse on every write.
+
+    The returned context binds the tee on ``__enter__`` and drops it on
+    ``__exit__``, so the scope is exactly the one ``redirect_stdout`` had: the
+    duration line and ``--format json``'s payload, both printed after it closes,
+    still reach the terminal rather than a quiet run's sink.
     """
     sink = io.StringIO() if (quiet or capture) else None
-    return contextlib.redirect_stdout(_TeeStdout(None if quiet else sys.stdout, sink)), sink
+    proxy = _install_run_stdout()
+    return _bind_run_stream(_TeeStdout(None if quiet else proxy.fallback, sink)), sink
 
 
 def _open_log_dir(directory: Path) -> int:

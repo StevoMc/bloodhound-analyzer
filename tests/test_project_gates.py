@@ -20,6 +20,10 @@ _ROOT = Path(__file__).resolve().parent.parent
 # it — asserted here so the gate cannot be relaxed by editing the config alone.
 _RATCHET_FLOOR = 97
 
+# Same ratchet, for lint. Dropping a family makes ``ruff check .`` pass with
+# fewer rules and nothing else fails, so the select list needs its own pin.
+_REQUIRED_LINT_FAMILIES = frozenset({"E", "W", "F", "I", "B", "UP", "SIM", "C4", "N", "RUF"})
+
 # AD boolean attributes that decide a *badge* on a finding. ``enabled`` is
 # deliberately absent — it is a rendered tri-state owned by ``status_label``,
 # where ``None`` means "not collected" rather than "false" — and so is
@@ -107,6 +111,17 @@ def test_coverage_floor_is_configured_and_never_lowered():
     """Coverage is unenforced the moment fail_under disappears from the config."""
     report = _pyproject()["tool"]["coverage"]["report"]
     assert report["fail_under"] >= _RATCHET_FLOOR
+
+
+def test_the_lint_families_the_gate_selects_are_never_silently_dropped():
+    """Deleting a family from ``select`` leaves ``ruff check .`` passing over
+    fewer rules, and no other test notices — the same silent-regression shape the
+    coverage floor is pinned against. Adding families is fine; losing one is not.
+    """
+    selected = set(_pyproject()["tool"]["ruff"]["lint"]["select"])
+    assert _REQUIRED_LINT_FAMILIES <= selected, (
+        f"lint families dropped from select: {sorted(_REQUIRED_LINT_FAMILIES - selected)}"
+    )
 
 
 def test_the_version_the_tool_reports_is_the_version_it_ships():

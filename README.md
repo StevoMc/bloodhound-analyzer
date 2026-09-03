@@ -89,9 +89,18 @@ Key flags:
 | Code | Meaning |
 | --- | --- |
 | 0 | Complete run, in scope; nothing met the `--fail-on` threshold |
-| 1 | Could not start (connection refused, bad credentials, unusable `--output-dir`) |
+| 1 | Could not start (connection refused, bad credentials, the server did not enforce read-only, unusable `--output-dir`) |
 | 2 | Complete run, in scope; findings met the `--fail-on` threshold |
 | 3 | **The totals are not an answer** — a query could not execute, or `--domain` matched no domain in this database (or named one this database holds no collected objects for, or one present only as cross-domain reference stubs with no collected users or computers) so the run looked at an empty slice, or the scope could not be verified at all |
+
+bhqc opens every Bolt session in `READ` access mode, and at startup it proves
+the server honours that: one probe transaction tries a write and is always
+rolled back, never committed. A server that executes it — Neo4j 3.5 ignores the
+access mode on a single instance — is refused with exit `1` rather than queried,
+because "this tool only reads your graph" must be a checked fact and not an
+assumption. A least-privilege reader role that refuses the write with
+`Neo.ClientError.Security.Forbidden` is exactly what the probe is looking for
+and starts normally.
 
 Code `3` overrides `--fail-on never`: that flag says "do not fail on findings",
 not "do not fail on blindness". Every report format names the failed queries

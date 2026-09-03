@@ -552,7 +552,7 @@ def test_clear_secrets_is_safe_while_another_thread_registers():
                 return
             try:
                 register_secret(f"concurrent-secret-{i}")
-            except BaseException as exc:  # noqa: BLE001 - recorded, then asserted on
+            except BaseException as exc:
                 failures.append(exc)
                 return
 

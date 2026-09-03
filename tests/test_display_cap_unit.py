@@ -207,7 +207,7 @@ def test_rbcd_can_configure_notice_counts_findings(run_query_class, capsys):
         for i in range(4)
     ]
 
-    query, sink, _ = run_query_class(RBCDQuery, [], rows, limit=2)
+    _query, sink, _ = run_query_class(RBCDQuery, [], rows, limit=2)
 
     out = capsys.readouterr().out
     printed = out.count("[+] Can configure RBCD:")

@@ -372,7 +372,8 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   a display filter must never create a false-green gate. Pinned by `test_min_severity_never_moves_the_exit_code`
   (`tests/test_main.py`); reverting it so `_exit_code_for` honours the filter fails the test.
 - Every reporter surfaces all five tiers; `meta.json` `totals` too (`writer.py`). SARIF: critical/high→error,
-  medium→warning, low/info→note. SCHEMA_VERSION is **3** (was 2). A new reporter/summary must not undercount.
+  medium→warning, low/info→note. SCHEMA_VERSION is **4** (3 -> 4 added the per-query telemetry columns
+  `duration_seconds` and `db_rows`). A new reporter/summary must not undercount.
 
 ## Finding fingerprint identity — query-scoped, discriminated, surrogate-safe (do not regress)
 

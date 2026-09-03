@@ -28,11 +28,11 @@ REPORTERS: dict[str, type[Reporter]] = {
 
 __all__ = [
     "REPORTERS",
-    "Reporter",
-    "TxtReporter",
     "CsvReporter",
-    "MarkdownReporter",
-    "JsonReporter",
     "HtmlReporter",
+    "JsonReporter",
+    "MarkdownReporter",
+    "Reporter",
     "SarifReporter",
+    "TxtReporter",
 ]

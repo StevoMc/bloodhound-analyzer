@@ -398,7 +398,7 @@ def sections(query_cls: type[BaseQuery], domain_filter: str = "") -> list[tuple[
 
 def return_arity(statement: str) -> int:
     """Number of columns the statement's ``RETURN`` clause projects."""
-    head, _, tail = statement.upper().rpartition("RETURN")
+    head, _, _tail = statement.upper().rpartition("RETURN")
     assert head, f"no RETURN clause in {statement!r}"
     clause = statement[len(head) + len("RETURN") :]
     clause = re.split(r"\bORDER\s+BY\b", clause, flags=re.IGNORECASE)[0]

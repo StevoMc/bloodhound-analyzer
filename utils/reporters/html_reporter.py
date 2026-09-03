@@ -345,18 +345,18 @@ def _scope_banner(report: ReportSummary) -> str:
 
 def _fmt_duration(seconds: float) -> str:
     """Friendly duration: "850 ms", "6.34 s", "1 m 12 s", "1 h 04 m 12 s"."""
-    # int(round(nan)) raises ValueError and int(round(inf)) OverflowError,
-    # either of which aborted the whole render for one unrenderable field.
+    # round(nan) raises ValueError and round(inf) OverflowError, either of
+    # which aborted the whole render for one unrenderable field.
     if not math.isfinite(seconds):
         return "\u2014"
     if seconds < 1:
-        return f"{int(round(seconds * 1000))} ms"
+        return f"{round(seconds * 1000)} ms"
     if seconds < 60:
         return f"{seconds:.2f} s"
     if seconds < 3600:
-        m, s = divmod(int(round(seconds)), 60)
+        m, s = divmod(round(seconds), 60)
         return f"{m} m {s:02d} s"
-    h, rem = divmod(int(round(seconds)), 3600)
+    h, rem = divmod(round(seconds), 3600)
     m, s = divmod(rem, 60)
     return f"{h} h {m:02d} m {s:02d} s"
 
@@ -461,7 +461,7 @@ def _summary_section(report: ReportSummary) -> str:
     top = max((r.count for r in report.queries), default=1) or 1
     rows: list[str] = []
     for r in report.queries:
-        pct = int(round(100 * r.count / top))
+        pct = round(100 * r.count / top)
         bar_class = f"bar {_sev_short(r.severity)}"
         tier_cells = "".join(
             f"<td class='num' data-label='{label.split(' ')[0]}' "

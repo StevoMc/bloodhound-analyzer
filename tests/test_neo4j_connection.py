@@ -39,6 +39,7 @@ from utils.neo4j import (
     Neo4jConnectionError,
     Neo4jNetworkError,
     Neo4jProtocolError,
+    Neo4jReadOnlyError,
 )
 from utils.redaction import MASK, clear_secrets
 
@@ -92,19 +93,44 @@ def _refused_error() -> ServiceUnavailable:
     )
 
 
-def _mock_driver(monkeypatch, *, verify=None, driver_side_effect=None) -> MagicMock:
+def _access_mode_error() -> Neo4jError:
+    """What a server enforcing READ access mode answers a write with. Verified
+    live on Neo4j 4.4.42 CE over a non-routing ``bolt://``: the transaction was
+    rolled back and zero nodes persisted."""
+    return _server_error(
+        "Neo.ClientError.Statement.AccessMode",
+        "Writing in read access mode not allowed.",
+    )
+
+
+def _probe_tx(gd: MagicMock) -> MagicMock:
+    """The mock transaction the read-only probe opens on ``gd``'s driver."""
+    session = gd.driver.return_value.session.return_value.__enter__.return_value
+    return session.begin_transaction.return_value
+
+
+def _mock_driver(monkeypatch, *, verify=None, driver_side_effect=None, probe=None) -> MagicMock:
     """Patch ``GraphDatabase`` so ``.driver()`` returns a mock driver.
 
     ``verify`` becomes the mock driver's ``verify_connectivity`` side effect (the
     pre-flight failure under test); ``driver_side_effect`` makes ``.driver()``
     itself raise (a bad scheme, a malformed URL). Returns the ``GraphDatabase``
     mock so a caller can read ``.driver`` call args and the driver's own calls.
+
+    ``probe`` is what the read-only probe's ``tx.run`` raises, and it defaults to
+    the access-mode refusal a read-only server gives: without that, a MagicMock
+    answers the probe with another MagicMock, the constructor reads "this server
+    let a write through" and every ``preflight=True`` success path here would
+    fail closed. Pass another exception for a different refusal, or ``False`` to
+    leave the mock answering normally — the server that executes the write.
     """
     gd = MagicMock()
     if driver_side_effect is not None:
         gd.driver.side_effect = driver_side_effect
     elif verify is not None:
         gd.driver.return_value.verify_connectivity.side_effect = verify
+    if probe is not False:
+        _probe_tx(gd).run.side_effect = probe or _access_mode_error()
     monkeypatch.setattr(neo4j_mod, "GraphDatabase", gd)
     return gd
 
@@ -1010,3 +1036,141 @@ def test_a_timed_out_statement_lands_in_the_querys_failures_end_to_end(monkeypat
     kind, detail = query.failures[0]
     assert kind == "statement"
     assert "TransactionTimedOut" in detail
+
+
+# ---------------------------------------------------------------------------
+# I. The Bolt session must be read-only, and the server must prove it enforces it
+# ---------------------------------------------------------------------------
+
+
+def test_every_statement_runs_in_a_read_mode_session(conn):
+    """Pinned by value, not by "a kwarg was passed": ``READ`` is what the driver
+    sends in the Bolt BEGIN, and it is the difference between a server that can
+    refuse a write and one that never sees the request."""
+    conn._driver = _session_yielding(_FakeRecord("a", 1))
+
+    conn.run_query("RETURN 1")
+
+    assert conn._driver.session.call_args.kwargs == {"default_access_mode": "READ"}
+    assert neo4j_mod.READ_ACCESS == "READ"
+
+
+def test_the_startup_probe_opens_its_transaction_in_read_mode_and_bounded(monkeypatch):
+    """The probe is the only statement issued before the operator's queries, so
+    a mode or a deadline missing here is missing for the check that licenses the
+    whole run."""
+    gd = _mock_driver(monkeypatch, verify=None)
+
+    Neo4jConnection(_URL, "neo4j", _SECRET, connect_timeout=4.5)
+
+    assert gd.driver.return_value.session.call_args.kwargs == {"default_access_mode": "READ"}
+    session = gd.driver.return_value.session.return_value.__enter__.return_value
+    assert session.begin_transaction.call_args.kwargs == {"timeout": 4.5}
+    assert _probe_tx(gd).run.call_args.args == ("CREATE (n:BhqcReadOnlyProbe) DELETE n RETURN 0",)
+
+
+def test_a_server_that_executes_the_probe_write_is_refused(monkeypatch):
+    """Fail closed. ``default_access_mode`` is a *request*: Neo4j 3.5 ignores it
+    on a single instance, and an account with write rights would execute the
+    write anyway — so "bhqc only reads your graph" would rest on an assumption.
+    A write that goes through means this server does not enforce read-only, and
+    the run must not start. The probe transaction is rolled back, never
+    committed, so the check itself can never be what mutates the graph."""
+    gd = _mock_driver(monkeypatch, verify=None, probe=False)
+
+    with pytest.raises(Neo4jReadOnlyError) as excinfo:
+        Neo4jConnection(_URL, "neo4j", _SECRET)
+
+    assert excinfo.value.kind == "readonly"
+    tx = _probe_tx(gd)
+    tx.commit.assert_not_called()
+    tx.rollback.assert_called_once()
+    assert gd.driver.return_value.close.call_count == 1
+
+
+def test_a_least_privilege_reader_role_is_accepted_and_not_called_a_bad_password(monkeypatch):
+    """``Neo.ClientError.Security.Forbidden`` is what a correctly configured
+    read-only role answers a write with — and its ``Security`` category is what
+    ``_classify`` maps to ``Neo4jAuthError``. Testing the accept set BEFORE
+    ``_classify`` is the whole ordering: reversed, the one account setup this
+    check exists to bless is reported to the operator as a rejected password."""
+    gd = _mock_driver(
+        monkeypatch,
+        verify=None,
+        probe=_server_error(
+            "Neo.ClientError.Security.Forbidden", "Write operations are not allowed"
+        ),
+    )
+
+    connection = Neo4jConnection(_URL, "neo4j", _SECRET)
+
+    assert connection._driver is not None
+    # The refusal is the normal path on a correctly configured server, so it is
+    # the one that most needs the never-commit guarantee pinned: the probe opens
+    # a write transaction, and only the rollback keeps that a read.
+    tx = _probe_tx(gd)
+    tx.commit.assert_not_called()
+    tx.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "Neo.ClientError.General.ForbiddenOnReadOnlyDatabase",
+        "Neo.ClientError.Cluster.NotALeader",
+    ],
+)
+def test_the_other_refusals_a_read_only_deployment_gives_are_accepted(monkeypatch, code):
+    """A database switched to read-only mode, and a cluster follower: both refuse
+    the write for the reason this probe is asking about."""
+    _mock_driver(monkeypatch, verify=None, probe=_server_error(code, "no writes here"))
+
+    assert Neo4jConnection(_URL, "neo4j", _SECRET)._driver is not None
+
+
+def test_a_rejection_outside_the_accept_set_is_refused_not_read_as_enforcement(monkeypatch):
+    """ "Any ``Neo4jError`` means the write was refused" would let a syntax error
+    in the probe itself pass for proof of enforcement, so an unexpected code
+    fails closed and quotes the code the operator has to go look up."""
+    gd = _mock_driver(
+        monkeypatch,
+        verify=None,
+        probe=_server_error("Neo.ClientError.Statement.SyntaxError", "Invalid input"),
+    )
+
+    with pytest.raises(Neo4jReadOnlyError) as excinfo:
+        Neo4jConnection(_URL, "neo4j", _SECRET)
+
+    assert "Neo.ClientError.Statement.SyntaxError" in str(excinfo.value)
+    assert gd.driver.return_value.close.call_count == 1
+
+
+def test_a_network_failure_during_the_probe_is_a_network_failure_and_is_not_retried(monkeypatch):
+    """The probe sits OUTSIDE the retry loop on purpose: it is one attempt that
+    never sleeps, so the lockout invariant — a rejected password is never tried a
+    second time — is exactly what it was before this check existed. A dropped
+    connection here is still classified as the network fault it is, not as the
+    server failing to enforce read-only."""
+    gd = _mock_driver(monkeypatch, verify=None, probe=SessionExpired("connection dropped"))
+    slept: list[float] = []
+    monkeypatch.setattr(neo4j_mod, "sleep", slept.append)
+
+    with pytest.raises(Neo4jNetworkError) as excinfo:
+        Neo4jConnection(_URL, "neo4j", _SECRET, max_retries=3)
+
+    assert excinfo.value.kind == "network"
+    assert slept == []
+    assert gd.driver.call_count == 1
+    assert gd.driver.return_value.close.call_count == 1
+
+
+def test_the_probe_never_touches_the_network_when_preflight_is_off(monkeypatch):
+    """``preflight=False`` is the documented "do not dial anything" contract for
+    a test or an embedder with its own reachability check; a probe that opened a
+    session would break it as surely as ``verify_connectivity`` would."""
+    gd = _mock_driver(monkeypatch, verify=None)
+
+    Neo4jConnection(_URL, "neo4j", _SECRET, preflight=False)
+
+    gd.driver.return_value.verify_connectivity.assert_not_called()
+    gd.driver.return_value.session.assert_not_called()

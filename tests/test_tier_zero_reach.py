@@ -175,7 +175,7 @@ def test_a_row_missing_an_endpoint_records_nothing(row: tuple[Any, ...]) -> None
 
 
 def test_empty_result_prints_its_own_all_clear() -> None:
-    query, findings, stdout = run([])
+    _query, findings, stdout = run([])
     assert findings == []
     assert "No principals can reach Tier-0" in stdout
 

@@ -99,13 +99,17 @@ select = [
     "UP",  # pyupgrade
     "SIM", # flake8-simplify
     "C4",  # flake8-comprehensions
+    "N",   # pep8-naming
+    "RUF", # ruff-specific (incl. RUF100 unused-noqa)
 ]
 ignore = [
     "E501", # line length handled by formatter
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["B", "SIM"]
+# RUF001/RUF002: the confusables corpus is the point of these tests — the
+# homoglyph, invisible and fullwidth characters ARE the inputs under test.
+"tests/**" = ["B", "SIM", "RUF001", "RUF002"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -186,5 +190,5 @@ warn_return_any = false
 # core.py main.py queries utils`` gate re-imposes it on all of prod — so this
 # is bounded to the interface tests reach through, never a type-safety relax.
 [[tool.mypy.overrides]]
-module = ["cli", "core", "main", "utils.neo4j", "utils.timestamp", "queries.base"]
+module = ["cli", "core", "main", "utils.hardening", "utils.neo4j", "utils.timestamp", "queries.base"]
 implicit_reexport = true

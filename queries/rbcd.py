@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any
 
 from queries._registry import register_query
-from queries.base import BaseQuery
+from queries.base import BaseQuery, Row
 from queries.constants import (
     BUILTIN_NOISE_NAMES_RE,
     PRIVILEGED_GROUP_NAMES_RE,
@@ -111,7 +110,7 @@ class _PairRollup:
     def __init__(self) -> None:
         self.pairs: dict[tuple[str, str], _PairControl] = {}
 
-    def add(self, row: Sequence[Any]) -> None:
+    def add(self, row: Row) -> None:
         m_name, n_name, m_owned, n_owned = row[0], row[1], row[2], row[3]
         rel_type, m_objectid, n_objectid = row[4], row[5], row[6]
         if m_name is None or n_name is None:
@@ -196,7 +195,7 @@ class RBCDQuery(BaseQuery):
         )
         self.emit_findings(self._pending(rollup))
 
-    def _render_abuse(self, row: Sequence[Any]) -> None:
+    def _render_abuse(self, row: Row) -> None:
         # Indexed, never sliced: ``utils.neo4j`` can hand back py2neo ``Record``
         # rows, whose ``__getitem__`` rejects a slice with a TypeError that
         # ``process_rows`` is allowed to swallow — one per row, so the whole
