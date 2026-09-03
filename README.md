@@ -125,6 +125,24 @@ header line in text, a `run_scope` row in `summary.csv`).
   the **terminal display only** — on-disk reports stay complete and it never
   affects `--fail-on` or the exit code.
 
+### Why a finding got its severity (`severity_basis`)
+
+Severity is **context-modulated**: the same detection legitimately emits at
+different tiers depending on what the row says. An enabled Guest is `medium` and
+a disabled one `info`; unconstrained delegation is `info` on a Domain Controller
+(it is by design there) and `high` anywhere else; a gMSA password read is `info`
+when the reader is the member host that exists to use it and `critical` when the
+reader is a user account.
+
+So that this does not read as arbitrary when you compare two domains, every such
+finding carries `extra.severity_basis` — a short, stable slug naming the fact
+that decided the tier (`target_is_dc`, `guest_enabled`, `reader_is_computer`,
+`path_length_le_2`, …). It appears in `report.json` / `report.html` / the SARIF
+`properties` alongside the finding, is safe to group and diff on across runs and
+domains, and never contains an AD-derived value. The complete vocabulary, with
+one line of prose per slug, lives in **`queries/severity_basis.py`** and is swept
+in both directions by `tests/test_severity_basis.py`.
+
 ### Examples
 
 ```bash

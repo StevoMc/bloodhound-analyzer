@@ -53,6 +53,7 @@ class KrbtgtPasswordQuery(BaseQuery):
                     domain=str(domain) if domain else "",
                     severity="high",
                     detail="no pwdlastset value",
+                    extra={"severity_basis": "krbtgt_never_rotated"},
                 )
                 return
 
@@ -67,7 +68,11 @@ class KrbtgtPasswordQuery(BaseQuery):
                     domain=str(domain) if domain else "",
                     severity="high",
                     detail=f"{age_days} days old (set {stamp})",
-                    extra={"age_days": age_days, "set_date": stamp},
+                    extra={
+                        "age_days": age_days,
+                        "set_date": stamp,
+                        "severity_basis": "krbtgt_rotation_overdue",
+                    },
                 )
             else:
                 # Explicit tier: the query is registered critical, so without
@@ -82,7 +87,11 @@ class KrbtgtPasswordQuery(BaseQuery):
                     severity="info",
                     domain=str(domain) if domain else "",
                     detail=f"age {age_days} days, set {stamp}",
-                    extra={"age_days": age_days, "set_date": stamp},
+                    extra={
+                        "age_days": age_days,
+                        "set_date": stamp,
+                        "severity_basis": "krbtgt_rotation_current",
+                    },
                 )
 
         self.process_rows(

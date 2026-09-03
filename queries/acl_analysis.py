@@ -26,12 +26,9 @@ same way, for the same reason.
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import redirect_stdout
 from dataclasses import dataclass, field
 from functools import partial
-from io import StringIO
 
 from queries._registry import register_query
 from queries.base import BaseQuery
@@ -376,9 +373,6 @@ class _SectionRollup:
         )
 
 
-logger = logging.getLogger(__name__)
-
-
 @register_query("acl_analysis", heavy=True)
 class ACLAnalysisQuery(BaseQuery):
     title = "ACL Analysis (Heavy - Groups and Users)"
@@ -425,6 +419,8 @@ class ACLAnalysisQuery(BaseQuery):
             ),
             min_columns=8,
             context="group ACL row",
+            # The handler only accumulates; ``_emit_section`` renders and caps.
+            display=False,
         )
         self._emit_section(groups)
 
@@ -462,6 +458,7 @@ class ACLAnalysisQuery(BaseQuery):
             ),
             min_columns=8,
             context="user ACL row",
+            display=False,
         )
         self._emit_section(users)
 
@@ -477,35 +474,14 @@ class ACLAnalysisQuery(BaseQuery):
         the per-query count in the summary stays equal to the number of
         findings the reports actually hold.
 
-        ``self.limit`` is re-applied here because the row handler no longer
-        prints: ``process_rows`` capped the *rows*, and with rendering moved
-        behind the aggregation a limited run would announce a truncation and
-        then print every finding anyway. As there, the cap bounds DISPLAY only
-        — every finding is recorded whether or not its line is shown.
+        Both halves of what that move cost — the DISPLAY cap and the fault
+        containment around one bad finding — are restored by
+        :meth:`~queries.base.BaseQuery.emit_findings`, which also announces the
+        truncation in FINDINGS. Its row-handler counterpart is told
+        ``display=False`` above, because the handler prints nothing: a "N of M
+        rows printed" notice there described a screen on which no row appeared.
         """
-        printed = 0
-        for emit in self._pending(rollup):
-            try:
-                if self.limit is not None and printed >= self.limit:
-                    # Single-threaded by construction, as ``process_rows`` notes.
-                    with redirect_stdout(StringIO()):
-                        emit()
-                    continue
-                emit()
-                printed += 1
-            except (ValueError, TypeError, IndexError) as exc:
-                # Contain one bad finding, not the whole query — the same
-                # allow-list ``process_rows`` applies to a row handler. Emitting
-                # moved out from behind that guard when rendering moved behind
-                # the aggregation, and a single unencodable principal name
-                # (``UnicodeEncodeError`` IS a ``ValueError``) then aborted
-                # BOTH sections, losing the very roll-up this exists to produce
-                # — measured against master, which contained it to one row.
-                # Recorded, never silent: a ``failures`` entry makes the run
-                # incomplete (exit 3), so a short list is never read as a clean
-                # one. Non-ASCII principal names are the norm on a localized DC.
-                logger.warning("Error emitting ACL finding: %s", exc)
-                self.failures.append(("rows", f"{type(exc).__name__}: {exc}"))
+        self.emit_findings(self._pending(rollup))
 
     def _pending(self, rollup: _SectionRollup) -> Iterator[Callable[[], None]]:
         """One zero-argument emitter per finding this section will record."""
@@ -531,6 +507,10 @@ class ACLAnalysisQuery(BaseQuery):
             "relations": relations,
             "label": "ACL abuse path" if high else "ACL exposure",
             "target_admincount": control.admincount,
+            # WHY this pair got its tier: a control edge onto a privileged /
+            # Tier-0 target is HIGH, the same edge onto an ordinary object is
+            # INFO. See ``queries/severity_basis.py``.
+            "severity_basis": "privileged_target" if high else "unprivileged_target",
         }
         self._add_objectids(extra, accumulator, control)
         self.record(
@@ -599,6 +579,7 @@ class ACLAnalysisQuery(BaseQuery):
             "targets": sample,
             "tier0_target_count": len(tier0_targets),
             "target_admincount": admincount,
+            "severity_basis": ("broad_control_tier0_target" if tier0_targets else "broad_control"),
         }
         if accumulator.source_objectid is not None:
             # SOURCE sid: ``Finding.fingerprint`` prefers ``extra['objectid']``,

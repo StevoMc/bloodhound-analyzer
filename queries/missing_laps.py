@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import MIN_VALID_LASTLOGON_TS
+from queries.constants import MIN_VALID_LASTLOGON_TS, _is_dc
 from utils.formatting import flag_is_set, print_critical
 from utils.timestamp import describe_lastlogon
 
@@ -16,6 +16,16 @@ from utils.timestamp import describe_lastlogon
 # CYPHER/JAVA-REGEX ONLY (interpolated into ``=~``), never passed to Python
 # ``re``; a module-level constant so the Cypher body stays D9-clean.
 _DC_RODC_SID_RE = r"S-1-5-.*-(516|521)"
+
+# Second, independent DC signal, OR-ed onto the membership collect below — never
+# swapped for it. The membership edge is missing whenever SharpHound did not
+# collect it (measured on a real engagement: all four real DCs), and BloodHound's
+# own ``isdc`` boolean is not true for every DC that DOES carry the membership
+# (reference graph: ``DC02.PHANTOM.CORP``). A DC that fell through the collect
+# surfaced as a false "missing LAPS" finding — LAPS never manages a DC's local
+# administrator, so excluding it is correct and this only makes the exclusion
+# robust. Precomputed at module scope so the Cypher stays D9-clean.
+_IS_DC = _is_dc("c")
 
 
 @register_query("missing_laps", critical=True)
@@ -49,7 +59,7 @@ class MissingLAPSQuery(BaseQuery):
         WHERE c.haslaps = FALSE
         AND c.enabled = TRUE
         AND c.name CONTAINS '.'
-        AND NOT c IN exclude
+        AND NOT (c IN exclude OR {_IS_DC})
         RETURN c.name,
                c.operatingsystem,
                c.lastlogontimestamp,

@@ -451,7 +451,14 @@ def test_missing_laps_excludes_domain_controllers_and_rodcs() -> None:
     statement = statements(MissingLAPSQuery)[0]
     assert 'g1.objectid =~ "S-1-5-.*-(516|521)"' in statement
     assert "WITH COLLECT(dc) AS exclude" in statement
-    assert "AND NOT c IN exclude" in statement
+    # OR-ed, not replaced: BloodHound's own ``isdc`` boolean is the second,
+    # independent DC signal, because SharpHound does not always collect the
+    # RID-516 ``MemberOf`` edge (measured on a real engagement: all four real
+    # DCs missed it and surfaced as false "missing LAPS" findings). ``coalesce``
+    # is load-bearing — a bare ``c.isdc = TRUE`` inside ``NOT (... OR ...)``
+    # evaluates to NULL for the tri-state's NULL and would filter EVERY ordinary
+    # computer out of this critical section.
+    assert "AND NOT (c IN exclude OR coalesce(c.isdc, false) = true)" in statement
     # Ordinary member servers/workstations are still in scope: the haslaps /
     # enabled / FQDN gates are untouched.
     assert "c.haslaps = FALSE" in statement

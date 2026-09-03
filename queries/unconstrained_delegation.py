@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import DC_GROUP_SID_RE
+from queries.constants import DC_GROUP_SID_RE, _is_dc
 from utils.colors import C
 from utils.formatting import (
     admincount_owned_flags,
@@ -14,6 +14,19 @@ from utils.formatting import (
     print_finding,
     status_label,
 )
+
+# Is this Computer a Domain Controller? Precomputed at module scope so the
+# Cypher bodies below interpolate only module-level constants and
+# ``self.domain_filter`` (the D9 invariant).
+#
+# The RID-516 ``MemberOf`` collect is only HALF the test: SharpHound does not
+# always collect that edge, and on a real engagement all four real DCs missed
+# it and landed in the "not a DC" section as ``high`` false positives —
+# unconstrained delegation on a DC is by design. ``isdc`` is BloodHound's own
+# boolean and is the other half; on the reference graph ``DC02.PHANTOM.CORP``
+# has the membership while ``isdc`` is not true, so neither signal is complete
+# and the two are OR-ed, never swapped.
+_IS_DC = _is_dc("c")
 
 
 def _status(enabled: bool | None) -> tuple[str, str]:
@@ -60,14 +73,20 @@ class UnconstrainedDelegationQuery(BaseQuery):
         print("\n[*] Enumerating Unconstrained computer (DC) [expected on DCs]")
         query = f"""
         MATCH (dc:Computer{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
-        WHERE g1.objectid =~ "{DC_GROUP_SID_RE}" AND dc.unconstraineddelegation = TRUE
-        RETURN DISTINCT dc.name,dc.enabled,dc.operatingsystem,dc.owned
-        ORDER BY dc.enabled DESC,dc.name
+        WHERE g1.objectid =~ "{DC_GROUP_SID_RE}" WITH COLLECT(dc) AS exclude
+        MATCH (c:Computer{self.domain_filter})
+        WHERE c.unconstraineddelegation = TRUE AND (c IN exclude OR {_IS_DC})
+        RETURN DISTINCT c.name,c.enabled,c.operatingsystem,c.owned
+        ORDER BY c.enabled DESC,c.name
         """
         self.process_rows(
             self.run_query(query),
             lambda row: self._render_computer(
-                row, os_color=C.PURPLE, suffix=" [expected]", severity="info"
+                row,
+                os_color=C.PURPLE,
+                suffix=" [expected]",
+                severity="info",
+                severity_basis="target_is_dc",
             ),
             min_columns=4,
             context="unconstrained DC row",
@@ -78,14 +97,19 @@ class UnconstrainedDelegationQuery(BaseQuery):
         query = f"""
         MATCH (dc:Computer{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
         WHERE g1.objectid =~ "{DC_GROUP_SID_RE}" WITH COLLECT(dc) AS exclude
-        MATCH p=(c:Computer{self.domain_filter}) WHERE NOT c IN exclude AND c.unconstraineddelegation = TRUE
+        MATCH p=(c:Computer{self.domain_filter})
+        WHERE NOT (c IN exclude OR {_IS_DC}) AND c.unconstraineddelegation = TRUE
         RETURN DISTINCT c.name,c.enabled,c.operatingsystem,c.owned
         ORDER BY c.enabled DESC,c.name
         """
         self.process_rows(
             self.run_query(query),
             lambda row: self._render_computer(
-                row, os_color=C.BLUE_DIM, os_brackets=True, severity="high"
+                row,
+                os_color=C.BLUE_DIM,
+                os_brackets=True,
+                severity="high",
+                severity_basis="non_dc",
             ),
             min_columns=4,
             context="unconstrained non-DC row",
@@ -119,7 +143,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
             # filtering ``extra.enabled == true`` dropped a live finding.
             # ``print_finding`` adds ``status`` (the word) alongside it, which
             # is what the txt/md/csv/html readers see.
-            extra={"enabled": enabled},
+            extra={"enabled": enabled, "severity_basis": "unconstrained_user"},
         )
 
     def _render_computer(
@@ -130,6 +154,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
         os_brackets: bool = False,
         suffix: str = "",
         severity: str,
+        severity_basis: str,
     ) -> None:
         # Custom layout: ``[+] Unconstrained computer (status) : NAME OS [FLAGS] [expected]``.
         # The OS chunk sits between the name and any flags, so we cannot use
@@ -161,7 +186,15 @@ class UnconstrainedDelegationQuery(BaseQuery):
         # every report asserted "disabled" about a row the data says nothing
         # about. ``enabled`` is ``true``/``false``/JSON ``null``; ``status`` is
         # the human-readable half (txt renders a bare ``None`` otherwise).
-        extra: dict[str, object] = {"enabled": enabled, "status": label}
+        # ``severity_basis`` names WHY this row got its tier: the DC section is
+        # deliberately ``info`` ("[expected]") and the non-DC section ``high``,
+        # and without the slug the same category at two tiers across two domains
+        # reads as arbitrary. See ``queries/severity_basis.py``.
+        extra: dict[str, object] = {
+            "enabled": enabled,
+            "status": label,
+            "severity_basis": severity_basis,
+        }
         if operatingsystem:
             extra["operating_system"] = str(operatingsystem)
         if suffix:

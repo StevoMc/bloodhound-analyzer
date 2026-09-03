@@ -48,8 +48,9 @@ name is a false negative, never a false positive on attacker-controlled text.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from queries._registry import register_query
@@ -267,12 +268,29 @@ class ADCSEscalationQuery(_ADCSQuery):
             handler,
             min_columns=8,
             context=f"{self.query_name} row",
+            # The handler only accumulates — it prints nothing — so the row cap
+            # and its "N of M rows printed" notice would describe a screen on
+            # which no row appeared, while every principal below printed anyway.
+            # ``emit_findings`` re-applies the cap in the unit really capped.
+            display=False,
         )
         # One finding per source principal, emitted after the scan completes
         # (not from inside the row handler above) so ``record()`` counts one
-        # finding per principal rather than one per raw edge.
+        # finding per principal rather than one per raw edge. Routed through
+        # ``emit_findings`` for the display cap AND for fault containment: this
+        # loop sits outside ``process_rows``' (ValueError, TypeError,
+        # IndexError) allow-list, so one unencodable principal name
+        # (``UnicodeEncodeError`` IS a ``ValueError``, and non-ASCII names are
+        # the norm on a localized DC) used to abort the whole query and lose
+        # every remaining roll-up silently.
+        self.emit_findings(self._pending(principals, order))
+
+    def _pending(
+        self, principals: dict[str, _EscalationAccumulator], order: list[str]
+    ) -> Iterator[Callable[[], None]]:
+        """One zero-argument emitter per finding, in first-row order."""
         for key in order:
-            self._emit_principal(principals[key])
+            yield partial(self._emit_principal, principals[key])
 
     def _emit_principal(self, acc: _EscalationAccumulator) -> None:
         g_name = acc.g_name

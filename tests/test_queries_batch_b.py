@@ -339,7 +339,10 @@ class TestGuestAccount:
         assert registered_as(GuestAccountQuery) == ("guest_account", "critical")
         _, findings, _ = run(GuestAccountQuery, [["GUEST@P.CORP", "P.CORP", False, None]])
         assert findings[0].severity == "info"
-        assert findings[0].extra == {"status": "disabled"}
+        assert findings[0].extra == {
+            "status": "disabled",
+            "severity_basis": "guest_disabled",
+        }
 
     def test_an_unknown_guest_state_is_not_a_critical_finding(self) -> None:
         _, findings, _ = run(GuestAccountQuery, [["GUEST@P.CORP", "P.CORP", None, None]])
@@ -355,13 +358,22 @@ class TestGuestAccount:
         """
         _, findings, _ = run(GuestAccountQuery, [["GUEST@P.CORP", "P.CORP", None, None]])
         assert len(findings) == 1
-        assert findings[0].extra == {"status": "unknown"}
+        # The basis slug carries the same tri-state honestly: an uncollected
+        # ``enabled`` is ``guest_unknown``, never ``guest_disabled``.
+        assert findings[0].extra == {
+            "status": "unknown",
+            "severity_basis": "guest_unknown",
+        }
         assert findings[0].extra["status"] != "disabled"
+        assert findings[0].extra["severity_basis"] != "guest_disabled"
 
     @pytest.mark.parametrize("enabled", ["TRUE", 1, "", 0])
     def test_a_non_boolean_enabled_is_never_reported_as_disabled(self, enabled: object) -> None:
         _, findings, _ = run(GuestAccountQuery, [["GUEST@P.CORP", "P.CORP", enabled, None]])
-        assert findings[0].extra == {"status": "unknown"}
+        assert findings[0].extra == {
+            "status": "unknown",
+            "severity_basis": "guest_unknown",
+        }
 
     def test_the_domain_is_a_field_not_part_of_the_principal_name(self) -> None:
         """``source`` is the correlation key across queries and reports."""
