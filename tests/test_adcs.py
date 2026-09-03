@@ -2,7 +2,7 @@
 
 Mirrors ``tests/test_read_secret.py``. Two queries consume BloodHound CE's
 post-processed ADCS edges: :class:`ADCSEscalationQuery` over the composite
-``ADCSESC*`` escalation edges (laps.py's ``allShortestPaths`` shape) and
+``ADCSESC*`` escalation edges (laps.py's bounded var-length path shape) and
 :class:`ADCSControlQuery` over the single-hop ``Manage*``/``WritePKI*``
 control primitives. Both group several edge types into one statement, so the
 load-bearing facts pinned here are the ones that live only in the generated
@@ -54,7 +54,7 @@ CONTROL_EDGES = [
     "WritePKINameFlag",
 ]
 
-# (query_cls, registered_name, edge_set, structured_title, uses_allshortestpaths)
+# (query_cls, registered_name, edge_set, structured_title, traverses_var_length_path)
 CASES: list[tuple[type[BaseQuery], str, list[str], str, bool]] = [
     (ADCSEscalationQuery, "adcs_escalation", ESC_EDGES, "ADCS escalation", True),
     (ADCSControlQuery, "adcs_control", CONTROL_EDGES, "ADCS control", False),
@@ -125,9 +125,9 @@ def statement(cls: type[BaseQuery], domain_filter: str = "") -> str:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
+@pytest.mark.parametrize(("cls", "name", "edges", "title", "varlen"), CASES, ids=CASE_IDS)
 def test_each_query_is_registered_and_execution_critical(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
+    cls: type[BaseQuery], name: str, edges: list[str], title: str, varlen: bool
 ) -> None:
     """``critical=True`` on ``@register_query`` is an EXECUTION-tier flag (runs
     before the ``--heavy`` gate) — orthogonal to the per-finding severity tier
@@ -145,9 +145,9 @@ def test_the_two_names_are_distinct() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
+@pytest.mark.parametrize(("cls", "name", "edges", "title", "varlen"), CASES, ids=CASE_IDS)
 def test_the_statement_traverses_exactly_its_own_edge_set(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
+    cls: type[BaseQuery], name: str, edges: list[str], title: str, varlen: bool
 ) -> None:
     """The detection edges live only in the Cypher; every fixture hands the edge
     to the renderer as a column value, so nothing but this reads the statement.
@@ -176,12 +176,25 @@ def test_the_two_edge_sets_do_not_overlap() -> None:
     assert esc.isdisjoint(ctl)
 
 
-def test_escalation_uses_allshortestpaths_and_control_is_single_hop() -> None:
+def test_escalation_is_a_bounded_var_length_path_and_control_is_single_hop() -> None:
     """The two shapes are deliberate: composite ESC edges are traversed as
-    escalation *paths* (laps.py's ``allShortestPaths`` + ``UNWIND``), while the
-    control primitives are single-hop ACL edges matched directly."""
+    escalation *paths* (a bounded ``*1..3`` var-length run + ``UNWIND``), while
+    the control primitives are single-hop ACL edges matched directly.
+
+    Regression pin (perf, measured live 2026-09-03): the escalation path was
+    ``allShortestPaths`` over two separately-MATCHed unbound endpoints, which
+    made the planner enumerate all 1,855,920 node pairs (~5.55M db_hits,
+    11.2 s) to find 91 edges. Neither statement may reintroduce it, and the
+    escalation quantifier must stay bounded: a bare ``*1..]`` was measured to
+    change nothing here on its own, but combined with a future re-anchor it is
+    the unbounded-walk risk the ``*1..3`` bound exists to cap. ``*1..3`` and
+    not a direct hop because ADCSESC13 targets a *Group*, so an ESC chain
+    through that group is real BloodHound semantics (see the execute()
+    comment)."""
     esc = statement(ADCSEscalationQuery)
-    assert "allShortestPaths" in esc
+    assert "allShortestPaths" not in esc
+    assert "*1..3]" in esc
+    assert "*1..]" not in esc
     assert "UNWIND r as rr" in esc
     assert "type(rr)" in esc
 
@@ -245,33 +258,43 @@ def test_escalation_is_not_computed_from_raw_certtemplate_properties() -> None:
         assert token not in esc
 
 
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
+@pytest.mark.parametrize(("cls", "name", "edges", "title", "varlen"), CASES, ids=CASE_IDS)
 def test_the_source_is_untyped_and_the_filter_lands_on_both_ends(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
+    cls: type[BaseQuery], name: str, edges: list[str], title: str, varlen: bool
 ) -> None:
     """Untyped ``(g)`` — like laps.py — so a Computer that holds the right is a
     source too; a ``:User`` label here would drop every computer-sourced path.
     Both ends carry the ``-d`` selector when filtering, on the property, not a
-    node label."""
+    node label. The escalation query binds both ends inside its one var-length
+    pattern; the control query still MATCHes them separately."""
     unfiltered = statement(cls)
-    assert "MATCH (g)\n" in unfiltered
-    assert "MATCH (u)\n" in unfiltered
+    if varlen:
+        assert "MATCH p=(g)-" in unfiltered
+        assert "->(u)\n" in unfiltered
+    else:
+        assert "MATCH (g)\n" in unfiltered
+        assert "MATCH (u)\n" in unfiltered
     # No node LABEL on the source in any MATCH/path pattern (a ``:User`` here
     # drops computer-sourced paths). The Tier-0 exclusion's ``(g:Tag_Tier_Zero
     # OR ...)`` is a WHERE label test, not a pattern label, so it is allowed.
     assert "MATCH (g:" not in unfiltered
     assert "((g:" not in unfiltered
+    assert "p=(g:" not in unfiltered
     assert "(u:" not in unfiltered
 
     filtered = statement(cls, domain_filter="CORP.LOCAL")
     assert filtered.count(' {domain: "CORP.LOCAL"}') == 2
-    assert 'MATCH (g {domain: "CORP.LOCAL"})' in filtered
-    assert 'MATCH (u {domain: "CORP.LOCAL"})' in filtered
+    if varlen:
+        assert 'MATCH p=(g {domain: "CORP.LOCAL"})-' in filtered
+        assert '->(u {domain: "CORP.LOCAL"})' in filtered
+    else:
+        assert 'MATCH (g {domain: "CORP.LOCAL"})' in filtered
+        assert 'MATCH (u {domain: "CORP.LOCAL"})' in filtered
 
 
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
+@pytest.mark.parametrize(("cls", "name", "edges", "title", "varlen"), CASES, ids=CASE_IDS)
 def test_a_null_named_principal_never_reaches_the_result_set(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
+    cls: type[BaseQuery], name: str, edges: list[str], title: str, varlen: bool
 ) -> None:
     sent = statement(cls)
     assert "g.name IS NOT NULL" in sent
@@ -279,24 +302,24 @@ def test_a_null_named_principal_never_reaches_the_result_set(
     assert "WHERE u <> g" in sent
 
 
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
+@pytest.mark.parametrize(("cls", "name", "edges", "title", "varlen"), CASES, ids=CASE_IDS)
 def test_the_query_carries_no_hardcoded_row_cap(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
+    cls: type[BaseQuery], name: str, edges: list[str], title: str, varlen: bool
 ) -> None:
     assert "LIMIT" not in statement(cls).upper()
 
 
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
+@pytest.mark.parametrize(("cls", "name", "edges", "title", "varlen"), CASES, ids=CASE_IDS)
 def test_a_rejected_domain_filter_never_reaches_cypher(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
+    cls: type[BaseQuery], name: str, edges: list[str], title: str, varlen: bool
 ) -> None:
     with pytest.raises(ValueError):
         statement(cls, domain_filter='EVIL"} OR 1=1 //')
 
 
-@pytest.mark.parametrize(("cls", "name", "edges", "title", "asp"), CASES, ids=CASE_IDS)
+@pytest.mark.parametrize(("cls", "name", "edges", "title", "varlen"), CASES, ids=CASE_IDS)
 def test_an_empty_result_records_nothing(
-    cls: type[BaseQuery], name: str, edges: list[str], title: str, asp: bool
+    cls: type[BaseQuery], name: str, edges: list[str], title: str, varlen: bool
 ) -> None:
     query, findings, stdout = run(cls, [])
     assert findings == []
@@ -597,9 +620,10 @@ def test_same_display_name_different_objectid_yields_two_findings() -> None:
 
 
 def test_a_repeated_technique_for_one_principal_is_not_duplicated() -> None:
-    """Two ``allShortestPaths`` runs (or a diamond in the graph) can hand back
-    the same (principal, technique, target) more than once; the roll-up must
-    not list a technique twice."""
+    """The var-length scan (a diamond in the graph, or two paths sharing an
+    edge — it returns ALL paths up to the bound) can hand back the same
+    (principal, technique, target) more than once; the roll-up must not list a
+    technique twice."""
     rows = [esc_row("ADCSESC1"), esc_row("ADCSESC1")]
     _, findings, _ = run(ADCSEscalationQuery, rows)
 

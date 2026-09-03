@@ -16,8 +16,8 @@ draws two kinds of relationship a red-team cares about:
   ``EnterpriseCA`` or a ``CertTemplate``.
 
 The two live in one module but as two queries: :class:`ADCSEscalationQuery`
-consumes the composite ESC* edges over laps.py's ``allShortestPaths`` shape (an
-untyped source, so a Computer that holds the right is a source too), and
+consumes the composite ESC* edges over laps.py's bounded var-length path shape
+(an untyped source, so a Computer that holds the right is a source too), and
 :class:`ADCSControlQuery` matches the single-hop control edges directly.
 Severity is fixed at the render call site, as read_secret.py does it, so a
 query misfiled into a lower execution tier cannot silently demote an ADCS
@@ -199,10 +199,10 @@ class _EscalationAccumulator:
             self.target_admincount = True
         if flag_is_set(u_owned):
             self.target_owned = True
-        # ``allShortestPaths`` can hand back the same (technique, target) pair
-        # more than once (a diamond in the graph, or two paths that agree past
-        # the first hop); the detail list must not repeat an edge it already
-        # has.
+        # The var-length scan can hand back the same (technique, target) pair
+        # more than once (a diamond in the graph, or two paths that share an
+        # edge — and it returns ALL paths up to the bound, not only shortest
+        # ones); the detail list must not repeat an edge it already has.
         edge_key = (rel, target)
         if edge_key in self._seen_edges:
             return
@@ -231,10 +231,26 @@ class ADCSEscalationQuery(_ADCSQuery):
         # is the extra column beyond the shared ``_ADCSQuery`` shape: the
         # per-principal roll-up below fingerprints on the SOURCE principal's
         # SID, not the target's, so it has to travel on every row.
+        #
+        # One bounded var-length pattern, NOT allShortestPaths over two
+        # separately-MATCHed endpoints: allShortestPaths with both endpoints
+        # unbound made the planner enumerate all 1,855,920 node pairs (~5.55M
+        # db_hits, 11.2 s live on the 1,520-node reference forest) to find the
+        # 91 ESC edges in the whole database; this shape starts from the edges
+        # themselves (4.7 ms measured, identical rows). ``*1..3`` and not a
+        # direct single hop: nine of the ten ESC edges terminate at a :Domain
+        # node (never a source), but ADCSESC13 targets an AD *Group* — the
+        # issuance policy's OIDGroupLink grants membership of that group, per
+        # the SpecterOps edge docs — so the chain
+        # P -[ADCSESC13]-> Group -[ADCSESC1..]-> Domain is real BloodHound
+        # semantics and a direct hop would silently lose it. Semantic note: a
+        # plain var-length returns ALL paths up to the bound where
+        # allShortestPaths returned only shortest ones; each UNWIND row is
+        # still one real edge of the graph, the accumulator below already
+        # dedups repeated (technique, target) pairs, and the live gate measured
+        # identical findings on the reference forest.
         query = f"""
-        MATCH (g{self.domain_filter})
-        MATCH (u{self.domain_filter})
-        MATCH p=allShortestPaths((g)-[r:ADCSESC1|ADCSESC3|ADCSESC4|ADCSESC6a|ADCSESC6b|ADCSESC9a|ADCSESC9b|ADCSESC10a|ADCSESC10b|ADCSESC13*1..]->(u))
+        MATCH p=(g{self.domain_filter})-[r:ADCSESC1|ADCSESC3|ADCSESC4|ADCSESC6a|ADCSESC6b|ADCSESC9a|ADCSESC9b|ADCSESC10a|ADCSESC10b|ADCSESC13*1..3]->(u{self.domain_filter})
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL

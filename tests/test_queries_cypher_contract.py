@@ -25,13 +25,20 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from queries.acl_analysis import ACLAnalysisQuery
+from queries.adcs import ADCSEscalationQuery
 from queries.base import BaseQuery
 from queries.dcsync import DCSyncQuery
 from queries.domain_admins import DomainAdminsQuery
 from queries.krbtgt_password import KrbtgtPasswordQuery
+from queries.laps import LAPSQuery
 from queries.missing_laps import MissingLAPSQuery
 from queries.privilege_escalation import HighPrivilegeChainQuery
 from queries.rbcd import RBCDQuery
+from queries.read_secret import (
+    DumpSMSAPasswordQuery,
+    ReadGMSAPasswordQuery,
+    SyncLAPSPasswordQuery,
+)
 from queries.stale_accounts import StaleAccountsQuery
 from queries.unconstrained_delegation import UnconstrainedDelegationQuery
 from tests.test_queries_record_rows import run_sections
@@ -578,3 +585,104 @@ def test_privileged_group_names_keep_the_two_untagged_fallback_names() -> None:
 
     assert "ORGANIZATION MANAGEMENT@.*" in PRIVILEGED_GROUP_NAMES_RE
     assert "EXCHANGE SERVERS@.*" in PRIVILEGED_GROUP_NAMES_RE
+
+
+# ---------------------------------------------------------------------------
+# Cartesian-product regression (perf, measured live 2026-09-03): the whole
+# class of defect, pinned tool-wide.
+#
+# ``allShortestPaths`` with BOTH endpoints unbound forces the planner to
+# enumerate the full node-pair cartesian before it searches: on the 1,520-node
+# reference forest that was 1,855,920 pairs and ~5.55M db_hits PER STATEMENT
+# (~4.7-11.2 s each) to find edges numbering 7/2/1/91 in the whole database —
+# 25.9 s of a 26.06 s default run, with two statements returning zero rows and
+# paying anyway. Cost scales ~nodes^1.63, so a real engagement graph is hours.
+# The five var-length sites were rewritten to a bounded plain var-length path
+# (findings byte-identical live, default run 24.97 s -> 0.158 s); the two
+# acl_analysis sites wrapped a fixed ONE-HOP ``[r]`` — no ``*`` quantifier —
+# so there the wrapper was provably a no-op from the query text alone.
+# ---------------------------------------------------------------------------
+
+
+def every_registered_statement() -> list[tuple[str, str]]:
+    """``(query_name, statement)`` for every statement every registered query
+    sends, harvested the same way :func:`statements` does per class."""
+    import queries
+
+    return [
+        (name, stmt)
+        for name, query_cls in queries.all_queries().items()
+        for stmt in statements(query_cls)
+    ]
+
+
+def test_no_query_ever_binds_both_shortest_path_endpoints_unbound() -> None:
+    """No statement anywhere may call ``allShortestPaths`` again.
+
+    Swept over the full registry, not a hand-kept list, so a future query that
+    copy-pastes the old shape (or a revert of any one site) fails here even if
+    its own module ships no statement-text test. The pin is on the function
+    name itself rather than on "unbound endpoints" because every live variant
+    that kept the call was measured to keep the cartesian: anchoring by label
+    still cost 251K db_hits where dropping the call cost 4.6K, and the two
+    genuinely-anchorable sites (acl_analysis) needed no path function at all.
+    """
+    offenders = [name for name, stmt in every_registered_statement() if "allShortestPaths" in stmt]
+    assert offenders == []
+
+
+@pytest.mark.parametrize(
+    "query_cls",
+    [
+        ReadGMSAPasswordQuery,
+        SyncLAPSPasswordQuery,
+        DumpSMSAPasswordQuery,
+        ADCSEscalationQuery,
+        LAPSQuery,
+    ],
+    ids=lambda c: c.__name__,
+)
+def test_every_var_length_rewrite_site_keeps_its_bounded_quantifier(
+    query_cls: type[BaseQuery],
+) -> None:
+    """The five rewritten sites carry ``*1..3`` and never a bare ``*1..``.
+
+    Under ``allShortestPaths`` the hop bound was measured irrelevant (its
+    per-pair search self-limits); under the plain var-length match that
+    replaced it, the bound is the ONLY cap on the walk, so widening it back to
+    ``*1..`` is an unbounded traversal on a cyclic graph. ``*1..3`` and not a
+    direct single hop because a >=2-edge chain of the same alternation is real
+    semantics at each site (ADCSESC13 ends at a *Group*, so ESC edges can
+    chain through it; the read-secret/LAPS edges are type-permissible in a
+    chain) — a direct hop would silently drop those pairs.
+    """
+    (stmt,) = statements(query_cls)
+    assert "*1..3]" in stmt, stmt
+    assert "*1..]" not in stmt, stmt
+
+
+def test_both_acl_sections_keep_the_memberof_exclusion_in_the_one_hop_spelling() -> None:
+    """The acl one-hop rewrite must not cost the MemberOf exclusion.
+
+    ``NONE(rel in r WHERE type(rel)="MemberOf")`` over the old one-element
+    relationship list IS ``type(rr) <> "MemberOf"`` over the directly-bound
+    relationship — pure membership is not an attack, and dropping the
+    exclusion floods both sections with every group-membership edge. The old
+    spelling is pinned absent too: it can only reappear alongside a
+    reintroduced list-typed ``r``, i.e. a revert of the one-hop shape.
+    """
+    group_q, user_q = statements(ACLAnalysisQuery)
+    for stmt in (group_q, user_q):
+        assert 'type(rr) <> "MemberOf"' in stmt, stmt
+        assert "NONE(rel in r" not in stmt, stmt
+        assert "allShortestPaths" not in stmt, stmt
+
+
+def test_the_laps_computer_anchor_survives_the_var_length_rewrite() -> None:
+    """``(u:Computer...)`` is load-bearing semantics, not an optimisation:
+    LAPS passwords live on computer accounts, so the target anchor must not be
+    lost in a future edit of the rewritten pattern (the read-secret/adcs
+    siblings are deliberately unanchored — their sources and targets span
+    User/Group/Computer — so no sweep catches this for laps)."""
+    (stmt,) = statements(LAPSQuery)
+    assert "->(u:Computer" in stmt, stmt

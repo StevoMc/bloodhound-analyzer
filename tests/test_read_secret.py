@@ -1,8 +1,8 @@
 """Contract for the read-the-secret critical queries (``queries/read_secret.py``).
 
 Mirrors ``tests/test_laps.py``. The three queries share laps.py's execute/render
-shape — an untyped source, ``allShortestPaths``, indexed-not-sliced rows and
-``flag_is_set`` badges — and each traverses a distinct BloodHound CE edge. A
+shape — an untyped source, a bounded var-length path, indexed-not-sliced rows
+and ``flag_is_set`` badges — and each traverses a distinct BloodHound CE edge. A
 LAPS or sMSA password read is *critical* whoever performs it; a gMSA read is
 authorized by design for every reader, so its tier is the reader's type. The
 load-bearing facts that live only in the generated statement or the render call
@@ -161,11 +161,19 @@ def test_the_statement_traverses_exactly_its_own_edge(
     """The detection edge lives only in the Cypher; every fixture hands the edge
     to ``_render`` as a column value, so nothing but this reads the statement.
     A single relationship type, or a swapped one, silently changes which
-    population the report calls a credential-read path."""
+    population the report calls a credential-read path.
+
+    The quantifier is pinned bounded (``*1..3``, never a bare ``*1..``) and
+    ``allShortestPaths`` is pinned gone: with both endpoints unbound it made
+    the planner enumerate the full node-pair cartesian (~5.55M db_hits, ~4.7 s
+    per statement live) to find at most 7 edges, and the bound is what caps a
+    plain var-length walk now that the shortest-path pruning is not there to
+    do it."""
     sent = statement(cls)
-    assert f"[r:{edge}*1..]" in sent, sent
+    assert f"[r:{edge}*1..3]" in sent, sent
+    assert "*1..]" not in sent, sent
     assert sent.count("[r:") == 1, sent
-    assert "allShortestPaths" in sent
+    assert "allShortestPaths" not in sent
 
 
 def test_no_two_queries_traverse_the_same_edge() -> None:
@@ -179,22 +187,21 @@ def test_the_source_is_untyped_so_the_path_reaches_computers(
 ) -> None:
     """Untyped ``(g)`` — like laps.py — so a Computer that holds the read right is
     a source too; a ``:User`` label here would drop every computer-sourced path.
-    Both ends carry the ``-d`` selector when filtering, on the property, not a
-    node label."""
+    Both ends are bound inside the one var-length pattern and each carries the
+    ``-d`` selector when filtering, on the property, not a node label."""
     unfiltered = statement(cls)
-    assert "MATCH (g)\n" in unfiltered
-    assert "MATCH (u)\n" in unfiltered
-    # No node LABEL on the source in any MATCH/path pattern (a ``:User`` here
-    # drops computer-sourced paths). The Tier-0 exclusion's ``(g:Tag_Tier_Zero
+    assert "MATCH p=(g)-" in unfiltered
+    assert "->(u)\n" in unfiltered
+    # No node LABEL on either end of the path pattern (a ``:User`` here drops
+    # computer-sourced paths). The Tier-0 exclusion's ``(g:Tag_Tier_Zero
     # OR ...)`` is a WHERE label test, not a pattern label, so it is allowed.
-    assert "MATCH (g:" not in unfiltered
-    assert "((g:" not in unfiltered
-    assert "(u:" not in unfiltered
+    assert "p=(g:" not in unfiltered
+    assert "->(u:" not in unfiltered
 
     filtered = statement(cls, domain_filter="CORP.LOCAL")
     assert filtered.count(' {domain: "CORP.LOCAL"}') == 2
-    assert 'MATCH (g {domain: "CORP.LOCAL"})' in filtered
-    assert 'MATCH (u {domain: "CORP.LOCAL"})' in filtered
+    assert 'MATCH p=(g {domain: "CORP.LOCAL"})-' in filtered
+    assert '->(u {domain: "CORP.LOCAL"})' in filtered
 
 
 @pytest.mark.parametrize(("cls", "name", "edge", "title"), CASES, ids=CASE_IDS)
