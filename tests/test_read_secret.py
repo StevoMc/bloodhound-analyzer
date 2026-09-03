@@ -199,9 +199,9 @@ def test_the_source_is_untyped_so_the_path_reaches_computers(
     assert "->(u:" not in unfiltered
 
     filtered = statement(cls, domain_filter="CORP.LOCAL")
-    assert filtered.count(' {domain: "CORP.LOCAL"}') == 2
-    assert 'MATCH p=(g {domain: "CORP.LOCAL"})-' in filtered
-    assert '->(u {domain: "CORP.LOCAL"})' in filtered
+    assert filtered.count(" {domain: $domain}") == 2
+    assert "MATCH p=(g {domain: $domain})-" in filtered
+    assert "->(u {domain: $domain})" in filtered
 
 
 @pytest.mark.parametrize(("cls", "name", "edge", "title"), CASES, ids=CASE_IDS)

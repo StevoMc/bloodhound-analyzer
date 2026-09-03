@@ -49,7 +49,7 @@ def section_connection(answers: dict[str, Any] | None = None) -> MagicMock:
     """A connection that answers each of the three statements separately."""
     rows = answers or {}
 
-    def dispatch(query: str) -> Any:
+    def dispatch(query: str, *, parameters: dict | None = None) -> Any:
         if "m.dontreqpreauth = TRUE" in query:
             return rows.get("domain_admin", [])
         # Checked before the SPN section: the never-expires statement also
@@ -296,7 +296,7 @@ def test_the_domain_filter_scopes_every_section() -> None:
     run(connection, domain_filter="CORP.LOCAL")
     assert len(sent(connection)) == SECTIONS
     for statement in sent(connection):
-        assert ' {domain: "CORP.LOCAL"}' in statement, statement
+        assert " {domain: $domain}" in statement, statement
 
 
 def test_an_unfiltered_run_sends_no_selector() -> None:

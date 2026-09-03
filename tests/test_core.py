@@ -34,6 +34,28 @@ def _stub_executes(analyzer, monkeypatch, side_effect_factory=None):
     return mocks
 
 
+def test_the_query_timeout_is_handed_to_the_connection_unchanged(monkeypatch):
+    """--query-timeout's whole journey through core is this one kwarg: the
+    analyzer neither interprets nor defaults it differently, and absent it
+    stays ``None`` (unbounded) all the way down."""
+    captured: dict = {}
+    fake = MagicMock(spec=Neo4jConnection)
+    fake.run_query = MagicMock(return_value=[])
+
+    def ctor(**kwargs):
+        captured.update(kwargs)
+        return fake
+
+    monkeypatch.setattr(core, "Neo4jConnection", ctor)
+
+    core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p", query_timeout=3.5)
+    assert captured["query_timeout"] == 3.5
+
+    captured.clear()
+    core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    assert captured["query_timeout"] is None
+
+
 def test_analyzer_instantiates_every_registered_query(fake_connection):
     analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
     from queries import all_queries
@@ -820,7 +842,7 @@ def test_a_domain_value_with_no_domain_node_is_still_a_match(fake_connection, ca
 
 
 def test_the_probe_asks_the_namespace_the_queries_filter_on(fake_connection):
-    """``queries/base.py`` builds ``{domain: "<value>"}`` — a node *property*.
+    """``queries/base.py`` builds ``{domain: $domain}`` — a node *property*.
     A probe that asks ``MATCH (d:Domain) RETURN d.name`` answers for a different
     set of nodes, and the first question asked must be the deciding one.
 
@@ -1062,7 +1084,7 @@ def test_both_probe_statements_are_what_the_run_needs_them_to_be():
     three separate edits to them survive the whole suite.
 
     * a label on ``(n)`` narrows the probe to a different node set than the one
-      ``queries/base.py``'s ``{domain: "<value>"}`` filter selects from, which is
+      ``queries/base.py``'s ``{domain: $domain}`` filter selects from, which is
       round 2's HIGH verbatim;
     * without ``DISTINCT`` the run's own self-described heaviest unbounded
       statement returns one row per node instead of one per domain — the BAR's
@@ -1922,3 +1944,126 @@ def test_min_severity_info_default_shows_every_tier(fake_connection, monkeypatch
     assert any(q_crit in ln for ln in finding_lines)
     assert any(q_low in ln and "LOW" in ln for ln in finding_lines)
     assert "hidden" not in out
+
+
+# ---------------------------------------------------------------------------
+# Per-query telemetry (B1): every attempted query gets a summary row, with a
+# real duration and the DB row count, and the terminal table stays what it was
+# ---------------------------------------------------------------------------
+
+
+def test_every_attempted_query_gets_a_summary_row_even_with_zero_findings(
+    fake_connection, monkeypatch
+):
+    """The zero-finding fix itself: a run whose sink holds nothing for a query
+    still yields that query's row (count 0, registry severity) with a real
+    measured duration. Before this, the two statements that burned 9.36 s
+    returning zero rows were invisible in every report."""
+    from queries import critical_queries
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis(heavy=False)
+
+    report = analyzer.summary_data()
+    plan = analyzer._plan(heavy=False)
+    assert {r.query for r in report.queries} == set(plan) - {"stats"}
+    critical_set = set(critical_queries())
+    for row in report.queries:
+        assert row.count == 0
+        assert row.severity == ("critical" if row.query in critical_set else "info")
+        # perf_counter around a real (stubbed) execute() call is never zero.
+        assert row.duration_seconds > 0.0
+
+
+def test_a_query_the_plan_never_reached_gets_no_summary_row(fake_connection, monkeypatch):
+    """count-0 rows say "checked: clean", so a query --only excluded (or a
+    heavy query without -H) must not gain one."""
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis(heavy=False, only=("dcsync", "rbcd"))
+
+    assert {r.query for r in analyzer.summary_data().queries} == {"dcsync", "rbcd"}
+
+
+def test_stats_stays_out_of_the_per_query_table_even_though_attempted(fake_connection, monkeypatch):
+    """stats renders its own table and has never had a summary row; being
+    attempted (via print_stats) must not change that."""
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis(heavy=False)
+    analyzer.print_stats()
+
+    assert "stats" in analyzer.attempted
+    assert "stats" not in {r.query for r in analyzer.summary_data().queries}
+
+
+def test_a_failing_query_still_books_its_duration(fake_connection, monkeypatch):
+    """The query most worth attributing is the one that failed — a timeout IS
+    a failure — so the perf_counter pair closes in the finally."""
+    analyzer = _analyzer()
+    doomed = next(iter(analyzer._plan(heavy=False)))
+    _stub_executes(
+        analyzer,
+        monkeypatch,
+        side_effect_factory=lambda name: ValueError("boom") if name == doomed else None,
+    )
+    analyzer.run_analysis(heavy=False)
+
+    assert analyzer.query_durations[doomed] > 0.0
+    row = next(r for r in analyzer.summary_data().queries if r.query == doomed)
+    assert row.duration_seconds > 0.0
+
+
+def test_a_re_entered_query_accumulates_its_duration_instead_of_overwriting(
+    fake_connection, monkeypatch
+):
+    """``stats`` runs twice — once in the plan, once again via ``print_stats``
+    — so ``_run_one`` books ``+=``, not ``=``.
+
+    An ``=`` would silently report only the LAST entry's time, which is the
+    cheap one: the whole point of this telemetry is that a slow query cannot
+    hide, and a re-entrant query hiding half its cost is the same blindness in
+    miniature. Pinned separately from the "duration is non-zero" checks
+    because zeroing the accumulator and overwriting it are different mutations
+    and only the first was already caught.
+    """
+    analyzer = _analyzer()
+    name = next(iter(analyzer._plan(heavy=False)))
+    _stub_executes(analyzer, monkeypatch)
+
+    analyzer._run_one(name)
+    first = analyzer.query_durations[name]
+    analyzer._run_one(name)
+    second = analyzer.query_durations[name]
+
+    assert first > 0.0
+    # Strictly greater: the second entry adds its own elapsed time on top.
+    assert second > first
+
+
+def test_db_rows_flow_from_the_query_objects_into_the_summary_rows(fake_connection, monkeypatch):
+    """``BaseQuery.db_rows`` (summed per statement at the run_query boundary)
+    is what the row carries — the server's row count, not the finding count."""
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis(heavy=False)
+    probe = next(iter(analyzer._plan(heavy=False)))
+    analyzer.queries[probe].db_rows = 302
+
+    row = next(r for r in analyzer.summary_data().queries if r.query == probe)
+    assert row.db_rows == 302
+    assert row.count == 0
+
+
+def test_zero_finding_rows_stay_off_the_terminal_tier_table(fake_connection, monkeypatch, capsys):
+    """The reports need the count-0 rows; the terminal tier table does not.
+    A clean run still reads "No findings recorded.", not twenty zero lines."""
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis(heavy=False)
+    analyzer.print_summary()
+
+    out = capsys.readouterr().out
+    assert "[+] No findings recorded." in out
+    assert "finding(s)" not in out

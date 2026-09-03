@@ -12,7 +12,6 @@ instead of N separate transactions.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -27,12 +26,6 @@ logger = logging.getLogger(__name__)
 
 _SECS_PER_DAY = 86400
 _PWD_AGE_BUCKET_YEARS = (1, 2, 5, 10)
-
-# ``BaseQuery`` keeps only the Cypher selector it built, never the raw --domain
-# value, and the table has to name the population it counted. The shape is
-# fixed by ``BaseQuery._build_domain_filter`` and the value inside it has
-# already passed the ``[A-Za-z0-9._-]`` allow-list.
-_DOMAIN_VALUE_RE = re.compile(r'\{domain: "([^"]+)"\}')
 
 # ``kind`` under which an unreadable aggregate is filed in BaseQuery.failures.
 # Nothing on this branch reads that record: the only thing an operator sees is
@@ -148,9 +141,15 @@ class StatsQuery(BaseQuery):
             )
 
     def _scope(self) -> str:
-        """Name the population these counts cover."""
-        match = _DOMAIN_VALUE_RE.search(self.domain_filter)
-        return match.group(1) if match else "all domains"
+        """Name the population these counts cover.
+
+        Reads ``BaseQuery._domain_value`` — the validated raw ``--domain``
+        value — because ``self.domain_filter`` is now the constant
+        `` {domain: $domain}`` selector and no longer embeds the value (it
+        travels as a Bolt parameter). This used to regex the literal back out
+        of the fragment; the raw value itself is the honest source.
+        """
+        return self._domain_value or "all domains"
 
     # ----- data gathering -------------------------------------------------
 

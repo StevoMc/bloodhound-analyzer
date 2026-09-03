@@ -271,6 +271,7 @@ def _run_analysis_within(
             debug=args.debug,
             limit=args.limit,
             connect_timeout=args.connect_timeout,
+            query_timeout=args.query_timeout,
         )
 
         if args.list_domains:

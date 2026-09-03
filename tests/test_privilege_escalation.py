@@ -290,9 +290,13 @@ def test_a_declined_row_does_not_reach_the_persisted_artefacts(tmp_path: Path) -
         if line.startswith(f"  high       {name}")
     ]
     # severity, query, then the five per-tier columns critical, high, medium,
-    # low, info, and total last — the surviving finding is HIGH, count 1.
-    assert row[2:] == ["0", "1", "0", "0", "0", "1"]
-    assert f"high,{name},1,0,1,0,0,0" in (tmp_path / "summary.csv").read_text(encoding="utf-8")
+    # low, info, total, and the v4 telemetry pair (duration, db_rows) last —
+    # the surviving finding is HIGH, count 1; no runner timed this hand-driven
+    # query, so its telemetry columns carry their zeros.
+    assert row[2:] == ["0", "1", "0", "0", "0", "1", "0.000", "0"]
+    assert f"high,{name},1,0,1,0,0,0,0.000,0" in (tmp_path / "summary.csv").read_text(
+        encoding="utf-8"
+    )
     payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     (summary_row,) = payload["queries"]
     assert summary_row["count"] == summary_row["high"] == 1

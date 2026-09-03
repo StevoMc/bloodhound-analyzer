@@ -60,6 +60,8 @@ def test_csv_reporter_writes_summary_and_per_query(tmp_path: Path, sample_summar
         "medium",
         "low",
         "info",
+        "duration_seconds",
+        "db_rows",
     ]
     assert any(r[:3] == ["critical", "missing_laps", "2"] for r in summary_rows[1:])
 
@@ -213,35 +215,46 @@ def test_csv_summary_only_when_no_findings(tmp_path: Path, empty_summary):
     written = CsvReporter().write(empty_summary, _ctx(tmp_path))
     assert [p.name for p in written] == ["summary.csv"]
     rows = _read_csv(tmp_path / "summary.csv")
-    assert rows[0] == ["severity", "query", "count", "critical", "high", "medium", "low", "info"]
+    assert rows[0] == [
+        "severity",
+        "query",
+        "count",
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "info",
+        "duration_seconds",
+        "db_rows",
+    ]
     assert rows[1:6] == [
-        ["run_status", "complete", "1", "", "", "", "", ""],
-        ["run_status", "truncated", "0", "", "", "", "", ""],
-        ["run_status", "queries_attempted", "0", "", "", "", "", ""],
-        ["run_status", "queries_succeeded", "0", "", "", "", "", ""],
-        ["run_status", "queries_failed", "0", "", "", "", "", ""],
+        ["run_status", "complete", "1", "", "", "", "", "", "", ""],
+        ["run_status", "truncated", "0", "", "", "", "", "", "", ""],
+        ["run_status", "queries_attempted", "0", "", "", "", "", "", "", ""],
+        ["run_status", "queries_succeeded", "0", "", "", "", "", "", "", ""],
+        ["run_status", "queries_failed", "0", "", "", "", "", "", "", ""],
     ]
     # The two scope rows follow, stated even for a whole-graph run: a row that
     # appears only when --domain was given cannot be told from a reporter that
     # stopped writing it, and this file carries no metadata to fall back on.
     # The two --only/--skip selection rows follow the same rule.
     assert rows[6:10] == [
-        ["run_scope", "", "1", "", "", "", "", ""],
-        ["run_scope_state", "unfiltered", "1", "", "", "", "", ""],
-        ["run_selection_only", "", "0", "", "", "", "", ""],
-        ["run_selection_skip", "", "0", "", "", "", "", ""],
+        ["run_scope", "", "1", "", "", "", "", "", "", ""],
+        ["run_scope_state", "unfiltered", "1", "", "", "", "", "", "", ""],
+        ["run_selection_only", "", "0", "", "", "", "", "", "", ""],
+        ["run_selection_skip", "", "0", "", "", "", "", "", "", ""],
     ]
     # Then the authoritative run-level per-tier totals (from ReportSummary's
     # totals), one row per tier plus the grand total. Every other summary
     # artifact states these; without them a consumer summing the per-query
     # columns undercounts a dropped zero-count row.
     assert rows[10:16] == [
-        ["run_totals", "critical", "2", "", "", "", "", ""],
-        ["run_totals", "high", "0", "", "", "", "", ""],
-        ["run_totals", "medium", "0", "", "", "", "", ""],
-        ["run_totals", "low", "0", "", "", "", "", ""],
-        ["run_totals", "info", "1", "", "", "", "", ""],
-        ["run_totals", "total", "3", "", "", "", "", ""],
+        ["run_totals", "critical", "2", "", "", "", "", "", "", ""],
+        ["run_totals", "high", "0", "", "", "", "", "", "", ""],
+        ["run_totals", "medium", "0", "", "", "", "", "", "", ""],
+        ["run_totals", "low", "0", "", "", "", "", "", "", ""],
+        ["run_totals", "info", "1", "", "", "", "", "", "", ""],
+        ["run_totals", "total", "3", "", "", "", "", "", "", ""],
     ]
     assert [r[1] for r in rows[16:]] == ["missing_laps", "protected_users"]
     assert len(rows) == 18
@@ -434,8 +447,8 @@ def test_csv_status_rows_and_errors_file(tmp_path: Path):
     assert (tmp_path / "errors.csv") in written
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert rows[1] == ["run_status", "complete", "0", "", "", "", "", ""]
-    assert rows[5] == ["run_status", "queries_failed", "2", "", "", "", "", ""]
+    assert rows[1] == ["run_status", "complete", "0", "", "", "", "", "", "", ""]
+    assert rows[5] == ["run_status", "queries_failed", "2", "", "", "", "", "", "", ""]
 
     errors = _read_csv(tmp_path / "errors.csv")
     assert errors[0] == ["query", "kind", "message"]
@@ -450,6 +463,8 @@ def test_csv_writes_no_errors_file_for_a_clean_run(tmp_path: Path):
         "run_status",
         "complete",
         "1",
+        "",
+        "",
         "",
         "",
         "",
@@ -481,7 +496,9 @@ def test_csv_scope_cell_defuses_a_formula_the_allow_list_permits(tmp_path: Path)
     """
     _write_every_format(_scoped_summary("-1-1", state=findings.SCOPE_UNKNOWN), tmp_path)
 
-    assert ["run_scope", "'-1-1", "0", "", "", "", "", ""] in _read_csv(tmp_path / "summary.csv")
+    assert ["run_scope", "'-1-1", "0", "", "", "", "", "", "", ""] in _read_csv(
+        tmp_path / "summary.csv"
+    )
 
 
 def test_csv_scope_state_cell_defuses_a_formula(tmp_path: Path):
@@ -492,7 +509,7 @@ def test_csv_scope_state_cell_defuses_a_formula(tmp_path: Path):
     hostile = "=cmd|'/c calc'!A1"
     _write_every_format(_scoped_summary("WRAITH.CORP", state=hostile), tmp_path)
 
-    assert ["run_scope_state", "'" + hostile, "0", "", "", "", "", ""] in _read_csv(
+    assert ["run_scope_state", "'" + hostile, "0", "", "", "", "", "", "", ""] in _read_csv(
         tmp_path / "summary.csv"
     )
 
@@ -502,7 +519,29 @@ def test_csv_summary_surfaces_all_five_tiers(tmp_path: Path):
     full breakdown — dropping a tier column changes the row shape and fails."""
     CsvReporter().write(_five_tier_summary(), _ctx(tmp_path))
     rows = _read_csv(tmp_path / "summary.csv")
-    assert rows[0] == ["severity", "query", "count", "critical", "high", "medium", "low", "info"]
+    assert rows[0] == [
+        "severity",
+        "query",
+        "count",
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "info",
+        "duration_seconds",
+        "db_rows",
+    ]
     query_row = next(r for r in rows if r[1] == "mixed")
     # count, then critical, high, medium, low, info — one column per tier.
-    assert query_row == ["critical", "mixed", "15", "5", "4", "3", "2", "1"]
+    assert query_row == [
+        "critical",
+        "mixed",
+        "15",
+        "5",
+        "4",
+        "3",
+        "2",
+        "1",
+        "0.000",
+        "0",
+    ]

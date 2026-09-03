@@ -900,6 +900,18 @@ def test_main_returns_zero_on_clean_run(monkeypatch, stub_analyzer):
     stub_analyzer.run_analysis.assert_called_once()
 
 
+def test_main_plumbs_the_query_timeout_into_the_analyzer(monkeypatch, stub_analyzer):
+    """--query-timeout must survive the args -> BloodHoundAnalyzer hop; absent,
+    the analyzer receives ``None`` and statements stay unbounded."""
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--query-timeout", "7.5"])
+    assert main.main() == 0
+    assert stub_analyzer.ctor.call_args.kwargs["query_timeout"] == 7.5
+
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
+    assert main.main() == 0
+    assert stub_analyzer.ctor.call_args.kwargs["query_timeout"] is None
+
+
 def test_main_prints_a_run_duration_line_after_the_summary(monkeypatch, capsys, stub_analyzer):
     """Pins the terminal duration line: ``duration_seconds`` was already computed
     for the JSON/report meta but never surfaced on the terminal. Regressing this

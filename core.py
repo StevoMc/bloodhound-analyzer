@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 from collections.abc import Iterator
+from time import perf_counter
 from typing import Any
 
 import queries  # noqa: F401 - import for registry side-effects
@@ -94,6 +95,7 @@ class BloodHoundAnalyzer:
         debug: bool = False,
         limit: int | None = None,
         connect_timeout: float = 10.0,
+        query_timeout: float | None = None,
     ) -> None:
         """Connect to Neo4j and instantiate every registered query.
 
@@ -104,6 +106,10 @@ class BloodHoundAnalyzer:
             domain_filter: Optional AD domain to scope every query against.
             debug: When ``True``, generated Cypher is echoed before each
                 request.
+            query_timeout: Optional per-statement bound in seconds, handed to
+                :class:`~utils.neo4j.Neo4jConnection` unchanged. ``None``
+                (the default) leaves statements unbounded, exactly as before
+                the flag existed.
 
         Raises:
             utils.neo4j.Neo4jConnectionError: If the Neo4j connection fails.
@@ -114,6 +120,7 @@ class BloodHoundAnalyzer:
             username=username,
             password=password,
             connect_timeout=connect_timeout,
+            query_timeout=query_timeout,
         )
         self.domain_filter = domain_filter
         self.debug = debug
@@ -122,6 +129,13 @@ class BloodHoundAnalyzer:
         # Execution record. ``attempted`` is what the run actually reached, so a
         # report can say 16-of-17 instead of implying it looked everywhere.
         self.attempted: list[str] = []
+        # Wall-clock seconds per attempted query, measured around ``execute()``
+        # in ``_run_one`` — DB time plus the query's own Python, the number an
+        # operator attributes a slow run with. One dict here rather than an
+        # attribute on each query because the query only sees its own DB calls
+        # (``BaseQuery.db_seconds``); the row-rendering Python between them is
+        # visible only to the loop that owns the call.
+        self.query_durations: dict[str, float] = {}
         self.aborted = False
         # Scope record: set by run_analysis from check_domain_scope so the
         # answer travels into every report, not just onto a stdout line that
@@ -490,6 +504,13 @@ class BloodHoundAnalyzer:
         print_title(query.title)
         token = set_active_query(query)
         before = len(query.failures)
+        # Timed in the ``finally`` below so a failing query still gets its
+        # duration on the books: the slow statement an operator most needs to
+        # attribute is often exactly the one that timed out or was rejected.
+        # ``+=`` and not ``=`` because ``stats`` re-enters here via
+        # ``print_stats`` after ``run_analysis``, and a second measurement must
+        # add to the record, not erase the first.
+        started = perf_counter()
         try:
             query.execute()
         except Neo4jConnectionError as exc:
@@ -533,6 +554,9 @@ class BloodHoundAnalyzer:
             )
             logger.exception("Query %r raised; continuing", name)
         finally:
+            self.query_durations[name] = (
+                self.query_durations.get(name, 0.0) + perf_counter() - started
+            )
             reset_active_query(token)
 
     # ------------------------------------------------------------------
@@ -555,13 +579,25 @@ class BloodHoundAnalyzer:
 
     # ------------------------------------------------------------------
     def _iter_query_counts(self) -> Iterator[tuple[str, str, int]]:
-        """Yield ``(name, severity, count)`` for every non-stats query."""
+        """Yield ``(name, severity, count)`` for every attempted non-stats query.
+
+        Attempted OR counted, not registered: the per-query table must carry a
+        row for every query the run actually reached — a zero-finding query
+        with a real duration was invisible in every report, which hid the two
+        statements that burned 9.36 s returning zero rows — but a query the
+        plan excluded (``--only``, a heavy query without ``-H``) was never
+        looked at, and a count-0 row for it would read as "checked: clean".
+        The ``finding_count > 0`` arm keeps a library caller that recorded
+        findings without going through ``run_analysis`` in the table.
+        """
         critical_set = set(critical_queries())
+        attempted = set(self.attempted)
         for name, query in self.queries.items():
-            if name == _STATS_QUERY:
+            count = int(getattr(query, "finding_count", 0))
+            if name == _STATS_QUERY or (name not in attempted and count <= 0):
                 continue
             sev = "critical" if name in critical_set else "info"
-            yield name, sev, int(getattr(query, "finding_count", 0))
+            yield name, sev, count
 
     # ------------------------------------------------------------------
     def summary_data(self, *, meta: RunMeta | None = None) -> ReportSummary:
@@ -578,11 +614,21 @@ class BloodHoundAnalyzer:
                 truncated=any(q.truncated for q in self.queries.values()),
                 domain_filter_state=self.domain_filter_state,
             )
+        # ``include_empty=True`` is the whole zero-finding fix: without it,
+        # ``from_counts`` drops count-0 rows and an attempted query that found
+        # nothing appears in no per-query table of any format, duration and
+        # all. ``_iter_query_counts`` already restricts to attempted queries,
+        # so nothing un-run gains a row from this.
         return ReportSummary.from_counts(
             self._iter_query_counts(),
             self.sink.all(),
             meta=meta,
             errors=errors,
+            include_empty=True,
+            durations=self.query_durations,
+            db_rows={
+                name: int(getattr(query, "db_rows", 0)) for name, query in self.queries.items()
+            },
         )
 
     # ------------------------------------------------------------------
@@ -607,7 +653,11 @@ class BloodHoundAnalyzer:
 
         print_title("Summary")
         self._print_scope_and_errors(report)
-        if not report.queries:
+        # ``report.queries`` now carries a count-0 row for every attempted
+        # query (the reports need them for the telemetry columns), so "did we
+        # find anything" is asked of the counts, not of the row list — the
+        # terminal tier table stays what it was: queries with findings only.
+        if not any(row.count for row in report.queries):
             print("[+] No findings recorded.")
             return
 
@@ -662,7 +712,10 @@ class BloodHoundAnalyzer:
         """
         hidden = 0
         for rank, tier in enumerate(SEVERITY_ORDER):
-            tier_rows = [r for r in report.queries if r.severity == tier]
+            # ``r.count`` gates the terminal table only: the count-0 rows the
+            # report formats render (for the duration/db_rows telemetry) would
+            # here be twenty lines of "0 finding(s)" burying the real ones.
+            tier_rows = [r for r in report.queries if r.severity == tier and r.count > 0]
             if not tier_rows:
                 continue
             if rank > threshold:

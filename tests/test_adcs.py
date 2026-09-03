@@ -283,13 +283,13 @@ def test_the_source_is_untyped_and_the_filter_lands_on_both_ends(
     assert "(u:" not in unfiltered
 
     filtered = statement(cls, domain_filter="CORP.LOCAL")
-    assert filtered.count(' {domain: "CORP.LOCAL"}') == 2
+    assert filtered.count(" {domain: $domain}") == 2
     if varlen:
-        assert 'MATCH p=(g {domain: "CORP.LOCAL"})-' in filtered
-        assert '->(u {domain: "CORP.LOCAL"})' in filtered
+        assert "MATCH p=(g {domain: $domain})-" in filtered
+        assert "->(u {domain: $domain})" in filtered
     else:
-        assert 'MATCH (g {domain: "CORP.LOCAL"})' in filtered
-        assert 'MATCH (u {domain: "CORP.LOCAL"})' in filtered
+        assert "MATCH (g {domain: $domain})" in filtered
+        assert "MATCH (u {domain: $domain})" in filtered
 
 
 @pytest.mark.parametrize(("cls", "name", "edges", "title", "varlen"), CASES, ids=CASE_IDS)

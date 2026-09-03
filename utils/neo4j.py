@@ -1,9 +1,9 @@
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from time import sleep
 from typing import Any, ClassVar
 
-from neo4j import GraphDatabase
+from neo4j import GraphDatabase, Query
 from neo4j.exceptions import (
     AuthError,
     ConfigurationError,
@@ -150,6 +150,7 @@ class Neo4jConnection:
         password: str,
         max_retries: int = 3,
         connect_timeout: float = 10.0,
+        query_timeout: float | None = None,
         *,
         preflight: bool = True,
     ):
@@ -165,6 +166,16 @@ class Neo4jConnection:
             max_retries: Number of connection attempts (default: 3, minimum: 1)
             connect_timeout: Budget in seconds (> 0) for the whole pre-flight of
                 one attempt — the TCP connect and the Bolt handshake together.
+            query_timeout: Optional per-statement bound in seconds (> 0).
+                ``connect_timeout`` covers only the pre-flight; a statement
+                itself was unbounded, so one runaway Cypher body was a silent
+                hang. When set, every :meth:`run_query` statement carries it
+                as the server-side transaction timeout (the driver's
+                ``neo4j.Query(text, timeout=...)``); the server aborts an
+                over-budget statement with a ``Neo4jError``, which the
+                existing statement-error containment turns into ``[]`` plus
+                :attr:`last_statement_error`. ``None`` (the default) keeps
+                today's unbounded behaviour.
             preflight: Verify connectivity before returning (default: True). When
                 ``True`` the constructor performs DNS and a real Bolt round trip
                 and fails eagerly with a classified error. A caller that must not
@@ -177,11 +188,14 @@ class Neo4jConnection:
                 any argument is missing or out of range. ``Neo4jAuthError``,
                 ``Neo4jProtocolError`` and ``Neo4jNetworkError`` narrow it.
         """
-        self._validate_init_args(bolt_url, username, password, max_retries, connect_timeout)
+        self._validate_init_args(
+            bolt_url, username, password, max_retries, connect_timeout, query_timeout
+        )
 
         self._driver: Any = None
         self.max_retries = max_retries
         self.connect_timeout = connect_timeout
+        self.query_timeout = query_timeout
         self._closed = False
         # The one statement fault ``run_query`` contained, or None. Cleared at
         # the head of every call, so it always describes the call that just
@@ -206,6 +220,7 @@ class Neo4jConnection:
         password: str,
         max_retries: int,
         connect_timeout: float,
+        query_timeout: float | None,
     ) -> None:
         """Raise the exact, load-bearing message for each invalid constructor arg."""
         if not bolt_url or not username or not password:
@@ -216,6 +231,12 @@ class Neo4jConnection:
             raise Neo4jConnectionError(f"max_retries must be >= 1, got {max_retries}")
         if connect_timeout <= 0:
             raise Neo4jConnectionError(f"connect_timeout must be > 0, got {connect_timeout}")
+        # ``0`` is rejected, not treated as "no bound": to the server a zero
+        # transaction timeout means "execute indefinitely", the exact opposite
+        # of what an operator typing 0 plausibly wanted. Unbounded is spelled
+        # ``None`` and nothing else.
+        if query_timeout is not None and query_timeout <= 0:
+            raise Neo4jConnectionError(f"query_timeout must be > 0 or None, got {query_timeout}")
 
     @staticmethod
     def _prepare_driver_url(bolt_url: str, password: str) -> tuple[str, str, tuple[str, ...]]:
@@ -331,11 +352,21 @@ class Neo4jConnection:
             # only as __context__.
             logger.warning(f"Failed to close the Neo4j connection: {_mask(str(e), self._secrets)}")
 
-    def run_query(self, query: str) -> list[Sequence[Any]]:
+    def run_query(
+        self, query: str, *, parameters: Mapping[str, object] | None = None
+    ) -> list[Sequence[Any]]:
         """Execute a Cypher query with error handling and validation.
 
         Args:
-            query: Cypher query string
+            query: Cypher query string. Deliberately the sole positional
+                argument: callers and test doubles read the statement as
+                ``call_args.args[0]``.
+            parameters: Optional Bolt parameter map forwarded to
+                ``session.run``. Parameters are the channel that keeps a
+                hostile-adjacent value (an AD domain name) out of statement
+                text — and every distinct literal is a distinct plan-cache
+                key server-side, so a parameterised statement replans once
+                instead of once per value.
 
         Returns:
             List of rows, each the ``record.values()`` list the official driver
@@ -372,12 +403,30 @@ class Neo4jConnection:
             logger.error("No Neo4j driver instance available to run query")
             return []
 
+        # With no per-statement bound the plain string goes through untouched —
+        # the ``query_timeout is None`` path is byte-identical to the pre-flag
+        # behaviour. With one, the statement is wrapped in the driver's
+        # ``neo4j.Query``, whose ``timeout`` the driver sends as the Bolt
+        # transaction timeout: the SERVER aborts an over-budget statement and
+        # the driver surfaces that as a ``Neo4jError`` (``Transaction
+        # TimedOut``, transient or client depending on server version), which
+        # the containment below already turns into ``[]`` +
+        # ``last_statement_error`` — a timed-out query is one query's failure,
+        # never a hang and never a crashed run.
+        statement: str | Query = (
+            query if self.query_timeout is None else Query(query, timeout=self.query_timeout)
+        )
         try:
             # The comprehension either completes in full or raises: a failure
             # part-way through the result propagates and is contained, so a
             # half-drained result is never returned as if it were the whole one.
             with driver.session() as session:
-                return [record.values() for record in session.run(query)]
+                if parameters is None:
+                    return [record.values() for record in session.run(statement)]
+                return [
+                    record.values()
+                    for record in session.run(statement, parameters=dict(parameters))
+                ]
         except _LOST_CONNECTION_ERRORS as e:
             error_msg = f"Neo4j service unavailable: {_mask(str(e), self._secrets)}"
             logger.error(error_msg)

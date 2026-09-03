@@ -155,7 +155,10 @@ class TxtReporter(Reporter):
             f"Medium findings: {report.medium_total}",
             f"Low findings: {report.low_total}",
             f"Informational findings: {report.info_total}",
-            f"Queries with findings: {len(report.queries)}",
+            # Counted, not ``len(report.queries)``: the row list now carries a
+            # count-0 row per attempted query, and this line's meaning must not
+            # silently become "queries attempted".
+            f"Queries with findings: {sum(1 for r in report.queries if r.count)}",
             "",
         ]
         lines.extend(_errors_block(report))
@@ -167,13 +170,15 @@ class TxtReporter(Reporter):
         else:
             lines.append(
                 f"  {'Severity':<10} {'Query':<28} {'Crit':>5} {'High':>5} "
-                f"{'Med':>5} {'Low':>5} {'Info':>5} {'Total':>6}"
+                f"{'Med':>5} {'Low':>5} {'Info':>5} {'Total':>6} "
+                f"{'Time(s)':>8} {'DBrows':>7}"
             )
             for row in report.queries:
                 lines.append(
                     f"  {_one_line(row.severity):<10} {_one_line(row.query):<28} "
                     f"{row.critical:>5} {row.high:>5} {row.medium:>5} "
-                    f"{row.low:>5} {row.info:>5} {row.count:>6}"
+                    f"{row.low:>5} {row.info:>5} {row.count:>6} "
+                    f"{row.duration_seconds:>8.3f} {row.db_rows:>7}"
                 )
         lines.append("")
         if report.findings:

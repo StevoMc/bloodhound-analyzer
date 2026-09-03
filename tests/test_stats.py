@@ -39,7 +39,7 @@ from queries.stats import (
 from utils.neo4j import Neo4jConnection
 
 DOMAIN = "WRAITH.CORP"
-SELECTOR = f' {{domain: "{DOMAIN}"}}'
+SELECTOR = " {domain: $domain}"
 
 # The three ``MATCH`` targets whose population every row of the table is a count
 # or a percentage of.
@@ -73,8 +73,10 @@ def fake_connection(
     selector, so a test can prove the filter is *used* and not merely built.
     """
 
-    def dispatch(query: str) -> list[Any]:
-        if scoped and SELECTOR not in query:
+    def dispatch(query: str, *, parameters: dict | None = None) -> list[Any]:
+        # ``scoped=True`` proves the filter is *used*: the statement must carry
+        # the constant selector AND the parameter map must bind the value.
+        if scoped and (SELECTOR not in query or (parameters or {}).get("domain") != DOMAIN):
             return [(0,) * len(USER_KEYS)]
         if "count(u) AS users_all" in query:
             return [] if user_row is None else [user_row]
