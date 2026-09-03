@@ -374,3 +374,58 @@ def test_as_dict_exposes_a_top_level_total():
     assert payload["total"] == 5
     # The two back-compat tier keys no longer add up to every finding.
     assert payload["critical_total"] + payload["info_total"] != payload["total"]
+
+
+def test_from_counts_fills_the_telemetry_columns_from_the_mappings():
+    """Schema v4: ``durations``/``db_rows`` land on their query's row; a query
+    absent from a mapping gets that column's zero, so hand-built summaries
+    (every reporter test) need pass nothing."""
+    from utils.findings import ReportSummary
+
+    report = ReportSummary.from_counts(
+        rows=[("timed", "info", 1), ("untimed", "info", 1)],
+        findings=[
+            Finding(query="timed", severity="info", title="t"),
+            Finding(query="untimed", severity="info", title="u"),
+        ],
+        durations={"timed": 1.5},
+        db_rows={"timed": 42},
+    )
+    rows = {r.query: r for r in report.queries}
+    assert (rows["timed"].duration_seconds, rows["timed"].db_rows) == (1.5, 42)
+    assert (rows["untimed"].duration_seconds, rows["untimed"].db_rows) == (0.0, 0)
+
+
+def test_query_summary_row_as_dict_rounds_the_duration_to_milliseconds():
+    """Same rule as RunMeta.duration_seconds: an unrounded perf_counter delta
+    makes every report diff on float noise."""
+    from utils.findings import QuerySummaryRow
+
+    row = QuerySummaryRow("q", "info", 0, duration_seconds=1.23456789, db_rows=7)
+    d = row.as_dict()
+    assert d["duration_seconds"] == 1.235
+    assert d["db_rows"] == 7
+    # Appended after the tier columns, never reordering the existing keys.
+    assert list(d) == [
+        "query",
+        "severity",
+        "count",
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "info",
+        "duration_seconds",
+        "db_rows",
+    ]
+
+
+def test_query_summary_row_keeps_its_positional_contract():
+    """The docstring's rule, enforced: new fields are APPENDED, so historic
+    positional callers ``QuerySummaryRow(q, sev, count, critical, info)`` keep
+    meaning what they meant and the telemetry pair defaults to its zeros."""
+    from utils.findings import QuerySummaryRow
+
+    row = QuerySummaryRow("q", "critical", 3, 2, 1)
+    assert (row.critical, row.info) == (2, 1)
+    assert (row.duration_seconds, row.db_rows) == (0.0, 0)

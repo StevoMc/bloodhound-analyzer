@@ -214,7 +214,7 @@ def test_both_sections_are_domain_filtered(run_query_class, section, label):
         ConstrainedDelegationQuery, [], [], domain_filter="CORP.LOCAL"
     )
 
-    assert f'(u:{label} {{domain: "CORP.LOCAL"}})' in connection.queries[section]
+    assert f"(u:{label} {{domain: $domain}})" in connection.queries[section]
 
 
 def test_an_empty_domain_filter_adds_no_selector(run_query_class):

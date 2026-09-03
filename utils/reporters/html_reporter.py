@@ -258,15 +258,19 @@ def _hero(report: ReportSummary) -> str:
     lead = f"{report.critical_total} critical"
     if middle:
         lead = f"{lead}, {middle},"
+    # Counted, not ``len(report.queries)``: the row list now carries a count-0
+    # row per attempted query, and "queries with hits" must not silently
+    # become "queries attempted".
+    with_hits = sum(1 for r in report.queries if r.count)
     return (
         "<h1>Findings overview</h1>"
         "<p class='subtitle'>"
         f"{lead} and {report.info_total} "
-        f"informational findings across {len(report.queries)} "
+        f"informational findings across {with_hits} "
         "queries with hits.</p>"
         "<section class='totals' aria-label='Totals'>"
         f"{cards}"
-        f"<div class='card'><div class='num'>{len(report.queries)}</div>"
+        f"<div class='card'><div class='num'>{with_hits}</div>"
         "<div class='lbl'>Queries with findings</div></div>"
         f"<div class='card'><div class='num'>{total}</div>"
         "<div class='lbl'>Total findings</div></div>"
@@ -474,6 +478,14 @@ def _summary_section(report: ReportSummary) -> str:
             f"{tier_cells}"
             f"<td class='num' data-label='Total' data-sort='{r.count}'>"
             f"<strong>{r.count}</strong></td>"
+            # Telemetry cells: numeric-only fields, but rendered through the
+            # same data-sort/data-label discipline as every other column. The
+            # duration keeps QuerySummaryRow.as_dict's 3-decimal rounding; the
+            # raw float goes to data-sort so ordering never ties on rounding.
+            f"<td class='num' data-label='Duration' data-sort='{r.duration_seconds}'>"
+            f"{r.duration_seconds:.3f}</td>"
+            f"<td class='num' data-label='DB rows' data-sort='{r.db_rows}'>"
+            f"{r.db_rows}</td>"
             f"<td data-label='Share'>"
             f"<div class='{bar_class}' style='--pct:{pct}%' "
             f"role='img' aria-label='{pct} percent'><span></span></div></td>"
@@ -497,6 +509,8 @@ def _summary_section(report: ReportSummary) -> str:
         "<th scope='col' class='sortable'>Query</th>"
         f"{tier_headers}"
         "<th scope='col' class='sortable num'>Total</th>"
+        "<th scope='col' class='sortable num'>Duration (s)</th>"
+        "<th scope='col' class='sortable num'>DB rows</th>"
         "<th scope='col'>Share</th>"
         "</tr></thead>"
         f"<tbody>{body}</tbody>"

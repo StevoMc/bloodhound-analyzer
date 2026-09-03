@@ -35,7 +35,10 @@ class TestBaseQuery:
             connection=mock_neo4j_connection, domain_filter="TESTDOMAIN", debug=True
         )
         assert query.connection == mock_neo4j_connection
-        assert "TESTDOMAIN" in query.domain_filter
+        # The public fragment is the CONSTANT selector; the value itself is
+        # held privately and travels as the ``$domain`` Bolt parameter.
+        assert query.domain_filter == " {domain: $domain}"
+        assert query._domain_value == "TESTDOMAIN"
         assert query.debug is True
 
     def test_initialization_without_domain_filter(self, mock_neo4j_connection):
@@ -147,13 +150,15 @@ class TestBaseQuery:
             connection=mock_neo4j_connection,
             domain_filter="CORP.LOCAL",
         )
-        assert query.domain_filter == ' {domain: "CORP.LOCAL"}'
+        assert query.domain_filter == " {domain: $domain}"
 
 
 # ===========================================================================
-# Domain filter (§3.2) — the allow-list is load-bearing: it is the only thing
-# standing between a --domain string and a Cypher literal, because
-# utils.neo4j.run_query has no parameter channel to bind it to.
+# Domain filter (§3.2) — the value now travels as the ``$domain`` Bolt
+# parameter (utils.neo4j.run_query grew a parameter channel), so it can no
+# longer reach statement text at all. The allow-list stays as defence in
+# depth: it rejects garbage before it reaches the wire, and it guards any
+# future caller that quotes the raw value itself.
 # ===========================================================================
 
 
@@ -301,7 +306,10 @@ def test_l7_domain_filter_regex_is_single_sourced_and_shared():
 )
 def test_d4_the_full_legal_alphabet_is_accepted(mock_neo4j_connection, value):
     query = ConcreteQuery(connection=mock_neo4j_connection, domain_filter=value)
-    assert query.domain_filter == f' {{domain: "{value}"}}'
+    # Every legal value renders the SAME constant fragment — the value never
+    # varies statement text; it is stored raw for the ``$domain`` parameter.
+    assert query.domain_filter == " {domain: $domain}"
+    assert query._domain_value == value
 
 
 def test_d5_an_empty_filter_means_no_filter(mock_neo4j_connection):
@@ -311,13 +319,92 @@ def test_d5_an_empty_filter_means_no_filter(mock_neo4j_connection):
 
 def test_d6_the_fragment_is_exactly_one_property_selector(mock_neo4j_connection):
     """D6: the fragment is spliced straight into ``(n:User{...})``, so its shape
-    is part of the defence — one selector, double-quoted, nothing else."""
+    is part of the defence — one selector, one parameter reference, and no
+    quoting at all: with no string literal in the fragment there is nothing a
+    hostile value could break out of."""
     fragment = ConcreteQuery(
         connection=mock_neo4j_connection, domain_filter="CORP.LOCAL"
     ).domain_filter
-    assert fragment == ' {domain: "CORP.LOCAL"}'
+    assert fragment == " {domain: $domain}"
     assert fragment.count("{") == fragment.count("}") == 1
-    assert fragment.count('"') == 2
+    assert '"' not in fragment
+    assert "CORP.LOCAL" not in fragment
+
+
+def test_d10_the_raw_domain_value_travels_only_as_a_bolt_parameter(mock_neo4j_connection):
+    """REG (A1): parameterisation is the defence the constant fragment buys.
+
+    Harvest an actual ``run_query`` call under ``-d CORP.LOCAL`` and assert the
+    raw value appears NOWHERE in the statement text — only in the parameter
+    map. This is the pin that keeps a future refactor from quietly going back
+    to interpolating the literal (every distinct literal is also a distinct
+    plan-cache key server-side, so the constant statement is what lets 14
+    domains share one plan)."""
+    query = ConcreteQuery(connection=mock_neo4j_connection, domain_filter="CORP.LOCAL")
+    query.run_query(f"MATCH (u:User{query.domain_filter}) RETURN u.name")
+
+    call = mock_neo4j_connection.run_query.call_args
+    sent_cypher = call.args[0]
+    assert "CORP.LOCAL" not in sent_cypher
+    assert " {domain: $domain}" in sent_cypher
+    assert call.kwargs["parameters"] == {"domain": "CORP.LOCAL"}
+
+
+def test_d11_an_unfiltered_query_sends_no_parameter_channel_at_all(mock_neo4j_connection):
+    """REG (A1): the unfiltered path is byte-identical to the old contract —
+    one positional argument, no ``parameters`` kwarg — so duck-typed
+    connections with the historic one-argument signature keep working."""
+    query = ConcreteQuery(connection=mock_neo4j_connection, domain_filter="")
+    query.run_query("MATCH (u:User) RETURN u.name")
+
+    call = mock_neo4j_connection.run_query.call_args
+    assert call.args == ("MATCH (u:User) RETURN u.name",)
+    assert call.kwargs == {}
+
+
+def test_db_rows_sums_across_every_statement_a_query_sends(mock_neo4j_connection):
+    """Telemetry (B1): ``db_rows`` is accumulated at the ``run_query``
+    boundary, so a three-statement query books the server's row count for all
+    three — including statements whose rows never reach ``process_rows``."""
+    mock_neo4j_connection.run_query.side_effect = [[1, 2], [3, 4, 5], []]
+    query = ConcreteQuery(connection=mock_neo4j_connection)
+
+    query.run_query("MATCH (a) RETURN a")
+    query.run_query("MATCH (b) RETURN b")
+    query.run_query("MATCH (c) RETURN c")
+
+    assert query.db_rows == 5
+
+
+def test_db_seconds_accumulates_even_when_a_statement_raises(mock_neo4j_connection):
+    """Telemetry (B1): the statement most worth attributing is the one that
+    failed (a timeout is a failure), so its time must still be booked. The
+    successful call afterwards adds to the same total rather than resetting."""
+    mock_neo4j_connection.run_query.side_effect = [Neo4jNetworkError("gone"), []]
+    query = ConcreteQuery(connection=mock_neo4j_connection)
+
+    with pytest.raises(Neo4jNetworkError):
+        query.run_query("MATCH (a) RETURN a")
+    after_failure = query.db_seconds
+    assert after_failure > 0.0
+
+    query.run_query("MATCH (b) RETURN b")
+    assert query.db_seconds > after_failure
+    # The failed statement returned nothing, the clean one an empty list.
+    assert query.db_rows == 0
+
+
+def test_an_unsized_result_contributes_no_db_rows_and_does_not_raise():
+    """A duck-typed connection may return a bare iterator; counting it would
+    mean consuming it, which is the caller's job. The tally simply skips it."""
+    conn = MagicMock()
+    conn.run_query = MagicMock(return_value=iter([1, 2, 3]))
+    query = ConcreteQuery(connection=conn)
+
+    rows = query.run_query("MATCH (a) RETURN a")
+
+    assert list(rows) == [1, 2, 3]  # the iterator is untouched by the tally
+    assert query.db_rows == 0
 
 
 def test_d8_the_allowlist_is_anchored_at_both_ends(mock_neo4j_connection):

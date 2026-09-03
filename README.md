@@ -100,9 +100,28 @@ text, `run_status` rows plus `errors.csv` in CSV) and any unmatched `--domain`
 filter (`meta.domain_filter_state` in JSON, a banner in Markdown/HTML, a
 header line in text, a `run_scope` row in `summary.csv`).
 
+### Migration — v3→v4 (per-query telemetry)
+
+`report.json`'s `schema_version` is now **4**. What changed:
+
+- **Every per-query summary row carries `duration_seconds` and `db_rows`**:
+  wall-clock seconds for that query (DB time plus its own row-processing
+  Python, measured by the runner) and the total number of rows the server
+  returned across every statement the query sent. They appear in
+  `summary.queries[]` in `report.json`/`report.html`'s embedded payload, as
+  two new trailing columns in `summary.csv`, and as new columns in the
+  Markdown/text/HTML summary tables. SARIF renders no per-query table and is
+  unchanged.
+- **`summary.queries[]` now lists every _attempted_ query, including
+  zero-finding ones** (`count: 0`, severity from the registry). Before v4 a
+  query that ran, burned seconds and found nothing had no row anywhere — a
+  consumer counting rows to mean "queries with hits" must instead count rows
+  with `count > 0` (the `queries_with_findings` key in `meta.json` and the
+  "Queries with findings" lines still mean exactly that).
+
 ### Migration — v2→v3 (5-tier severity)
 
-`report.json`'s `schema_version` is now **3**. What changed:
+What changed:
 
 - **Findings carry one of `critical | high | medium | low | info`** (was just
   `critical | info`). Every finding already exposed a `severity`; the vocabulary

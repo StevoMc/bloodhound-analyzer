@@ -144,7 +144,10 @@ def _summary_section(report: ReportSummary) -> list[str]:
         f"- **Medium findings:** {report.medium_total}",
         f"- **Low findings:** {report.low_total}",
         f"- **Informational findings:** {report.info_total}",
-        f"- **Queries with findings:** {len(report.queries)}",
+        # Counted, not ``len(report.queries)``: the row list now carries a
+        # count-0 row per attempted query, and this line's meaning must not
+        # silently become "queries attempted".
+        f"- **Queries with findings:** {sum(1 for r in report.queries if r.count)}",
         "",
     ]
     lines.extend(_status_section(report))
@@ -153,15 +156,17 @@ def _summary_section(report: ReportSummary) -> list[str]:
         [
             "## Summary",
             "",
-            "| Severity | Query | Critical | High | Medium | Low | Info | Total |",
-            "|---|---|---:|---:|---:|---:|---:|---:|",
+            "| Severity | Query | Critical | High | Medium | Low | Info | Total "
+            "| Duration (s) | DB rows |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for row in report.queries:
         lines.append(
             f"| {_esc(row.severity)} | {_esc(row.query)} "
             f"| {_esc(row.critical)} | {_esc(row.high)} | {_esc(row.medium)} "
-            f"| {_esc(row.low)} | {_esc(row.info)} | {_esc(row.count)} |"
+            f"| {_esc(row.low)} | {_esc(row.info)} | {_esc(row.count)} "
+            f"| {_esc(f'{row.duration_seconds:.3f}')} | {_esc(row.db_rows)} |"
         )
     lines.append("")
     return lines

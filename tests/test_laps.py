@@ -323,9 +323,9 @@ def test_the_domain_filter_scopes_both_ends_of_the_edge() -> None:
         query.execute()
 
     sent = connection.run_query.call_args[0][0]
-    assert sent.count(' {domain: "CORP.LOCAL"}') == 2
-    assert "MATCH p=(g {domain: " in sent
-    assert "(u:Computer {domain: " in sent
+    assert sent.count(" {domain: $domain}") == 2
+    assert "MATCH p=(g {domain: $domain}" in sent
+    assert "(u:Computer {domain: $domain}" in sent
 
 
 def test_the_edge_this_query_exists_to_find_is_the_edge_it_traverses() -> None:

@@ -239,7 +239,7 @@ def test_the_statement_carries_no_server_side_limit() -> None:
 def test_the_domain_selector_reaches_both_node_patterns_when_filtering() -> None:
     """``-d`` must scope both the Tier-0 target and the reporting principal, or
     one side silently ignores it; and an unfiltered run grows no selector."""
-    selector = ' {domain: "WRAITH.CORP"}'
+    selector = " {domain: $domain}"
     filtered = statement(domain_filter="WRAITH.CORP")
     assert f"(t{selector})" in filtered
     assert f"(s{selector})" in filtered

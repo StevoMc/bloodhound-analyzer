@@ -611,7 +611,7 @@ def test_every_node_in_both_sections_is_domain_filtered(run_query_class):
     """
     _, _, connection = run_query_class(ACLAnalysisQuery, [], [], domain_filter="CORP.LOCAL")
 
-    selector = ' {domain: "CORP.LOCAL"}'
+    selector = " {domain: $domain}"
     group_q, user_q = connection.queries
     for pattern in (f"(dagroup:Group{selector})", f"(g:Group{selector})", f"(u{selector})"):
         assert pattern in group_q

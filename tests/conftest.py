@@ -90,9 +90,14 @@ class RecordingConnection:
     def __init__(self, *batches: list) -> None:
         self.batches = list(batches)
         self.queries: list[str] = []
+        # One entry per run_query call: the Bolt parameter map the query
+        # module's BaseQuery.run_query bound, or None on the unfiltered path
+        # (where BaseQuery deliberately passes no ``parameters`` at all).
+        self.parameters: list[dict | None] = []
 
-    def run_query(self, query: str) -> list:
+    def run_query(self, query: str, *, parameters: dict | None = None) -> list:
         self.queries.append(query)
+        self.parameters.append(parameters)
         return self.batches.pop(0) if self.batches else []
 
 

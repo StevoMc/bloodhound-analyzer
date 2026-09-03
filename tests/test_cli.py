@@ -258,10 +258,10 @@ def test_both_allowlist_layers_agree(monkeypatch):
         with pytest.raises(argparse.ArgumentTypeError):
             cli._domain_filter(value)
         with pytest.raises(ValueError):
-            BaseQuery._build_domain_filter(value)
+            BaseQuery._validate_domain_filter(value)
     for value in ("CORP.LOCAL", "xn--mnchen-3ya.corp"):
         assert cli._domain_filter(value) == value
-        assert BaseQuery._build_domain_filter(value) == f' {{domain: "{value}"}}'
+        assert BaseQuery._validate_domain_filter(value) == value
 
 
 # ---------------------------------------------------------------------------
@@ -378,6 +378,28 @@ def test_connect_timeout_rejected_via_argparse(monkeypatch):
     _set_argv(monkeypatch, ["--connect-timeout", "0"])
     with pytest.raises(SystemExit):
         cli.parse_args()
+
+
+@pytest.mark.parametrize("v", ["0", "-1", "-0.5", "abc", ""])
+def test_query_timeout_rejects_zero_negative_and_non_numeric_values(monkeypatch, v):
+    """--query-timeout shares --connect-timeout's validator: > 0 or refused at
+    parse time, before a connection (or a hung statement) can exist."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--query-timeout", v])
+    with pytest.raises(SystemExit):
+        cli.parse_args()
+
+
+def test_query_timeout_accepts_a_positive_number(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--query-timeout", "2.5"])
+    assert cli.parse_args().query_timeout == 2.5
+
+
+def test_query_timeout_defaults_to_none_meaning_unbounded():
+    """Opt-in only: with the flag absent the parsed value is ``None`` and a
+    statement stays unbounded, exactly the pre-flag behaviour."""
+    assert cli._build_parser({}).parse_args([]).query_timeout is None
 
 
 # ---------------------------------------------------------------------------

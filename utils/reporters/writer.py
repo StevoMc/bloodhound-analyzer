@@ -80,7 +80,10 @@ def _write_meta_sidecar(report: ReportSummary, ctx: ReportContext) -> Path | Non
             "low": report.low_total,
             "info": report.info_total,
             "total": report.total_findings,
-            "queries_with_findings": len(report.queries),
+            # Counted, not ``len(report.queries)``: since schema v4 the row
+            # list carries a count-0 row per attempted query, and this key's
+            # meaning must not silently become "queries attempted".
+            "queries_with_findings": sum(1 for r in report.queries if r.count),
         },
     }
     atomic_write_text(target, json.dumps(json_safe(payload), indent=2, default=str) + "\n")

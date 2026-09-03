@@ -757,7 +757,7 @@ def test_the_domain_filter_scopes_the_computer_scan() -> None:
     connection.run_query.return_value = []
     with contextlib.redirect_stdout(io.StringIO()):
         UnsupportedOSQuery(connection=connection, domain_filter="CORP.LOCAL").execute()
-    assert 'MATCH (c:Computer {domain: "CORP.LOCAL"})' in connection.run_query.call_args[0][0]
+    assert "MATCH (c:Computer {domain: $domain})" in connection.run_query.call_args[0][0]
 
 
 def test_the_activity_cutoff_is_an_integer_epoch_in_the_recent_past() -> None:

@@ -145,7 +145,14 @@ class FindingSink:
 # ---------------------------------------------------------------------------
 
 
-SCHEMA_VERSION = 3
+# Bumped whenever the on-disk report's data model changes in a way a consumer
+# can observe — the v2 -> v3 precedent was "new summary fields + a vocabulary
+# change". v3 -> v4: every per-query summary row gained ``duration_seconds``
+# and ``db_rows``, and ``summary.queries`` now enumerates EVERY attempted
+# query (zero-finding rows included, count 0) instead of only queries with
+# findings — a consumer counting rows to mean "queries with hits" would be
+# misled without the version saying the meaning changed.
+SCHEMA_VERSION = 4
 
 
 # What ``--domain`` selected, as ``core.check_domain_scope`` measured it. Three
@@ -265,6 +272,17 @@ class QuerySummaryRow:
     ``high``/``medium``/``low`` are declared *after* ``info`` on purpose:
     existing positional callers pass ``QuerySummaryRow(q, sev, count,
     critical, info)`` and that shape must keep meaning what it meant.
+    ``duration_seconds``/``db_rows`` follow the same rule: appended after
+    ``low`` so every positional caller keeps meaning what it meant.
+
+    ``duration_seconds`` is the query's wall-clock time as ``core`` measured
+    it around ``execute()`` — DB time plus the query's own Python, the number
+    an operator attributes a slow run with. ``db_rows`` is the total row count
+    the server returned across every statement the query sent (summed at the
+    ``BaseQuery.run_query`` boundary, so multi-statement queries and queries
+    that never call ``process_rows`` are both covered). Both default to their
+    zero so a hand-built row — every reporter test constructs them — is valid
+    without telemetry.
     """
 
     query: str
@@ -275,6 +293,8 @@ class QuerySummaryRow:
     high: int = 0
     medium: int = 0
     low: int = 0
+    duration_seconds: float = 0.0
+    db_rows: int = 0
 
     def as_dict(self) -> dict[str, object]:
         # Emitted most-severe first regardless of field declaration order.
@@ -287,6 +307,11 @@ class QuerySummaryRow:
             "medium": self.medium,
             "low": self.low,
             "info": self.info,
+            # Same rounding rule as RunMeta.duration_seconds: three decimals
+            # is millisecond resolution, and an unrounded perf_counter delta
+            # makes every report diff on float noise.
+            "duration_seconds": round(self.duration_seconds, 3),
+            "db_rows": self.db_rows,
         }
 
 
@@ -488,6 +513,8 @@ class ReportSummary:
         meta: RunMeta | None = None,
         include_empty: bool = False,
         errors: Iterable[QueryError] = (),
+        durations: Mapping[str, float] | None = None,
+        db_rows: Mapping[str, int] | None = None,
     ) -> ReportSummary:
         """Build a summary from ``(query_name, default_severity, count)`` triples.
 
@@ -496,6 +523,12 @@ class ReportSummary:
         rows are dropped unless ``include_empty=True``.
         Findings are sorted by severity → query → title → source → target
         for diff-friendly output.
+
+        ``durations`` (query name -> wall seconds around ``execute()``) and
+        ``db_rows`` (query name -> total rows the server returned) fill each
+        row's telemetry columns; a query absent from a mapping gets that
+        column's zero, so callers without telemetry — every hand-built test
+        summary — pass nothing and are unchanged.
         """
         all_findings = list(findings)
 
@@ -530,6 +563,8 @@ class ReportSummary:
                     medium=sev_counts["medium"],
                     low=sev_counts["low"],
                     info=sev_counts["info"],
+                    duration_seconds=(durations or {}).get(name, 0.0),
+                    db_rows=(db_rows or {}).get(name, 0),
                 )
             )
         # Stable ordering: by severity rank, then descending count, then name.

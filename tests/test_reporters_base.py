@@ -937,7 +937,7 @@ def test_every_format_says_the_display_was_truncated(tmp_path: Path):
     payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     assert payload["run_status"]["truncated"] is True
     assert payload["meta"]["truncated"] is True
-    assert ["run_status", "truncated", "1", "", "", "", "", ""] in _read_csv(
+    assert ["run_status", "truncated", "1", "", "", "", "", "", "", ""] in _read_csv(
         tmp_path / "summary.csv"
     )
     assert "(display truncated; all findings recorded)" in (tmp_path / "report.txt").read_text(
@@ -1000,8 +1000,8 @@ def test_every_format_names_an_unmatched_domain_filter(tmp_path: Path):
     assert payload["meta"]["domain_filter_state"] == "unknown"
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_scope", "NOSUCH.CORP", "0", "", "", "", "", ""] in rows
-    assert ["run_scope_state", "unknown", "0", "", "", "", "", ""] in rows
+    assert ["run_scope", "NOSUCH.CORP", "0", "", "", "", "", "", "", ""] in rows
+    assert ["run_scope_state", "unknown", "0", "", "", "", "", "", "", ""] in rows
 
     txt = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
     assert txt[3].startswith("Domain scope: NO MATCH - --domain NOSUCH.CORP matched no domain")
@@ -1031,8 +1031,8 @@ def test_every_format_names_a_domain_with_no_collected_objects(tmp_path: Path):
     assert payload["meta"]["domain_filter_matched"] is False
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_scope", "CHILD.WRAITH.CORP", "0", "", "", "", "", ""] in rows
-    assert ["run_scope_state", "uncollected", "0", "", "", "", "", ""] in rows
+    assert ["run_scope", "CHILD.WRAITH.CORP", "0", "", "", "", "", "", "", ""] in rows
+    assert ["run_scope_state", "uncollected", "0", "", "", "", "", "", "", ""] in rows
 
     for name in ("report.txt", "report.md", "report.html"):
         text = (tmp_path / name).read_text(encoding="utf-8")
@@ -1061,8 +1061,8 @@ def test_every_format_says_when_the_scope_probe_could_not_run(tmp_path: Path):
     assert payload["meta"]["domain_filter_matched"] is False
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_scope", "WRAITH.CORP", "0", "", "", "", "", ""] in rows
-    assert ["run_scope_state", "unverified", "0", "", "", "", "", ""] in rows
+    assert ["run_scope", "WRAITH.CORP", "0", "", "", "", "", "", "", ""] in rows
+    assert ["run_scope_state", "unverified", "0", "", "", "", "", "", "", ""] in rows
 
     for name in ("report.txt", "report.md", "report.html"):
         text = (tmp_path / name).read_text(encoding="utf-8")
@@ -1081,8 +1081,8 @@ def test_every_format_states_a_matched_domain_filter_positively(tmp_path: Path):
     assert payload["meta"]["domain_filter_state"] == "matched"
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_scope", "WRAITH.CORP", "1", "", "", "", "", ""] in rows
-    assert ["run_scope_state", "matched", "1", "", "", "", "", ""] in rows
+    assert ["run_scope", "WRAITH.CORP", "1", "", "", "", "", "", "", ""] in rows
+    assert ["run_scope_state", "matched", "1", "", "", "", "", "", "", ""] in rows
 
     txt = (tmp_path / "report.txt").read_text(encoding="utf-8").splitlines()
     assert txt[3] == (
@@ -1133,8 +1133,8 @@ def test_no_domain_filter_renders_no_scope_banner(tmp_path: Path):
     for name in ("report.txt", "report.md", "report.html"):
         assert "Domain scope" not in (tmp_path / name).read_text(encoding="utf-8")
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_scope", "", "1", "", "", "", "", ""] in rows
-    assert ["run_scope_state", "unfiltered", "1", "", "", "", "", ""] in rows
+    assert ["run_scope", "", "1", "", "", "", "", "", "", ""] in rows
+    assert ["run_scope_state", "unfiltered", "1", "", "", "", "", "", "", ""] in rows
 
 
 def test_an_unrecognised_scope_state_never_aborts_a_render(tmp_path: Path):
@@ -1145,7 +1145,7 @@ def test_an_unrecognised_scope_state_never_aborts_a_render(tmp_path: Path):
     for name in ("report.txt", "report.md", "report.html"):
         text = (tmp_path / name).read_text(encoding="utf-8")
         assert "NOT VERIFIED" in text, name
-    assert ["run_scope_state", "wat", "0", "", "", "", "", ""] in _read_csv(
+    assert ["run_scope_state", "wat", "0", "", "", "", "", "", "", ""] in _read_csv(
         tmp_path / "summary.csv"
     )
 
@@ -1193,8 +1193,8 @@ def test_query_selection_is_visible_in_every_report_format(tmp_path: Path):
     assert "<dt>Skip</dt>" in html and ">laps<" in html
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_selection_only", "dcsync, rbcd", "1", "", "", "", "", ""] in rows
-    assert ["run_selection_skip", "laps", "1", "", "", "", "", ""] in rows
+    assert ["run_selection_only", "dcsync, rbcd", "1", "", "", "", "", "", "", ""] in rows
+    assert ["run_selection_skip", "laps", "1", "", "", "", "", "", "", ""] in rows
 
 
 def test_query_selection_rows_are_absent_without_a_selection(tmp_path: Path):
@@ -1225,8 +1225,8 @@ def test_query_selection_rows_are_absent_without_a_selection(tmp_path: Path):
     assert "<dt>Skip</dt>" not in html
 
     rows = _read_csv(tmp_path / "summary.csv")
-    assert ["run_selection_only", "", "0", "", "", "", "", ""] in rows
-    assert ["run_selection_skip", "", "0", "", "", "", "", ""] in rows
+    assert ["run_selection_only", "", "0", "", "", "", "", "", "", ""] in rows
+    assert ["run_selection_skip", "", "0", "", "", "", "", "", "", ""] in rows
 
 
 # ---------------------------------------------------------------------------
@@ -1258,3 +1258,83 @@ def test_join_stripped_honours_a_custom_transform():
 
 def test_join_stripped_empty_parts_is_empty_string():
     assert join_stripped([]) == ""
+
+
+# ---------------------------------------------------------------------------
+# Per-query telemetry (schema v4): duration_seconds + db_rows in every format
+# that renders a per-query table, zero-finding rows included
+# ---------------------------------------------------------------------------
+
+
+def _telemetry_summary() -> ReportSummary:
+    """One query with hits and one attempted query with none — the latter is
+    the row that used to be invisible in every report, its 9.361 s and all."""
+    return ReportSummary.from_counts(
+        rows=[("missing_laps", "critical", 1), ("quiet_query", "info", 0)],
+        findings=[Finding(query="missing_laps", severity="critical", title="Missing LAPS")],
+        meta=RunMeta(tool_version="1.0.0", queries_attempted=2, queries_succeeded=2),
+        include_empty=True,
+        durations={"missing_laps": 0.25, "quiet_query": 9.3614},
+        db_rows={"missing_laps": 12, "quiet_query": 0},
+    )
+
+
+def test_per_query_telemetry_reaches_every_format_that_renders_the_table(tmp_path: Path):
+    """End-to-end: the duration and DB-row columns land in json, csv, txt, md
+    and html — for the zero-finding row too. SARIF renders no per-query table
+    (rules/results are derived from findings alone) and is deliberately not
+    asserted here."""
+    summary = _telemetry_summary()
+    for reporter in (CsvReporter, JsonReporter, HtmlReporter, MarkdownReporter, TxtReporter):
+        reporter().write(summary, _ctx(tmp_path))
+
+    # json: both rows, telemetry fields present, duration rounded to 3 places.
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    rows = {q["query"]: q for q in payload["summary"]["queries"]}
+    assert rows["quiet_query"]["count"] == 0
+    assert rows["quiet_query"]["duration_seconds"] == 9.361
+    assert rows["quiet_query"]["db_rows"] == 0
+    assert rows["missing_laps"]["duration_seconds"] == 0.25
+    assert rows["missing_laps"]["db_rows"] == 12
+
+    # csv: the two trailing columns, same 3-decimal rounding.
+    csv_rows = _read_csv(tmp_path / "summary.csv")
+    assert ["critical", "missing_laps", "1", "1", "0", "0", "0", "0", "0.250", "12"] in csv_rows
+    assert ["info", "quiet_query", "0", "0", "0", "0", "0", "0", "9.361", "0"] in csv_rows
+
+    # txt: the fixed-width table carries both numbers on the query's line.
+    txt = (tmp_path / "report.txt").read_text(encoding="utf-8")
+    (quiet_line,) = [ln for ln in txt.splitlines() if "quiet_query" in ln]
+    assert "9.361" in quiet_line and quiet_line.rstrip().endswith("0")
+    (laps_line,) = [
+        ln for ln in txt.splitlines() if "missing_laps" in ln and ln.lstrip().startswith("critical")
+    ]
+    assert "0.250" in laps_line and laps_line.rstrip().endswith("12")
+
+    # md: two new right-aligned columns in the summary table.
+    md = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "| Duration (s) | DB rows |" in md
+    assert "| info | quiet_query | 0 | 0 | 0 | 0 | 0 | 0 | 9.361 | 0 |" in md
+    assert "| critical | missing_laps | 1 | 0 | 0 | 0 | 0 | 1 | 0.250 | 12 |" in md
+
+    # html: sortable numeric cells, raw float in data-sort, rounded text.
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "<th scope='col' class='sortable num'>Duration (s)</th>" in html
+    assert "<td class='num' data-label='Duration' data-sort='9.3614'>9.361</td>" in html
+    assert "<td class='num' data-label='DB rows' data-sort='12'>12</td>" in html
+
+
+def test_zero_finding_rows_do_not_inflate_queries_with_findings(tmp_path: Path):
+    """ "Queries with findings" keeps meaning exactly that in every format (and
+    in the meta sidecar) now that the row list also carries count-0 rows."""
+    from utils.reporters.writer import ReportWriter
+
+    summary = _telemetry_summary()
+    ReportWriter(["json", "txt", "md", "html"]).write_all(summary, tmp_path)
+
+    assert "Queries with findings: 1" in (tmp_path / "report.txt").read_text(encoding="utf-8")
+    assert "**Queries with findings:** 1" in (tmp_path / "report.md").read_text(encoding="utf-8")
+    html = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "across 1 queries with hits" in html
+    sidecar = json.loads((tmp_path / "meta.json").read_text(encoding="utf-8"))
+    assert sidecar["totals"]["queries_with_findings"] == 1

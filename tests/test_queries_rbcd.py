@@ -224,7 +224,7 @@ def test_both_ends_of_every_rbcd_edge_are_domain_filtered(run_query_class):
     """
     _, _, connection = run_query_class(RBCDQuery, [], [], domain_filter="CORP.LOCAL")
 
-    selector = ' {domain: "CORP.LOCAL"}'
+    selector = " {domain: $domain}"
     assert f"(m{selector})-[r:AllowedToAct]->(n{selector})" in connection.queries[0]
     assert f"(admins{selector})" in connection.queries[1]
     assert f"(g1:Group{selector})" in connection.queries[1]

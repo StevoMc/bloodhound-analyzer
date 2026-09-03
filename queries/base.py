@@ -6,7 +6,8 @@ import contextlib
 import io
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence, Sized
+from time import perf_counter
 from typing import Any
 
 from queries.constants import DOMAIN_FILTER_RE
@@ -29,6 +30,18 @@ Row = Sequence[Any]
 # parse time, but BaseQuery is also used directly from tests and from
 # library callers, so we re-validate here against the SAME shared object
 # (``queries.constants.DOMAIN_FILTER_RE``) so the two allow-lists cannot drift.
+
+# The one Cypher fragment a domain-scoped query interpolates. It is a
+# CONSTANT: the operator's value travels as the Bolt parameter ``$domain``,
+# never inside statement text. Two things depend on that:
+#   * plan-cache reuse — measured live (2026-09-03, Neo4j 4.4.42), every
+#     distinct literal is a distinct plan-cache key (novel literal 2.263 ms vs
+#     parameterised 0.887 ms), so a 14-domain engagement replanned every
+#     statement once per domain;
+#   * defence in depth — the allow-list below still rejects hostile values,
+#     but even a value that slipped it could no longer change statement text,
+#     because no interpolated text varies with the value at all.
+_DOMAIN_SELECTOR = " {domain: $domain}"
 
 # Severity tiers understood by ``utils.findings._SEVERITY_RANK``. Anything else
 # sorts last and is counted as informational, so ``severity="CRITICAL"`` would
@@ -65,8 +78,11 @@ class BaseQuery(ABC):
         Args:
             connection: Live :class:`~utils.neo4j.Neo4jConnection`.
             domain_filter: Optional AD domain (e.g. ``"CORP.LOCAL"``). When
-                set, an embedded Cypher node-property selector is built so
-                queries can apply it as ``(n:User{self.domain_filter})``.
+                set, the constant Cypher property selector
+                `` {domain: $domain}`` is exposed as ``self.domain_filter`` so
+                queries can apply it as ``(n:User{self.domain_filter})``;
+                :meth:`run_query` binds the value itself as the ``$domain``
+                Bolt parameter.
             debug: When ``True``, generated Cypher is echoed before each
                 request.
             limit: Optional per-section row limit, counted per
@@ -81,7 +97,14 @@ class BaseQuery(ABC):
                 Cypher injection), or if ``limit`` is not a positive int.
         """
         self.connection = connection
-        self.domain_filter = self._build_domain_filter(domain_filter)
+        # The raw, validated value — what ``run_query`` binds to ``$domain``.
+        # Private so no query module is tempted to interpolate it; the public
+        # contract stays ``self.domain_filter``, whose *shape* is unchanged
+        # (queries still write ``(g{self.domain_filter})``) but whose value is
+        # now the constant ``_DOMAIN_SELECTOR`` rather than a per-domain
+        # literal.
+        self._domain_value = self._validate_domain_filter(domain_filter)
+        self.domain_filter = _DOMAIN_SELECTOR if self._domain_value else ""
         self.debug = debug
         self.limit = self._validate_limit(limit)
         self.finding_count = 0
@@ -90,6 +113,15 @@ class BaseQuery(ABC):
         # incomplete run from a clean one; zero findings alone cannot.
         self.failures: list[tuple[str, str]] = []
         self.truncated = False
+        # DB attribution, summed at the :meth:`run_query` boundary so every
+        # statement is captured — multi-statement queries and queries that
+        # never call ``process_rows`` (stats) included. ``db_seconds`` is time
+        # spent inside the connection call; ``db_rows`` is what the server
+        # returned (``rows_seen`` counts what a *handler* was offered, which a
+        # query that fetches without processing never increments). Before
+        # these, attributing a 26 s run meant monkeypatching the driver.
+        self.db_seconds = 0.0
+        self.db_rows = 0
         self.rows_seen = 0
         self.rows_shown = 0
         self.rows_failed = 0
@@ -112,17 +144,21 @@ class BaseQuery(ABC):
         )
 
     @staticmethod
-    def _build_domain_filter(value: str) -> str:
+    def _validate_domain_filter(value: str) -> str:
         # fullmatch, not match: ``$`` also matches *before* a trailing newline,
         # so ``re.match`` accepted "CORP.LOCAL\n" and Neo4j takes a raw LF
         # inside a string literal. The allow-list must enforce its own alphabet.
+        # Still here even though the value now travels as a Bolt parameter and
+        # can no longer reach statement text: the allow-list is defence in
+        # depth against any future caller that quotes the raw value itself,
+        # and it keeps garbage (ANSI escapes, RTL overrides) out of reports.
         if not value:
             return ""
         if not DOMAIN_FILTER_RE.fullmatch(value):
             raise ValueError(
                 "Invalid domain filter: only letters, digits, '.', '_' and '-' are allowed."
             )
-        return f' {{domain: "{value}"}}'
+        return value
 
     @staticmethod
     def _validate_limit(limit: int | None) -> int | None:
@@ -280,8 +316,23 @@ class BaseQuery(ABC):
             print_debug(query)
         logger.debug("Executing query: %s...", query[:100])
 
+        # Timed in the ``finally`` so a raising statement still books its DB
+        # time — the statement worth attributing is usually the one that timed
+        # out — while ``db_rows`` moves only on success, after the try.
+        started = perf_counter()
         try:
-            rows = self.connection.run_query(query)
+            # The ``$domain`` parameter is bound here, once, for every query:
+            # ``self.domain_filter`` interpolates only the constant selector,
+            # so no detection module ever sees (or could mis-quote) the raw
+            # value. The unfiltered call stays a single positional argument —
+            # duck-typed connections (and ``spec``-limited doubles) with the
+            # old one-argument signature keep working when no filter is set,
+            # and the parameter channel only exists when there is a parameter
+            # to carry.
+            if self._domain_value:
+                rows = self.connection.run_query(query, parameters={"domain": self._domain_value})
+            else:
+                rows = self.connection.run_query(query)
         except Exception as exc:
             # ``kind`` is set by every utils.neo4j error class (auth/network/
             # protocol) so a caller can branch without matching message text.
@@ -291,6 +342,14 @@ class BaseQuery(ABC):
             self.failures.append((kind, f"{type(exc).__name__}: {exc}"))
             logger.error("Query execution failed: %s", exc)
             raise
+        finally:
+            self.db_seconds += perf_counter() - started
+        # ``utils.neo4j`` always returns a list, but a duck-typed test
+        # connection may hand back a bare iterator; counting that would mean
+        # consuming it, which is the caller's job — so only sized results are
+        # tallied, and an unsized one simply contributes no ``db_rows``.
+        if isinstance(rows, Sized):
+            self.db_rows += len(rows)
         # A statement the server itself rejected is contained by utils.neo4j and
         # comes back as ``[]`` — the same value a clean domain returns. The
         # connection wrote the rejection down for exactly this read, which

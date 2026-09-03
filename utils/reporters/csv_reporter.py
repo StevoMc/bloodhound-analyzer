@@ -38,7 +38,18 @@ _FINDING_HEADER = [
     "fingerprint",
 ]
 
-_SUMMARY_HEADER = ["severity", "query", "count", "critical", "high", "medium", "low", "info"]
+_SUMMARY_HEADER = [
+    "severity",
+    "query",
+    "count",
+    "critical",
+    "high",
+    "medium",
+    "low",
+    "info",
+    "duration_seconds",
+    "db_rows",
+]
 
 _ERROR_HEADER = ["query", "kind", "message"]
 
@@ -81,10 +92,12 @@ _STATUS_KEYS = (
     "queries_succeeded",
     "queries_failed",
 )
-# The five per-tier count columns (critical/high/medium/low/info), left blank on
-# every run-level row: the status, scope and selection rows carry no per-tier
-# breakdown — only the per-query rows below fill these five columns in.
-_EMPTY_TIER_CELLS = ("", "", "", "", "")
+# The five per-tier count columns (critical/high/medium/low/info) plus the two
+# per-query telemetry columns (duration_seconds/db_rows), left blank on every
+# run-level row: the status, scope and selection rows carry no per-tier
+# breakdown and no per-query timing — only the per-query rows below fill these
+# seven columns in.
+_EMPTY_TIER_CELLS = ("", "", "", "", "", "", "")
 
 
 def _safe(cell: object) -> str:
@@ -209,6 +222,10 @@ def _build_summary_rows(report: ReportSummary) -> list[list[str]]:
             _safe(r.medium),
             _safe(r.low),
             _safe(r.info),
+            # Same 3-decimal rounding rule as QuerySummaryRow.as_dict, so the
+            # CSV and JSON views of one run state one number.
+            _safe(f"{r.duration_seconds:.3f}"),
+            _safe(r.db_rows),
         ]
         for r in report.queries
     ]

@@ -136,16 +136,30 @@ def test_no_batch_d_query_compares_owned_against_false(query_cls: type[BaseQuery
 # ---------------------------------------------------------------------------
 
 DOMAIN = "WRAITH.CORP"
-SELECTOR = f' {{domain: "{DOMAIN}"}}'
+SELECTOR = " {domain: $domain}"
 
 
 @pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
 def test_every_statement_carries_the_domain_selector_when_filtering(
     query_cls: type[BaseQuery],
 ) -> None:
-    """``-d`` must reach every section, or one section silently ignores it."""
-    for text in statements(query_cls, domain_filter=DOMAIN):
-        assert SELECTOR in text
+    """``-d`` must reach every section, or one section silently ignores it.
+
+    The selector is the CONSTANT `` {domain: $domain}``: the raw value must
+    never appear in statement text (it travels as the ``$domain`` Bolt
+    parameter, asserted per-call here), so every domain shares one plan-cache
+    entry server-side and no interpolated text varies with the value.
+    """
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.return_value = []
+    query = query_cls(connection=connection, domain_filter=DOMAIN)
+    with contextlib.redirect_stdout(io.StringIO()):
+        query.execute()
+    assert connection.run_query.call_args_list
+    for call in connection.run_query.call_args_list:
+        assert SELECTOR in call.args[0]
+        assert DOMAIN not in call.args[0]
+        assert call.kwargs["parameters"] == {"domain": DOMAIN}
 
 
 @pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
@@ -686,3 +700,124 @@ def test_the_laps_computer_anchor_survives_the_var_length_rewrite() -> None:
     User/Group/Computer — so no sweep catches this for laps)."""
     (stmt,) = statements(LAPSQuery)
     assert "->(u:Computer" in stmt, stmt
+
+
+# ---------------------------------------------------------------------------
+# Unbounded var-length walks: the MemberOf-only contract (B2, 2026-09-03).
+#
+# Harvested tool-wide: sixteen statements still carry a var-length walk with
+# NO upper hop bound (``*1..]`` / ``*0..]``). Measured live they cost ~150 ms
+# combined, because every one is anchored on a group-SID (or tag) predicate
+# and walks the MemberOf closure — the one relationship whose transitive
+# closure IS the semantics (AD group nesting is legitimately deep, so bounding
+# them RISKS FALSE NEGATIVES for no measured gain). They are therefore pinned,
+# not rewritten: any FUTURE unbounded walk over a different edge type is the
+# opening move of the allShortestPaths defect class pinned above — an
+# unbounded traversal over attack edges on a cyclic graph is how a 26 s run
+# (and, at engagement scale, an hours-long one) was built last wave.
+# ---------------------------------------------------------------------------
+
+# One relationship detail ``[...]`` whose content carries a ``*`` quantifier.
+# The detail cannot contain brackets, so this cannot swallow two patterns.
+_VAR_LENGTH_DETAIL_RE = re.compile(r"\[(?P<detail>[^\][]*\*[^\][]*)\]")
+# The quantifier after the ``*``: ``2..3`` / ``1..`` / ``0..`` / ``3`` / "".
+_HOP_QUANTIFIER_RE = re.compile(r"^\s*(?P<lo>\d*)\s*(?:(?P<dots>\.\.)\s*(?P<hi>\d*))?\s*$")
+
+# ``dcsync`` sends ONE unbounded walk that is NOT a pure MemberOf closure —
+# ``[:MemberOf|GetChanges|GetChangesAll*0..]`` — BloodHound's canonical DCSync
+# alternation (group nesting may interleave with the two directory-replication
+# edges on the way to the Domain node). Escalated by the builder and MEASURED
+# on the reference forest (2026-09-03) rather than assumed: it is NOT the
+# cartesian pathology, because its target endpoint is anchored — ``(u:Domain)``
+# selects 5 nodes, and the graph holds 19 GetChanges/GetChangesAll edges in
+# total. Whole query: 2.4 ms / 1,712 db_hits / 1 row, and dropping the
+# ``:Domain`` anchor alone costs 10x (0.9 ms -> 8.8 ms for the path clause).
+# So it stays unbounded and unrewritten: the transitive closure IS the DCSync
+# semantics, and a hop bound would risk a false negative on deep group nesting
+# for no measured gain. It is exempted HERE, BY NAME rather than by a
+# structural "has an anchor" rule, deliberately: a name forces a human to
+# review the seventeenth site instead of letting any labelled walk license
+# itself.
+_KNOWN_NON_MEMBEROF_UNBOUNDED: frozenset[tuple[str, tuple[str, ...]]] = frozenset(
+    {("dcsync", ("GetChanges", "GetChangesAll", "MemberOf"))}
+)
+
+
+def _unbounded_walks() -> list[tuple[str, tuple[str, ...], str]]:
+    """Every ``(query_name, sorted_edge_types, pattern)`` whose var-length
+    relationship pattern has no upper hop count, harvested registry-wide."""
+    found: list[tuple[str, tuple[str, ...], str]] = []
+    for name, stmt in every_registered_statement():
+        for match in _VAR_LENGTH_DETAIL_RE.finditer(stmt):
+            detail = match.group("detail")
+            head, _star, quantifier = detail.partition("*")
+            hops = _HOP_QUANTIFIER_RE.match(quantifier)
+            assert hops is not None, f"unparseable hop quantifier in {name}: [{detail}]"
+            # Unbounded = ``*lo..`` with no upper, or a bare ``*``. A fixed
+            # count (``*2``) and a closed range (``*1..3``) are both bounded.
+            if hops.group("dots"):
+                unbounded = not hops.group("hi")
+            else:
+                unbounded = not hops.group("lo")
+            if not unbounded:
+                continue
+            _alias, colon, type_list = head.partition(":")
+            assert colon, f"untyped unbounded var-length walk in {name}: [{detail}]"
+            types = tuple(sorted(t.strip().strip("`") for t in type_list.split("|")))
+            found.append((name, types, f"[{detail}]"))
+    return found
+
+
+def test_every_unbounded_var_length_walk_traverses_only_memberof() -> None:
+    """The contract: an unbounded upper hop count is lawful ONLY over MemberOf.
+
+    MemberOf's transitive closure is the query semantics and is anchored on a
+    group predicate at every site; every other edge type unbounded is the
+    allShortestPaths lesson again (see the cartesian-product section above:
+    ~5.55M db_hits per statement to find 7 edges, cost scaling ~nodes^1.63).
+    A new offender must either take a closed bound like the five rewritten
+    ``*1..3`` sites, or argue its case in ``_KNOWN_NON_MEMBEROF_UNBOUNDED``
+    where the exemption is visible, named, and reviewed.
+    """
+    offenders = [
+        (name, types, pattern)
+        for name, types, pattern in _unbounded_walks()
+        if types != ("MemberOf",) and (name, types) not in _KNOWN_NON_MEMBEROF_UNBOUNDED
+    ]
+    assert offenders == [], (
+        "Unbounded var-length walk over a non-MemberOf edge type — this is how "
+        "last wave's allShortestPaths cartesian (25.9 s of a 26 s run) was "
+        f"built. Bound it (*1..3) or exempt it by name: {offenders}"
+    )
+
+
+def test_the_unbounded_walk_harvest_still_sees_the_known_sites() -> None:
+    """Anti-blindness pin for the sweep above: a regex drift that stops
+    matching the real patterns would pass it vacuously. The sixteen sites
+    known on 2026-09-03 (the nine ``*1..`` MemberOf closures, the six ``*0..``
+    ones, and dcsync's exempted alternation) must all still be found; the
+    bounded ``*1..3`` sites (laps, read_secret, adcs, tier_zero_reach,
+    privilege_escalation's chain) must NOT be."""
+    walks = _unbounded_walks()
+    by_query: dict[str, int] = {}
+    for name, _types, _pattern in walks:
+        by_query[name] = by_query.get(name, 0) + 1
+    assert by_query == {
+        "acl_analysis": 1,
+        "asrep_roast": 1,
+        "dcsync": 2,
+        "domain_admins": 1,
+        "missing_laps": 1,
+        "privilege_escalation": 1,
+        "protected_users": 1,
+        "rbcd": 1,
+        "spn_privileges": 2,
+        "stale_accounts": 1,
+        "stats": 1,
+        "unconstrained_delegation": 2,
+        "weak_password_policy": 1,
+    }
+    assert ("dcsync", ("GetChanges", "GetChangesAll", "MemberOf")) in {
+        (name, types) for name, types, _pattern in walks
+    }
+    assert "laps" not in by_query  # its walk is the bounded *1..3 rewrite

@@ -135,6 +135,8 @@ def test_json_golden_shape(tmp_path: Path, fixed_summary: ReportSummary) -> None
         "medium": 0,
         "low": 0,
         "info": 0,
+        "duration_seconds": 0.0,
+        "db_rows": 0,
     }
 
     # Findings are sorted (critical first), and empty fields are dropped.
@@ -192,7 +194,9 @@ def test_csv_golden_headers_and_rollup(tmp_path: Path, fixed_summary: ReportSumm
     assert "protected_users.csv" in names
 
     summary_text = (tmp_path / "summary.csv").read_text()
-    assert summary_text.splitlines()[0] == "severity,query,count,critical,high,medium,low,info"
+    assert summary_text.splitlines()[0] == (
+        "severity,query,count,critical,high,medium,low,info,duration_seconds,db_rows"
+    )
 
     rollup_text = (tmp_path / "findings.csv").read_text()
     rollup_header = rollup_text.splitlines()[0]

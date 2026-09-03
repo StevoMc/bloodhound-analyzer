@@ -886,3 +886,127 @@ def test_the_conftest_mock_only_stubs_methods_the_class_really_has(mock_neo4j_co
     assert stubbed
     for name in sorted(stubbed):
         assert hasattr(Neo4jConnection, name), f"conftest stubs .{name}, absent from the class"
+
+
+# ---------------------------------------------------------------------------
+# H. Per-statement timeout (--query-timeout) and the Bolt parameter channel
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("query_timeout", [0, 0.0, -1.0])
+def test_a_non_positive_query_timeout_is_rejected(monkeypatch, query_timeout):
+    """``0`` means "execute indefinitely" to the server — the opposite of what
+    an operator typing 0 wanted — so unbounded is spelled ``None`` and only
+    ``None``."""
+    _mock_driver(monkeypatch)
+    with pytest.raises(Neo4jConnectionError, match="query_timeout"):
+        Neo4jConnection(_URL, "neo4j", _SECRET, query_timeout=query_timeout)
+
+
+def test_no_query_timeout_sends_the_plain_string_exactly_as_before(conn):
+    """The ``None`` path must stay byte-identical to the pre-flag behaviour:
+    ``session.run`` receives the raw ``str``, positionally, with no keyword
+    arguments at all — the seam a future telemetry layer builds on."""
+    conn._driver = _session_yielding(_FakeRecord("a", 1))
+    assert conn.query_timeout is None
+
+    assert conn.run_query("RETURN 1") == [["a", 1]]
+
+    session = conn._driver.session.return_value.__enter__.return_value
+    assert session.run.call_args == ((("RETURN 1",)), {})
+    assert isinstance(session.run.call_args.args[0], str)
+
+
+def test_a_query_timeout_wraps_the_statement_in_a_driver_query_object(monkeypatch):
+    """The bound has to reach the server: the driver sends ``Query.timeout`` as
+    the transaction timeout of the auto-commit ``session.run`` (verified in the
+    installed driver — ``Result._run`` reads ``getattr(query, "timeout", None)``
+    and ships it in the Bolt RUN message), so the SERVER kills an over-budget
+    statement instead of bhqc hanging on it forever."""
+    from neo4j import Query
+
+    _mock_driver(monkeypatch, verify=None)
+    connection = Neo4jConnection(_URL, "neo4j", _SECRET, query_timeout=2.5, preflight=False)
+    connection._driver = _session_yielding(_FakeRecord("a", 1))
+
+    assert connection.run_query("RETURN 1") == [["a", 1]]
+
+    session = connection._driver.session.return_value.__enter__.return_value
+    statement = session.run.call_args.args[0]
+    assert isinstance(statement, Query)
+    assert statement.text == "RETURN 1"
+    assert statement.timeout == 2.5
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # What a server-side transaction timeout is hydrated as, by server
+        # generation: 4.x raises the transient shape, 5.x+ the client shape.
+        # Both are ``Neo4jError`` subclasses, so the existing statement-error
+        # containment (one bad statement never aborts the other sixteen
+        # queries) already covers them — extended by test, not by code.
+        "Neo.TransientError.Transaction.TransactionTimedOut",
+        "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration",
+    ],
+)
+def test_a_timed_out_statement_is_contained_as_that_statements_failure(monkeypatch, code):
+    """A timed-out query must land exactly where any rejected statement lands:
+    ``[]`` back to the caller plus ``last_statement_error`` for
+    ``queries.base`` to file under the query's failures — which is what turns
+    it into a per-query error and exit 3 instead of a hang or a crash."""
+    _mock_driver(monkeypatch, verify=None)
+    connection = Neo4jConnection(_URL, "neo4j", _SECRET, query_timeout=1.0, preflight=False)
+    connection._driver = _session_yielding(
+        run_side_effect=_server_error(code, "transaction timed out")
+    )
+
+    assert connection.run_query("MATCH (n) RETURN n") == []
+    assert connection.last_statement_error is not None
+    kind, detail = connection.last_statement_error
+    assert kind == "statement"
+    assert code in detail
+    assert "transaction timed out" in detail
+
+
+def test_parameters_are_forwarded_to_session_run_and_never_spliced_into_text(conn):
+    """The parameter map rides the Bolt channel; the statement text the server
+    sees is exactly the text the caller sent."""
+    conn._driver = _session_yielding(_FakeRecord("a", 1))
+
+    rows = conn.run_query(
+        "MATCH (u:User {domain: $domain}) RETURN u.name",
+        parameters={"domain": "CORP.LOCAL"},
+    )
+
+    assert rows == [["a", 1]]
+    session = conn._driver.session.return_value.__enter__.return_value
+    call = session.run.call_args
+    assert call.args == ("MATCH (u:User {domain: $domain}) RETURN u.name",)
+    assert call.kwargs == {"parameters": {"domain": "CORP.LOCAL"}}
+
+
+def test_a_timed_out_statement_lands_in_the_querys_failures_end_to_end(monkeypatch):
+    """The full seam A2 promises: driver timeout -> contained ``[]`` ->
+    ``last_statement_error`` -> the query's ``failures`` — the record core
+    turns into a per-query error and exit 3 (incomplete), not a hang."""
+    from queries.base import BaseQuery
+
+    class _Probe(BaseQuery):
+        def execute(self) -> None:  # pragma: no cover - never called here
+            pass
+
+    _mock_driver(monkeypatch, verify=None)
+    connection = Neo4jConnection(_URL, "neo4j", _SECRET, query_timeout=1.0, preflight=False)
+    connection._driver = _session_yielding(
+        run_side_effect=_server_error(
+            "Neo.TransientError.Transaction.TransactionTimedOut", "timed out"
+        )
+    )
+    query = _Probe(connection=connection)
+
+    assert query.run_query("MATCH (n) RETURN n") == []
+    assert len(query.failures) == 1
+    kind, detail = query.failures[0]
+    assert kind == "statement"
+    assert "TransactionTimedOut" in detail

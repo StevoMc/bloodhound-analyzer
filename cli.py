@@ -253,6 +253,19 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         metavar="SECS",
         help="connection timeout in seconds (>0)",
     )
+    conn.add_argument(
+        "--query-timeout",
+        type=_positive_float,
+        default=None,
+        metavar="SECS",
+        help=(
+            "per-query timeout in seconds (>0; default: unbounded); a timed-out "
+            "query is recorded as that query's failure and the run exits 3 "
+            "(incomplete) instead of hanging. The bound is enforced by the "
+            "server, so a value above its db.transaction.timeout is capped to "
+            "that setting rather than honoured"
+        ),
+    )
 
     # -- Scope ------------------------------------------------------------
     scope = parser.add_argument_group(

@@ -151,9 +151,9 @@ def test_no_ad_value_is_interpolated_into_cypher(cls: type[BaseQuery], row: list
     """Only the validated domain filter varies; row data never reaches Cypher."""
     plain = cypher_of(cls)
     filtered = cypher_of(cls, "CORP.LOCAL")
-    assert plain == [q.replace(' {domain: "CORP.LOCAL"}', "") for q in filtered]
+    assert plain == [q.replace(" {domain: $domain}", "") for q in filtered]
     for body in filtered:
-        assert body.count('{domain: "CORP.LOCAL"}') >= 1
+        assert body.count("{domain: $domain}") >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -176,8 +176,8 @@ class TestTierZeroSessions:
 
     def test_both_ends_of_the_session_carry_the_domain_filter(self) -> None:
         (body,) = cypher_of(TierZeroSessionsQuery, "CORP.LOCAL")
-        assert 'MATCH (c:Computer {domain: "CORP.LOCAL"})' in body
-        assert '(u:User {domain: "CORP.LOCAL"})' in body
+        assert "MATCH (c:Computer {domain: $domain})" in body
+        assert "(u:User {domain: $domain})" in body
 
     def test_session_is_recorded_as_a_high_severity_source_target_pair(self) -> None:
         _, findings, stdout = run(
@@ -247,7 +247,7 @@ class TestProtectedUsers:
         cross-domain membership into a missed hardening finding.
         """
         (body,) = cypher_of(ProtectedUsersQuery, "CORP.LOCAL")
-        assert 'OPTIONAL MATCH (u)-[:MemberOf*1..]->(g:Group {domain: "CORP.LOCAL"})' in body
+        assert "OPTIONAL MATCH (u)-[:MemberOf*1..]->(g:Group {domain: $domain})" in body
 
     def test_members_and_non_members_are_split(self) -> None:
         query, findings, stdout = run(
