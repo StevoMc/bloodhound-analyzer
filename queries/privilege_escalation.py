@@ -120,6 +120,12 @@ class HighPrivilegeChainQuery(BaseQuery):
                     "path_length": int(path_length) if path_length is not None else None,
                     "severity_band": band,
                     "chain_type": chain_type,
+                    # WHY this tier: the hop count alone. A 2-hop path is
+                    # critical, 3 hops (or an uncollected length) is high. See
+                    # ``queries/severity_basis.py``.
+                    "severity_basis": (
+                        "path_length_le_2" if band == "CRITICAL" else "path_length_gt_2"
+                    ),
                 },
             )
 
@@ -147,6 +153,7 @@ class HighPrivilegeChainQuery(BaseQuery):
                 source=computer,
                 target=target,
                 flags=["OWNED"] if flag_is_set(owned) else None,
+                extra={"severity_basis": "computer_admin_to_computer"},
             )
 
         self.process_rows(
@@ -169,6 +176,7 @@ class HighPrivilegeChainQuery(BaseQuery):
                 target=target,
                 flags=["OWNED"] if flag_is_set(owned) else None,
                 severity="high",
+                extra={"severity_basis": "generic_all_over_privileged_object"},
             )
 
         self.process_rows(
@@ -191,7 +199,10 @@ class HighPrivilegeChainQuery(BaseQuery):
                 target=group,
                 severity="high",
                 detail=f"depth {depth}",
-                extra={"nested_depth": int(depth) if depth is not None else None},
+                extra={
+                    "nested_depth": int(depth) if depth is not None else None,
+                    "severity_basis": "nested_tier0_group",
+                },
             )
 
         self.process_rows(

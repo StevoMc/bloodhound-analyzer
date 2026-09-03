@@ -164,10 +164,18 @@ class _ReadSecretQuery(BaseQuery):
         # projects one; the guard is for the two that do not.
         severity, reader_type = self._severity_for(row[7] if len(row) > 7 else None)
         extra = _edge_extra(rel_type, admincount, u_objectid)
+        # Why this row got the tier it got, so an operator triaging a demoted
+        # gMSA read can audit the decision instead of re-deriving it. The slug
+        # is the shared, low-cardinality vocabulary every context-modulated
+        # severity site records (``queries/severity_basis.py``); ``reader_type``
+        # stays alongside it as the raw label this query keys on.
         if reader_type:
-            # Why this row got the tier it got, so an operator triaging a demoted
-            # gMSA read can audit the decision instead of re-deriving it.
             extra["reader_type"] = reader_type
+            extra["severity_basis"] = f"reader_is_{reader_type.lower()}"
+        else:
+            # The tier did not depend on the reader: a LAPS or sMSA password
+            # read is critical whoever performs it.
+            extra["severity_basis"] = "secret_read_any_reader"
         # severity is passed explicitly, as acl_analysis does for its critical
         # edges: the finding's tier is fixed at the call site rather than
         # inherited from the query, so it cannot be silently demoted.

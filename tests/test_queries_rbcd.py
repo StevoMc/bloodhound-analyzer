@@ -122,7 +122,13 @@ def test_a_null_object_id_is_omitted_not_written_as_the_word_none(run_query_clas
     _, sink, _ = run_query_class(RBCDQuery, [], [(*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, None)])
 
     (finding,) = sink.all()
-    assert finding.extra == {"source_objectid": CERT_PUBLISHERS_SID, "relation": "GenericAll"}
+    assert finding.extra == {
+        "source_objectid": CERT_PUBLISHERS_SID,
+        "relation": "GenericAll",
+        "relations": ["GenericAll"],
+        "severity_basis": "write_primitive_only",
+    }
+    assert "target_objectid" not in finding.extra
 
 
 def test_a_non_string_object_id_still_reaches_the_reports(run_query_class):
@@ -319,3 +325,149 @@ def test_l4_findings_route_through_the_capture_bridge_to_the_sink(run_query_clas
     assert "[+] Can configure RBCD:" in out
     # No spurious capture failure was recorded on the migrated path.
     assert query.failures == []
+
+
+# ---------------------------------------------------------------------------
+# Obs 4: the Raw ownership edges, and the per-pair collapse that makes adding
+# them worth anything
+# ---------------------------------------------------------------------------
+
+
+def configure_row(
+    relation: str,
+    *,
+    m_name: str = "SVC@PHANTOM.CORP",
+    n_name: str = "HOST1.PHANTOM.CORP",
+    m_owned: object = None,
+    n_owned: object = None,
+    m_objectid: object = CERT_PUBLISHERS_SID,
+    n_objectid: object = EXTCA01_SID,
+) -> tuple[object, ...]:
+    """A row shaped exactly as the can-configure statement's 7-column RETURN."""
+    return (m_name, n_name, m_owned, n_owned, relation, m_objectid, n_objectid)
+
+
+@pytest.mark.parametrize("edge", ["OwnsRaw", "WriteOwnerRaw"])
+def test_the_raw_ownership_edges_are_matched(run_query_class, edge):
+    """BloodHound's owner-rights post-processing DROPS the exploitable
+    ``Owns``/``WriteOwner`` edge where owner-implicit-rights are blocked and
+    keeps only the ``*Raw`` one. Without the Raw types in the pattern, an
+    engagement account that owned ~1,750 computers matched NOTHING here — a
+    false negative on the primitive that configures RBCD.
+    """
+    _, _, connection = run_query_class(RBCDQuery, [], [])
+    _, configure = connection.queries
+
+    assert f"|{edge}|" in configure or f"|{edge}]" in configure
+
+
+def test_a_pair_whose_only_edge_is_ownsraw_is_reported(run_query_class):
+    """The engagement's false negative, as a row: owner-implicit-rights blocked,
+    so ``Owns`` was never drawn and ``OwnsRaw`` is the only surviving edge."""
+    _, sink, _ = run_query_class(RBCDQuery, [], [configure_row("OwnsRaw")])
+
+    (finding,) = sink.all()
+    assert finding.title == "Can configure RBCD"
+    assert finding.detail == "OwnsRaw"
+    assert finding.extra["relations"] == ["OwnsRaw"]
+    assert finding.severity == "info"
+
+
+def test_owns_and_ownsraw_on_one_pair_collapse_into_one_finding(run_query_class):
+    """The second half of the fix, and NOT optional.
+
+    Measured on the reference graph, ``Owns``(34)/``OwnsRaw``(34) and
+    ``WriteOwner``(36)/``WriteOwnerRaw``(36) are IDENTICAL ``(source, target)``
+    pair sets — zero Raw-only pairs. Adding the Raw types without collapsing per
+    pair would therefore have DOUBLED every existing row for exactly zero
+    coverage. One pair holding several primitives is one capability over one
+    resource: one finding, carrying the relation SET.
+    """
+    rows = [configure_row("Owns"), configure_row("OwnsRaw")]
+
+    query, sink, _ = run_query_class(RBCDQuery, [], rows)
+
+    (finding,) = sink.all()
+    assert finding.extra["relations"] == ["Owns", "OwnsRaw"]
+    # ``relation`` is the sorted join: deterministic across re-runs, and the
+    # fingerprint's names branch discriminates on it.
+    assert finding.extra["relation"] == finding.detail == "Owns, OwnsRaw"
+    # The per-query summary counts findings, not raw rows.
+    assert query.finding_count == 1
+
+
+def test_the_relation_set_is_sorted_not_row_ordered(run_query_class):
+    """Two runs that return the same primitives in a different order must
+    produce the same finding — the fingerprint keys on the joined set."""
+    forward = [configure_row("WriteDacl"), configure_row("GenericAll")]
+    backward = list(reversed(forward))
+
+    _, first, _ = run_query_class(RBCDQuery, [], forward)
+    _, second, _ = run_query_class(RBCDQuery, [], backward)
+
+    assert first.all()[0].as_dict() == second.all()[0].as_dict()
+    assert first.all()[0].fingerprint == second.all()[0].fingerprint
+
+
+def test_the_collapse_keys_on_the_objectid_not_the_display_name(run_query_class):
+    """A collapse may only ever merge rows about ONE pair.
+
+    ``MYFAKECA2@PHANTOM.CORP`` is *two* distinct writable Tier-Zero ADCS objects
+    on the reference graph. Keying the collapse on the display name would merge
+    two genuine findings into one — the forgeable-name lesson, in the one place
+    an aggregation can lose a finding outright.
+    """
+    rows = [
+        configure_row("Owns", n_name="MYFAKECA2@PHANTOM.CORP", n_objectid=MYFAKECA2_ROOTCA_ID),
+        configure_row("Owns", n_name="MYFAKECA2@PHANTOM.CORP", n_objectid=MYFAKECA2_AIACA_ID),
+    ]
+
+    _, sink, _ = run_query_class(RBCDQuery, [], rows)
+
+    findings = sink.all()
+    assert len(findings) == 2
+    assert [f.extra["target_objectid"] for f in findings] == [
+        MYFAKECA2_ROOTCA_ID,
+        MYFAKECA2_AIACA_ID,
+    ]
+    assert len({f.fingerprint for f in findings}) == 2
+
+
+def test_two_sources_over_one_target_stay_two_findings(run_query_class):
+    """The collapse is per (source, target) — not per target."""
+    rows = [
+        configure_row("Owns", m_name="A@CORP", m_objectid="S-1-5-21-1-1-1-1101"),
+        configure_row("Owns", m_name="B@CORP", m_objectid="S-1-5-21-1-1-1-1102"),
+    ]
+
+    _, sink, _ = run_query_class(RBCDQuery, [], rows)
+
+    assert [f.source for f in sink.all()] == ["A@CORP", "B@CORP"]
+
+
+def test_the_owned_marks_survive_the_collapse(run_query_class):
+    """OR-ed across the pair's rows: a row that carried the OWNED mark must not
+    be cancelled by a sibling row that did not."""
+    rows = [
+        configure_row("Owns", m_owned=True, n_owned=None),
+        configure_row("WriteDacl", m_owned=None, n_owned=True),
+    ]
+
+    _, sink, _ = run_query_class(RBCDQuery, [], rows)
+
+    assert sink.all()[0].flags == ("OWNED", "OWNED:target")
+
+
+def test_the_abuse_section_is_untouched_by_the_collapse(run_query_class):
+    """Only "can configure" was in scope. The ``AllowedToAct`` section still
+    renders one HIGH finding per edge from inside its row handler."""
+    query, sink, _ = run_query_class(RBCDQuery, [ABUSE_ROW], [])
+
+    (finding,) = sink.all()
+    assert (finding.title, finding.severity, finding.detail) == (
+        "RBCD abuse",
+        "high",
+        "AllowedToAct",
+    )
+    assert finding.extra["relation"] == "AllowedToAct"
+    assert query.finding_count == 1

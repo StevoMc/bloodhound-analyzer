@@ -312,6 +312,7 @@ class BaseQuery(ABC):
         min_columns: int,
         on_empty: str | None = "No entries found",
         context: str | None = None,
+        display: bool = True,
     ) -> None:
         """Convenience wrapper around :func:`utils.row_processor.process_rows`.
 
@@ -324,17 +325,25 @@ class BaseQuery(ABC):
         still handed to ``handler`` with stdout redirected, so their findings
         reach the sink and every report: a capped run is short on screen, never
         short in the data. ``--fail-on`` therefore decides on the true totals.
+
+        ``display=False`` says this handler PRINTS NOTHING — it only accumulates,
+        and the section renders afterwards through :meth:`emit_findings`. The
+        row cap and its notice are then suppressed, because they would describe
+        the wrong unit: the handler shows no rows, so "N of M rows printed" is a
+        number about nothing while every finding is still printed below it. The
+        cap is re-applied, in findings, by :meth:`emit_findings`.
         """
         label = context or f"{self.__class__.__name__} row"
         shown = 0
         truncated = False
+        limit = self.limit if display else None
 
         def counting_handler(row: Sequence[Any]) -> None:
             nonlocal shown, truncated
             self._recording_row = True
             self._row_findings = 0
             try:
-                if self.limit is not None and shown >= self.limit:
+                if limit is not None and shown >= limit:
                     truncated = True
                     # Single-threaded by construction (core runs queries
                     # sequentially), so swapping sys.stdout here is safe.
@@ -366,8 +375,70 @@ class BaseQuery(ABC):
             self.failures.append(("rows", f"{label}: all {stats.failed} row(s) failed to render"))
         if truncated:
             self.truncated = True
-            print(
-                f"[…] display truncated: {shown} of {stats.handled} rows printed. "
-                f"All {stats.handled} are recorded in the reports; "
-                f"rerun with --no-limit to print them."
-            )
+            self._announce_truncation(shown, stats.handled, "rows")
+
+    @staticmethod
+    def _announce_truncation(printed: int, total: int, unit: str) -> None:
+        """The one display-truncation notice, in whichever unit was capped.
+
+        ``unit`` is the thing the cap actually counted — ``"rows"`` for a
+        printing row handler, ``"findings"`` for a section that aggregates first
+        and renders through :meth:`emit_findings`. Announcing rows for a query
+        that caps findings gave the operator two numbers that described neither
+        the screen nor the report.
+        """
+        print(
+            f"[…] display truncated: {printed} of {total} {unit} printed. "
+            f"All {total} are recorded in the reports; "
+            f"rerun with --no-limit to print them."
+        )
+
+    def emit_findings(self, emitters: Iterable[Callable[[], None]]) -> None:
+        """Render findings built AFTER a ``process_rows`` scan has returned.
+
+        A query that aggregates its rows (``acl_analysis``'s per-pair collapse,
+        ``adcs``'s per-principal roll-up, ``rbcd``'s can-configure collapse)
+        cannot emit from inside the row handler: the finding does not exist
+        until the last row is in. That moves emission out from behind two things
+        ``process_rows`` provides, and this restores both:
+
+        * the DISPLAY cap. ``self.limit`` is re-applied here, counted in
+          findings — the unit this section really caps — and announced in that
+          unit. Every finding is still recorded whether or not its line is
+          shown, exactly as a capped row handler records every row.
+        * fault containment. One emitter is allowed to fail without taking the
+          section down, under the same narrow ``(ValueError, TypeError,
+          IndexError)`` allow-list ``utils.row_processor`` applies to a row
+          handler — an unencodable principal name (``UnicodeEncodeError`` IS a
+          ``ValueError``, and non-ASCII names are the norm on a localized DC)
+          otherwise aborts the whole query. Contained is not silent: the loss
+          lands in :attr:`failures`, which makes the run incomplete (exit 3), so
+          a short list is never read as a clean one.
+        """
+        printed = 0
+        capped = 0
+        failed = 0
+        for emit in emitters:
+            at_cap = self.limit is not None and printed >= self.limit
+            try:
+                if at_cap:
+                    # Single-threaded by construction, as ``process_rows`` notes.
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        emit()
+                    capped += 1
+                else:
+                    emit()
+                    printed += 1
+            except (ValueError, TypeError, IndexError) as exc:
+                logger.warning("Error emitting %s finding: %s", self.query_name, exc)
+                self.failures.append(("rows", f"{type(exc).__name__}: {exc}"))
+                # Counted into the total below: ``record()`` runs before the
+                # line is printed, so the finding IS in the reports even though
+                # its line never reached the screen. Leaving it out made the
+                # notice claim fewer findings than the reports actually hold.
+                failed += 1
+        if capped:
+            # ``capped`` alone gates the notice: a failure is not a truncation,
+            # so an emitter that only failed never announces one.
+            self.truncated = True
+            self._announce_truncation(printed, printed + capped + failed, "findings")

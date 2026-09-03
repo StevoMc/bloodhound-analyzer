@@ -272,13 +272,23 @@ class UnsupportedOSQuery(BaseQuery):
                 # CRITICAL finding reports elsewhere. ESU-only hosts below
                 # keep their own, lower INFO tier — the two are deliberately
                 # not the same severity.
-                print_critical("Unsupported OS", source=name, flags=flags, severity="high")
+                print_critical(
+                    "Unsupported OS",
+                    source=name,
+                    flags=flags,
+                    severity="high",
+                    # WHY high rather than the ESU-only info below: the release
+                    # can no longer be patched on ANY programme. See
+                    # ``queries/severity_basis.py``.
+                    extra={"severity_basis": "os_end_of_life"},
+                )
             else:
                 print_finding(
                     "OS out of mainstream support (ESU only)",
                     name,
                     flags=flags,
                     severity="info",
+                    extra={"severity_basis": "os_esu_only"},
                 )
 
         self.process_rows(

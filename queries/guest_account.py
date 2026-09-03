@@ -45,6 +45,9 @@ class GuestAccountQuery(BaseQuery):
                     domain=domain_text,
                     flags=["OWNED"] if flag_is_set(owned) else None,
                     severity="medium",
+                    # WHY medium: the account is actually enabled. See
+                    # ``queries/severity_basis.py``.
+                    extra={"severity_basis": "guest_enabled"},
                 )
             else:
                 # An uncollected ``enabled`` is not evidence the account is
@@ -59,6 +62,11 @@ class GuestAccountQuery(BaseQuery):
                     status=status,
                     severity="info",
                     domain=domain_text,
+                    # WHY info, and which of the two non-enabled readings it
+                    # was: a slug saying "disabled" for a row the data calls
+                    # "unknown" would be the same false assurance the branch
+                    # above exists to avoid.
+                    extra={"severity_basis": f"guest_{status}"},
                 )
 
         self.process_rows(

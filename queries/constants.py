@@ -33,6 +33,36 @@ DOMAIN_ADMIN_RIDS_RE = r".*(?i)S-1-5-.*-(512|519|544)"
 # Domain Controllers group SID.
 DC_GROUP_SID_RE = r"S-1-5-.*-516"
 
+
+def _is_dc(alias: str) -> str:
+    """Cypher predicate: does BloodHound itself say computer ``alias`` is a DC?
+
+    The SECOND of two independent Domain-Controller signals, and neither is
+    complete on its own — which is why every call site ORs the two rather than
+    swapping one for the other:
+
+    * membership of the RID-516 Domain Controllers group
+      (:data:`DC_GROUP_SID_RE`) is missing whenever SharpHound did not collect
+      that ``MemberOf`` edge — measured on a real engagement, ALL FOUR real DCs
+      lacked it and were scored ``high`` as "not a DC";
+    * ``isdc`` is BloodHound's own boolean on the Computer node, and on the
+      reference graph ``DC02.PHANTOM.CORP`` carries the -516 membership while
+      ``isdc`` is not true.
+
+    ``coalesce(..., false)``, never a bare ``isdc = TRUE``: ``isdc`` is a
+    tri-state and Cypher's three-valued logic turns ``NULL`` into a filtered-out
+    row on BOTH sides of an ``OR``/``NOT (…)`` partition — an uncollected
+    ``isdc`` would then drop the computer from the DC section *and* the non-DC
+    section, losing the finding entirely. ``primaryGroupID`` is not a third
+    signal: it is present on 0 of 34 reference computers.
+
+    Built from literal Cypher text only, so a caller precomputes it at module
+    scope and interpolates that constant, keeping ``tests/test_base_query.py``
+    D9 green.
+    """
+    return f"coalesce({alias}.isdc, false) = true"
+
+
 # Pre-Windows 2000 / well-known token holders.
 WELL_KNOWN_SIDS_RE = r"(?i).*S-1-5.*(-4|-9|-15)"
 

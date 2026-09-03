@@ -77,6 +77,10 @@ class WeakPasswordPolicyQuery(BaseQuery):
                 source=name,
                 flags=flags or None,
                 severity="medium",
+                # WHY medium rather than the low below: pre-auth being off is
+                # directly roastable, a never-expiring password is not. See
+                # ``queries/severity_basis.py``.
+                extra={"severity_basis": "dontreqpreauth"},
             )
 
         self.process_rows(
@@ -103,6 +107,7 @@ class WeakPasswordPolicyQuery(BaseQuery):
                 source=name,
                 flags=flags or None,
                 severity="low",
+                extra={"severity_basis": "pwd_never_expires"},
             )
 
         self.process_rows(
