@@ -249,6 +249,10 @@ def test_read_gmsa_password_tiers_by_reader(labels: list[str], severity: str, ba
         None,
         None,
         "S-1-5-21-1-1-1-1",
+        0,
+        1,
+        "S-1-5-21-1-1-1-2",
+        "S-1-5-21-1-1-1-1",
         labels,
     )
     _, findings, _ = run_sections(ReadGMSAPasswordQuery, [[row]])
@@ -264,7 +268,19 @@ def test_read_gmsa_password_tiers_by_reader(labels: list[str], severity: str, ba
 def test_laps_and_smsa_reads_are_critical_whoever_reads(query_cls: type) -> None:
     """These two do NOT modulate on the reader, and the slug says so rather
     than leaving a reader_type that was never consulted."""
-    row = ("G@CORP", "HOST$@CORP", "SyncLAPSPassword", False, None, None, "S-1-5-21-1-1-1-1")
+    row = (
+        "G@CORP",
+        "HOST$@CORP",
+        "SyncLAPSPassword",
+        False,
+        None,
+        None,
+        "S-1-5-21-1-1-1-1",
+        0,
+        1,
+        "S-1-5-21-1-1-1-2",
+        "S-1-5-21-1-1-1-1",
+    )
     _, findings, _ = run_sections(query_cls, [[row]])
 
     (finding,) = findings

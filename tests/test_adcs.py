@@ -87,12 +87,30 @@ def esc_row(
     u_owned: object = False,
     u_objectid: object = "S-1-5-21-1-2-3-1105",
     g_objectid: object = "S-1-5-21-1-2-3-1106",
+    hop_index: object = 0,
+    path_length: object = 1,
+    hop_source: object = "S-1-5-21-1-2-3-1106",
+    hop_target: object = "S-1-5-21-1-2-3-1105",
 ) -> tuple[object, ...]:
-    """A row shaped exactly as :class:`ADCSEscalationQuery`'s eight-column
-    RETURN yields it — one more than :class:`ADCSControlQuery`'s: the source
+    """A row shaped exactly as :class:`ADCSEscalationQuery`'s twelve-column
+    RETURN yields it — five more than :class:`ADCSControlQuery`'s: the source
     principal's own ``objectid``, which the per-principal roll-up fingerprints
-    on."""
-    return (g_name, u_name, edge, admincount, g_owned, u_owned, u_objectid, g_objectid)
+    on, and Wave C's four per-hop path-shape columns. The default path shape is
+    the one-hop path the reference forest actually holds (``1hop: 91``)."""
+    return (
+        g_name,
+        u_name,
+        edge,
+        admincount,
+        g_owned,
+        u_owned,
+        u_objectid,
+        g_objectid,
+        hop_index,
+        path_length,
+        hop_source,
+        hop_target,
+    )
 
 
 def run(
@@ -195,7 +213,12 @@ def test_escalation_is_a_bounded_var_length_path_and_control_is_single_hop() -> 
     assert "allShortestPaths" not in esc
     assert "*1..3]" in esc
     assert "*1..]" not in esc
-    assert "UNWIND r as rr" in esc
+    # Wave C: the hop is unwound BY INDEX (``UNWIND range(0, size(r) - 1)``),
+    # which is what carries the hop's position and endpoints. ``UNWIND r`` threw
+    # both away, so a 2-hop ESC13 -> ESC1 chain through a group reported the
+    # path's endpoints twice and never named the group.
+    assert "UNWIND r as rr" not in esc
+    assert "UNWIND range(0, size(r) - 1) AS i" in esc
     assert "type(rr)" in esc
 
     ctl = statement(ADCSControlQuery)
@@ -206,11 +229,17 @@ def test_escalation_is_a_bounded_var_length_path_and_control_is_single_hop() -> 
 def test_escalation_return_clause_carries_the_source_objectid() -> None:
     """The per-principal roll-up fingerprints on the SOURCE's SID, so
     ``g.objectid`` has to be the (extra, eighth) column beyond the shape
-    :class:`ADCSControlQuery` shares with it."""
+    :class:`ADCSControlQuery` shares with it.
+
+    Wave C appended four path-shape columns AFTER it. Appended, never
+    interleaved: ``handler`` reads ``row[0]``..``row[7]`` positionally and
+    ``extra['objectid']`` — the fingerprint basis — is ``row[7]``, so a column
+    inserted before it would silently re-point every ADCS identity."""
     esc = statement(ADCSEscalationQuery)
-    assert esc.strip().endswith(
-        "RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,g.objectid"
+    assert (
+        "RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,g.objectid," in esc
     )
+    assert esc.strip().endswith("hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid")
 
     ctl = statement(ADCSControlQuery)
     assert ctl.strip().endswith(

@@ -39,6 +39,12 @@ CONFIGURE_ROW = (
     "GenericAll",
     CERT_PUBLISHERS_SID,
     MYFAKECA2_ROOTCA_ID,
+    # Wave C's path shape. The can-configure pattern is a SINGLE hop, so the
+    # hop endpoints are the pair's own SIDs by construction.
+    0,
+    1,
+    CERT_PUBLISHERS_SID,
+    MYFAKECA2_ROOTCA_ID,
 )
 
 
@@ -90,6 +96,57 @@ def test_the_distinct_key_carries_an_object_id_for_both_ends(run_query_class, se
     assert {"m.objectid", "n.objectid"} <= {c.strip() for c in projection.split(",")}
 
 
+#: Every column each statement projects, in the order the server emits them.
+#: The handlers index positionally (``row[0]``..``row[10]``), so the order is the
+#: contract and the width is what ``min_columns`` has to equal.
+ABUSE_COLUMNS = ("m.name", "n.name", "m.owned", "n.owned", "m.objectid", "n.objectid")
+CONFIGURE_COLUMNS = (
+    "m.name",
+    "n.name",
+    "m.owned",
+    "n.owned",
+    "type(rr)",
+    "m.objectid",
+    "n.objectid",
+    "hop_index",
+    "path_length",
+    "startNode(rr).objectid",
+    "endNode(rr).objectid",
+)
+
+
+@pytest.mark.parametrize(
+    ("section", "columns", "fixture"),
+    [(0, ABUSE_COLUMNS, ABUSE_ROW), (1, CONFIGURE_COLUMNS, CONFIGURE_ROW)],
+    ids=["abuse", "can-configure"],
+)
+def test_each_projection_matches_its_column_list_and_its_fixture_width(
+    run_query_class, section, columns, fixture
+):
+    """``laps`` and ``adcs`` pin their RETURN clauses; this one did not.
+
+    Measured: dropping ``endNode(rr).objectid`` from the can-configure
+    projection while ``min_columns`` stayed at 11 left the entire suite green,
+    because every test here feeds a fixture row rather than the statement. In
+    production that row is one column short, ``_render`` raises ``IndexError``
+    on ``row[10]``, ``process_rows``' allow-list counts it FAILED, and the run
+    reports itself incomplete and exits 3 — with nothing to say which column
+    went. Order matters as much as width: swapping ``m.owned`` and ``n.owned``
+    would move the OWNED flag from the principal that holds the write to the
+    computer it can take over.
+    """
+    _, _, connection = run_query_class(RBCDQuery, [], [])
+
+    statement = connection.queries[section]
+    # ``re.S``: the can-configure projection wraps onto a second line, and a
+    # pattern that stops at the newline would silently pin only its first half.
+    (projection,) = re.findall(r"RETURN DISTINCT (.+?)\n\s*ORDER BY", statement, re.S)
+    assert tuple(c.strip() for c in " ".join(projection.split()).split(",")) == columns
+    # The fixtures every other test in this file drives the handler with are
+    # only evidence while they are the shape the server actually sends.
+    assert len(fixture) == len(columns)
+
+
 def test_two_same_named_objects_are_two_findings_a_report_can_tell_apart(run_query_class):
     """The live collision, as rows.
 
@@ -100,8 +157,24 @@ def test_two_same_named_objects_are_two_findings_a_report_can_tell_apart(run_que
     discriminator has to reach the record and not only the ``DISTINCT`` key.
     """
     rows = [
-        (*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, MYFAKECA2_ROOTCA_ID),
-        (*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, MYFAKECA2_AIACA_ID),
+        (
+            *CONFIGURE_ROW[:5],
+            CERT_PUBLISHERS_SID,
+            MYFAKECA2_ROOTCA_ID,
+            0,
+            1,
+            CERT_PUBLISHERS_SID,
+            MYFAKECA2_ROOTCA_ID,
+        ),
+        (
+            *CONFIGURE_ROW[:5],
+            CERT_PUBLISHERS_SID,
+            MYFAKECA2_AIACA_ID,
+            0,
+            1,
+            CERT_PUBLISHERS_SID,
+            MYFAKECA2_AIACA_ID,
+        ),
     ]
 
     _, sink, _ = run_query_class(RBCDQuery, [], rows)
@@ -119,7 +192,11 @@ def test_a_null_object_id_is_omitted_not_written_as_the_word_none(run_query_clas
     """One live node carries no ``objectid``. ``str(None)`` in a report column is
     worse than an absent one — the defect ``test_queries_acl.py`` guards against
     for ``domain``."""
-    _, sink, _ = run_query_class(RBCDQuery, [], [(*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, None)])
+    _, sink, _ = run_query_class(
+        RBCDQuery,
+        [],
+        [(*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, None, 0, 1, CERT_PUBLISHERS_SID, None)],
+    )
 
     (finding,) = sink.all()
     assert finding.extra == {
@@ -127,6 +204,10 @@ def test_a_null_object_id_is_omitted_not_written_as_the_word_none(run_query_clas
         "relation": "GenericAll",
         "relations": ["GenericAll"],
         "severity_basis": "write_primitive_only",
+        # Wave C path shape. This pattern is a SINGLE hop, so the depth is 1 by
+        # construction and the hop endpoints ARE the pair's own SIDs — no
+        # separate hop columns are recorded here, only the measured depth.
+        "max_path_length": 1,
     }
     assert "target_objectid" not in finding.extra
 
@@ -135,7 +216,11 @@ def test_a_non_string_object_id_still_reaches_the_reports(run_query_class):
     """``objectid`` is attacker-controlled AD data of unpromised type, exactly
     like ``name``; every report field is a string, so it is coerced here rather
     than at write time."""
-    _, sink, _ = run_query_class(RBCDQuery, [], [(*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, 4242)])
+    _, sink, _ = run_query_class(
+        RBCDQuery,
+        [],
+        [(*CONFIGURE_ROW[:5], CERT_PUBLISHERS_SID, 4242, 0, 1, CERT_PUBLISHERS_SID, 4242)],
+    )
 
     assert sink.all()[0].extra["target_objectid"] == "4242"
 
@@ -342,9 +427,23 @@ def configure_row(
     n_owned: object = None,
     m_objectid: object = CERT_PUBLISHERS_SID,
     n_objectid: object = EXTCA01_SID,
+    hop_index: object = 0,
+    path_length: object = 1,
 ) -> tuple[object, ...]:
-    """A row shaped exactly as the can-configure statement's 7-column RETURN."""
-    return (m_name, n_name, m_owned, n_owned, relation, m_objectid, n_objectid)
+    """A row shaped exactly as the can-configure statement's 11-column RETURN."""
+    return (
+        m_name,
+        n_name,
+        m_owned,
+        n_owned,
+        relation,
+        m_objectid,
+        n_objectid,
+        hop_index,
+        path_length,
+        m_objectid,
+        n_objectid,
+    )
 
 
 @pytest.mark.parametrize("edge", ["OwnsRaw", "WriteOwnerRaw"])

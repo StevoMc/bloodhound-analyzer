@@ -27,6 +27,7 @@ from typing import Any
 from queries._registry import register_query
 from queries.base import BaseQuery
 from queries.constants import _is_tier0
+from utils.chains import path_shape
 from utils.colors import C
 from utils.formatting import admincount_owned_flags, flag_is_set, print_relationship_row
 
@@ -123,7 +124,12 @@ class _ReadSecretQuery(BaseQuery):
     #: Arity of this subclass's ``RETURN`` clause; a row shorter than this is
     #: skipped rather than indexed off the end. Raised by the one subclass whose
     #: statement projects an extra column.
-    MIN_COLUMNS: int = 7
+    MIN_COLUMNS: int = 11
+    #: Column holding ``labels(g)``, or ``None`` for a statement that projects
+    #: none. An explicit index, not the old ``len(row) > 7`` guess: the hop
+    #: columns made the row longer than 7 for EVERY subclass, so the guess would
+    #: have handed ``hop_index`` to the reader-tier classifier.
+    LABELS_COLUMN: int | None = None
 
     @classmethod
     def _severity_for(cls, labels: object) -> tuple[str, str]:
@@ -152,6 +158,7 @@ class _ReadSecretQuery(BaseQuery):
         # every edge one at a time under utils.neo4j's ``list(cursor)`` fallback.
         g_name, u_name, rel_type = row[0], row[1], row[2]
         admincount, g_owned, u_owned, u_objectid = row[3], row[4], row[5], row[6]
+        hop_index, path_length, hop_source, hop_target = row[7], row[8], row[9], row[10]
         if g_name is None or u_name is None or rel_type is None:
             # Unreachable from the server: the two IS NOT NULL clauses drop the
             # live null-named nodes. Raised rather than returned so a driver that
@@ -162,8 +169,24 @@ class _ReadSecretQuery(BaseQuery):
         target_flags = admincount_owned_flags(admincount, u_owned)
         # ``MIN_COLUMNS`` guarantees the label column for the subclass that
         # projects one; the guard is for the two that do not.
-        severity, reader_type = self._severity_for(row[7] if len(row) > 7 else None)
+        column = self.LABELS_COLUMN
+        labels = row[column] if column is not None and len(row) > column else None
+        severity, reader_type = self._severity_for(labels)
         extra = _edge_extra(rel_type, admincount, u_objectid)
+        # Additive: ``relation`` and ``target_objectid`` — the two fingerprint
+        # inputs this query supplies — keep their values, so every identity is
+        # byte-identical to the pre-Wave-C one.
+        extra.update(
+            path_shape(
+                query=self.query_name,
+                source=str(g_name),
+                target=str(u_name),
+                hop_index=hop_index,
+                path_length=path_length,
+                hop_source=hop_source,
+                hop_target=hop_target,
+            )
+        )
         # Why this row got the tier it got, so an operator triaging a demoted
         # gMSA read can audit the decision instead of re-deriving it. The slug
         # is the shared, low-cardinality vocabulary every context-modulated
@@ -202,8 +225,9 @@ class ReadGMSAPasswordQuery(_ReadSecretQuery):
     title = "gMSA Password Readers"
     EDGE = "ReadGMSAPassword"
     LABEL = "[!] CRITICAL gMSA password read"
-    #: The eighth column is ``labels(g)`` — the reader type the tier keys on.
-    MIN_COLUMNS = 8
+    #: The twelfth column is ``labels(g)`` — the reader type the tier keys on.
+    MIN_COLUMNS = 12
+    LABELS_COLUMN = 11
 
     @classmethod
     def _severity_for(cls, labels: object) -> tuple[str, str]:
@@ -231,8 +255,10 @@ class ReadGMSAPasswordQuery(_ReadSecretQuery):
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
         AND NOT ({_TIER0_SOURCE})
-        UNWIND r as rr
-        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,labels(g)
+        UNWIND range(0, size(r) - 1) AS i
+        WITH g, u, r[i] AS rr, i AS hop_index, size(r) AS path_length
+        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,
+               hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid,labels(g)
         """
         self._scan(query)
 
@@ -253,8 +279,10 @@ class SyncLAPSPasswordQuery(_ReadSecretQuery):
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
         AND NOT ({_TIER0_SOURCE})
-        UNWIND r as rr
-        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid
+        UNWIND range(0, size(r) - 1) AS i
+        WITH g, u, r[i] AS rr, i AS hop_index, size(r) AS path_length
+        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,
+               hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid
         """
         self._scan(query)
 
@@ -275,7 +303,9 @@ class DumpSMSAPasswordQuery(_ReadSecretQuery):
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
         AND NOT ({_TIER0_SOURCE})
-        UNWIND r as rr
-        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid
+        UNWIND range(0, size(r) - 1) AS i
+        WITH g, u, r[i] AS rr, i AS hop_index, size(r) AS path_length
+        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,
+               hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid
         """
         self._scan(query)

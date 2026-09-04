@@ -179,6 +179,16 @@ class SarifReporter(Reporter):
                 }
             ],
         }
+        # ``README.md`` has claimed since the severity_basis wave that the slug
+        # "appears in report.json / report.html / the SARIF properties". It did
+        # not: SARIF emitted no per-result property bag at all, so a consumer
+        # comparing two domains saw the same detection at two tiers with no
+        # recorded reason — the exact false-arbitrariness the slug exists to
+        # close. The whole point of the vocabulary is that it is closed,
+        # low-cardinality and carries no AD-derived value, so it is safe here.
+        basis = (f.extra or {}).get("severity_basis")
+        if isinstance(basis, str) and basis:
+            result["properties"] = {"severity_basis": basis}
         state = _BASELINE_STATES.get(report.baseline_state(f))
         if state is not None:
             result["baselineState"] = state

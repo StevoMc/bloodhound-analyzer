@@ -207,6 +207,30 @@ when the run produced it — so a consumer written against v5 today stays valid:
 read the blocks you know, tolerate the ones you do not, and never read an absent
 block as an error or as a zero.
 
+The three analysis blocks emitted under that rule today:
+
+- **`chains`** — attack paths stitched client-side from the per-hop shape the
+  path queries now record (`extra.hop_index`, `path_length`,
+  `hop_source_objectid`, `hop_target_objectid`). Nodes are joined on
+  **`objectid` only** — an AD display name is forgeable and is not unique on a
+  real graph. Enumeration is bounded (depth, chain count, total expansions, all
+  published in the block's `bounds`); hitting any bound sets **`partial: true`**,
+  which every human format states out loud. A partial walk has not proved there
+  are no further chains.
+- **`principals`** — the per-principal roll-up behind "Fix first": one row per
+  source `objectid` with its finding count, worst severity, chain count,
+  `reaches_tier0` and the queries that named it.
+- **`remediation`** — static per-query fix guidance, restricted to the queries
+  that **produced findings** (not to every query that ran: on a 278-finding
+  sample that is 20 of 25 entries, and a query that came back clean contributes
+  none). It is never templated with AD data: `queries/remediation.py`
+  contains no f-string and no `.format`, pinned by an AST test, and its
+  references name a document rather than linking to one.
+
+`report.md`/`report.txt`/`report.html` render these as "Attack paths", "Fix
+first" and "Remediation"; the rendered chain and principal lists are capped,
+and the full sets are always in `report.json`.
+
 ### Migration — v3→v4 (per-query telemetry)
 
 `report.json`'s `schema_version` is now **4**. What changed:

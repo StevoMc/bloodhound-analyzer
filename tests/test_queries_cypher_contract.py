@@ -8,7 +8,9 @@ scope at all. Nothing else in the suite reads the generated statement, so a
 regression there is invisible. A fifth pairing lives here for the same reason:
 each statement's ``RETURN`` arity against the ``min_columns`` its own
 ``process_rows`` call is given, which decides whether a short row is announced
-or silently dropped.
+or silently dropped. That fifth sweep alone runs wider than batch D — it also
+covers the Wave C path-shape modules (``ALL_PATH_SHAPE``), whose ``min_columns``
+nothing else pairs with their own RETURN.
 
 All measurements quoted below come from the live BloodHound CE instance
 (1520 nodes, 5 domains including CHILD.WRAITH.CORP), 2026-08-29.
@@ -25,7 +27,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from queries.acl_analysis import ACLAnalysisQuery
-from queries.adcs import ADCSEscalationQuery
+from queries.adcs import ADCSControlQuery, ADCSEscalationQuery
 from queries.base import BaseQuery
 from queries.dcsync import DCSyncQuery
 from queries.domain_admins import DomainAdminsQuery
@@ -51,6 +53,22 @@ ALL_BATCH_D = [
     MissingLAPSQuery,
     KrbtgtPasswordQuery,
     UnconstrainedDelegationQuery,
+]
+
+#: The path-shape modules, which the batch-D list above never covered. Wave C
+#: appended four per-hop columns to each of their RETURN clauses and moved every
+#: ``min_columns`` with them, and measured afterwards: all four numbers survived
+#: being lowered, and read_secret's three survived being RAISED past their own
+#: arity — which is the worse direction, because ``process_rows`` then SKIPS
+#: every healthy row and the run still reports complete and exits 0.
+ALL_PATH_SHAPE = [
+    ADCSEscalationQuery,
+    ADCSControlQuery,
+    LAPSQuery,
+    RBCDQuery,
+    ReadGMSAPasswordQuery,
+    SyncLAPSPasswordQuery,
+    DumpSMSAPasswordQuery,
 ]
 
 
@@ -433,10 +451,17 @@ EXPECTED_MIN_COLUMNS: dict[str, list[int]] = {
     "MissingLAPSQuery": [4],
     "KrbtgtPasswordQuery": [3],
     "UnconstrainedDelegationQuery": [4, 4, 4],  # users, DCs, non-DC computers
+    "ADCSEscalationQuery": [12],
+    "ADCSControlQuery": [7],
+    "LAPSQuery": [10],
+    "RBCDQuery": [6, 11],  # abuse, can-configure
+    "ReadGMSAPasswordQuery": [12],  # the twelfth column is ``labels(g)``
+    "SyncLAPSPasswordQuery": [11],
+    "DumpSMSAPasswordQuery": [11],
 }
 
 
-@pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
+@pytest.mark.parametrize("query_cls", ALL_BATCH_D + ALL_PATH_SHAPE, ids=lambda c: c.__name__)
 def test_min_columns_matches_the_arity_of_its_own_statement(query_cls: type[BaseQuery]) -> None:
     """``min_columns`` is the one number that decides *how* a short row is lost.
 

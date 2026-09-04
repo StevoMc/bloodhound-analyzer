@@ -55,6 +55,7 @@ from functools import partial
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
 from queries.constants import _is_tier0
+from utils.chains import HOPS, MAX_PATH_LENGTH
 from utils.colors import C
 from utils.formatting import (
     admincount_owned_flags,
@@ -68,6 +69,11 @@ from utils.formatting import (
 # is already Tier-0 owns the domain, so its ESC edge is tautological — this
 # drops it and keeps only genuine low-privilege ESC attackers.
 _TIER0_SOURCE = _is_tier0("g")
+
+# Most hop endpoint pairs one per-principal roll-up renders. A principal with a
+# wide ESC surface would otherwise put an unbounded list into every report
+# format; the chain walk has its own bounds and does not need all of them.
+_MAX_ROLLUP_HOPS = 64
 
 
 def _edge_extra(
@@ -179,6 +185,48 @@ class _EscalationAccumulator:
     target_owned: bool = False
     edges: list[dict[str, object]] = field(default_factory=list)
     _seen_edges: set[tuple[str, str]] = field(default_factory=set)
+    max_path_length: int = 0
+    _seen_hops: set[tuple[str, str, str]] = field(default_factory=set)
+
+    def add_hop(
+        self,
+        rel_type: object,
+        path_length: object,
+        hop_source: object,
+        hop_target: object,
+    ) -> None:
+        """Record one hop's endpoints and how deep the path it came from was.
+
+        A per-principal roll-up spans many hops, so it carries no single
+        ``hop_index``; it carries the deduplicated endpoint list instead, which
+        is what ``utils.chains`` needs to see the INTERMEDIATE principals of a
+        multi-hop ESC chain (P -[ADCSESC13]-> Group -[ADCSESC1]-> Domain).
+        """
+        if isinstance(path_length, int) and not isinstance(path_length, bool):
+            self.max_path_length = max(self.max_path_length, path_length)
+        if hop_source is None or hop_target is None:
+            return
+        # A set, not a capped list: the escalation statement carries no ORDER BY,
+        # so "the first 64 rows" is whatever order the server happened to send —
+        # which churns between runs and would show as phantom ``--diff`` noise.
+        # Bounded by the number of DISTINCT ESC edges in the graph (91 on the
+        # reference forest), not by the path count the var-length walk produces.
+        self._seen_hops.add((str(hop_source), str(hop_target), str(rel_type)))
+
+    @property
+    def hops(self) -> list[dict[str, object]]:
+        """The hop endpoints, deterministically ordered and capped.
+
+        Sorted before the cut so the retained 64 are the SAME 64 on every run
+        over the same graph; the cap itself is unchanged — a principal with a
+        wide ESC surface must not put an unbounded list into every report
+        format, and the chain walk has its own bounds and does not need all of
+        them.
+        """
+        return [
+            {"source_objectid": source, "target_objectid": target, "relation": relation}
+            for source, target, relation in sorted(self._seen_hops)[:_MAX_ROLLUP_HOPS]
+        ]
 
     def add(
         self,
@@ -254,8 +302,10 @@ class ADCSEscalationQuery(_ADCSQuery):
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
         AND NOT ({_TIER0_SOURCE})
-        UNWIND r as rr
-        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,g.objectid
+        UNWIND range(0, size(r) - 1) AS i
+        WITH g, u, r[i] AS rr, i AS hop_index, size(r) AS path_length
+        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,g.objectid,
+               hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid
         """
         principals: dict[str, _EscalationAccumulator] = {}
         order: list[str] = []
@@ -265,6 +315,7 @@ class ADCSEscalationQuery(_ADCSQuery):
             g_name, u_name, rel_type = row[0], row[1], row[2]
             admincount, g_owned, u_owned = row[3], row[4], row[5]
             u_objectid, g_objectid = row[6], row[7]
+            path_length, hop_source, hop_target = row[9], row[10], row[11]
             if g_name is None or u_name is None or rel_type is None:
                 raise ValueError("ADCS escalation edge with a null principal or relationship type")
             # Accumulate per SID, falling back to the name only when the row
@@ -277,11 +328,12 @@ class ADCSEscalationQuery(_ADCSQuery):
                 principals[key] = acc
                 order.append(key)
             acc.add(rel_type, u_name, admincount, u_owned, u_objectid)
+            acc.add_hop(rel_type, path_length, hop_source, hop_target)
 
         self.process_rows(
             self.run_query(query),
             handler,
-            min_columns=8,
+            min_columns=12,
             context=f"{self.query_name} row",
             # The handler only accumulates — it prints nothing — so the row cap
             # and its "N of M rows printed" notice would describe a screen on
@@ -320,6 +372,15 @@ class ADCSEscalationQuery(_ADCSQuery):
             "target_count": len(acc.targets),
             "remediation": self.REMEDIATION,
         }
+        # Path shape for a roll-up: it spans several hops, so it reports the
+        # deepest path it saw and the endpoint pairs, not one hop's index.
+        # Additive — ``objectid`` (this query's fingerprint basis) is untouched.
+        if acc.max_path_length:
+            extra[MAX_PATH_LENGTH] = acc.max_path_length
+        # Bound to a local: ``hops`` sorts and caps on every read now.
+        hops = acc.hops
+        if hops:
+            extra[HOPS] = hops
         if acc.g_objectid is not None:
             # SOURCE sid: drives the fingerprint (Finding.fingerprint prefers
             # extra['objectid']), so a rename of the principal — or a second

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from utils.chains import CHAIN_PREVIEW, Chain, chain_prose
 from utils.findings import (
     DELTA_FIXED_PREVIEW,
     FIXED_WITHHELD_NOTE,
@@ -15,6 +16,7 @@ from utils.findings import (
     finding_marks,
     scope_prose,
 )
+from utils.principals import PRINCIPAL_PREVIEW
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -184,6 +186,70 @@ def _meta_block(report: ReportSummary) -> list[str]:
     return out
 
 
+def _chain_lines(index: int, chain: Chain) -> list[str]:
+    """One numbered chain and its hops, every AD value flattened to one line."""
+    lines = [
+        f"  {index}. {_one_line(chain.hops[0].source_name or chain.source)} "
+        f"[{_one_line(chain.source)}] -> Tier-0 in {chain.length} hop(s)"
+    ]
+    lines.extend(
+        f"     {position}. {_one_line(hop.source)} --{_one_line(hop.relation)}--> "
+        f"{_one_line(hop.target)} ({_one_line(hop.target_name)}; {_one_line(hop.query)})"
+        for position, hop in enumerate(chain.hops, start=1)
+    )
+    return lines
+
+
+def _chains_block(report: ReportSummary) -> list[str]:
+    chains = report.chains
+    if chains is None or not chains.chains:
+        return []
+    lines = ["Attack paths", "-" * 60, "  " + _one_line(chain_prose(chains))]
+    for index, chain in enumerate(chains.chains[:CHAIN_PREVIEW], start=1):
+        lines.extend(_chain_lines(index, chain))
+    if len(chains.chains) > CHAIN_PREVIEW:
+        lines.append(
+            f"  ... and {len(chains.chains) - CHAIN_PREVIEW} more (every chain is in report.json)"
+        )
+    lines.append("")
+    return lines
+
+
+def _principals_block(report: ReportSummary) -> list[str]:
+    principals = report.principals
+    if not principals:
+        return []
+    lines = [f"Fix first ({len(principals)} principal(s))", "-" * 60]
+    for p in principals[:PRINCIPAL_PREVIEW]:
+        lines.append(
+            f"  [{_one_line(p.max_severity)}] {_one_line(p.name)} "
+            f"[{_one_line(p.objectid)}] | findings={p.findings} | chains={p.chains} "
+            f"| tier0={'yes' if p.reaches_tier0 else 'no'} "
+            f"| {join_stripped(p.queries, transform=_one_line)}"
+        )
+    if len(principals) > PRINCIPAL_PREVIEW:
+        lines.append(f"  ... and {len(principals) - PRINCIPAL_PREVIEW} more")
+    lines.append("")
+    return lines
+
+
+def _remediation_block(report: ReportSummary) -> list[str]:
+    """Per-query fix guidance. Static text, never templated with AD data."""
+    if not report.remediation:
+        return []
+    # Leading blank line, not a trailing one after the findings list: a report
+    # without remediation must stay byte-identical to the pre-Wave-C artifact.
+    lines = ["", "Remediation", "-" * 60]
+    for query, entry in sorted(report.remediation.items()):
+        lines.append(f"  {_one_line(query)}: {_one_line(entry.summary)}")
+        lines.extend(
+            f"     {position}. {_one_line(step)}" for position, step in enumerate(entry.steps, 1)
+        )
+        lines.extend(f"     see: {_one_line(ref)}" for ref in entry.references)
+    lines.append("")
+    return lines
+
+
 class TxtReporter(Reporter):
     """Write a plain-text artifact.
 
@@ -231,6 +297,8 @@ class TxtReporter(Reporter):
         ]
         lines.extend(_errors_block(report))
         lines.extend(_delta_block(report))
+        lines.extend(_chains_block(report))
+        lines.extend(_principals_block(report))
         lines.extend(_meta_block(report))
         lines.append("Summary")
         lines.append("-" * 60)
@@ -259,4 +327,5 @@ class TxtReporter(Reporter):
                     f"({len(items)} finding(s))"
                 )
                 lines.extend(_format_finding_line(f, finding_marks(report, f)) for f in items)
+        lines.extend(_remediation_block(report))
         return "\n".join(lines) + "\n"
