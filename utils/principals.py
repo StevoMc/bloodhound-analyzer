@@ -76,7 +76,7 @@ class _Accumulator:
             self.queries.append(finding.query)
 
 
-def _source_objectid(finding: Finding) -> str:
+def source_objectid(finding: Finding) -> str:
     """The acting principal's SID, in the order the fingerprint prefers it.
 
     ``objectid`` is the one-per-principal regime's SOURCE sid (``adcs_escalation``
@@ -116,7 +116,7 @@ def roll_up(
     chain_counts = chains.counts_by_source() if chains is not None else {}
     accumulators: dict[str, _Accumulator] = {}
     for finding in findings:
-        objectid = _source_objectid(finding)
+        objectid = source_objectid(finding)
         if not objectid:
             continue
         accumulator = accumulators.get(objectid)

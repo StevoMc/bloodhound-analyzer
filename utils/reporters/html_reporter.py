@@ -31,7 +31,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from utils.chains import CHAIN_PREVIEW, Chain, chain_prose
+from utils.chains import CHAIN_PREVIEW, HOP_SOURCE, HOP_TARGET, Chain, chain_prose
 from utils.findings import (
     DELTA_FIXED_PREVIEW,
     FIXED_WITHHELD_NOTE,
@@ -44,7 +44,8 @@ from utils.findings import (
     finding_marks,
     scope_prose,
 )
-from utils.principals import PRINCIPAL_PREVIEW
+from utils.graph import GraphProjection, graph_prose, project
+from utils.principals import PRINCIPAL_PREVIEW, source_objectid
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -52,6 +53,7 @@ from utils.reporters.base import (
     json_safe,
     strip_ansi,
 )
+from utils.risk import RiskScore, risk_prose
 
 # ---------------------------------------------------------------------------
 # Inline assets — loaded from sibling data files so they can be edited (and
@@ -63,6 +65,7 @@ from utils.reporters.base import (
 _ASSETS = importlib.resources.files("utils.reporters").joinpath("assets")
 _CSS = _ASSETS.joinpath("report.css").read_text(encoding="utf-8")
 _JS = _ASSETS.joinpath("report.js").read_text(encoding="utf-8")
+_GRAPH_JS = _ASSETS.joinpath("graph.js").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +234,9 @@ def _toolbar(report: ReportSummary) -> str:
         "<button class='btn' id='copy-json' type='button' "
         "title='Copy currently visible findings as JSON'>Copy JSON</button>"
         "<span id='result-count' class='muted-small' aria-live='polite'></span>"
+        "<button class='btn' id='view-toggle' type='button' "
+        "title='Switch between the executive summary and the full analyst view'>"
+        "View</button>"
         "<button class='btn' id='width-toggle' type='button'>Layout</button>"
         "<button class='btn' id='theme-toggle' type='button'>Theme</button>"
         "</div></div></header>"
@@ -246,6 +252,30 @@ _TIER_CARDS: tuple[tuple[str, str, str], ...] = (
     ("low", "low", "Low findings"),
     ("info", "info", "Informational findings"),
 )
+
+
+# Grade -> the card class that colours it. A/B reuse the "info" (blue) card
+# and D/F the critical/high ones, so the hero needs no palette of its own.
+_GRADE_SHORT: dict[str, str] = {"A": "info", "B": "info", "C": "med", "D": "high", "F": "crit"}
+
+
+def _risk_hero(risk: RiskScore | None) -> str:
+    """The grade, as the first thing on the page.
+
+    Rendered only when a score was computed: an absent measurement must not
+    render as an A, exactly as an absent ``chains`` block must not read as "no
+    attack paths exist".
+    """
+    if risk is None:
+        return ""
+    headline, detail = risk_prose(risk)
+    return (
+        f"<section class='risk-hero {_GRADE_SHORT.get(risk.grade, 'med')}' "
+        "aria-labelledby='risk-h'>"
+        f"<div class='grade' aria-hidden='true'>{_esc(risk.grade)}</div>"
+        f"<div><h2 id='risk-h'>{_esc(headline)}</h2>"
+        f"<p class='muted-small'>{_esc(detail)}</p></div></section>"
+    )
 
 
 def _hero(report: ReportSummary) -> str:
@@ -277,6 +307,7 @@ def _hero(report: ReportSummary) -> str:
     with_hits = sum(1 for r in report.queries if r.count)
     return (
         "<h1>Findings overview</h1>"
+        f"{_risk_hero(report.risk)}"
         "<p class='subtitle'>"
         f"{lead} and {report.info_total} "
         f"informational findings across {with_hits} "
@@ -509,6 +540,138 @@ def _remediation_section(report: ReportSummary) -> str:
     )
 
 
+def _narrative(report: ReportSummary) -> str:
+    """The executive paragraph, templated from COUNTS ONLY.
+
+    Not one Active Directory string reaches this text, and that is a rule
+    rather than a preference: generated prose is the one place in the document
+    where a reader stops expecting attacker-controlled content, so a principal
+    name interpolated here would be a new sink in the calmest part of the page.
+    Names belong in the tables, where every cell goes through ``_esc``.
+    """
+    totals = report.severity_totals()
+    lines = [
+        f"This run recorded {report.total_findings} finding(s): {totals['critical']} critical, "
+        f"{totals['high']} high, {totals['medium']} medium, {totals['low']} low and "
+        f"{totals['info']} informational, across "
+        f"{sum(1 for r in report.queries if r.count)} quer(y/ies) that produced hits."
+    ]
+    chains = report.chains
+    if chains is not None:
+        reaching = sum(1 for p in report.principals if p.reaches_tier0)
+        lines.append(
+            f"{len(chains.chains)} attack path(s) were enumerated over "
+            f"{chains.node_count} principal(s) joined on objectid; {reaching} of the "
+            f"{len(report.principals)} principal(s) a finding names reach a Tier-0 asset."
+        )
+    if report.principals:
+        shown = min(PRINCIPAL_PREVIEW, len(report.principals))
+        covered = sum(p.findings for p in report.principals[:shown])
+        lines.append(
+            f"The {shown} object(s) at the top of \u201cFix first\u201d account for "
+            f"{covered} of those finding(s)."
+        )
+    if report.remediation:
+        lines.append(
+            f"{len(report.remediation)} remediation entr(y/ies) cover the queries that "
+            "produced findings; every one of them is static text, never templated "
+            "with directory data."
+        )
+    body = "".join(f"<p>{_esc(line)}</p>" for line in lines)
+    return (
+        "<section class='panel' data-view-only='exec' aria-labelledby='narrative-h'>"
+        "<header><h2 id='narrative-h'>What this run found</h2></header>"
+        f"<div class='body narrative'>{body}</div></section>"
+    )
+
+
+def _exposed_section(report: ReportSummary) -> str:
+    """The Tier-0 assets the most enumerated paths end at.
+
+    The executive view's one AD-derived table, so every cell goes through
+    ``_esc`` exactly as the chain ladder's do.
+    """
+    chains = report.chains
+    if chains is None:
+        return ""
+    exposed = chains.most_exposed()
+    if not exposed:
+        return ""
+    rows = "".join(
+        f"<tr><td data-label='Asset'>{_esc(t.name)}</td>"
+        f"<td data-label='objectid'><code>{_esc(t.objectid)}</code></td>"
+        f"<td class='num' data-label='Paths'>{t.chains}</td>"
+        f"<td class='num' data-label='Distinct starts'>{t.sources}</td></tr>"
+        for t in exposed
+    )
+    return (
+        "<section class='panel' data-view-only='exec' aria-labelledby='exposed-h'>"
+        "<header><h2 id='exposed-h'>Most exposed Tier-0 assets</h2>"
+        f"<span class='spacer'></span><small class='muted-small'>{len(exposed)}</small></header>"
+        "<div class='table-wrap body'><table class='findings'>"
+        "<thead><tr><th scope='col'>Asset</th><th scope='col'>objectid</th>"
+        "<th scope='col' class='num'>Paths ending here</th>"
+        "<th scope='col' class='num'>Distinct starting principals</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table></div></section>"
+    )
+
+
+# Static legend text. Every token here is authored by this file, never by the
+# directory, so it is the one place in the graph panel with no escaping to do.
+_GRAPH_LEGEND: tuple[tuple[str, str], ...] = (
+    ("crit", "critical"),
+    ("high", "high"),
+    ("med", "medium"),
+    ("low", "low"),
+    ("info", "info"),
+)
+
+
+def _graph_section(graph: GraphProjection) -> str:
+    """The offline attack graph: an empty frame the inlined script fills in.
+
+    Nothing here is drawn server-side, but the two sentences that matter are:
+    how much of the graph is on screen, and what to do when JavaScript is off.
+    A truncation an operator can only discover by counting pixels is the same
+    false assurance a silently capped finding list would be.
+
+    ``analyst``-only, and that is an interaction fix rather than a taste call:
+    a node click writes "the tables below now show only findings that name it"
+    and the tables it filters are ``section.panel.query``, which the executive
+    view hides. Rendered in the default view the graph promised a change no
+    reader could see.
+    """
+    if not graph.nodes:
+        return ""
+    legend = "".join(
+        f"<span class='chip {short} static'>{label}</span>" for short, label in _GRAPH_LEGEND
+    )
+    return (
+        "<section class='panel' id='graph-panel' data-view-only='analyst' "
+        "aria-labelledby='graph-h'>"
+        "<header><h2 id='graph-h'>Attack graph</h2><span class='spacer'></span>"
+        "<button class='btn' id='graph-reset' type='button'>Clear selection</button>"
+        f"<small class='muted-small'>{len(graph.nodes)}</small></header>"
+        "<div class='body'>"
+        f"<p class='{'banner bad' if graph.truncated else 'muted-small'}'>"
+        f"{_esc(graph_prose(graph))}</p>"
+        f"<div class='graph-legend'>{legend}"
+        "<span class='chip static'>ring = Tier-0 target</span>"
+        "<span class='chip static'>square = owned</span></div>"
+        "<div class='graph-wrap'>"
+        "<canvas id='graph-canvas' aria-hidden='true'></canvas>"
+        "<svg id='graph-svg' role='img' "
+        "aria-label='Attack graph; the same nodes and edges are listed in the tables below'>"
+        "</svg></div>"
+        "<p class='muted-small' id='graph-detail' aria-live='polite'>"
+        "Click a node to show only the findings that name it.</p>"
+        "<noscript><div class='noscript-banner'>The attack graph needs JavaScript. "
+        "Every node and edge it would draw is already listed in the tables below."
+        "</div></noscript>"
+        "</div></section>"
+    )
+
+
 def _delta_banner(report: ReportSummary) -> str:
     """Third banner: what changed since ``--baseline``, and what was suppressed.
 
@@ -653,7 +816,7 @@ def _meta_section(report: ReportSummary) -> str:
         "<span class='lbl'>run time</span></span>"
     )
     return (
-        "<section class='panel' aria-labelledby='meta-h'>"
+        "<section class='panel' data-view-only='analyst' aria-labelledby='meta-h'>"
         f"<header><h2 id='meta-h'>Run metadata</h2>{hero}</header>"
         "<div class='body meta-card'><div class='clusters'>"
         f"{timing}{connection}{environment}"
@@ -665,7 +828,7 @@ def _meta_section(report: ReportSummary) -> str:
 def _summary_section(report: ReportSummary) -> str:
     if not report.queries:
         return (
-            "<section class='panel'><header><h2>Summary</h2></header>"
+            "<section class='panel' data-view-only='analyst'><header><h2>Summary</h2></header>"
             "<div class='empty body'>No findings recorded.</div></section>"
         )
     top = max((r.count for r in report.queries), default=1) or 1
@@ -707,7 +870,7 @@ def _summary_section(report: ReportSummary) -> str:
         for _tier, _short, label in _TIER_CARDS
     )
     return (
-        "<section class='panel' aria-labelledby='summary-h'>"
+        "<section class='panel' data-view-only='analyst' aria-labelledby='summary-h'>"
         "<header><h2 id='summary-h'>Summary</h2>"
         "<span class='spacer'></span>"
         "<small class='muted-small'>Click a column header to sort</small>"
@@ -726,6 +889,36 @@ def _summary_section(report: ReportSummary) -> str:
         f"<tbody>{body}</tbody>"
         "</table></div></section>"
     )
+
+
+def _objectid(value: object) -> str:
+    """One ``extra`` objectid, coerced exactly as :mod:`utils.chains` coerces it
+    before drawing a node from it — never ``"None"``."""
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else str(value)
+
+
+def _row_objectids(f: Finding) -> tuple[str, str]:
+    """The two objectids a finding names, for the graph's click-to-filter.
+
+    A per-hop row's identity is its OWN hop, not the path's endpoints. The
+    graph draws a node per hop endpoint, but on hop 1 of a 3-hop rbcd path
+    neither ``source_objectid`` nor ``target_objectid`` is present at all, so
+    reading only those left every intermediate principal drawn and unclickable
+    — 29,394 three-hop and 3,204 two-hop rows of the reference forest.
+
+    The fallback is read through ``utils.principals.source_objectid`` rather
+    than re-derived here: the graph, the roll-up and this attribute must agree
+    on which SID is the acting principal, or clicking a node would hide the
+    very rows it drew. Both hop ends are required together for the same reason
+    — one alone draws no edge, so it draws no node either.
+    """
+    extra = f.extra or {}
+    hop_source, hop_target = _objectid(extra.get(HOP_SOURCE)), _objectid(extra.get(HOP_TARGET))
+    if hop_source and hop_target:
+        return hop_source, hop_target
+    return source_objectid(f), _objectid(extra.get("target_objectid"))
 
 
 def _findings_section(report: ReportSummary) -> str:
@@ -765,8 +958,10 @@ def _findings_section(report: ReportSummary) -> str:
                 if show_state
                 else ""
             )
+            source_id, target_id = _row_objectids(f)
             rows.append(
                 f"<tr data-sev='{_esc(f.severity)}' data-search='{blob}' "
+                f"data-source-id='{_esc(source_id)}' data-target-id='{_esc(target_id)}' "
                 f"data-finding-key='{fkey}' data-finding-index='{position}'>"
                 f"<td data-label='Severity' data-sort='{_esc(f.severity)}'>"
                 f"<span class='sev {_sev_class(f.severity)}'>"
@@ -787,7 +982,7 @@ def _findings_section(report: ReportSummary) -> str:
             )
         body = "\n".join(rows)
         parts.append(
-            f"<section class='panel query' id='q-{_esc(query)}' "
+            f"<section class='panel query' data-view-only='analyst' id='q-{_esc(query)}' "
             f"data-query='{_esc(query)}' role='region' "
             f"aria-labelledby='qh-{_esc(query)}'>"
             "<details class='query-block' open>"
@@ -820,7 +1015,7 @@ def _findings_section(report: ReportSummary) -> str:
     return "\n".join(parts)
 
 
-def _data_payload(report: ReportSummary) -> str:
+def _data_payload(report: ReportSummary, graph: GraphProjection) -> str:
     """Embed the raw report (including meta) as JSON so power-users can
     inspect / re-process it from the browser console without re-fetching
     the ``report.json`` sidecar.
@@ -850,6 +1045,14 @@ def _data_payload(report: ReportSummary) -> str:
         payload["remediation"] = {
             name: entry.as_dict() for name, entry in sorted(report.remediation.items())
         }
+    if report.risk is not None:
+        payload["risk"] = report.risk.as_dict()
+    # The one payload key with no ``report.json`` counterpart: it is a drawing
+    # instruction, not a finding. Everything in it is re-projected from
+    # ``findings``, so a consumer that wants the graph rebuilds it from the
+    # data it already has rather than trusting a second copy.
+    if graph.nodes:
+        payload["graph"] = graph.as_dict()
     if report.meta is not None:
         payload["meta"] = report.meta.as_dict()
     return _safe_json(payload)
@@ -857,6 +1060,7 @@ def _data_payload(report: ReportSummary) -> str:
 
 def _render(report: ReportSummary) -> str:
     title = "BloodHound Analyzer Report"
+    graph = project(report)
     return (
         "<!doctype html>\n"
         "<html lang='en' data-theme='auto' data-width='compact'><head>"
@@ -875,6 +1079,9 @@ def _render(report: ReportSummary) -> str:
         f"{_hero(report)}"
         f"{_status_banner(report)}"
         f"{_delta_banner(report)}"
+        f"{_narrative(report)}"
+        f"{_exposed_section(report)}"
+        f"{_graph_section(graph)}"
         f"{_meta_section(report)}"
         f"{_summary_section(report)}"
         f"{_chains_section(report)}"
@@ -884,8 +1091,9 @@ def _render(report: ReportSummary) -> str:
         "</main>"
         "<div id='toast' class='toast' role='status' aria-live='polite'></div>"
         "<script type='application/json' id='bha-data'>"
-        f"{_data_payload(report)}</script>"
+        f"{_data_payload(report, graph)}</script>"
         f"<script>{_JS}</script>"
+        f"<script>{_GRAPH_JS}</script>"
         "</body></html>\n"
     )
 

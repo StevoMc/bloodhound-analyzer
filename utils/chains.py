@@ -74,6 +74,9 @@ MAX_EXPANSIONS = 50_000
 #: The full set is always in ``report.json``; a deliverable is not a dump.
 CHAIN_PREVIEW = 10
 
+#: Tier-0 assets named in the executive "most exposed" table.
+EXPOSED_PREVIEW = 5
+
 #: ``severity_basis`` slugs that identify a Tier-0 *target*. Kept as a frozenset
 #: of the closed vocabulary in ``queries/severity_basis.py`` rather than a
 #: substring test, so a future slug cannot opt itself in by spelling.
@@ -216,6 +219,16 @@ class Chain:
 
 
 @dataclass(frozen=True)
+class ExposedTarget:
+    """One Tier-0 asset, with how many enumerated chains end at it."""
+
+    objectid: str
+    name: str
+    chains: int
+    sources: int
+
+
+@dataclass(frozen=True)
 class Chains:
     """Every chain the bounded walk enumerated, plus what it cost.
 
@@ -230,6 +243,36 @@ class Chains:
     node_count: int = 0
     edge_count: int = 0
     expansions: int = 0
+
+    def most_exposed(self, *, limit: int = EXPOSED_PREVIEW) -> tuple[ExposedTarget, ...]:
+        """The Tier-0 assets the most enumerated paths end at, worst first.
+
+        The executive view's one AD-derived table: it answers "what are they
+        after" from the chains this run actually enumerated, rather than from a
+        tag. Keyed on the terminal objectid — a display name is forgeable and
+        two Tier-0 CA objects on the reference forest genuinely shared one.
+        """
+        counts: dict[str, int] = {}
+        sources: dict[str, set[str]] = {}
+        names: dict[str, str] = {}
+        for chain in self.chains:
+            terminal = chain.terminal
+            if not terminal:
+                continue
+            counts[terminal] = counts.get(terminal, 0) + 1
+            sources.setdefault(terminal, set()).add(chain.source)
+            if not names.get(terminal):
+                names[terminal] = chain.hops[-1].target_name
+        ranked = sorted(counts, key=lambda oid: (-counts[oid], -len(sources[oid]), oid))
+        return tuple(
+            ExposedTarget(
+                objectid=oid,
+                name=names.get(oid, ""),
+                chains=counts[oid],
+                sources=len(sources[oid]),
+            )
+            for oid in ranked[:limit]
+        )
 
     def counts_by_source(self) -> dict[str, int]:
         """How many enumerated chains each source objectid starts."""
@@ -312,23 +355,34 @@ def _edges_of(finding: Finding) -> list[ChainEdge]:
     ]
 
 
-def _adjacency(findings: Iterable[Finding]) -> tuple[dict[str, list[ChainEdge]], int]:
-    """``source objectid -> outgoing edges``, deduplicated and ordered.
+def edge_set(findings: Iterable[Finding]) -> tuple[ChainEdge, ...]:
+    """Every directed objectid edge these findings describe, deduplicated.
 
     Deduplicated on ``(source, target, relation, query)``: the per-hop rewrite
     emits one row per hop, so a pair reached by two paths that share an edge
     contributes that edge twice, and the walk would then enumerate the same
     chain repeatedly. Sorted so two runs over the same graph enumerate the same
-    chains in the same order.
+    chains — and draw the same picture — in the same order.
+
+    Public because :mod:`utils.graph` projects the same edges for the report's
+    offline diagram: two extractors reading the same ``extra`` keys would drift,
+    and a diagram that disagrees with the chain ladder beside it is worse than
+    no diagram.
     """
     seen: dict[tuple[str, str, str, str], ChainEdge] = {}
     for finding in findings:
         for edge in _edges_of(finding):
             seen.setdefault((edge.source, edge.target, edge.relation, edge.query), edge)
+    return tuple(seen[key] for key in sorted(seen))
+
+
+def _adjacency(findings: Iterable[Finding]) -> tuple[dict[str, list[ChainEdge]], int]:
+    """``source objectid -> outgoing edges``, deduplicated and ordered."""
+    edges = edge_set(findings)
     adjacency: dict[str, list[ChainEdge]] = {}
-    for key in sorted(seen):
-        adjacency.setdefault(key[0], []).append(seen[key])
-    return adjacency, len(seen)
+    for edge in edges:
+        adjacency.setdefault(edge.source, []).append(edge)
+    return adjacency, len(edges)
 
 
 def tier0_targets(findings: Iterable[Finding]) -> frozenset[str]:
