@@ -708,3 +708,44 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
 - **A hand-written fixture is not verification.** Property spellings cannot be verified offline; the
   test is a pin against a recorded live measurement and says so. Do not "strengthen" it with a second
   hand-written copy of the same guess.
+
+## Wave F (tool layer) — do not regress
+
+- **An interrupted sweep exits 130 and reports INCOMPLETE.** Ctrl-C returned 0 — a clean-looking
+  exit on the tool whose differentiator is that blindness is not cleanliness. `core` still does not
+  catch `BaseException`; `main` catches the interrupt and tells the analyzer (`record_interrupt`).
+  The fallback if the override ever fails is 3, never 0.
+- **Every registered query gets a SARIF rule, with `attempted` and `failed`.** A rules array built
+  from findings lets a clean run read as a missing check. `attempted` is derived from
+  `meta.attempted` (what the run reached), NOT from the counts table — the counts table skips
+  `stats`, which made SARIF claim `stats` never ran on every run. The orchestrator accepted that as
+  correct once; it was not.
+- **The screen prints the recorded tier.** `print_critical` printed `[!] CRITICAL` on 16 of 18
+  sites that recorded something else, under a docstring defending it. The docstring was true when the
+  helper had one tier. **The structured title is in the fingerprint basis**: any change to on-screen
+  chrome must go through `_CHROME_PREFIX_RE`, which now knows all five tier words AND requires a
+  separator — `'Information disclosure'` is a title, not chrome. Prove fingerprints unmoved by corpus
+  after touching it.
+- **`redact()` is linear because the `_USERINFO_RE` scheme run EXCLUDES letters**
+  (`[A-Za-z][0-9+.\-]*`). Do not "fix" it to `[A-Za-z0-9+.\-]{0,63}`: that bound leaves the password
+  in **cleartext for 2,211 of 8,515 run-length x letter-position shapes**, because a run with its
+  only letter at position 0 followed by 64+ non-letters cannot reach `://` from any start. This was
+  verified "safe" by the orchestrator over 111 million strings before a builder measured the leak —
+  the sweep never reached a run longer than 64. **When testing a regex change, compare `redact()`
+  OUTPUT, not match spans, and sweep the long axis, not just the exhaustive short one.**
+  `_SCHEME_RE` keeps `{0,63}` because its callers apply it anchored on our own URL and the failure
+  direction is "withhold".
+- **A language-preservation sweep must reach inputs the pattern can match.** `_USERINFO_RE`'s
+  minimum match is 6 characters; a sweep over lengths <= 5 compares `[] == []` and a nonsense regex
+  passes it. `test_the_language_sweep_is_not_comparing_nothing_to_nothing` pins that the corpus
+  reaches the grammar.
+- **`SCHEMA_VERSION` bumps on removal, rename or change of meaning — not on additive fields.** A
+  bump for an additive optional field makes the report unloadable as a baseline by every reader whose
+  `_SUPPORTED_SCHEMA_VERSIONS` predates it, for a change that breaks nobody. `meta.plugins`,
+  `meta.population`, `meta.attempted` are additive at v5. The comment states this rule and is pinned.
+- **The `--debug` echo goes to stderr AND through `redact()`.** Off the stdout tee it lost redaction;
+  a plugin statement built from AD text would reach stderr unscrubbed.
+- **`docs/worst-case-bounds.md` is pinned where the tool owns the bound** (chain caps, baseline caps,
+  `_MATCH_CAP`, the MemberOf-only contract, the redaction grammar, the census sizes). Where the bound
+  is the graph's — the 36 quadratic server-side regexes — the document says so and states the live
+  measurement (max property lengths 58/60/460/820) rather than inventing a tool-side promise.
