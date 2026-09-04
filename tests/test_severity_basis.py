@@ -296,6 +296,19 @@ def test_unconstrained_delegation_sites() -> None:
             [("SVC@CORP", True, None, None)],
             [("DC01.CORP", True, "Windows Server 2022", None)],
             [("WS01.CORP", True, "Windows 10", None)],
+            # Wave F's CoerceToTGT section: BHCE's own confirmation that the
+            # delegation reaches domain compromise, at the same HIGH tier as the
+            # non-DC property row it usually accompanies.
+            [
+                (
+                    "WS01.CORP",
+                    "CORP.LOCAL",
+                    "S-1-5-21-1-2-3-1001",
+                    "S-1-5-21-1-2-3",
+                    None,
+                    "CORP.LOCAL",
+                )
+            ],
         ],
     )
 
@@ -303,6 +316,7 @@ def test_unconstrained_delegation_sites() -> None:
         ("high", "unconstrained_user"),
         ("info", "target_is_dc"),
         ("high", "non_dc"),
+        ("high", "coerce_to_tgt"),
     ]
 
 
@@ -330,12 +344,15 @@ def test_weak_password_policy_sites() -> None:
             [("DA@CORP", True, None, True)],
             [],
             [("SVC@CORP", True, None, True)],
+            # Wave F's fourth section: PASSWD_NOTREQD on a privileged account.
+            [("SVC@CORP", True, None, True)],
         ],
     )
 
     assert [(f.severity, f.extra["severity_basis"]) for f in findings] == [
         ("medium", "dontreqpreauth"),
         ("low", "pwd_never_expires"),
+        ("medium", "password_not_required"),
     ]
 
 

@@ -26,6 +26,7 @@ import pytest
 import cli
 import main
 from utils.baseline import (
+    _SUPPORTED_SCHEMA_VERSIONS,
     Baseline,
     BaselineError,
     RunScope,
@@ -81,9 +82,12 @@ def _baseline_payload(
     schema_version: int = SCHEMA_VERSION,
     meta: dict[str, object] | None = None,
 ) -> dict[str, object]:
+    # ``fingerprint_scheme`` is in the default meta because every report this
+    # tool writes carries it: a fixture without it is not a report, it is the
+    # pre-v5 shape, and the loader now refuses that as uncomparable.
     return {
         "schema_version": schema_version,
-        "meta": {"complete": True, **(meta or {})},
+        "meta": {"complete": True, "fingerprint_scheme": FINGERPRINT_SCHEME, **(meta or {})},
         "findings": findings,
     }
 
@@ -182,6 +186,62 @@ def test_loader_accepts_the_scheme_this_build_emits(tmp_path: Path):
     assert load_baseline(_write(tmp_path / "b.json", payload)).entries == {}
 
 
+@pytest.mark.parametrize("version", sorted(_SUPPORTED_SCHEMA_VERSIONS))
+def test_loader_refuses_a_baseline_that_names_no_fingerprint_scheme(
+    tmp_path: Path, version: int
+) -> None:
+    """An absent scheme IS a scheme — ``bhqcFingerprint/v1`` — not the lack of one.
+
+    v4 emitted no ``fingerprint_scheme`` key and v1 was the only basis that had
+    ever existed, so reading absent as "no opinion" waved every pre-v5 baseline
+    straight through wave F's basis change. Measured on a real forest: **193
+    still-live findings came back as ``fixed``**, no warning, exit 0. Swept over
+    every supported schema version rather than pinned to 4, so a version added
+    later cannot reopen it by being the one nobody re-checked.
+    """
+    payload = {"schema_version": version, "meta": {"complete": True}, "findings": []}
+    with pytest.raises(BaselineError) as excinfo:
+        load_baseline(_write(tmp_path / "b.json", payload))
+    # Both schemes named: "not comparable" is only actionable if the operator
+    # can see which two things were compared and what to do about it.
+    assert "bhqcFingerprint/v1" in str(excinfo.value)
+    assert FINGERPRINT_SCHEME in str(excinfo.value)
+    assert "re-baseline" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {},
+        {"complete": True},
+        {"fingerprint_scheme": None},
+        {"fingerprint_scheme": 2},
+        {"fingerprint_scheme": ["bhqcFingerprint/v2"]},
+    ],
+    ids=["empty", "complete-only", "null", "int", "list"],
+)
+def test_no_baseline_lacking_a_named_scheme_can_reach_a_fixed_count(
+    tmp_path: Path, meta: dict[str, object]
+) -> None:
+    """Stated as the OUTCOME, not as the refusal.
+
+    ``fixed`` is the number an operator reads as "these are remediated", and it
+    is the only delta bucket that can shrink. A baseline whose identities were
+    computed on another basis puts every still-live finding into it, so the
+    guarantee worth pinning is that no such file reaches ``compute_delta`` at
+    all — through ANY of the three doors the loader has.
+    """
+    entry = {"fingerprint": _fp("a"), "severity": "critical", "query": "q", "title": "t"}
+    path = _write(tmp_path / "b.json", {"schema_version": 4, "meta": meta, "findings": [entry]})
+
+    with pytest.raises(BaselineError):
+        load_baseline(path)
+    with pytest.raises(SystemExit):
+        main._load_gate_inputs(_args(baseline=path, suppress=None))
+    with pytest.raises(BaselineError):
+        render_diff_lines(path, path)
+
+
 def test_loader_error_never_echoes_a_value_read_out_of_the_file(tmp_path: Path):
     """The path is the operator's; the scheme string is the attacker's."""
     hostile = "\x1b[2Jwiped/v9"
@@ -202,7 +262,16 @@ def test_loader_error_never_echoes_a_value_read_out_of_the_file(tmp_path: Path):
         json.dumps({"schema_version": 4}),
         json.dumps({"schema_version": 4, "findings": {}}),
         json.dumps({"schema_version": 4, "findings": [], "meta": []}),
-        json.dumps({"schema_version": 4, "findings": ["not-an-object"]}),
+        # Carries a valid scheme on purpose: the entry validator sits BELOW the
+        # scheme guard, so without one this case would be refused a step early
+        # and ``_entry``'s "not an object" branch would go unexercised.
+        json.dumps(
+            {
+                "schema_version": 4,
+                "meta": {"fingerprint_scheme": FINGERPRINT_SCHEME},
+                "findings": ["not-an-object"],
+            }
+        ),
     ],
 )
 def test_loader_refuses_every_structural_deviation(tmp_path: Path, payload: str):
@@ -402,7 +471,7 @@ def test_loader_reduces_a_shared_fingerprint_to_its_most_severe_row(tmp_path: Pa
 
 def test_loader_reads_an_absent_complete_flag_as_incomplete(tmp_path: Path):
     """A missing or garbled flag must not be able to bless a partial baseline."""
-    path = _write(tmp_path / "b.json", {"schema_version": 4, "findings": []})
+    path = _write(tmp_path / "b.json", _baseline_payload([], meta={"complete": None}))
     assert load_baseline(path).complete is False
 
 

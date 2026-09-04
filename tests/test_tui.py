@@ -82,6 +82,21 @@ def model(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_a_report_naming_no_fingerprint_scheme_still_opens(tmp_path):
+    """The deliberate asymmetry with ``utils.baseline``, pinned so it is not
+    "fixed" for consistency.
+
+    ``--baseline`` refuses a report that names no ``fingerprint_scheme``,
+    because a baseline is compared with a DIFFERENT run and identities computed
+    on another basis are not comparable. ``--tui`` compares a report against its
+    own sidecar — same file, same run, same basis — so the scheme cannot
+    disagree with itself, and refusing here would only make every pre-v5 report
+    untriageable for no gain.
+    """
+    model = load_model(_report(tmp_path, [_finding(_FP["crit"], "critical")], schema_version=4))
+    assert [row.fingerprint for row in model.rows] == [_FP["crit"]]
+
+
 def test_the_report_is_read_through_the_bounded_reader_not_a_bare_open(tmp_path):
     """Mutation target: ``json.loads(Path(p).read_text())``.
 

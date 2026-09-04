@@ -65,10 +65,10 @@ class DomainAdminsQuery(BaseQuery):
             if epoch is not None:
                 extra["lastlogon_ts"] = epoch
             suffix = f" (lastlog {age_str})"
-        # Domain is parseable from name@DOMAIN.
-        domain = ""
-        if isinstance(name, str) and "@" in name:
-            domain = name.rsplit("@", 1)[1]
+        # The domain is no longer derived here: ``BaseQuery.record`` reads it
+        # off the principal name for EVERY detection, so a computer row's FQDN
+        # now attributes too instead of staying blank, and the derivation lives
+        # in one place rather than in a copy per module.
         print_status_row(
             "Domain admins",
             name,
@@ -79,6 +79,5 @@ class DomainAdminsQuery(BaseQuery):
             # site rather than left to inherit the query's execution-tier
             # default.
             severity="info",
-            domain=domain,
             extra=extra or None,
         )

@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 from utils.findings import (
+    FINGERPRINT_SCHEME,
     Finding,
     QueryError,
     QuerySummaryRow,
@@ -153,7 +154,12 @@ def test_ruleid_is_query_and_fingerprint_carried(tmp_path):
     doc = _write(tmp_path, _summary(f))
     res = doc["runs"][0]["results"][0]
     assert res["ruleId"] == "dcsync"
-    assert res["partialFingerprints"] == {"bhqcFingerprint/v1": f.fingerprint}
+    assert res["partialFingerprints"] == {FINGERPRINT_SCHEME: f.fingerprint}
+    # Named by the constant, not a literal: the scheme moved to v2 in wave F
+    # when ``Finding.domain`` — part of the names-branch basis — stopped being
+    # empty on 14 detections, and a hardcoded literal here would have let the
+    # SARIF key and the baseline loader's demand drift apart.
+    assert FINGERPRINT_SCHEME == "bhqcFingerprint/v2"
 
 
 def test_message_text_joins_title_and_detail(tmp_path):

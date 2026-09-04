@@ -1,4 +1,22 @@
-"""Constrained delegation enumeration (users + computers)."""
+"""Constrained delegation enumeration (users + computers).
+
+Every row used to be a flat ``medium``, which understated the half of them that
+is directly abusable. Constrained delegation comes in two flavours and
+``userAccountControl`` records which one:
+
+* **S4U2Proxy only** — the account can forward a Kerberos ticket it was *given*
+  to its ``msDS-AllowedToDelegateTo`` targets. An attacker who owns the account
+  still has to make a victim authenticate to it first.
+* **S4U2Self + S4U2Proxy** (``TRUSTED_TO_AUTH_FOR_DELEGATION``, collected by
+  SharpHound as ``trustedtoauth`` — "constrained delegation with protocol
+  transition") — the account can mint a ticket *for any principal it likes*,
+  with no victim interaction at all, and forward it to those targets. Owning
+  such an account is owning every service it may delegate to.
+
+The flag is the difference between "needs a coercion primitive first" and "is a
+one-step impersonation of any user", so it decides the tier here rather than
+being left to a reader who would have to know the UAC bit to see it.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +26,7 @@ from typing import Any
 from queries._registry import register_query
 from queries.base import BaseQuery
 from utils.colors import C
-from utils.formatting import admincount_owned_flags, print_status_row
+from utils.formatting import admincount_owned_flags, flag_is_set, print_status_row
 
 
 @register_query("constrained_delegation")
@@ -24,13 +42,13 @@ class ConstrainedDelegationQuery(BaseQuery):
         query = f"""
         MATCH (u:User{self.domain_filter})
         WHERE u.allowedtodelegate IS NOT NULL AND size(u.allowedtodelegate) > 0
-        RETURN u.name,u.enabled,u.admincount,u.allowedtodelegate,u.owned
+        RETURN u.name,u.enabled,u.admincount,u.allowedtodelegate,u.owned,u.trustedtoauth
         ORDER BY u.enabled DESC,u.name
         """
         self.process_rows(
             self.run_query(query),
             lambda row: self._render(row, kind="user"),
-            min_columns=5,
+            min_columns=6,
             context="constrained user row",
         )
 
@@ -39,13 +57,13 @@ class ConstrainedDelegationQuery(BaseQuery):
         query = f"""
         MATCH (u:Computer{self.domain_filter})
         WHERE u.allowedtodelegate IS NOT NULL AND size(u.allowedtodelegate) > 0
-        RETURN u.name,u.enabled,u.admincount,u.allowedtodelegate,u.owned
+        RETURN u.name,u.enabled,u.admincount,u.allowedtodelegate,u.owned,u.trustedtoauth
         ORDER BY u.enabled DESC,u.name
         """
         self.process_rows(
             self.run_query(query),
             lambda row: self._render(row, kind="computer"),
-            min_columns=5,
+            min_columns=6,
             context="constrained computer row",
         )
 
@@ -56,7 +74,7 @@ class ConstrainedDelegationQuery(BaseQuery):
         # ``process_rows`` is allowed to swallow — one per row, so the whole
         # section disappears into "no entries found".
         name, enabled, admincount = row[0], row[1], row[2]
-        allowedtodelegate, owned = row[3], row[4]
+        allowedtodelegate, owned, trustedtoauth = row[3], row[4], row[5]
         # Only ``name`` is load-bearing. ``enabled`` is tri-state by design
         # (``status_label`` renders None as "group"), and dropping the row on it
         # lost a configured-delegation account that carries no ``enabled``
@@ -64,6 +82,9 @@ class ConstrainedDelegationQuery(BaseQuery):
         if name is None:
             return
         flags = admincount_owned_flags(admincount, owned)
+        protocol_transition = flag_is_set(trustedtoauth)
+        if protocol_transition:
+            flags.append("S4U2SELF")
         suffix = ""
         targets: list[str] = []
         if allowedtodelegate:
@@ -84,7 +105,19 @@ class ConstrainedDelegationQuery(BaseQuery):
             enabled=enabled,
             flags=flags,
             suffix=suffix,
-            severity="medium",
+            # ``flag_is_set``, not a truthiness test: ``trustedtoauth`` is
+            # tri-state (130 of the reference forest's nodes carry the key, 3
+            # have it true), and an uncollected NULL must read as "not known to
+            # have protocol transition" rather than promote the row.
+            severity="high" if protocol_transition else "medium",
             detail=", ".join(targets),
-            extra={"allowed_to_delegate": targets} if targets else None,
+            extra={
+                "protocol_transition": protocol_transition,
+                "severity_basis": (
+                    "constrained_protocol_transition"
+                    if protocol_transition
+                    else "constrained_s4u2proxy_only"
+                ),
+                **({"allowed_to_delegate": targets} if targets else {}),
+            },
         )

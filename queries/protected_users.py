@@ -27,7 +27,7 @@ class ProtectedUsersQuery(BaseQuery):
         OPTIONAL MATCH (u)-[:MemberOf*1..]->(g:Group{self.domain_filter})
             WHERE g.objectid =~ '(?i).*S-1-5-.*-525$'
         WITH u, count(g) AS protected
-        RETURN u.name, u.owned, protected
+        RETURN u.name, u.owned, protected, u.sensitive
         ORDER BY protected ASC, u.name ASC
         """
         results = self.run_query(query)
@@ -42,7 +42,7 @@ class ProtectedUsersQuery(BaseQuery):
             nonlocal in_count, out_count
             # tuple() first: a py2neo Record raises TypeError when sliced, and
             # process_rows' allow-list swallows that into a dropped row.
-            name, owned, protected = tuple(row)[:3]
+            name, owned, protected, sensitive = tuple(row)[:4]
             if name is None:
                 return
             # ``count(g)`` is always an int. int() on anything else either
@@ -58,17 +58,32 @@ class ProtectedUsersQuery(BaseQuery):
                 )
             else:
                 out_count += 1
+                # ``sensitive`` (``NOT_DELEGATED``) is RECORDED, never used to
+                # lower the tier. It closes the delegation leg of what Protected
+                # Users buys and none of the others (no NTLM, no RC4/DES, no
+                # cached credential, a 4-hour TGT), so a partial mitigation must
+                # not quietly reduce what an operator is told to fix — the
+                # opposite direction from ``constrained_delegation``, where
+                # ``trustedtoauth`` is a strictly-larger capability and does
+                # decide the tier.
+                cannot_delegate = flag_is_set(sensitive)
                 print_critical(
                     "Tier Zero user NOT in Protected Users",
                     source=name,
                     flags=["OWNED"] if flag_is_set(owned) else None,
                     severity="medium",
+                    detail=(
+                        "account is sensitive and cannot be delegated"
+                        if cannot_delegate
+                        else "delegation of this account is not blocked"
+                    ),
+                    extra={"sensitive_cannot_be_delegated": cannot_delegate},
                 )
 
         self.process_rows(
             results,
             handler,
-            min_columns=3,
+            min_columns=4,
             on_empty=None,
             context="Protected Users row",
         )

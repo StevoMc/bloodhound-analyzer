@@ -43,7 +43,7 @@ if TYPE_CHECKING:
             *,
             source: str = ...,
             target: str = ...,
-            domain: str = ...,
+            domain: str | None = ...,
             flags: Sequence[str] | None = ...,
             detail: str = ...,
             severity: str | None = ...,
@@ -94,7 +94,7 @@ def _capture(
     flags: Sequence[str] | None = None,
     severity: str | None = None,
     detail: str = "",
-    domain: str = "",
+    domain: str | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> None:
     """Forward a finding to the active query's sink, if any."""
@@ -136,7 +136,7 @@ def capture_finding(
     flags: Sequence[str] | None = None,
     severity: str | None = None,
     detail: str = "",
-    domain: str = "",
+    domain: str | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> None:
     """Public capture helper for queries that print custom-formatted lines.
@@ -307,7 +307,7 @@ def print_critical(
     *,
     severity: str = "critical",
     detail: str = "",
-    domain: str = "",
+    domain: str | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> None:
     """Print a critical finding and capture it into the active sink.
@@ -349,7 +349,7 @@ def print_finding(
     *,
     severity: str | None = None,
     detail: str = "",
-    domain: str = "",
+    domain: str | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> None:
     """Print a standard finding and capture it into the active sink.
@@ -391,7 +391,7 @@ def print_status_row(
     suffix: str = "",
     severity: str | None = None,
     detail: str = "",
-    domain: str = "",
+    domain: str | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> None:
     """Print ``[+] <kind> (<status>) : <name> [FLAG]…<suffix>``.
@@ -428,7 +428,7 @@ def print_relationship_row(
     label_color: str = "",
     severity: str | None = None,
     detail: str = "",
-    domain: str = "",
+    domain: str | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> None:
     """Print ``<label> : <source>[flags] <arrow> <rel> <arrow> <target>[flags]``.

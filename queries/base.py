@@ -17,7 +17,7 @@ from queries.constants import (
     TIER0_SIDS_PARAM,
 )
 from utils.findings import SEVERITY_ORDER as _SEVERITY_ORDER
-from utils.findings import Finding, FindingSink
+from utils.findings import UNATTRIBUTED_DOMAIN, Finding, FindingSink
 from utils.formatting import print_debug
 from utils.hardening import muted_stdout
 from utils.neo4j import Neo4jConnection
@@ -48,6 +48,74 @@ Row = Sequence[Any]
 #     but even a value that slipped it could no longer change statement text,
 #     because no interpolated text varies with the value at all.
 _DOMAIN_SELECTOR = " {domain: $domain}"
+
+
+# Two bounds the shared ``--domain`` allow-list does not carry, because that
+# value is typed by the operator and this one is read off an attacker-controlled
+# AD name. Both were measured, not imagined: ``x@`` plus 5,000 ``A``s derived a
+# 5,000-character domain, and ``x@..`` / ``SRV...`` derived ``..``.
+#
+# Fixed even though nothing downstream is currently hurt by either —
+# ``Finding.domain`` is never a path component (only ``safe_filename(query)``
+# is), never reaches Cypher, and CSV's leading-character guard already covers
+# ``-``. "Inert" is a property of today's consumers, and this column is new
+# output fed from a hostile name; a sixth reporter must inherit the bound rather
+# than have to rediscover it.
+_MAX_DERIVED_DOMAIN = 253  # a DNS name's presentation-form limit
+_DOMAIN_LABEL_RE = re.compile(r"[A-Za-z0-9]")
+
+
+def _domain_from_principal(name: str) -> str:
+    """The AD domain a BloodHound display name carries, or ``""`` if it carries none.
+
+    Five reporters emit a domain column and **14 of 25 detections never passed
+    one**, so on a 14-domain engagement the column was dead weight on every row
+    the top critical producers (``adcs``, ``rbcd``, ``privilege_escalation``)
+    emitted. This is the shared derivation that closes that, applied once in
+    :meth:`BaseQuery.record` so it covers every detection, every out-of-tree
+    plugin, and every detection written after this one — a per-module fix would
+    have left the same hole open for the next module.
+
+    BloodHound writes a principal's ``name`` in exactly two shapes, and both
+    carry the domain:
+
+    * ``SAMACCOUNTNAME@DOMAIN.FQDN`` for users, groups, GPOs, OUs and computers
+      whose ``dnsHostName`` was not collected — the domain is what follows the
+      last ``@``. This is the derivation ``domain_admins`` and ``stale_accounts``
+      already shipped, hand-rolled, in two places;
+    * ``HOST.DOMAIN.FQDN`` for a computer, which is its DNS FQDN — the domain is
+      what follows the FIRST dot. Those rows are precisely the ones the ``@``
+      form leaves empty (``missing_laps``, ``unsupported_os``, the non-DC
+      ``unconstrained_delegation`` section are all computer-sourced), and
+      ``stale_accounts`` documents them as an accepted blank today.
+
+    **Accepted false attribution, stated rather than hidden:** with a disjoint
+    DNS namespace a computer's FQDN suffix is not its AD domain
+    (``SRV.corp.example.com`` in ``EXAMPLE.LOCAL``), and this returns the DNS
+    suffix. The authoritative value is the node's ``domain`` property, which a
+    query that has it passes explicitly and this never overrides; the derivation
+    only ever fills a blank.
+
+    The result is required to look like an AD domain — the same
+    ``DOMAIN_FILTER_RE`` allow-list ``--domain`` is validated against, single
+    sourced so the two cannot drift, plus the two bounds recorded above this
+    function that a command-line value does not need. Names are attacker-controlled, and this
+    field is new output: a name of ``EVIL@\n[!] CRITICAL`` must not put a
+    forged fragment into a column no reporter had to escape before. A value that
+    fails any of the three is dropped, so the finding is marked unattributed
+    rather than attributed to something invented.
+    """
+    if "@" in name:
+        candidate = name.rsplit("@", 1)[1]
+    elif "." in name:
+        candidate = name.split(".", 1)[1]
+    else:
+        return ""
+    if not DOMAIN_FILTER_RE.fullmatch(candidate) or len(candidate) > _MAX_DERIVED_DOMAIN:
+        return ""
+    # A value of nothing but separators passes the allow-list and names nothing.
+    return candidate if _DOMAIN_LABEL_RE.search(candidate) else ""
+
 
 # Severity tiers understood by ``utils.findings._SEVERITY_RANK``. Anything else
 # sorts last and is counted as informational, so ``severity="CRITICAL"`` would
@@ -335,7 +403,7 @@ class BaseQuery(ABC):
         *,
         source: str = "",
         target: str = "",
-        domain: str = "",
+        domain: str | None = None,
         flags: Sequence[str] | None = None,
         detail: str = "",
         severity: str | None = None,
@@ -348,7 +416,17 @@ class BaseQuery(ABC):
             title: Short human-readable description (e.g. ``"Missing LAPS"``).
             source: Primary principal/object name.
             target: Secondary object for relationship findings (optional).
-            domain: AD domain (optional; usually inferable from ``source``).
+            domain: AD domain. Three states, and they are not the same:
+                ``None`` (the default) means the caller has no opinion, so it is
+                derived from ``source``/``target``; a non-empty string is
+                authoritative and is never overridden; and an EMPTY string means
+                the caller owns this field but the graph gave it nothing, which
+                records :data:`~utils.findings.UNATTRIBUTED_DOMAIN`. The last one
+                is load-bearing: ``dcsync``'s domain is the *replicated* domain
+                and ``gpo_control``'s is the *GPO's*, so filling either from the
+                acting principal would invent a cross-domain answer — the exact
+                thing ``test_an_unusable_target_domain_is_omitted_not_invented``
+                pins.
             flags: Iterable of badge strings (``OWNED``, ``ASREP``, ...).
             detail: Free-text descriptor (e.g. ``"1398 days old"``).
             severity: Override the per-query default tier.
@@ -381,6 +459,10 @@ class BaseQuery(ABC):
             if value is not None and not isinstance(value, str):
                 raise TypeError(f"record() {name} must be a str, got {type(value).__name__}")
 
+        # Resolved after the type checks above, once, rather than at 30-odd
+        # render call sites — which is how 14 of 25 detections came to emit an
+        # empty domain column in the first place.
+        attributed = self._resolve_domain(domain, source, target)
         if self.sink is not None:
             finding = Finding(
                 query=self.query_name,
@@ -388,7 +470,7 @@ class BaseQuery(ABC):
                 title=title,
                 source=source or "",
                 target=target or "",
-                domain=domain or "",
+                domain=attributed,
                 flags=flag_tuple,
                 detail=detail or "",
                 extra=dict(extra) if extra else {},
@@ -411,6 +493,35 @@ class BaseQuery(ABC):
             self._row_findings += 1
         elif increment:
             self.finding_count += 1
+
+    @staticmethod
+    def _resolve_domain(domain: str | None, source: str, target: str) -> str:
+        """Turn the caller's three-state ``domain`` into the recorded string.
+
+        ``None`` derives; a real value is authoritative; an empty string is the
+        caller saying "this field is mine and the graph gave me nothing", which
+        is recorded as the explicit marker rather than filled with a guess about
+        the other end of the relationship.
+        """
+        if domain is None:
+            return BaseQuery._attribute_domain(source, target)
+        return domain or UNATTRIBUTED_DOMAIN
+
+    @staticmethod
+    def _attribute_domain(source: str, target: str) -> str:
+        """Derive a domain from the finding's principals, or mark it unattributed.
+
+        ``source`` first and ``target`` only as a fallback: the source is the
+        object the finding is about and the one ``utils.principals`` rolls up
+        for the "fix first" list, so a relationship finding is attributed to the
+        domain of the principal an operator has to go and change.
+        """
+        for name in (source, target):
+            if isinstance(name, str) and name:
+                derived = _domain_from_principal(name)
+                if derived:
+                    return derived
+        return UNATTRIBUTED_DOMAIN
 
     def _normalise_severity(self, severity: str | None) -> str:
         """Resolve and validate the tier for one finding."""

@@ -69,10 +69,22 @@ MAX_SUPPRESS_ENTRIES = 500_000
 # attacker wrote; they are only ever displayed, so a cap costs nothing.
 _MAX_FIELD_CHARS = 256
 
-# v4 wrote no ``fingerprint_scheme``; v5 does. Both are comparable because the
-# fingerprint basis did not change between them — that is exactly what the
-# scheme constant exists to assert for the next change.
+# Which report SHAPES this can parse. Deliberately not the identity check: a
+# schema version says where the fields are, never what the fingerprints mean.
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({4, 5})
+
+# The scheme every report predating ``meta.fingerprint_scheme`` was written
+# under. v4 emitted no such key and v1 was the only basis that had ever existed,
+# so an ABSENT key is read as *this*, never as "no opinion". Reading it as no
+# opinion is what let a v4 baseline through wave F's basis change: measured on a
+# real forest, 193 still-live findings were reported FIXED, no warning, exit 0.
+#
+# The rule below is written so it cannot expire the way that one did, because it
+# names no current scheme and no current schema version: an identity is
+# comparable only when the file itself says which scheme produced it AND that is
+# the scheme this build computes. A future basis change needs `FINGERPRINT_SCHEME`
+# bumped and nothing here touched.
+_LEGACY_FINGERPRINT_SCHEME = "bhqcFingerprint/v1"
 
 # Errors quote the operator's own path (they have to — with two files given,
 # "invalid baseline" names neither), but never a value read *out* of the file.
@@ -254,13 +266,20 @@ def _baseline_meta(payload: Mapping[str, Any], shown: str) -> Mapping[str, Any]:
     if not isinstance(meta, Mapping):
         raise BaselineError(f"baseline meta is not an object: {shown}")
     scheme = meta.get("fingerprint_scheme")
-    # Absent is fine (v4 wrote none). Present-and-different is not: identities
-    # computed under another scheme are not comparable, and comparing them
-    # anyway would silently report every finding as new.
-    if scheme is not None and scheme != FINGERPRINT_SCHEME:
+    if not isinstance(scheme, str):
+        # Absent is v1, not "no opinion" — see ``_LEGACY_FINGERPRINT_SCHEME``.
+        # Ours is the only scheme name ever put in a message: a value read out
+        # of the file is the attacker's string, and is never echoed.
+        raise BaselineError(
+            f"baseline names no fingerprint scheme, so it was written under "
+            f"{_LEGACY_FINGERPRINT_SCHEME} rather than {FINGERPRINT_SCHEME}, and its "
+            f"identities are not comparable — re-baseline against a current run: {shown}"
+        )
+    if scheme != FINGERPRINT_SCHEME:
         raise BaselineError(
             f"baseline names a different fingerprint scheme than {FINGERPRINT_SCHEME}, "
-            f"so its identities are not comparable: {shown}"
+            f"so its identities are not comparable — re-baseline against a current "
+            f"run: {shown}"
         )
     return meta
 

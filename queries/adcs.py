@@ -54,7 +54,7 @@ from functools import partial
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import _is_tier0
+from queries.constants import _is_owned, _is_tier0
 from utils.chains import HOPS, MAX_PATH_LENGTH
 from utils.colors import C
 from utils.formatting import (
@@ -69,6 +69,9 @@ from utils.formatting import (
 # is already Tier-0 owns the domain, so its ESC edge is tautological — this
 # drops it and keeps only genuine low-privilege ESC attackers.
 _TIER0_SOURCE = _is_tier0("g")
+
+# Owned superset for the GoldenCert source, precomputed for the same reason.
+_OWNED_CA = _is_owned("ca")
 
 # Most hop endpoint pairs one per-principal roll-up renders. A principal with a
 # wide ESC surface would otherwise put an unbounded list into every report
@@ -443,3 +446,112 @@ class ADCSControlQuery(_ADCSQuery):
         RETURN g.name,u.name,type(r),u.admincount,g.owned,u.owned,u.objectid
         """
         self._scan(query)
+
+
+@register_query("adcs_golden_cert", critical=True)
+class ADCSGoldenCertQuery(BaseQuery):
+    """Enterprise CAs that can forge an authentication certificate for a domain.
+
+    The third BHCE post-processed ADCS composite, and the one nothing in this
+    tool looked at: ``GoldenCert`` is drawn from an ``EnterpriseCA`` to a
+    ``Domain`` when that CA is trusted for NT authentication there and publishes
+    a template usable for client authentication. Whoever reaches the CA host can
+    export its private key and mint a certificate for *any* principal in that
+    domain — the "Golden Certificate" — and the certificate keeps working after
+    every password reset, because it is the CA's key that signs it, not the
+    victim's credential.
+
+    **Not folded into** :class:`ADCSEscalationQuery`'s alternation, which is what
+    the smallest possible change would have been. Two reasons, and either is
+    enough:
+
+    * that query negates ``_is_tier0`` on the SOURCE, and BHCE marks the ADCS
+      objects Tier Zero (this forest's ``RootCA`` and ``AIACA`` nodes both carry
+      ``:Tag_Tier_Zero``). A ``GoldenCert`` row would be dropped by that guard
+      and the addition would be dead code returning zero rows — the failure mode
+      that is indistinguishable from a clean graph;
+    * the guard is right and the row is not an escalation *by a principal*. The
+      source here is infrastructure, not an attacker: the finding is a property
+      of the PKI ("this CA can forge for this domain"), and filing it as
+      "principal X escalates" would put a CA into the per-principal "fix first"
+      roll-up as though it were the intruder.
+
+    Severity is ``high``, matching :class:`ADCSControlQuery` rather than
+    :class:`ADCSEscalationQuery`: an already-abusable ESC path is a step an
+    attacker can take now, whereas a Golden Certificate is domain compromise
+    *conditional on first compromising the CA host*. A missing ``GoldenCert``
+    edge (a graph uploaded without CE post-processing) returns no rows and no
+    error, so this fails safe.
+    """
+
+    title = "ADCS Golden Certificate (CA can forge any principal)"
+    LABEL = "[!] CRITICAL ADCS golden certificate"
+    REMEDIATION = (
+        "Treat the CA host as a Tier-0 asset: whoever reaches it owns every domain "
+        "the CA is trusted for. Store the CA key in an HSM so it cannot be exported, "
+        "restrict logon to the CA host to Tier-0 administrators, and enable strong "
+        "certificate mapping so a forged SAN is not honoured for authentication."
+    )
+
+    def execute(self) -> None:
+        # UNDIRECTED, for the reason ``gpo_control``'s ``GPLink`` records: a
+        # backwards arrow returns zero rows, which is indistinguishable from a
+        # graph that simply has no such edge — and this tool cannot verify the
+        # arrow BHCE draws. Anchoring one end on ``:Domain`` and refusing a
+        # ``:Domain`` at the other means the edge is admitted whichever way it
+        # points and exactly once either way, so nothing extra is admitted if
+        # the documented ``EnterpriseCA -> Domain`` direction is the real one.
+        #
+        # The domain filter is applied to the DOMAIN end only, deliberately. The
+        # finding is about which domain can be forged for, and an Enterprise CA
+        # in one domain of a forest is routinely trusted for NT authentication in
+        # another — filtering the CA end would silently drop exactly that
+        # cross-domain case (the same reasoning ``stale_accounts`` records for
+        # leaving a cross-domain admin visible). ``GoldenCert`` is a literal, so
+        # only ``self.domain_filter`` is interpolated (D9).
+        print("\n[*] Enterprise CAs that can forge a certificate for any principal")
+        query = f"""
+        MATCH (ca)-[r:GoldenCert]-(d:Domain{self.domain_filter})
+        WHERE NOT ca:Domain
+        AND ca.name IS NOT NULL AND d.name IS NOT NULL
+        RETURN DISTINCT ca.name, d.name, ca.objectid, d.objectid, {_OWNED_CA} AS owned, d.domain
+        ORDER BY ca.name, d.name
+        """
+        self.process_rows(
+            self.run_query(query),
+            self._render,
+            min_columns=6,
+            on_empty="No Enterprise CA carries a GoldenCert edge",
+            context=f"{self.query_name} row",
+        )
+
+    def _render(self, row: Row) -> None:
+        # Indexed, never sliced: see the shared ``_ADCSQuery._render`` note.
+        ca_name, domain_name, ca_sid = row[0], row[1], row[2]
+        domain_sid, owned, dom = row[3], row[4], row[5]
+        if ca_name is None or domain_name is None:
+            # Filtered out by the statement; raised rather than returned so a
+            # driver that yields one anyway lands a ``failures`` entry.
+            raise ValueError("GoldenCert edge with a null CA or domain name")
+        print_relationship_row(
+            self.LABEL,
+            str(ca_name),
+            "GoldenCert",
+            str(domain_name),
+            source_flags=["OWNED"] if flag_is_set(owned) else None,
+            label_color=C.RED,
+            severity="high",
+            detail="CA is trusted for NT auth and can mint a certificate for any principal",
+            domain=str(dom) if dom else "",
+            extra={
+                # Both SIDs, so one CA trusted by two domains stays two findings
+                # and a rename of either end does not fork the identity. NOT the
+                # single ``objectid`` key: that regime is one-finding-per-
+                # principal and would MERGE a CA's two domains onto one row.
+                "relation": "GoldenCert",
+                "source_objectid": ca_sid,
+                "target_objectid": domain_sid,
+                "severity_basis": "golden_cert_ca",
+                "remediation": self.REMEDIATION,
+            },
+        )

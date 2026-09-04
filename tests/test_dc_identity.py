@@ -88,7 +88,7 @@ def test_the_shared_predicate_is_null_safe_and_literal() -> None:
 def test_unconstrained_delegation_still_sends_its_three_sections() -> None:
     """The reshaped DC section is still ONE statement, so the arity /
     ``min_columns`` sweep in ``test_queries_cypher_contract`` still pairs up."""
-    users, dcs, non_dcs = statements(UnconstrainedDelegationQuery)
+    users, dcs, non_dcs, _coercion = statements(UnconstrainedDelegationQuery)
     assert "u.unconstraineddelegation" in users
     assert "c.unconstraineddelegation" in dcs
     assert "c.unconstraineddelegation" in non_dcs
@@ -97,7 +97,7 @@ def test_unconstrained_delegation_still_sends_its_three_sections() -> None:
 def test_the_dc_section_includes_a_computer_that_only_isdc_identifies() -> None:
     """A real DC whose RID-516 ``MemberOf`` edge was never collected must still
     land in the DC section — the engagement's four false ``high`` findings."""
-    _, dcs, _ = statements(UnconstrainedDelegationQuery)
+    _, dcs, _, _coercion = statements(UnconstrainedDelegationQuery)
     assert f"(c IN exclude OR {ISDC})" in dcs
 
 
@@ -109,7 +109,7 @@ def test_the_dc_section_still_includes_a_computer_only_the_group_identifies() ->
     above and silently drop this DC back into the ``high`` non-DC section, so
     the membership half is pinned explicitly.
     """
-    _, dcs, _ = statements(UnconstrainedDelegationQuery)
+    _, dcs, _, _coercion = statements(UnconstrainedDelegationQuery)
     assert 'g1.objectid =~ "S-1-5-.*-516"' in dcs
     assert "WITH COLLECT(dc) AS exclude" in dcs
     # Collected AND consulted: leaving the MATCH in place while dropping the
@@ -125,7 +125,7 @@ def test_the_non_dc_section_excludes_exactly_what_the_dc_section_includes() -> N
     be reported TWICE — once as an expected ``info`` DC and once as a ``high``
     non-DC — which is worse than the bug being fixed.
     """
-    _, dcs, non_dcs = statements(UnconstrainedDelegationQuery)
+    _, dcs, non_dcs, _coercion = statements(UnconstrainedDelegationQuery)
     predicate = f"(c IN exclude OR {ISDC})"
     assert predicate in dcs
     assert f"NOT {predicate}" in non_dcs
@@ -138,7 +138,7 @@ def test_the_dc_section_renders_info_and_expected_not_high() -> None:
     this is the DC section's own render, unchanged by the reshaped statement.
     """
     dc_row = ("DC01.CORP.LOCAL", True, "Windows Server 2022", None)
-    _, findings, out = run_sections(UnconstrainedDelegationQuery, [[], [dc_row], []])
+    _, findings, out = run_sections(UnconstrainedDelegationQuery, [[], [dc_row], [], []])
 
     (finding,) = findings
     assert finding.severity == "info"
@@ -151,7 +151,7 @@ def test_the_non_dc_section_still_renders_high() -> None:
     """The true positive the query exists for is untouched: a non-DC computer
     with unconstrained delegation is a TGT-harvesting primitive."""
     row = ("WS01.CORP.LOCAL", True, "Windows 10", None)
-    _, findings, _ = run_sections(UnconstrainedDelegationQuery, [[], [], [row]])
+    _, findings, _ = run_sections(UnconstrainedDelegationQuery, [[], [], [row], []])
 
     (finding,) = findings
     assert finding.severity == "high"

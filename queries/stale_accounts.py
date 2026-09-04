@@ -96,25 +96,20 @@ class StaleAccountsQuery(BaseQuery):
             if days is not None:
                 extra["days_since_logon"] = days
                 extra["lastlogon_ts"] = epoch
-            # Domain is parseable from name@DOMAIN, exactly as ``domain_admins``
-            # does it. The Domain Admin section deliberately leaves the *member*
-            # unfiltered so a cross-domain admin stays visible, which means a
-            # run scoped to ``-d WRAITH.CORP`` legitimately reports
-            # ``JD@PHANTOM.CORP``. Labelling the row is what makes that
-            # difference readable instead of merely present: live, 0 of 54 stale
-            # findings carried a domain while 25 of 26 ``domain_admins``
-            # findings did. Computer rows are FQDNs with no ``@`` and keep an
-            # empty domain, as they do in ``domain_admins``.
-            domain = ""
-            if isinstance(name, str) and "@" in name:
-                domain = name.rsplit("@", 1)[1]
+            # The domain label is what makes a legitimately cross-domain row
+            # readable rather than merely present: the Domain Admin section
+            # leaves the *member* unfiltered, so a run scoped to
+            # ``-d WRAITH.CORP`` really does report ``JD@PHANTOM.CORP`` (live: 0
+            # of 54 stale findings carried a domain while 25 of 26
+            # ``domain_admins`` findings did). It is no longer derived here —
+            # ``BaseQuery.record`` does it for every detection, which also
+            # attributes the computer rows this module used to leave blank.
             print_critical(
                 f"Stale {obj_type}",
                 source=name,
                 flags=["OWNED"] if flag_is_set(owned) else None,
                 severity="low",
                 detail=detail,
-                domain=domain,
                 extra=extra,
             )
 

@@ -124,6 +124,7 @@ _EXPECTED_ORDER = [
     "acl_analysis",
     "adcs_escalation",
     "adcs_control",
+    "adcs_golden_cert",
     "asrep_roast",
     "constrained_delegation",
     "dcsync",
@@ -141,6 +142,7 @@ _EXPECTED_ORDER = [
     "read_gmsa_password",
     "sync_laps_password",
     "dump_smsa_password",
+    "sid_history",
     "spn_privileges",
     "stale_accounts",
     "stats",
@@ -153,6 +155,7 @@ _EXPECTED_ORDER = [
 _EXPECTED_CRITICAL = [
     "adcs_escalation",
     "adcs_control",
+    "adcs_golden_cert",
     "gpo_control",
     "guest_account",
     "krbtgt_password",
@@ -171,7 +174,7 @@ _EXPECTED_HEAVY = ["acl_analysis"]
 
 
 def test_g1_the_production_registry_order_is_pinned():
-    """G1/G8/B-14: 28 names in order, 15 critical, 1 heavy. The existing smoke
+    """G1/G8/B-14: 30 names in order, 16 critical, 1 heavy. The existing smoke
     test used a ``set``, so ordering — and the count — were both free to drift."""
     import queries  # noqa: F401 - registers everything
 

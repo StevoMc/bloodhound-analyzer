@@ -46,6 +46,20 @@ SEVERITY_BASIS_VOCABULARY: dict[str, str] = {
     "unprivileged_target": "control edge onto an ordinary object",
     "broad_control_tier0_target": "breadth roll-up, at least one target is Tier-0",
     "broad_control": "breadth roll-up, no Tier-0 target",
+    # --- queries/adcs.py ---------------------------------------------------
+    "golden_cert_ca": (
+        "an Enterprise CA is trusted for NT auth in the domain and can mint a "
+        "certificate for any principal in it"
+    ),
+    # --- queries/constrained_delegation.py ---------------------------------
+    "constrained_protocol_transition": (
+        "constrained delegation WITH protocol transition (TRUSTED_TO_AUTH_FOR_DELEGATION): "
+        "the account can mint a ticket for any principal with no victim interaction"
+    ),
+    "constrained_s4u2proxy_only": (
+        "constrained delegation without protocol transition: forwarding only, so an "
+        "attacker needs a victim ticket first"
+    ),
     # --- queries/dnsadmins_members.py --------------------------------------
     "dnsadmins_group_member": "nested inside a Tier-0 DnsAdmins group",
     # --- queries/gpo_control.py --------------------------------------------
@@ -80,10 +94,15 @@ SEVERITY_BASIS_VOCABULARY: dict[str, str] = {
     "target_is_dc": "unconstrained delegation on a Domain Controller (by design)",
     "non_dc": "unconstrained delegation on a computer that is not a DC",
     "unconstrained_user": "unconstrained delegation on a user account",
+    "coerce_to_tgt": (
+        "BloodHound CE confirms the unconstrained-delegation host can be coerced into "
+        "capturing a Domain Controller's TGT"
+    ),
     # --- queries/unsupported_os.py -----------------------------------------
     "os_end_of_life": "release past its last update on every programme",
     "os_esu_only": "release patchable only under a paid extended-security programme",
     # --- queries/weak_password_policy.py -----------------------------------
     "dontreqpreauth": "Kerberos pre-authentication is not required (AS-REP roastable)",
     "pwd_never_expires": "the account's password never expires",
+    "password_not_required": "PASSWD_NOTREQD is set, exempting the account from the policy",
 }

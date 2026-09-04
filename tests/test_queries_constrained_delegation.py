@@ -19,7 +19,7 @@ LIVE_TARGETS = [
     "cifs/DC01.phantom.corp/PHANTOM",
     "cifs/DC01/PHANTOM",
 ]
-LIVE_ROW = ("KRB-DEL-01.PHANTOM.CORP", True, None, LIVE_TARGETS, None)
+LIVE_ROW = ("KRB-DEL-01.PHANTOM.CORP", True, None, LIVE_TARGETS, None, None)
 
 
 def test_py2neo_record_rows_still_produce_findings(run_query_class, capsys):
@@ -82,7 +82,7 @@ def test_captured_targets_carry_no_terminal_escapes(run_query_class):
 def test_a_scalar_allowedtodelegate_is_captured_too(run_query_class):
     """Older collectors write a bare string where CE writes a list."""
     _, sink, _ = run_query_class(
-        ConstrainedDelegationQuery, [], [("SRV.CORP.LOCAL", True, None, "cifs/DC01", None)]
+        ConstrainedDelegationQuery, [], [("SRV.CORP.LOCAL", True, None, "cifs/DC01", None, None)]
     )
 
     (finding,) = sink.all()
@@ -98,7 +98,7 @@ def test_an_account_with_no_enabled_property_is_still_reported(run_query_class):
     ``finding_count`` counting it, so the summary claimed a finding the report
     did not contain.
     """
-    row = ("NO-STATUS.CORP.LOCAL", None, None, ["cifs/DC01"], None)
+    row = ("NO-STATUS.CORP.LOCAL", None, None, ["cifs/DC01"], None, None)
 
     query, sink, _ = run_query_class(ConstrainedDelegationQuery, [row], [])
 
@@ -111,7 +111,10 @@ def test_a_row_with_no_name_records_nothing(run_query_class):
     """18 of 1520 live nodes have a null ``name``; there is no finding to make."""
     _, sink, _ = run_query_class(
         ConstrainedDelegationQuery,
-        [(None, True, None, ["cifs/DC01"], None), ("REAL.CORP.LOCAL", True, None, [], None)],
+        [
+            (None, True, None, ["cifs/DC01"], None, None),
+            ("REAL.CORP.LOCAL", True, None, [], None, None),
+        ],
         [],
     )
 
@@ -128,7 +131,7 @@ def test_a_non_string_name_still_reaches_the_reports(run_query_class, capsys):
     ``finding_count == len(sink.all())`` invariant with no signal anywhere.
     """
     query, sink, _ = run_query_class(
-        ConstrainedDelegationQuery, [(4242, True, None, ["cifs/DC01"], None)], []
+        ConstrainedDelegationQuery, [(4242, True, None, ["cifs/DC01"], None, None)], []
     )
 
     assert [f.source for f in sink.all()] == ["4242"]
@@ -145,7 +148,7 @@ def test_an_empty_name_is_reported_not_silently_dropped(run_query_class):
     principal is visible and chaseable; treating it as absent is silent loss.
     """
     query, sink, _ = run_query_class(
-        ConstrainedDelegationQuery, [("", True, None, ["cifs/DC01"], None)], []
+        ConstrainedDelegationQuery, [("", True, None, ["cifs/DC01"], None, None)], []
     )
 
     assert [f.source for f in sink.all()] == [""]
@@ -159,7 +162,7 @@ def test_a_non_string_delegation_target_does_not_lose_the_row(run_query_class):
     everything it may impersonate vanish from every report."""
     query, sink, _ = run_query_class(
         ConstrainedDelegationQuery,
-        [("SRV.CORP.LOCAL", True, None, ["cifs/DC01", 4242], None)],
+        [("SRV.CORP.LOCAL", True, None, ["cifs/DC01", 4242], None, None)],
         [],
     )
 
@@ -172,7 +175,7 @@ def test_a_non_string_delegation_target_does_not_lose_the_row(run_query_class):
 def test_an_empty_delegation_list_leaves_detail_and_extra_empty(run_query_class):
     """``size(...) > 0`` filters these server-side; a stray one must not lie."""
     _, sink, _ = run_query_class(
-        ConstrainedDelegationQuery, [("RODC01.PHANTOM.CORP", True, None, [], None)], []
+        ConstrainedDelegationQuery, [("RODC01.PHANTOM.CORP", True, None, [], None, None)], []
     )
 
     (finding,) = sink.all()
@@ -186,9 +189,9 @@ def test_admincount_and_owned_become_badges(run_query_class):
     _, sink, _ = run_query_class(
         ConstrainedDelegationQuery,
         [
-            ("A.CORP.LOCAL", True, True, ["cifs/X"], True),
-            ("B.CORP.LOCAL", True, 1, ["cifs/X"], 0),
-            ("C.CORP.LOCAL", True, "1", ["cifs/X"], "False"),
+            ("A.CORP.LOCAL", True, True, ["cifs/X"], True, None),
+            ("B.CORP.LOCAL", True, 1, ["cifs/X"], 0, None),
+            ("C.CORP.LOCAL", True, "1", ["cifs/X"], "False", None),
         ],
         [],
     )
@@ -235,7 +238,7 @@ def test_empty_delegation_lists_are_excluded_server_side(run_query_class):
 def test_no_ad_value_is_interpolated_into_either_statement(run_query_class):
     """Cypher is built from the validated filter only."""
     _, _, connection = run_query_class(
-        ConstrainedDelegationQuery, [('EVIL" OR 1=1 //', True, None, ["x"], None)], []
+        ConstrainedDelegationQuery, [('EVIL" OR 1=1 //', True, None, ["x"], None, None)], []
     )
 
     assert all('EVIL" OR 1=1 //' not in statement for statement in connection.queries)

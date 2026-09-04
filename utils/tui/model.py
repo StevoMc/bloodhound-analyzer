@@ -58,6 +58,15 @@ SUPPRESSED_STATES = frozenset({STATE_ACCEPTED, STATE_FALSE_POSITIVE})
 #: ``utils.baseline`` on purpose: the two read the same file for the same
 #: fingerprints, so a version one accepts and the other refuses would be a
 #: report you can diff but not triage.
+#:
+#: NOT to be extended to ``utils.baseline``'s ``fingerprint_scheme`` refusal,
+#: however much that looks like the same check going missing here. That guard
+#: exists because a baseline is compared with a DIFFERENT run, so identities
+#: computed on another basis are not comparable. ``--tui`` compares a report
+#: against its own sidecar — same file, same run, same basis — so a pre-v5
+#: report that ``--baseline`` must refuse is one this can open perfectly well,
+#: and refusing it would only make old reports untriageable for no gain.
+#: ``test_a_report_naming_no_fingerprint_scheme_still_opens`` pins that.
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({4, 5})
 
 #: Sidecar layout version, independent of the report's.

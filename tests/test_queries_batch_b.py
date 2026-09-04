@@ -26,7 +26,7 @@ from queries.dcsync import DCSyncQuery
 from queries.guest_account import GuestAccountQuery
 from queries.protected_users import ProtectedUsersQuery
 from queries.tier_zero_sessions import TierZeroSessionsQuery
-from utils.findings import Finding, FindingSink
+from utils.findings import UNATTRIBUTED_DOMAIN, Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
 
@@ -93,12 +93,18 @@ def cypher_of(cls: type[BaseQuery], domain_filter: str = "") -> list[str]:
     ]
 
 
+#: ``dcsync``'s fifth column: the ``collect(DISTINCT type(r))`` list of
+#: replication rights the principal actually holds toward that domain. A row
+#: carrying only one of the two never reaches the handler — the statement's own
+#: ``WHERE`` drops it server-side — so every fixture here holds the real pair.
+RIGHTS = ["GetChanges", "GetChangesAll"]
+
 # A row shaped for each query, with the column count its ``min_columns`` demands.
 BATCH: list[tuple[type[BaseQuery], list[Any]]] = [
     (TierZeroSessionsQuery, ["JD@PHANTOM.CORP", "WS01.PHANTOM.CORP", "WINDOWS 10 PRO", None, None]),
-    (ProtectedUsersQuery, ["JD@PHANTOM.CORP", None, 0]),
+    (ProtectedUsersQuery, ["JD@PHANTOM.CORP", None, 0, None]),
     (GuestAccountQuery, ["GUEST@PHANTOM.CORP", "PHANTOM.CORP", True, None]),
-    (DCSyncQuery, ["DOMAINUSER@PHANTOM.CORP", True, "PHANTOM.CORP", None]),
+    (DCSyncQuery, ["DOMAINUSER@PHANTOM.CORP", True, "PHANTOM.CORP", None, RIGHTS]),
     (ASRepRoastQuery, ["NOPREAUTH@PHANTOM.CORP", True, False, None]),
 ]
 
@@ -253,12 +259,13 @@ class TestProtectedUsers:
         query, findings, stdout = run(
             ProtectedUsersQuery,
             [
-                ["OUT@P.CORP", None, 0],
-                ["IN@P.CORP", None, 1],
+                ["OUT@P.CORP", None, 0, None],
+                ["IN@P.CORP", None, 1, None],
             ],
         )
         by_source = {f.source: f for f in findings}
         assert by_source["OUT@P.CORP"].severity == "medium"
+        assert by_source["OUT@P.CORP"].extra["sensitive_cannot_be_delegated"] is False
         assert by_source["OUT@P.CORP"].title == "Tier Zero user NOT in Protected Users"
         assert by_source["IN@P.CORP"].severity == "info"
         assert by_source["IN@P.CORP"].extra == {"status": "enabled"}
@@ -268,7 +275,7 @@ class TestProtectedUsers:
     def test_owned_tier_zero_user_is_flagged_on_both_branches(self) -> None:
         _, findings, _ = run(
             ProtectedUsersQuery,
-            [["OUT@P.CORP", True, 0], ["IN@P.CORP", True, 2]],
+            [["OUT@P.CORP", True, 0, None], ["IN@P.CORP", True, 2, None]],
         )
         assert all(f.flags == ("OWNED",) for f in findings)
 
@@ -282,8 +289,8 @@ class TestProtectedUsers:
         query, findings, _ = run(
             ProtectedUsersQuery,
             [
-                ["INF@P.CORP", None, float("inf")],
-                ["AFTER@P.CORP", None, 0],
+                ["INF@P.CORP", None, float("inf"), None],
+                ["AFTER@P.CORP", None, 0, None],
             ],
         )
         assert [f.source for f in findings] == ["INF@P.CORP", "AFTER@P.CORP"]
@@ -292,19 +299,21 @@ class TestProtectedUsers:
     @pytest.mark.parametrize("count", ["many", None, float("nan"), [1], object()])
     def test_an_unusable_membership_count_surfaces_the_account(self, count: object) -> None:
         """Unknown protection is not proof of protection: report, never hide."""
-        query, findings, _ = run(ProtectedUsersQuery, [["JD@P.CORP", None, count]])
+        query, findings, _ = run(ProtectedUsersQuery, [["JD@P.CORP", None, count, None]])
         assert [f.severity for f in findings] == ["medium"]
         assert findings[0].title == "Tier Zero user NOT in Protected Users"
         assert query.rows_failed == 0
 
     def test_zero_and_positive_counts_keep_their_meaning(self) -> None:
-        _, zero, _ = run(ProtectedUsersQuery, [["A@P.CORP", None, 0]])
-        _, one, _ = run(ProtectedUsersQuery, [["A@P.CORP", None, 1]])
+        _, zero, _ = run(ProtectedUsersQuery, [["A@P.CORP", None, 0, None]])
+        _, one, _ = run(ProtectedUsersQuery, [["A@P.CORP", None, 1, None]])
         assert zero[0].severity == "medium"
         assert one[0].severity == "info"
 
     def test_a_null_named_row_is_skipped_and_uncounted(self) -> None:
-        _, findings, stdout = run(ProtectedUsersQuery, [[None, None, 0], ["JD@P.CORP", None, 0]])
+        _, findings, stdout = run(
+            ProtectedUsersQuery, [[None, None, 0, None], ["JD@P.CORP", None, 0, None]]
+        )
         assert [f.source for f in findings] == ["JD@P.CORP"]
         assert "in Protected Users: 0 | missing: 1" in stdout
 
@@ -384,10 +393,13 @@ class TestGuestAccount:
             assert findings[0].domain == "P.CORP"
 
     def test_a_non_string_domain_does_not_lose_the_finding(self) -> None:
-        """``record()`` rejects a non-str domain and ``_capture`` swallows it."""
+        """``record()`` rejects a non-str domain and ``_capture`` swallows it.
+
+        The query coerces an unusable ``u.domain`` to ``""``, which it owns, so
+        the finding is marked unattributed rather than carrying ``"42"``."""
         _, findings, _ = run(GuestAccountQuery, [["GUEST@P.CORP", 42, True, None]])
         assert len(findings) == 1
-        assert findings[0].domain == ""
+        assert findings[0].domain == UNATTRIBUTED_DOMAIN
 
     def test_owned_guest_is_flagged(self) -> None:
         _, findings, _ = run(GuestAccountQuery, [["GUEST@P.CORP", "P.CORP", True, True]])
@@ -415,17 +427,19 @@ class TestGuestAccount:
 
 class TestDCSync:
     def test_dcsync_capable_principal_is_recorded(self) -> None:
-        _, findings, stdout = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None]])
+        _, findings, stdout = run(
+            DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None, RIGHTS]]
+        )
         assert len(findings) == 1
         assert findings[0].source == "DOMAINUSER@P.CORP"
-        assert findings[0].extra == {"status": "enabled"}
+        assert findings[0].extra == {"status": "enabled", "replication_rights": RIGHTS}
         assert "DOMAINUSER@P.CORP" in stdout
 
     def test_the_finding_is_critical(self) -> None:
         """Non-admin DCSync is direct credential theft — every domain secret,
         via a replication request — so it is always CRITICAL, not inherited
         from the query's ``info`` execution-tier default."""
-        _, findings, _ = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None]])
+        _, findings, _ = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None, RIGHTS]])
         assert findings[0].severity == "critical"
 
     def test_uncollected_enabled_does_not_discard_the_attack_path(self) -> None:
@@ -434,44 +448,55 @@ class TestDCSync:
         Nothing counted it as failed either, so a principal that can replicate
         the directory vanished from stdout and from every report, exit 0.
         """
-        query, findings, stdout = run(DCSyncQuery, [["SVC@P.CORP", None, "P.CORP", None]])
+        query, findings, stdout = run(DCSyncQuery, [["SVC@P.CORP", None, "P.CORP", None, RIGHTS]])
         assert len(findings) == 1
         assert findings[0].source == "SVC@P.CORP"
-        assert findings[0].detail == "enabled state unknown"
+        assert findings[0].detail == "GetChanges, GetChangesAll; enabled state unknown"
         assert query.rows_failed == 0
         # The drop was invisible twice: no finding, yet the row was counted.
         assert query.finding_count == len(findings)
         assert "SVC@P.CORP" in stdout
 
     def test_a_known_enabled_state_carries_no_unknown_marker(self) -> None:
-        _, enabled, _ = run(DCSyncQuery, [["A@P.CORP", True, "P.CORP", None]])
-        _, disabled, _ = run(DCSyncQuery, [["A@P.CORP", False, "P.CORP", None]])
-        assert enabled[0].detail == ""
-        assert disabled[0].detail == ""
-        assert disabled[0].extra == {"status": "disabled"}
+        _, enabled, _ = run(DCSyncQuery, [["A@P.CORP", True, "P.CORP", None, RIGHTS]])
+        _, disabled, _ = run(DCSyncQuery, [["A@P.CORP", False, "P.CORP", None, RIGHTS]])
+        assert enabled[0].detail == "GetChanges, GetChangesAll"
+        assert disabled[0].detail == "GetChanges, GetChangesAll"
+        assert disabled[0].extra == {"status": "disabled", "replication_rights": RIGHTS}
 
     def test_the_replicated_domain_reaches_the_structured_finding(self) -> None:
         """It was rendered into the ANSI suffix only — screen, never report."""
-        _, findings, stdout = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None]])
+        _, findings, stdout = run(
+            DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None, RIGHTS]]
+        )
         assert findings[0].domain == "P.CORP"
         assert "P.CORP" in stdout
 
     @pytest.mark.parametrize("domain", ["null", None, "", 7])
     def test_an_unusable_target_domain_is_omitted_not_invented(self, domain: object) -> None:
-        """The screen and the report must not disagree about the target."""
-        _, findings, stdout = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, domain, None]])
+        """The screen and the report must not disagree about the target.
+
+        ``dcsync``'s domain is the *replicated* domain, not the attacker's, and
+        ``DOMAINUSER@P.CORP`` can replicate a different domain of the forest. So
+        when the target is unreadable the row records the explicit marker: the
+        one thing it must never do is back-fill ``P.CORP`` off the source name
+        and quietly assert which domain was replicated."""
+        _, findings, stdout = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, domain, None, RIGHTS]])
         assert len(findings) == 1
-        assert findings[0].domain == ""
+        assert findings[0].domain == UNATTRIBUTED_DOMAIN
+        assert findings[0].domain != "P.CORP"
         assert "-->" not in stdout
 
     def test_a_real_target_domain_is_printed_and_recorded(self) -> None:
-        _, findings, stdout = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None]])
+        _, findings, stdout = run(
+            DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None, RIGHTS]]
+        )
         assert findings[0].domain == "P.CORP"
         assert "--> " in stdout
 
     def test_the_captured_target_carries_no_terminal_chrome(self) -> None:
         """The sink must receive the value, never the colourised suffix."""
-        _, findings, _ = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None]])
+        _, findings, _ = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, "P.CORP", None, RIGHTS]])
         assert findings[0].domain == "P.CORP"
         assert "-->" not in findings[0].domain
         assert "\x1b" not in findings[0].domain
@@ -479,19 +504,19 @@ class TestDCSync:
     def test_a_hostile_target_domain_is_captured_verbatim(self) -> None:
         """Escaping belongs to the reporters; the sink holds the AD value."""
         hostile = "P.CORP\x1b[31m\n|="
-        _, findings, _ = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, hostile, None]])
+        _, findings, _ = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, hostile, None, RIGHTS]])
         assert findings[0].domain == hostile
 
     def test_owned_principal_is_flagged_only_on_a_true(self) -> None:
-        _, owned, _ = run(DCSyncQuery, [["A@P.CORP", True, "P.CORP", True]])
-        _, truthy, _ = run(DCSyncQuery, [["A@P.CORP", True, "P.CORP", "yes"]])
+        _, owned, _ = run(DCSyncQuery, [["A@P.CORP", True, "P.CORP", True, RIGHTS]])
+        _, truthy, _ = run(DCSyncQuery, [["A@P.CORP", True, "P.CORP", "yes", RIGHTS]])
         assert owned[0].flags == ("OWNED",)
         assert truthy[0].flags == ()
 
     def test_a_null_named_principal_is_skipped(self) -> None:
         query, findings, _ = run(
             DCSyncQuery,
-            [[None, True, "P.CORP", None], ["A@P.CORP", True, "P.CORP", None]],
+            [[None, True, "P.CORP", None, RIGHTS], ["A@P.CORP", True, "P.CORP", None, RIGHTS]],
         )
         assert [f.source for f in findings] == ["A@P.CORP"]
         assert query.rows_failed == 0
