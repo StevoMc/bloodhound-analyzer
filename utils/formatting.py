@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import contextlib
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING
 
 from utils.colors import C
+from utils.redaction import redact
 
 if TYPE_CHECKING:
     from typing import Protocol
@@ -55,8 +57,26 @@ if TYPE_CHECKING:
 # Tokens that are visual chrome only and must never appear in structured
 # fields (title/source/target). Helpers strip them from any caller-supplied
 # label before recording into the sink.
+#
+# EVERY tier word, not just ``CRITICAL``: since the screen line names the tier
+# the run actually recorded (see :func:`tier_prefix`), ``[!] HIGH ADCS control``
+# is now a lawful label, and a stripper that only knew ``CRITICAL`` would leave
+# ``HIGH`` in the structured TITLE. The title is in ``Finding.fingerprint``'s
+# names-fallback basis, so that would silently re-key every high/medium/low
+# finding against an existing baseline — an identity churn no test asks about.
+#
+# The tier word must be followed by a SEPARATOR to count as chrome. Without one
+# it was a bare prefix match, so "Information disclosure" recorded as "rmation
+# disclosure" and "Highest privilege" as "est privilege" — a mangled title, and
+# a fingerprint keyed on the mangled value, which is exactly the churn the
+# widening was made to prevent. ``CRITICAL`` alone had the same flaw ("Critically
+# exposed share" -> "ly exposed share"); four common English prefixes made it
+# reachable. Measured across all 32 call sites and all 55 distinct labels the
+# suite drives through here: **zero** cleaned values move. A label that is only a
+# tier word keeps it, because an empty title is a worse identity than a redundant
+# one.
 _CHROME_PREFIX_RE = re.compile(
-    r"^(?:\[[!+\-*]\]\s*)?(?:CRITICAL\s*[-:]?\s*)?",
+    r"^(?:\[[!+\-*]\]\s*)?(?:(?:CRITICAL|HIGH|MEDIUM|LOW|INFO)(?:\s*[-:]\s*|\s+))?",
     re.IGNORECASE,
 )
 
@@ -262,7 +282,10 @@ _BANNER_LINES = (
 # :func:`print_critical`, ``[-]`` from :func:`print_no_findings`, and ``[…]`` from
 # ``queries.base.BaseQuery._announce_truncation``. Text only — the colour is
 # resolved at print time, never stored here.
-_MARKER_LEGEND = "[+] finding   [!] critical   [-] none   […] truncated"
+# ``[!]`` no longer means "critical": it means "a finding, and here is its
+# tier", because the word after it is now the tier the run recorded rather than
+# a fixed CRITICAL (see :func:`tier_prefix`).
+_MARKER_LEGEND = "[+] finding   [!] <TIER> finding   [-] none   […] truncated"
 
 
 def print_banner() -> None:
@@ -285,8 +308,26 @@ def print_title(title: str) -> None:
 
 
 def print_debug(query: str) -> None:
-    """Print a Cypher query in italic for `--debug` mode."""
-    print(f"{C.ITALIC}query: {query}{C.RESET}")
+    """Echo a Cypher statement on **stderr** for ``--debug``.
+
+    stderr, because ``--help`` says ``--debug`` is "verbose diagnostics on
+    stderr" and because stdout is not a diagnostics channel here: wave A gave
+    each run its own stdout, and ``main`` turns that capture into
+    ``report.transcript.txt``, so a bare ``print()`` filed the generated Cypher
+    as an artefact of the scan. It also disappeared entirely under ``--quiet``
+    (the capture is discarded when no txt report is asked for), which is the
+    one mode an operator debugging a JSON pipeline actually runs.
+    ``queries.base.run_query`` already logs the same statement — truncated to
+    100 characters — through the root logger's stderr handler; this is the
+    untruncated half of that one diagnostic, and the two now share a stream.
+
+    Through :func:`~utils.redaction.redact`, because moving off stdout moved it
+    off ``_TeeStdout.write``, which was scrubbing it. D9 keeps AD-derived text
+    out of a built-in's statement, but a **plugin** builds its own — and plugins
+    are the case the statement lint exists for — so the untruncated echo is the
+    one place a credential could reach a terminal unscrubbed.
+    """
+    print(f"{C.ITALIC}query: {redact(query)}{C.RESET}", file=sys.stderr)
 
 
 def print_no_findings(message: str = "No entries found") -> None:
@@ -297,6 +338,23 @@ def print_no_findings(message: str = "No entries found") -> None:
 # ---------------------------------------------------------------------------
 # Critical / standard finding lines (originally hand-rolled per-flag chains)
 # ---------------------------------------------------------------------------
+
+
+def tier_prefix(severity: str) -> str:
+    """``"high"`` -> ``"[!] HIGH"`` — the alert marker plus the RECORDED tier.
+
+    The single source of the tier word on a finding line. Every caller that
+    names a tier on screen must build it here, so the screen cannot claim a tier
+    the Summary and ``--fail-on`` disagree with: a hard-coded ``CRITICAL`` on a
+    ``low`` row tells an operator to act on something ``--fail-on critical``
+    exits 0 over, and this tool's whole contract is that the two agree.
+
+    ``severity`` is always one of bhqc's own literals (the five tiers, or a
+    band this repository computes from a hop count) — never an AD-derived
+    string — so upper-casing it verbatim puts nothing attacker-controlled on
+    the line.
+    """
+    return f"[!] {severity.upper()}"
 
 
 def print_critical(
@@ -310,17 +368,28 @@ def print_critical(
     domain: str | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> None:
-    """Print a critical finding and capture it into the active sink.
+    """Print an alert-level finding and capture it into the active sink.
 
     Format::
 
-        [!] CRITICAL - <finding>  : <source> -> <target> [FLAG]…
+        [!] <TIER> - <finding>  : <source> -> <target> [FLAG]…
 
-    ``severity`` is forwarded to the sink and defaults to ``"critical"`` so
-    every existing caller keeps recording a critical finding unchanged; a caller
-    that passes another tier (e.g. ``"high"``) sets that tier on the finding
-    while keeping this line's ``[!] CRITICAL`` visual prefix, which stays the
-    on-screen marker for a top-severity row.
+    ``severity`` is forwarded to the sink and defaults to ``"critical"``, so a
+    caller that names no tier is unchanged.
+
+    The tier word USED to be a hard-coded ``CRITICAL`` whatever tier was
+    recorded, defended here as "the on-screen marker for a top-severity row".
+    That reasoning no longer holds, and it was measured: of the 18 call sites,
+    **two** record ``critical`` — the other sixteen record high, medium, low, or
+    a computed band. So the marker was not marking top severity; it was marking
+    "this helper was called", and it printed ``CRITICAL`` over rows that
+    ``--fail-on critical`` exits 0 on. An operator triages from the screen and
+    is gated by the exit code, so the screen must never name a tier the gate
+    disagrees with. The tier word now comes from :func:`tier_prefix`; ``[!]``
+    still means "a finding worth reading", exactly as the banner legend says.
+
+    Structured output is unaffected: the sink already received ``severity``,
+    and the title is ``finding`` — never this composed line.
     """
     _capture(
         finding,
@@ -332,7 +401,7 @@ def print_critical(
         domain=domain,
         extra=extra,
     )
-    parts = [f"[!] CRITICAL - {finding}"]
+    parts = [f"{tier_prefix(severity)} - {finding}"]
     if source:
         parts.append(f" \t: {C.GREEN}{source}{C.RESET}")
     if target:

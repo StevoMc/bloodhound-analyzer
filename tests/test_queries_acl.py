@@ -1194,3 +1194,50 @@ def test_one_unrenderable_name_costs_one_finding_not_the_whole_query(run_query_c
     assert "PLAIN@C" in titles, "the encodable finding survived its neighbour"
     assert query.failures, "the lost finding is recorded, never silent"
     assert query.failures[0][0] == "rows"
+
+
+# ---------------------------------------------------------------------------
+# The screen names the recorded tier (wave F, F8a)
+# ---------------------------------------------------------------------------
+
+
+def test_the_per_edge_screen_line_names_the_tier_it_recorded(run_query_class, capsys):
+    """``[!] CRITICAL ACL`` was printed over a finding recorded ``high``.
+
+    Both arms are asserted from ONE expression: the tier word on screen is read
+    back off the finding, so a future edit that hard-codes either arm again
+    fails here rather than only on the high one.
+    """
+    rows = [
+        group_row("SVC@CORP.LOCAL", "DST@CORP.LOCAL", "DCSync"),  # CRITICAL_ACL_EDGES -> high
+        group_row("OTHER@CORP.LOCAL", "DST2@CORP.LOCAL", "GenericAll"),  # -> info
+    ]
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+    out = capsys.readouterr().out
+
+    by_source = {f.source: f for f in sink.all()}
+    assert by_source["SVC@CORP.LOCAL"].severity == "high"
+    assert by_source["OTHER@CORP.LOCAL"].severity == "info"
+    assert "[!] HIGH ACL" in out
+    # The info arm names no tier at all, which is lawful — ``[+]`` is the
+    # generic finding marker the banner legend defines. What it must not do is
+    # name the WRONG one.
+    assert "[+] ACL" in out
+    assert "CRITICAL" not in out
+    # Chrome moved; the structured title (fingerprint basis) did not.
+    assert {f.title for f in sink.all()} == {"ACL"}
+
+
+@pytest.mark.parametrize("tier0", [False, True], ids=["high", "critical"])
+def test_the_broad_control_rollup_screen_line_names_its_tier(run_query_class, capsys, tier0):
+    """The roll-up is ``critical`` only when a Tier-0 object is among the
+    targets; it printed ``[!] CRITICAL broad object control`` either way."""
+    rows = broad_rows(_BROAD_CONTROL_TARGETS, source_objectid=SVC_SID, target_tier0=tier0)
+
+    _, sink, _ = run_query_class(ACLAnalysisQuery, rows, [])
+    out = capsys.readouterr().out
+
+    (finding,) = sink.all()
+    assert finding.severity == ("critical" if tier0 else "high")
+    assert f"[!] {finding.severity.upper()} broad object control" in out

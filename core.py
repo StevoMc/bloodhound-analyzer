@@ -52,6 +52,11 @@ class ScopeProbeError(Exception):
 # no registered query answers for, or its cause is unnamed in every report.
 _QUERY_SELECTION_GUARD = "query_selection_guard"
 
+# The run's own name for an operator abort, on the same terms as the two above:
+# a Ctrl-C leaves an incompleteness that no registered query answers for, so it
+# needs a query identity of its own or its cause is unnamed in every report.
+_INTERRUPTED = "run_interrupted"
+
 
 def list_queries() -> None:
     """Print every registered query, its name, and its critical/heavy flags.
@@ -570,6 +575,40 @@ class BloodHoundAnalyzer:
             reset_active_query(token)
 
     # ------------------------------------------------------------------
+    def record_interrupt(self) -> None:
+        """Write down that the operator aborted this sweep part-way through.
+
+        Called by ``main`` from its ``KeyboardInterrupt`` handler, never from
+        inside the query loop: ``_run_one`` deliberately does not catch
+        ``BaseException``, so a SIGINT unwinds the loop rather than being
+        contained as one query's failure — and containing it would let the
+        remaining queries run against an operator who has asked to stop.
+
+        What it must not do is unwind *silently*. The findings collected so far
+        are real and are worth reporting, but the sweep did not see the graph,
+        so the run travels through the same ``_run_errors`` -> ``errors()`` ->
+        ``ReportSummary.complete`` channel every other incompleteness uses. The
+        name is appended to ``attempted`` for the reason
+        ``_warn_incomplete_selection`` gives: an error whose query is in no
+        attempt makes "X of Y attempted" overcount failures against attempts.
+        """
+        attempted = len(self.attempted)
+        self.aborted = True
+        self.attempted.append(_INTERRUPTED)
+        self._run_errors.append(
+            QueryError(
+                query=_INTERRUPTED,
+                kind="interrupted",
+                message=(
+                    f"interrupted by the operator after {attempted} "
+                    f"quer{'y' if attempted == 1 else 'ies'}; the rest of the "
+                    "plan was never attempted, so these totals do not describe "
+                    "the graph"
+                ),
+            )
+        )
+
+    # ------------------------------------------------------------------
     def errors(self) -> list[QueryError]:
         """Every recorded reason this run is not a complete answer."""
         out = [
@@ -610,6 +649,22 @@ class BloodHoundAnalyzer:
             yield name, sev, count
 
     # ------------------------------------------------------------------
+    def _population(self) -> dict[str, int]:
+        """The Statistics table's counts, for the report's ``meta``.
+
+        ``print_stats`` runs the stats query after every other one and prints
+        this table; nothing read the numbers back, so a report could say "5
+        computers without LAPS" but never "5 of 34", and the delta wave could
+        not tell an estate that grew from a posture that got worse.
+
+        Copied, and read defensively: a run where ``stats`` was skipped, failed
+        or never reached leaves no population, and an empty block is the honest
+        answer there — a block of zeroes would be a measurement.
+        """
+        stats = self.queries.get(_STATS_QUERY)
+        return dict(getattr(stats, "population", None) or {})
+
+    # ------------------------------------------------------------------
     def summary_data(self, *, meta: RunMeta | None = None) -> ReportSummary:
         """Return findings as an immutable :class:`ReportSummary`."""
         errors = self.errors()
@@ -623,6 +678,8 @@ class BloodHoundAnalyzer:
                 complete=not errors,
                 truncated=any(q.truncated for q in self.queries.values()),
                 domain_filter_state=self.domain_filter_state,
+                population=self._population(),
+                attempted=tuple(self.attempted),
             )
         # ``include_empty=True`` is the whole zero-finding fix: without it,
         # ``from_counts`` drops count-0 rows and an attempted query that found

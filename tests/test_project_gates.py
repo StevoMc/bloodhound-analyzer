@@ -8,6 +8,8 @@ to catch while still passing it.
 """
 
 import ast
+import dataclasses
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -259,6 +261,131 @@ def test_no_query_badges_a_finding_on_a_bare_ad_boolean():
 
 
 # ---------------------------------------------------------------------------
+# The screen may not name a tier the run did not record (wave F, F8a)
+# ---------------------------------------------------------------------------
+
+# Any hard-coded on-screen tier word. The behavioural pins live beside each
+# renderer; this is the anti-regression sweep, because the defect spread by
+# COPYING: ``utils.formatting.print_critical``'s hard-coded ``CRITICAL`` was
+# defended in a docstring, and ``queries/adcs.py`` and ``queries/acl_analysis.py``
+# then cited that defence when they hard-coded it too.
+_HARDCODED_TIER_CHROME_RE = re.compile(r"\[!\]\s*(?:CRITICAL|HIGH|MEDIUM|LOW|INFO)\b")
+
+# The one module allowed to hold the literal, and the reason. ``read_secret``
+# renders ``[!] CRITICAL <phrase>`` only under ``critical = severity ==
+# "critical"`` and strips the words entirely otherwise (``_downgrade_chrome``),
+# so it never names a tier it did not record — the property this sweep is for.
+# A future offender argues its case here BY NAME, the way
+# ``_KNOWN_NON_MEMBEROF_UNBOUNDED`` does, so a human reviews the site.
+_TIER_CHROME_EXEMPT = frozenset({"read_secret.py"})
+
+
+def _hardcoded_tier_chrome(source: str, label: str) -> list[str]:
+    """Every non-docstring string literal in ``source`` naming a tier on screen.
+
+    Parsed, not grepped: ``queries/base.py`` explains the newline-forgery
+    defence with a ``[!] CRITICAL`` example *inside a docstring*, and a
+    line-oriented scan reports the prose as a renderer.
+    """
+    tree = ast.parse(source)
+    docstrings = {
+        id(node.body[0].value)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+        and isinstance(node.body[0].value.value, str)
+    }
+    return [
+        f"{label}:{node.lineno}: {node.value!r}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docstrings
+        and _HARDCODED_TIER_CHROME_RE.search(node.value)
+    ]
+
+
+def test_the_hardcoded_tier_chrome_detector_actually_detects():
+    """Assert the construction before trusting its verdict.
+
+    A drifted source must be reported, the fixed spellings must not, and the
+    docstring prose that is NOT a renderer must not be either.
+    """
+    drifted = _hardcoded_tier_chrome(
+        'LABEL = "[!] CRITICAL ADCS control"\nx = "[!] HIGH ACL" if high else "[+] ACL"\n',
+        "<drifted>",
+    )
+    assert [line.split(": ", 1)[1] for line in drifted] == [
+        "'[!] CRITICAL ADCS control'",
+        "'[!] HIGH ACL'",
+    ]
+
+    clean = _hardcoded_tier_chrome(
+        '"""A name of ``EVIL@\\n[!] CRITICAL`` must not forge a header."""\n'
+        'a = f"{tier_prefix(self.SEVERITY)} {self.LABEL}"\n'
+        'b = "[+] ACL"\n',
+        "<clean>",
+    )
+    assert clean == []
+
+
+def test_no_query_hardcodes_a_tier_word_on_a_finding_line():
+    """One reading of "what tier is this row?" across every query.
+
+    ``print_critical`` printed ``[!] CRITICAL`` whatever tier it recorded — on
+    16 of its 18 call sites that was a tier the Summary and ``--fail-on``
+    disagree with — and two more modules had copied the literal into their own
+    labels. The word now comes from ``utils.formatting.tier_prefix``, reading
+    the severity the finding is recorded at; this fails if a module goes back
+    to deciding on its own.
+    """
+    offenders = [
+        line
+        for path in sorted((_ROOT / "queries").glob("*.py"))
+        if path.name not in _TIER_CHROME_EXEMPT
+        for line in _hardcoded_tier_chrome(path.read_text(encoding="utf-8"), path.name)
+    ]
+    assert offenders == []
+
+
+def test_the_shared_renderer_builds_the_tier_word_from_the_recorded_severity():
+    """``utils/formatting.py`` is inside the sweep's blind spot (it is not a
+    query), and it is where the defect lived. Pinned separately."""
+    source = (_ROOT / "utils" / "formatting.py").read_text(encoding="utf-8")
+    code = [ln for ln in source.splitlines() if not ln.lstrip().startswith("#")]
+    printed = [ln for ln in code if "parts = [" in ln]
+    assert printed == ['    parts = [f"{tier_prefix(severity)} - {finding}"]'], printed
+
+
+# ---------------------------------------------------------------------------
+# The Security-notes section describes the code that exists (wave F, F8c)
+# ---------------------------------------------------------------------------
+
+
+def test_the_readme_does_not_claim_the_domain_filter_is_interpolated():
+    """It said ``-d/--domain`` is "regex-validated ... before being
+    interpolated into Cypher to prevent injection".
+
+    That has been false since ``queries/base.py`` made the value the ``$domain``
+    Bolt parameter: the statement is byte-identical for every operator and every
+    domain, and the allow-list is now defence in depth rather than the control.
+    Both halves are pinned against the code so neither can drift back — the
+    stale sentence advertised a weaker guarantee than the tool actually gives,
+    on the one page a reviewer reads to decide whether to trust it.
+    """
+    base = (_ROOT / "queries" / "base.py").read_text(encoding="utf-8")
+    assert '_DOMAIN_SELECTOR = " {domain: $domain}"' in base
+    assert "DOMAIN_FILTER_RE" in base
+
+    body = " ".join((_ROOT / "README.md").read_text(encoding="utf-8").split())
+    assert "travels as the `$domain` Bolt parameter" in body
+    assert "interpolated into Cypher to prevent injection" not in body
+    assert "`^[A-Za-z0-9._-]+$` allow-list still runs" in body
+
+
+# ---------------------------------------------------------------------------
 # The container image (wave E3)
 # ---------------------------------------------------------------------------
 
@@ -351,3 +478,42 @@ def test_the_build_context_excludes_credentials_and_collection_output():
     }
     for pattern in (".env", "*.zip", ".git/", ".venv/", "tests/"):
         assert pattern in ignored, f".dockerignore does not exclude {pattern}"
+
+
+def test_the_schema_version_comment_states_the_rule_the_code_follows(tmp_path):
+    """A comment stating a rule the code does not follow is the defect the
+    previous wave's ledger is about.
+
+    ``SCHEMA_VERSION`` said it was bumped "whenever the on-disk data model
+    changes in a way a consumer can OBSERVE", and ``meta`` had since gained
+    three fields at v5 without one. The observe-rule is not the rule that is
+    right: bumping for an additive optional field would make every new report
+    unloadable as a baseline by a reader whose supported set predates it, for a
+    change that breaks no consumer. The comment now says *break*, and the
+    additive list it claims is checked here rather than trusted.
+    """
+    from utils.baseline import _SUPPORTED_SCHEMA_VERSIONS, load_baseline
+    from utils.findings import FINGERPRINT_SCHEME, SCHEMA_VERSION, RunMeta
+
+    source = (_ROOT / "utils" / "findings.py").read_text(encoding="utf-8")
+    comment = source.split("SCHEMA_VERSION = ")[0].rsplit("\n\n", 1)[-1]
+    assert "could\n# BREAK a consumer" in comment, comment
+    assert "not merely one it could observe" in comment
+
+    additive = ("plugins", "population", "attempted")
+    declared = {f.name for f in dataclasses.fields(RunMeta)}
+    for name in additive:
+        assert name in declared, name
+        assert f"``meta.{name}``" in comment, name
+
+    # ...and the property that makes not bumping correct: a v5 report whose
+    # ``meta`` carries none of them still loads as a baseline.
+    assert SCHEMA_VERSION in _SUPPORTED_SCHEMA_VERSIONS
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "meta": {"complete": True, "fingerprint_scheme": FINGERPRINT_SCHEME},
+        "findings": [],
+    }
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert load_baseline(str(path)).schema_version == SCHEMA_VERSION

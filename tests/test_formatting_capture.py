@@ -231,7 +231,9 @@ def test_the_banner_explains_every_marker_a_run_prints(capsys) -> None:
     assert sep and banner, out
     for marker, word in (
         ("[+]", "finding"),
-        ("[!]", "critical"),
+        # Not "critical": the word after ``[!]`` is the tier the run recorded,
+        # so the legend has to promise a tier rather than name one.
+        ("[!]", "<TIER>"),
         ("[-]", "none"),
         ("[…]", "truncated"),
     ):
@@ -263,3 +265,153 @@ def test_the_marker_legend_resolves_its_colour_at_print_time() -> None:
         assert f"{colors.C.GRAY}[+] finding" in banner_text()
     finally:
         colors.configure("always", stream=None)
+
+
+# ---------------------------------------------------------------------------
+# The screen never claims a tier the run did not record (wave F, F8a)
+# ---------------------------------------------------------------------------
+
+
+def _critical_line(sink: FindingSink, severity: str) -> tuple[str, str]:
+    """Print one ``print_critical`` row at ``severity``; return (line, recorded)."""
+    query = _StubQuery(sink)
+    token = set_active_query(query)
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer):
+            print_critical("Attack path", "SRC@CORP", "DST@CORP", severity=severity)
+    finally:
+        reset_active_query(token)
+    return buffer.getvalue(), sink.all()[-1].severity
+
+
+@pytest.mark.parametrize("tier", ["critical", "high", "medium", "low", "info"])
+def test_the_screen_names_the_tier_the_run_recorded(tier: str) -> None:
+    """Swept over every band, because the defect was band-shaped.
+
+    ``print_critical`` printed a hard-coded ``[!] CRITICAL`` whatever tier it
+    forwarded to the sink. Measured on master: of its 18 call sites exactly two
+    record ``critical`` — six record ``high``, five ``medium``, three ``low``
+    and two a computed band — so an operator read CRITICAL on rows that
+    ``--fail-on critical`` exits 0 over. The screen and the gate must agree.
+    """
+    line, recorded = _critical_line(FindingSink(), tier)
+
+    assert recorded == tier
+    assert line.startswith(f"[!] {tier.upper()} - Attack path")
+    # And no OTHER tier word anywhere on the line.
+    for other in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
+        if other != tier.upper():
+            assert other not in line, line
+
+
+def test_a_low_severity_row_no_longer_shouts_critical() -> None:
+    """The regression in its narrowest form: ``missing_laps`` / ``stale_accounts``
+    record ``low`` and used to print ``[!] CRITICAL - …``."""
+    line, recorded = _critical_line(FindingSink(), "low")
+    assert recorded == "low"
+    assert "CRITICAL" not in line
+
+
+def test_the_structured_title_does_not_move_with_the_tier_word() -> None:
+    """``Finding.title`` is in the names-fallback fingerprint basis.
+
+    So a decorated on-screen label must still strip to the SAME title at every
+    tier: ``_CHROME_PREFIX_RE`` knows all five tier words, not just CRITICAL.
+    Without that, promoting the screen word would silently re-key every
+    high/medium/low finding against an existing ``--baseline``.
+    """
+    from utils.formatting import _clean_label, tier_prefix
+
+    titles = {_clean_label(f"{tier_prefix(t)} ADCS control") for t in _TIERS}
+    assert titles == {"ADCS control"}
+    # The historic spellings keep stripping to the same place.
+    assert _clean_label("[!] CRITICAL ACL") == _clean_label("[+] ACL") == "ACL"
+
+
+_TIERS = ("critical", "high", "medium", "low", "info")
+
+
+def test_the_tier_prefix_is_the_only_place_the_word_is_built() -> None:
+    """``tier_prefix`` is the contract; assert its shape directly so a caller
+    that inlines ``f"[!] {sev.upper()}"`` instead is still consistent."""
+    from utils.formatting import tier_prefix
+
+    assert [tier_prefix(t) for t in _TIERS] == [
+        "[!] CRITICAL",
+        "[!] HIGH",
+        "[!] MEDIUM",
+        "[!] LOW",
+        "[!] INFO",
+    ]
+
+
+def test_a_title_that_merely_starts_with_a_tier_word_is_not_chrome() -> None:
+    """A tier word is chrome only when a SEPARATOR follows it.
+
+    Widening the stripper to all five tier words made four common English
+    prefixes reachable: "Information disclosure" recorded as "rmation
+    disclosure" and "Highest privilege" as "est privilege". A mangled title is a
+    mangled fingerprint — ``Finding.title`` is in the names-fallback basis — so
+    that is the identity churn the widening was made to *prevent*, wearing a new
+    costume. ``CRITICAL`` alone had the same flaw, which is why "Critically
+    exposed share" is in the list: this closes a defect older than the wave.
+    """
+    from utils.formatting import _clean_label
+
+    for title in (
+        "Information disclosure",
+        "Lowered password policy",
+        "Highest privilege",
+        "Infoblox DNS zone",
+        "Highly privileged SPN",
+        "Critically exposed share",
+        "MEDIUMish finding",
+        "lowered trust",
+    ):
+        assert _clean_label(title) == title, title
+
+
+@pytest.mark.parametrize("separator", [" ", "  ", "\t", "-", " - ", ":", ": ", " : ", "-  "])
+@pytest.mark.parametrize("marker", ["", "[!] ", "[!]", "[+] ", "[*] "])
+def test_every_separator_a_caller_can_emit_still_strips_the_tier_word(
+    separator: str, marker: str
+) -> None:
+    """The other half of the requirement: demanding a separator must not stop
+    stripping one that is really there. Every spelling ``tier_prefix`` and the
+    32 shipped call sites can produce is swept, in both cases."""
+    from utils.formatting import _clean_label
+
+    for tier in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
+        for spelling in (tier, tier.lower(), tier.capitalize()):
+            label = f"{marker}{spelling}{separator}ADCS control"
+            assert _clean_label(label) == "ADCS control", label
+
+
+def test_the_debug_echo_is_redacted_now_that_it_bypasses_the_stdout_tee(capsys) -> None:
+    """Wave F moved this echo to stderr, which took it off ``_TeeStdout.write``
+    — and off the ``redact()`` that wrapper was applying to it.
+
+    D9 keeps AD-derived text out of a built-in's statement, so the exposure for
+    those is nil. A **plugin** builds its own statement, and plugins are the case
+    the statement lint exists for, so the untruncated echo is the one place a
+    credential could reach a terminal unscrubbed.
+    """
+    from utils.formatting import print_debug
+    from utils.redaction import MASK, register_secret, unregister_secret
+
+    secret = "Summer!2026"
+    register_secret(secret)
+    try:
+        print_debug(f"MATCH (u:User) WHERE u.name = '{secret}' RETURN u")
+        print_debug("MATCH (n) WHERE n.uri = 'bolt://neo4j:hunter2@dc01:7687' RETURN n")
+    finally:
+        unregister_secret(secret)
+
+    err = capsys.readouterr().err
+    assert secret not in err
+    assert "hunter2" not in err
+    assert err.count(MASK) == 2
+    # Still a usable diagnostic: only the credential is gone.
+    assert "MATCH (u:User) WHERE u.name = " in err
+    assert "bolt://neo4j:" in err

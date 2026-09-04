@@ -824,7 +824,10 @@ def test_the_two_tiers_are_reported_from_one_pass() -> None:
         ("PC2.CORP.LOCAL", "info"),
     ]
     assert query.finding_count == 2
-    assert "CRITICAL - Unsupported OS" in stdout
+    # The screen names the tier the finding was RECORDED at. It used to print
+    # ``[!] CRITICAL - Unsupported OS`` over a row every report files ``high``.
+    assert "[!] HIGH - Unsupported OS" in stdout
+    assert "CRITICAL" not in stdout
 
 
 def test_the_reported_flag_is_the_raw_value_not_the_normalised_string() -> None:

@@ -184,17 +184,29 @@ class FindingSink:
 # ---------------------------------------------------------------------------
 
 
-# Bumped whenever the on-disk report's data model changes in a way a consumer
-# can observe — the v2 -> v3 precedent was "new summary fields + a vocabulary
-# change". v3 -> v4: every per-query summary row gained ``duration_seconds``
-# and ``db_rows``, and ``summary.queries`` now enumerates EVERY attempted
-# query (zero-finding rows included, count 0) instead of only queries with
-# findings — a consumer counting rows to mean "queries with hits" would be
-# misled without the version saying the meaning changed. v4 -> v5: ``meta``
-# gained ``fingerprint_scheme``/``baseline``/``suppress``/``fail_on_new``, and
-# the report gained the OPTIONAL analysis blocks ``delta`` and ``suppressed``,
-# emitted only by a run that was given a baseline or a suppression file — a v5
-# consumer must tolerate their absence rather than read it as an error.
+# Bumped whenever the on-disk report's data model changes in a way that could
+# BREAK a consumer of the previous version — not merely one it could observe.
+# That is the rule the code has always followed and the comment used to
+# misstate: a purely ADDITIVE optional field breaks nothing (the v5 contract
+# already requires a consumer to tolerate an absent optional block), while a
+# bump for one would make the new report unloadable as a baseline by every
+# reader whose ``_SUPPORTED_SCHEMA_VERSIONS`` predates it. A comment stating a
+# rule the code does not follow is the defect the previous wave's ledger is
+# about, so: bump on a REMOVAL, a rename, or a change of meaning.
+#
+# The v2 -> v3 precedent was "new summary fields + a vocabulary change".
+# v3 -> v4: every per-query summary row gained ``duration_seconds`` and
+# ``db_rows``, and ``summary.queries`` now enumerates EVERY attempted query
+# (zero-finding rows included, count 0) instead of only queries with findings —
+# a change of MEANING, which is why it bumped. v4 -> v5: ``meta`` gained
+# ``fingerprint_scheme``/``baseline``/``suppress``/``fail_on_new``, and the
+# report gained the OPTIONAL analysis blocks ``delta`` and ``suppressed``,
+# emitted only by a run that was given a baseline or a suppression file.
+#
+# Added since, additively and deliberately WITHOUT a bump — every one is a new
+# optional field whose absence a v5 consumer already tolerates: ``meta.plugins``
+# (E3), ``meta.population`` and ``meta.attempted`` (wave F), and the optional
+# ``chains``/``principals``/``remediation`` analysis views.
 SCHEMA_VERSION = 5
 
 
@@ -685,6 +697,33 @@ class RunMeta:
     # with an undecodable byte in it would then raise part-way through writing
     # the report set.
     plugins: tuple[str, ...] = ()
+    # Wave F. The Statistics table's counts — the population every finding
+    # count is a fraction OF. ``queries.stats`` has computed ~14 of them on
+    # every run since the tool existed, printed them, and thrown them away, so
+    # no report could turn "5 computers without LAPS" into "5 of 34", and the
+    # baseline/delta wave could not tell *the graph changed* from *the posture
+    # changed* — a finding count that moves because the estate grew is not a
+    # regression. Keyed by ``queries.stats._STAT_SPECS``' count keys, in the
+    # printed table's row order, so ``meta.population`` and the table an
+    # operator read are the same numbers in the same order.
+    #
+    # A GENERATED field: every value comes from a Cypher aggregate this process
+    # ran, never from an argument, so ``main``'s by-value credential scrub must
+    # not reach it (see ``_GENERATED_META_FIELDS``). Empty when the stats query
+    # did not run — ``--skip stats``, an aborted sweep, a library caller — and
+    # empty is the honest answer there, not zeroes.
+    population: Mapping[str, int] = field(default_factory=dict)
+    # Wave F. Every query identity the run reached, in the order it reached
+    # them. ``queries_attempted`` above is the count of exactly this list and
+    # was the only record of it, which left "did this check run" answerable for
+    # every query except the ones ``summary.queries`` cannot carry a row for:
+    # ``stats`` (printed separately, skipped by ``core._iter_query_counts``) and
+    # the three identities the run invents for its own incompleteness
+    # (``domain_scope_probe``, ``query_selection_guard``, ``run_interrupted``,
+    # all already nameable in ``errors``). A consumer asking per check — SARIF's
+    # ``properties.attempted`` is the one that does — had to read a rule with no
+    # results as "never looked at" for a query that had in fact just run.
+    attempted: tuple[str, ...] = ()
 
     @property
     def tier0_sids_truncated(self) -> bool:
@@ -748,6 +787,8 @@ class RunMeta:
             "owned_sids": list(self.owned_sids),
             "owned_sids_truncated": self.owned_sids_truncated,
             "plugins": list(self.plugins),
+            "population": dict(self.population),
+            "attempted": list(self.attempted),
         }
 
 

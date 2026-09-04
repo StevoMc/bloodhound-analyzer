@@ -744,3 +744,38 @@ def test_control_excludes_a_disabled_source_principal() -> None:
     ctl = statement(ADCSControlQuery)
     assert "coalesce(g.enabled, true) = true" in ctl
     assert "coalesce(g.enabled, true) = true" not in statement(ADCSEscalationQuery)
+
+
+# ---------------------------------------------------------------------------
+# The screen names the recorded tier (wave F, F8a)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cls", "edge", "phrase"),
+    [
+        (ADCSEscalationQuery, "ADCSESC1", "ADCS escalation"),
+        (ADCSControlQuery, "ManageCA", "ADCS control"),
+    ],
+    ids=["escalation", "control"],
+)
+def test_the_adcs_screen_line_names_the_tier_it_recorded(
+    cls: type[BaseQuery], edge: str, phrase: str
+) -> None:
+    """``adcs_control`` printed ``[!] CRITICAL ADCS control`` over a finding it
+    files ``high``, on the recorded grounds that CRITICAL was "the documented
+    top-severity marker". It is the tier word now, from the one ``SEVERITY``
+    attribute the record also reads, so the two cannot drift again.
+
+    The escalation arm is the control: it really is critical, and its line must
+    be byte-identical to what it printed before this change.
+    """
+    rows = [esc_row(edge)] if cls is ADCSEscalationQuery else [tuple_row(edge)]
+    _, findings, out = run(cls, rows)
+
+    (finding,) = findings
+    assert f"[!] {finding.severity.upper()} {phrase}" in out
+    if finding.severity != "critical":
+        assert "CRITICAL" not in out
+    # The chrome change must not move the structured title (fingerprint basis).
+    assert finding.title == phrase
