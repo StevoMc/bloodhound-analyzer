@@ -515,3 +515,37 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   f-strings, `.format`, `%` **and** `+`, and an import allow-list keeps `Finding` out of the module.
 - Any rollup that truncates must sort first. `extra['hops']` kept the first 64 in row order from a
   statement with no `ORDER BY`; harmless until `--diff` shipped, then it churned run-over-run diffs.
+
+## An override file is untrusted, and --tier0 reclassifies (do not regress) — wave E1, `0ba52e2`
+
+- `--tier0` is additive on the SET and **subtractive on the findings**: Tier-0 principals are excluded as
+  attack sources, so naming a SID removes its own source-side rows across **nine** registered detections,
+  and under a `MemberOf*0..` closure naming a GROUP removes every member. Measured live: source-side
+  findings 10 → 0. README, `--help` and the module docstring must keep saying this, and the report must
+  keep recording the SIDs themselves — a run that suppresses findings has to name what it suppressed.
+  `--owned-from-file` is strictly additive: it must never reach an exclusion predicate.
+- **`str.splitlines()` breaks on characters a reviewer cannot see** (U+000B/000C/001C-001E/0085/2028/2029),
+  so `# harmless note<U+2028><entry>` reads as one comment. Every loader that parses one entry per line
+  refuses them via the shared `utils.baseline.INVISIBLE_BREAK_RE` — SID lists **and** `--suppress`, where
+  a smuggled fingerprint silences a real finding through the one channel whose only control is review.
+  Refuse, never collapse: collapsing lets the `#` swallow the entry and drop it silently.
+- The SID grammar is `re.ASCII` (bare `\d` matches Arabic-Indic digits, giving a line that loads clean and
+  matches nothing) and accepts `<DOMAIN>-S-1-5-32-<RID>` because that is how BloodHound stores the BUILTIN
+  groups — 84 live nodes, the ones `PRIVILEGED_RIDS_RE` already calls privileged. GUIDs (an OU or GPO is
+  not a principal and cannot be an attack source) and the universal pseudo-principals stay refused.
+
+## A config file has no authority (do not regress) — wave E1, `0ba52e2`
+
+- `.bhqc.toml` layers under the CLI through `parser.set_defaults`, so an explicit flag wins structurally.
+- **Config values must be re-validated in `utils/config.py`**: argparse type-converts a `set_defaults`
+  value but never applies `choices`, so `fail_on = "sometimes"` would have exited 0.
+- Refused keys, each for a measured reason: `password` and a credential-bearing `bolt`; `tier0` /
+  `owned_from_file` (a committed list reclassifies principals — a false clean a second party can author);
+  `baseline` / `suppress` / `fail_on_new` (narrow the gate); **`domain`** (a config-narrowed scope exited
+  0 with the terminal silent, because a filter that MATCHES prints no banner, and unlike `only`/`skip` it
+  carries no exit-3 guard); **`log_file` / `output_dir` / `force`** (a committed config appended to a file
+  outside the repo and chmod'd it 0600).
+- `--row-cap` binds N+1 and records a `capped` failure → `complete=False` → **exit 3**. It must never
+  silently truncate, must say *rows* (aggregating queries collapse rows in Python) and must not reuse the
+  display-cap's "rerun with --no-limit" wording. The `UNION` ban and the cap pin sweep all 25 registered
+  queries.
