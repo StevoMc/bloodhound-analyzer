@@ -668,3 +668,43 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   nothing reports `errors=[]`, `complete=true`, **exit 0**. (The finding *count* is unaffected;
   `record()` bumps it directly. Do not repeat that half of the claim.) Never let the example be a
   copy that can drift from a running one.
+
+## Wave F (detection layer) — do not regress
+
+- **A baseline that names NO fingerprint scheme is refused, not trusted.** A schema-4 report carries no
+  `fingerprint_scheme` key; reading that as "no opinion" let every pre-v5 baseline through the v1->v2
+  basis change and reported **193 still-live findings as `fixed`**, `fixed_withheld=false`,
+  `warnings=[]`, exit 0. An absent scheme means `bhqcFingerprint/v1`. The schema-version check is a
+  *shape* check and stays layered apart from the identity check — do not merge them.
+- **Comments must state the RULE, not the facts of the day.** The guard that failed sat under a comment
+  promising to revisit "at the next change". The change came, the premise expired, and nothing moved,
+  so a true comment became a false claim while the README asserted the opposite. Any comment that
+  reserves judgement for a future event is a defect waiting for that event.
+- **`Finding.domain` is IN the names fallback fingerprint basis.** Filling it necessarily moves
+  identities; that is why `FINGERPRINT_SCHEME` is `bhqcFingerprint/v2`. Never drop a basis field to make
+  identities stable — two distinct findings would merge.
+- **DCSync requires BOTH `GetChanges` and `GetChangesAll` on the same principal** through the MemberOf
+  closure. The CE `DCSync` composite is an additive cross-check and must NEVER be the sole source: a
+  graph uploaded without BHCE post-processing would lose the entire top-severity class. The over-fire is
+  latent on the reference forest (single-right holders are all in the privileged exclude set), so the
+  live count is unchanged at 1 — **counts unchanged is the PASS condition here**, and a synthetic
+  fixture proves the demotion.
+- **The unbounded var-length walk contract now has ZERO exemptions.**
+  `_KNOWN_NON_MEMBEROF_UNBOUNDED` is `frozenset()`; every unbounded walk traverses only `MemberOf`.
+  A future offender argues its case there BY NAME.
+- **GoldenCert must not be folded into `adcs_escalation`.** Every ADCS infrastructure node on a normally
+  collected graph is Tier-0 tagged (measured: EnterpriseCA 4/4, RootCA 5/5, AIACA 6/6, CertTemplate
+  106/106, NTAuthStore 2/2), so under that query's `NOT _is_tier0(source)` guard it returns zero rows on
+  every possible graph — dead code that reads as a clean result. The source is infrastructure, not an
+  attacker.
+- **Both composite patterns are undirected, and BOTH dead arrow directions are asserted.** A guard that
+  only rejects `]->(` lets a left arrow through: measured, a `<-[` mutation passed the named guard and
+  all 4294 tests while returning zero rows on every real graph.
+- **A partial mitigation records but never LOWERS a tier.** `sensitive` closes only the delegation leg of
+  what Protected Users buys, so it is recorded and the tier stays. A flag granting a strictly larger
+  capability (`trustedtoauth`) may raise one.
+- **The two password-adjacent flags are reported presence-only, never by value**, and `sidhistory`
+  reports a count, never the historical SIDs.
+- **A hand-written fixture is not verification.** Property spellings cannot be verified offline; the
+  test is a pin against a recorded live measurement and says so. Do not "strengthen" it with a second
+  hand-written copy of the same guess.
