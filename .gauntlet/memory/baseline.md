@@ -549,3 +549,122 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   silently truncate, must say *rows* (aggregating queries collapse rows in Python) and must not reuse the
   display-cap's "rerun with --no-limit" wording. The `UNION` ban and the cap pin sweep all 25 registered
   queries.
+
+## Wave E2 — container-class detections (do not regress)
+
+- **Scope container detections through the Tier-0 TARGET set, never the object's own label.**
+  The reference forest carries **6,200 write ACEs onto bare `Container` nodes**. Keying on "a
+  principal can write a container" produces noise at that scale; keying on *which* container —
+  one that transitively holds a Tier-0 object — produced **1 finding from 6,200 candidate edges**.
+  A future change that reports a bare Container is a precision regression, not a coverage win.
+  Regression-tested by the zero-bare-Container assertion in `tests/test_container_detections.py`.
+
+- **`Contains*1..5` and `MemberOf*1..3` stay typed and bounded.** An unbounded or untyped
+  variable-length walk over a non-`MemberOf` edge type is the `allShortestPaths` cost class the
+  contract sweep in `tests/test_queries_cypher_contract.py` bans outright — the same class the
+  75x perf rewrite removed. The five-hop bound's false negative (a Tier-0 object nested deeper
+  than five containers) is **documented in the query**; keep it documented if the bound moves.
+
+- **`dnsadmins_members` requires the Tier-0 marking alongside the name, and that is the
+  objectid backstop.** DnsAdmins is created by the DNS server role with a per-install domain RID
+  (measured: **1101** on all three live domains), so there is no well-known SID tail to key on —
+  this is the documented exception to `[[match-wellknown-ad-groups-by-rid]]`, not a violation of
+  it. Requiring the tag means a localized DC that translated the name can only **lose** the
+  finding, never invent one. Do not drop the tag requirement to "improve coverage".
+  Measured: BHCE **does** tag DnsAdmins (3 of 3 domains carry both `:Tag_Tier_Zero` and
+  `system_tags`), so the detection is live by default; a reviewer's claim that it is permanently
+  silent on a stock CE graph was measured false.
+
+- **The `--tier0` source-suppression count is DERIVED, never hand-written.**
+  `_tier0_source_suppressors` computes it from the real generated Cypher. It moved 9 -> 12 in this
+  wave and all three documentation sites moved with it. A hand-edited count is a doc-drift bug
+  waiting to happen.
+
+- **Undirected `GPLink` is deliberate.** BHCE emits `GPO -> scope` only, so undirected admits
+  nothing extra; a backwards arrow would return zero rows, indistinguishable from dead code. Two
+  tests kill a reversal.
+
+- **Watch item (not yet a defect):** BHCE tags the Domain node Tier Zero, so *any* domain-root-linked
+  GPO satisfies `gpo_links_tier0`. On the reference forest this yields 0 findings from 228 GPO ACL
+  edges, but it is the class most likely to produce volume in a large estate. If a real engagement
+  reports `gpo_control` in bulk, check this arm first.
+
+## Wave D — report rendering (do not regress), completed gate
+
+- **The HTML report executes nothing from directory data.** Verified in Chrome against a report
+  carrying ten hostile AD names: zero injected globals, exactly 3 script elements (the
+  `application/json` data block plus the two inlined assets), 0 images / extra SVGs /
+  `javascript:` hrefs / inline event handlers, `#bha-data` still parses (a `</script>` in a name
+  does not break out of it), and every payload renders as literal visible text.
+  `assets/graph.js` builds every element with `createElementNS` + `textContent`; the pin scanning
+  it for parser-invoking sinks is load-bearing.
+- **The report contains no absolute URL.** Measured 0 `http(s)://` refs in a rendered page. The
+  pin is a plain substring scan, which is why `graph.js` reads the SVG namespace off the
+  server-rendered element instead of writing it as a literal.
+- **`encodable()` is applied to `RunMeta` and NOT to `Finding` fields, on purpose.** argv is
+  decoded with `surrogateescape` and can carry a lone surrogate; Bolt cannot, because invalid
+  UTF-8 raises in the driver rather than decoding to one. A lone surrogate reaching a writer
+  **aborts that file and leaves no temp behind** — documented behaviour, pinned by
+  `test_unpaired_surrogate_aborts_that_file_and_leaves_no_temp`. Do not "fix" it into silent
+  replacement.
+- **Graph rendering is `requestAnimationFrame`-driven**, so it does not draw in a hidden/background
+  tab and `tick()` does not advance there either. When verifying the graph in automation, force a
+  `resize` (which calls `render()` synchronously) or foreground the tab — a blank canvas in a
+  hidden tab is the harness, not a defect.
+
+## Wave E3 — plugins, statement lint, library API, TUI (do not regress)
+
+- **Loading out-of-tree code stays command-line only.** `plugins` and `plugin_dir` are REFUSED
+  config keys. A committed `.bhqc.toml` that could turn plugin loading on is arbitrary code
+  execution authored by anyone who can open a pull request. Verified refused via file, via a
+  `[profile.*]` overlay, and via `BHQC_PLUGINS`/`BLOODHOUND_PLUGINS`/`BHQC_PLUGIN_DIR`.
+  Without `--plugins` the entry-point group is **not even enumerated**.
+
+- **The plugin loader diffs FULL registry state, not just additions.**
+  `{name: (class, critical, heavy)}` before vs after. Diffing only what was *added* let a plugin
+  delete `krbtgt_password`, `guest_account`, `adcs_escalation` and `dcsync` while the run reported
+  `complete=true, errors=[], exit 0` (findings 398 -> 379). Three escape variants exist and all
+  three must stay caught: **delete**, **pop-then-rebind the same name to another class**, and
+  **remove a name from `_CRITICAL`** (demotion out of the tier that runs first). A fix that only
+  computes `removed = before - after` catches one of the three.
+  *When testing a demotion, target a query that is actually in `critical_queries()`* — a removal of
+  a non-critical name changes nothing and correctly does not refuse.
+
+- **The runtime statement lint refuses before sending, and refusal means blindness.**
+  `allShortestPaths(` and untyped variable-length walks record a `("lint", …)` failure ->
+  `complete=False` -> **exit 3**, above every `--fail-on` value. It protects built-ins too: the
+  file-glob sweeps (D9, bare-flag, severity_basis) cannot see a plugin's source. Two directions are
+  both regressions: refusing a **typed** bounded walk (`[:Contains*1..5]`, `[:MemberOf*1..3]`,
+  `[:A|B*1..]`) breaks shipped queries, and allowing an untyped one defeats the guard.
+  - The type test runs on `detail.split("{", 1)[0]`, **not** on the whole detail and **not** on a
+    regex-stripped copy. Cypher fixes the order inside a relationship detail (variable, type,
+    range, property map), so nothing past the first `{` can be a type. A single-pass
+    `re.sub(r"\{[^{}]*\}", "", detail)` is WRONG: a nested map `{a:{b:1}}` leaves `{a: }` behind,
+    colon intact, and the untyped walk is allowed.
+  - `_RELATIONSHIP_DETAIL_RE` uses `[^\[\]]*`, bounded at the bracket. `[^\]]*` is quadratic:
+    measured 6.93 s on 100k chars of `-[` repetition versus 0.0013 s. Only a plugin building Cypher
+    from AD text can reach it, which is exactly the case the lint exists for.
+  - Singular `shortestPath` is deliberately NOT linted: the measured 25.9 s cost class was
+    `allShortestPaths`' node-pair cartesian. A rule with no measurement behind it does not ship.
+
+- **`api.analyze()` records `argv=('bhqc.api.analyze()',)`, never `sys.argv`.** In a library
+  `sys.argv` is the *host's* command line, which bhqc never parsed and whose credentials it cannot
+  recognise or mask. It also runs `gated=True` unconditionally: a library caller cannot read a
+  stderr warning, so a selection that drops a critical query must arrive as `complete=False`.
+  It writes **nothing** to the caller's stdout (wave A's per-run tee with a discarded sink — never
+  a process-global `redirect_stdout`, which wave A removed as a defect).
+
+- **The TUI treats its report file and every field in it as untrusted.** Loaded through wave B's
+  bounded `read_capped`; every AD-derived field `strip_ansi` + `flatten_line_breaks` +
+  width-truncated **before** `addstr`. A curses screen is a terminal. Triage keys on the
+  **fingerprint**, never a display name. Only `accepted`/`false-positive` are exported; `reviewed`
+  is not.
+
+- **`docs/plugins.md`'s worked example is EXTRACTED BY A TEST AND EXECUTED.** It shipped broken
+  (`process_rows() got an unexpected keyword argument 'query'`) and taught the module-level
+  `process_rows` where all 36 shipped call sites use `self.process_rows`. A plugin that bypasses the
+  wrapper loses `rows_seen`/`rows_shown`/`rows_failed`, the display cap, and — the part that
+  matters — the `("rows", "all N row(s) failed to render")` failure, so a query that rendered
+  nothing reports `errors=[]`, `complete=true`, **exit 0**. (The finding *count* is unaffected;
+  `record()` bumps it directly. Do not repeat that half of the claim.) Never let the example be a
+  copy that can drift from a running one.
