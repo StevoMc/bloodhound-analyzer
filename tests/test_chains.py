@@ -17,9 +17,11 @@ by inspection:
 from __future__ import annotations
 
 from utils.chains import (
+    EXPOSED_PREVIEW,
     MAX_CHAIN_DEPTH,
     MAX_CHAINS,
     MAX_EXPANSIONS,
+    Chain,
     Chains,
     chain_prose,
     stitch,
@@ -383,3 +385,37 @@ def test_the_prose_says_out_loud_when_the_walk_stopped_early() -> None:
 
     assert "ran to completion" in complete
     assert "HIT A BOUND" in partial and "floor" in partial
+
+
+# ---------------------------------------------------------------------------
+# "Most exposed": the executive view's one AD-derived table
+# ---------------------------------------------------------------------------
+
+
+def test_most_exposed_ranks_tier0_assets_by_how_many_paths_end_at_them() -> None:
+    """Keyed on the TERMINAL objectid — two Tier-0 CA objects on the reference
+    forest genuinely shared one display name, so ranking by name would merge
+    two distinct assets into one row."""
+    findings = [
+        edge("S-1-A", "S-1-HOT", tier0=True, target_name="CA01"),
+        edge("S-1-B", "S-1-HOT", tier0=True, target_name="CA01"),
+        edge("S-1-C", "S-1-COLD", tier0=True, target_name="DC01"),
+    ]
+
+    exposed = stitch(findings).most_exposed()
+
+    assert [t.objectid for t in exposed] == ["S-1-HOT", "S-1-COLD"]
+    assert exposed[0].chains == 2 and exposed[0].sources == 2
+    assert exposed[0].name == "CA01"
+
+
+def test_most_exposed_is_capped() -> None:
+    findings = [edge(f"S-1-{n}", f"S-1-T{n}", tier0=True) for n in range(EXPOSED_PREVIEW + 4)]
+
+    assert len(stitch(findings).most_exposed()) == EXPOSED_PREVIEW
+
+
+def test_most_exposed_skips_a_chain_that_names_no_terminal() -> None:
+    """A hopless chain has no terminal objectid, and a row keyed on "" would
+    name an asset nobody can go and fix."""
+    assert Chains(chains=(Chain(hops=()),)).most_exposed() == ()

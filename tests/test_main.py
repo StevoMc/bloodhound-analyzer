@@ -1054,6 +1054,82 @@ def test_main_returns_zero_on_clean_run(monkeypatch, stub_analyzer):
     stub_analyzer.run_analysis.assert_called_once()
 
 
+def _analysable_findings() -> tuple[findings.Finding, ...]:
+    """Two hops onto a Tier-0 asset: enough for a chain, a principal roll-up, a
+    remediation entry and a score to all be non-empty."""
+    return (
+        findings.Finding(
+            query="laps",
+            severity="high",
+            title="LAPS ACL",
+            source="READER@CORP",
+            target="WS01@CORP",
+            detail="ReadLAPSPassword",
+            extra={
+                "relation": "ReadLAPSPassword",
+                "hop_index": 0,
+                "path_length": 1,
+                "hop_source_objectid": "S-1-A",
+                "hop_target_objectid": "S-1-B",
+            },
+        ),
+        findings.Finding(
+            query="acl_analysis",
+            severity="critical",
+            title="ACL control",
+            source="WS01@CORP",
+            target="DA@CORP",
+            detail="GenericAll",
+            extra={
+                "relation": "GenericAll",
+                "source_objectid": "S-1-B",
+                "target_objectid": "S-1-T0",
+                "severity_basis": "privileged_target",
+            },
+        ),
+    )
+
+
+def test_a_run_assembled_by_main_carries_every_analysis_block(monkeypatch, tmp_path, stub_analyzer):
+    """Every ``_apply_analysis_blocks`` wiring, pinned end-to-end through
+    ``main()``.
+
+    Measured gap, not a hypothetical: deleting the ``risk=`` wiring — and,
+    independently, ``chains=``, ``principals=`` and ``remediation=`` — left the
+    whole suite green, because ``utils.risk`` is driven directly by
+    ``tests/test_risk.py`` and every reporter test hand-builds the block it
+    renders. Nothing asserted that a report ASSEMBLED BY THE TOOL carries any
+    of them, so all four could be dropped from the finalize path with
+    ``make check`` at exit 0.
+
+    Read back off ``report.json`` rather than off the returned object: that is
+    the artefact an operator and a downstream consumer actually receive.
+    """
+    stub_analyzer.summary_data.side_effect = lambda meta: ReportSummary(
+        critical_total=1,
+        info_total=0,
+        high_total=1,
+        queries=(findings.QuerySummaryRow("acl_analysis", "critical", 2),),
+        findings=_analysable_findings(),
+        meta=meta,
+    )
+    out_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys, "argv", ["bhqc", "-p", _SECRET, "--report", "json", "-o", str(out_dir)]
+    )
+
+    assert main.main() == 0
+    payload = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+
+    # Present AND populated: a block wired to an empty default would satisfy a
+    # bare key check while telling the reader nothing.
+    assert payload["risk"]["grade"] in {"A", "B", "C", "D", "F"}
+    assert payload["risk"]["units"] >= 1
+    assert payload["chains"]["chains"], "no attack chain was stitched"
+    assert [p["objectid"] for p in payload["principals"]], "no principal was rolled up"
+    assert payload["remediation"], "no remediation entry was attached"
+
+
 def test_main_plumbs_the_query_timeout_into_the_analyzer(monkeypatch, stub_analyzer):
     """--query-timeout must survive the args -> BloodHoundAnalyzer hop; absent,
     the analyzer receives ``None`` and statements stay unbounded."""

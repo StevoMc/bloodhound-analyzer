@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     # The report only ever holds already-built objects, never constructs one.
     from utils.chains import Chains
     from utils.principals import PrincipalRollup
+    from utils.risk import RiskScore
 
 # Names the algorithm behind :attr:`Finding.fingerprint`. It is stamped into v5
 # ``meta`` and into SARIF's ``partialFingerprints`` (where it has been the key
@@ -697,6 +698,11 @@ class ReportSummary:
     chains: Chains | None = None
     principals: tuple[PrincipalRollup, ...] = ()
     remediation: Mapping[str, Remediation] = field(default_factory=dict)
+    # v5's fourth analysis view, on the same terms. It is a VIEW: no gate reads
+    # it (``main._exit_code_for`` never sees a score), and a run that computed
+    # none serialises without the key rather than as grade "A" — an absent
+    # measurement and a clean one are not the same statement.
+    risk: RiskScore | None = None
 
     def severity_totals(self) -> dict[str, int]:
         """The five per-tier finding counts, keyed by tier, most-severe first."""
@@ -994,6 +1000,8 @@ class ReportSummary:
             out["principals"] = [p.as_dict() for p in self.principals]
         if self.remediation:
             out["remediation"] = {k: v.as_dict() for k, v in sorted(self.remediation.items())}
+        if self.risk is not None:
+            out["risk"] = self.risk.as_dict()
         # Backward-compat top-level keys (older tests/consumers may still
         # read ``critical_total`` / ``info_total`` / ``queries`` directly).
         # ``total`` joins them so a v2 consumer reading only the top level is not

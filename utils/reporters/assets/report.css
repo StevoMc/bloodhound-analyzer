@@ -400,3 +400,61 @@ th.sortable:focus-visible { outline-offset: -2px; }
   section.panel { break-inside: avoid; box-shadow: none; }
   body { background: #fff; color: #000; }
 }
+
+/* -- Executive / analyst view switch ----------------------------------- */
+/* No rule matches until report.js stamps data-view on <html>, so a report
+   opened with JavaScript disabled shows every section rather than half of
+   one view. */
+:root[data-view="exec"] [data-view-only="analyst"],
+:root[data-view="analyst"] [data-view-only="exec"] { display: none !important; }
+
+/* -- Risk hero --------------------------------------------------------- */
+.risk-hero {
+  display: flex; align-items: center; gap: 1rem; margin: .75rem 0 1rem;
+  padding: .9rem 1.1rem; border-radius: var(--radius);
+  border: 1px solid var(--border-strong); background: var(--bg-elev);
+  box-shadow: var(--shadow);
+}
+.risk-hero h2 { margin: 0; font-size: 1.15rem; }
+.risk-hero p { margin: .2rem 0 0; }
+.risk-hero .grade {
+  font-size: 2.4rem; font-weight: 700; line-height: 1;
+  min-width: 3rem; text-align: center; border-radius: var(--radius);
+  padding: .5rem .6rem; background: var(--bg-alt);
+}
+.risk-hero.crit .grade { color: var(--crit); background: var(--crit-bg); }
+.risk-hero.high .grade { color: var(--high); background: var(--high-bg); }
+.risk-hero.med  .grade { color: var(--med);  background: var(--med-bg); }
+.risk-hero.info .grade { color: var(--info); background: var(--info-bg); }
+
+.narrative { padding: .5rem 1.1rem 1rem; }
+.narrative p { margin: .45rem 0; max-width: 80ch; }
+
+/* -- Attack graph ------------------------------------------------------ */
+.graph-legend {
+  display: flex; flex-wrap: wrap; gap: .4rem; padding: 0 1.1rem .6rem;
+}
+.chip.static { cursor: default; }
+.chip.static.crit { border-color: var(--crit); color: var(--crit); }
+.chip.static.high { border-color: var(--high); color: var(--high); }
+.chip.static.med  { border-color: var(--med);  color: var(--med); }
+.chip.static.low  { border-color: var(--low);  color: var(--low); }
+.chip.static.info { border-color: var(--info); color: var(--info); }
+.graph-wrap {
+  position: relative; margin: 0 1.1rem; height: 460px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-alt); overflow: hidden;
+}
+.graph-wrap canvas, .graph-wrap svg {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+}
+.graph-wrap svg text {
+  font-size: 10px; fill: var(--fg-muted); pointer-events: none;
+  paint-order: stroke; stroke: var(--bg-alt); stroke-width: 3px;
+}
+.graph-wrap svg .node { cursor: pointer; }
+.graph-wrap svg .node.dim { opacity: .25; }
+#graph-detail { padding: .5rem 1.1rem 1rem; margin: 0; }
+/* The graph's own row filter. Independent of report.js's .hidden so the two
+   compose: a row hidden by either stays hidden. */
+:root[data-graph-focus] tr.graph-hidden { display: none !important; }

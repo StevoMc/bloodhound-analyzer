@@ -1,7 +1,7 @@
 
 (() => {
   const root = document.documentElement;
-  const STORAGE = { theme: 'bha-theme', width: 'bha-width' };
+  const STORAGE = { theme: 'bha-theme', width: 'bha-width', view: 'bha-view' };
 
   // --- Theme & layout persistence -----------------------------------------
   try {
@@ -11,12 +11,27 @@
     root.dataset.width = savedWidth;
   } catch (_) { /* localStorage may be blocked */ }
 
+  // The view switch is applied here rather than server-side on purpose: the
+  // document ships with no data-view attribute, so a report opened with
+  // JavaScript disabled matches no hiding rule and shows every section.
+  const VIEWS = ['exec', 'analyst'];
+  let savedView = 'exec';
+  try { savedView = localStorage.getItem(STORAGE.view) || 'exec'; } catch (_) {}
+  root.dataset.view = VIEWS.includes(savedView) ? savedView : 'exec';
+
   const themeBtn = document.getElementById('theme-toggle');
   const widthBtn = document.getElementById('width-toggle');
+  const viewBtn = document.getElementById('view-toggle');
   const updateThemeLabel = () => {
     const t = root.dataset.theme;
     themeBtn.textContent = t === 'auto' ? 'Theme: Auto'
       : t === 'dark' ? 'Theme: Dark' : 'Theme: Light';
+  };
+  const updateViewLabel = () => {
+    if (viewBtn) {
+      viewBtn.textContent = root.dataset.view === 'analyst'
+        ? 'View: Analyst' : 'View: Executive';
+    }
   };
   const updateWidthLabel = () => {
     widthBtn.textContent = root.dataset.width === 'full'
@@ -30,6 +45,15 @@
       root.dataset.theme = next;
       try { localStorage.setItem(STORAGE.theme, next); } catch (_) {}
       updateThemeLabel();
+    });
+  }
+  if (viewBtn) {
+    updateViewLabel();
+    viewBtn.addEventListener('click', () => {
+      const next = root.dataset.view === 'analyst' ? 'exec' : 'analyst';
+      root.dataset.view = next;
+      try { localStorage.setItem(STORAGE.view, next); } catch (_) {}
+      updateViewLabel();
     });
   }
   if (widthBtn) {
@@ -66,7 +90,11 @@
         const textOk = !needle || text.includes(needle);
         const show = secMatchesQuery && sevOk && textOk;
         tr.classList.toggle('hidden', !show);
-        if (show) { rowsShown++; visible++; }
+        // Two filters hide rows and each owns its own class: this one writes
+        // .hidden, the graph's node click writes .graph-hidden. Counting only
+        // this one left #result-count and every .section-count badge quoting
+        // pre-click numbers over a table the reader could see was shorter.
+        if (show && !tr.classList.contains('graph-hidden')) { rowsShown++; visible++; }
       });
       const badge = sec.querySelector('.section-count');
       if (badge) {
@@ -168,6 +196,10 @@
     state.query = e.target.value; wrappedApply();
   };
   window.addEventListener('hashchange', () => { readHash(); baseApply(); });
+  // The graph filters the same rows from the other script; it announces the
+  // change rather than duplicating the counters. baseApply, not the wrapped
+  // one: a node selection is not part of the shareable hash.
+  document.addEventListener('bha:graph-filter', () => baseApply());
 
   // --- Toast helper -------------------------------------------------------
   const toast = document.getElementById('toast');
@@ -186,7 +218,11 @@
     let parsed;
     try { parsed = JSON.parse(dataNode.textContent); }
     catch (_) { showToast('Copy failed'); return; }
-    const visibleRows = document.querySelectorAll('section.panel.query tbody tr:not(.hidden)');
+    // Both hiding classes, for the same reason the counters read both: a row
+    // the graph filtered out is not on screen, and copying it would hand the
+    // analyst evidence their own filter had just excluded.
+    const visibleRows = document.querySelectorAll(
+      'section.panel.query tbody tr:not(.hidden):not(.graph-hidden)');
     // Position in parsed.findings, emitted server-side as data-finding-index.
     // Rebuilding a key from the payload fields silently dropped every finding
     // whose AD data carried an escape byte: the rendered attributes are

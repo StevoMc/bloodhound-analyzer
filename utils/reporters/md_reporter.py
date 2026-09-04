@@ -28,6 +28,7 @@ from utils.reporters.base import (
     json_safe,
     strip_ansi,
 )
+from utils.risk import risk_prose
 
 
 def _esc(cell: object) -> str:
@@ -297,10 +298,26 @@ def _meta_section(report: ReportSummary) -> list[str]:
     return out
 
 
+def _risk_lines(report: ReportSummary) -> list[str]:
+    """The grade, in the wording every format shares.
+
+    Nothing here is directory data — it is counts and a letter — but it still
+    goes through ``_esc`` rather than being trusted for being generated: one
+    unescaped writer per module is how the asymmetries this project keeps
+    finding get in.
+    """
+    risk = report.risk
+    if risk is None:
+        return []
+    headline, detail = risk_prose(risk)
+    return [f"**{_esc(headline)}** — {_esc(detail)}", ""]
+
+
 def _summary_section(report: ReportSummary) -> list[str]:
     lines = [
         "# BloodHound Analyzer Report",
         "",
+        *_risk_lines(report),
         f"- **Critical findings:** {report.critical_total}",
         f"- **High findings:** {report.high_total}",
         f"- **Medium findings:** {report.medium_total}",

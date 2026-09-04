@@ -25,6 +25,7 @@ from utils.reporters.base import (
     join_stripped,
     strip_ansi,
 )
+from utils.risk import risk_prose
 
 # This file's whole structure is line-prefix based ("  - " findings, "  ! "
 # errors), so a value carrying a line boundary forges a record: an exception
@@ -250,6 +251,20 @@ def _remediation_block(report: ReportSummary) -> list[str]:
     return lines
 
 
+def _risk_lines(report: ReportSummary) -> list[str]:
+    """The grade, in the wording every format shares.
+
+    ``_one_line`` for the same reason every other cell gets it: this file's
+    threat is the terminal an operator runs ``cat`` on and the line-shaped
+    record, and a generated string is not exempt from either.
+    """
+    risk = report.risk
+    if risk is None:
+        return []
+    headline, detail = risk_prose(risk)
+    return [_one_line(headline), f"  {_one_line(detail)}", ""]
+
+
 class TxtReporter(Reporter):
     """Write a plain-text artifact.
 
@@ -284,6 +299,7 @@ class TxtReporter(Reporter):
             "=" * 60,
             _status_line(report),
             *_scope_line(report),
+            *_risk_lines(report),
             f"Critical findings: {report.critical_total}",
             f"High findings: {report.high_total}",
             f"Medium findings: {report.medium_total}",

@@ -227,6 +227,10 @@ The three analysis blocks emitted under that rule today:
   contains no f-string and no `.format`, pinned by an AST test, and its
   references name a document rather than linking to one.
 
+- **`risk`** — the run's damped weight, its A-F grade and the counts behind
+  them (see **Risk score and grade** below). It is a view, never a gate: no
+  score can move an exit code.
+
 `report.md`/`report.txt`/`report.html` render these as "Attack paths", "Fix
 first" and "Remediation"; the rendered chain and principal lists are capped,
 and the full sets are always in `report.json`.
@@ -292,6 +296,124 @@ that decided the tier (`target_is_dc`, `guest_enabled`, `reader_is_computer`,
 domains, and never contains an AD-derived value. The complete vocabulary, with
 one line of prose per slug, lives in **`queries/severity_basis.py`** and is swept
 in both directions by `tests/test_severity_basis.py`.
+
+### Risk score and grade
+
+Every run that produces the analysis blocks also produces a `risk` block: a
+0-100 score and an A-F grade, printed at the head of the terminal Summary, at
+the head of `report.md` / `report.txt`, and as the hero of `report.html`.
+
+**The letter names the worst severity the run found; the number is the volume
+behind it.** Severity decides the band outright, so no quantity of hygiene rows
+can outrank one critical finding, and clearing a whole tier always moves the
+letter. The number inside the band is comparable with your own previous runs
+rather than with another organisation's, because it moves with estate size.
+
+**It never reaches the exit code.** `--fail-on` is evaluated on edge-row
+findings exactly as before; a grade cannot turn a clean gate dirty or a dirty
+one clean.
+
+How it is computed, in full:
+
+1. Findings are grouped into **risk units**. A finding that names an acting
+   principal (`extra.source_objectid`, else `extra.objectid`, else hop 0's
+   source) joins that principal's unit, so eight findings about one service
+   account count once. A finding that names no principal — on the 278-finding
+   reference report that is 241 of them, mostly hygiene checks such as weak
+   password policy and stale accounts — is **its own unit**, never dropped.
+2. Each unit takes the weight of its **worst** finding:
+
+   | Tier | Weight |
+   |---|---:|
+   | critical | 10 |
+   | high | 5 |
+   | medium | 2 |
+   | low | 1 |
+   | info | 0 |
+
+3. That weight is multiplied by **1 + 0.25 per extra distinct query** that named
+   the same principal, capped at **2.0** — breadth of exposure matters, but one
+   noisy principal must not set the grade on its own.
+4. It is multiplied by **1.5** when the unit reaches a Tier-0 asset.
+5. The **worst tier present** picks the grade, and with it the score band the
+   number must land in:
+
+   | Worst finding in the run | Grade | Score band |
+   |---|:-:|---:|
+   | critical | F | 71-100 |
+   | high | D | 46-70 |
+   | medium | C | 26-45 |
+   | low | B | 11-25 |
+   | info, or nothing at all | A | 0-10 |
+
+6. The unit weights are summed into `raw` and damped to place the score
+   **inside** that band:
+   `score = floor + (ceiling − floor) × log10(1 + raw) / log10(1 + 5000)`.
+   The scale constant **5000** is what a band saturates at; the reference
+   forest's 278-finding report (`raw` ≈ 893) fills 80 % of the F band and
+   scores **94**. Damping is deliberately a volume dial and not a letter dial:
+   the difference between one critical and five must matter more than the
+   difference between 300 and 305, and neither may turn an F into a D.
+7. Every score falls in exactly one band:
+
+   | Grade | Score is at most |
+   |---|---:|
+   | A | 10 |
+   | B | 25 |
+   | C | 45 |
+   | D | 70 |
+   | F | 100 |
+
+The weights, multipliers, scale and both band tables above are the module
+constants in `utils/risk.py`; `tests/test_risk.py` fails if these tables and
+that module ever disagree.
+
+**Why the letter is a rubric.** The first model graded on damped weight alone,
+and it was measured to be uninformative on a real estate: fixing all 30
+criticals moved the reference report F(80) → F(74), fixing every critical *and*
+every high still read D(59), and its 109 low-severity hygiene rows held it at D
+on their own — a C wanted `raw` ≤ 45.2, so A and B were unreachable on any real
+forest. Eleven low findings outscored one critical. A grade that reads F before
+and after every domain-compromise path is gone answers no question worth asking,
+so severity now decides the letter and volume decides only the number: the same
+report reads **F(94)** as-is, **D(64)** with the criticals fixed, **C(37)** with
+the highs fixed too, and **B(19)** as pure hygiene.
+
+### Executive and analyst views, and the offline attack graph
+
+`report.html` carries two views of the same document, switched by the **View**
+button and remembered in `localStorage` (`bha-view`):
+
+- **Executive** — the grade, a narrative paragraph templated **from counts
+  only** (no directory string is ever interpolated into generated prose), the
+  most-exposed Tier-0 assets, the attack paths, "Fix first", remediation and
+  the baseline delta.
+- **Analyst** — additionally the run metadata, the per-query summary table,
+  every finding table, and the attack graph.
+
+The document ships with **no** `data-view` attribute, so a report opened with
+JavaScript disabled matches neither hiding rule and shows every section.
+
+The **attack graph** draws the same objectid edges the chain stitcher walks:
+severity by colour, a ring for a Tier-0 target, a square for an owned principal.
+Clicking a node filters the finding tables to the rows that name it — including
+the per-hop rows of a multi-hop path, each of which is identified by its **own**
+hop endpoints, so an intermediate principal is as clickable as a path's ends.
+(One shape is not covered: a roll-up finding spanning many hops at once —
+`extra.hops`, written by ADCS escalation — is identified by its acting principal
+only, so the templates and CAs it names are drawn but not clickable.) The graph
+lives in the analyst view because that is where the tables it filters are.
+Filtering it updates the result counter and the section badges, and "Copy JSON"
+copies what is on screen.
+
+The projection is computed **server-side** and bounded twice: at 400 nodes,
+keeping the most severe and then the best-connected ones, and at 2,000 edges
+between them, keeping the most severe. Both bounds are needed — 400 nodes admit
+159,600 directed edges, which was measured at a 56 MiB payload with every edge
+re-stroked on every animation frame. When *either* bound bites, the panel says
+so in a sentence that is readable with JavaScript switched off. Like the rest of
+the report it loads nothing from the network — there is not one absolute URL in
+the file.
 
 ### Examples
 

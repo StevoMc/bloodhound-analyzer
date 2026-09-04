@@ -51,6 +51,7 @@ from utils.redaction import MASK as MASK
 from utils.redaction import RedactingFormatter, redact, register_secret, unregister_secret
 from utils.redaction import sanitize_url as _sanitize_bolt_url
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
+from utils.risk import score as risk_score
 
 # Redaction lives in the formatter rather than the call sites so that exception
 # tracebacks — which no call site can pre-sanitise — are scrubbed as well.
@@ -334,15 +335,19 @@ def _apply_analysis_blocks(report: ReportSummary) -> ReportSummary:
     serialises exactly as it did before this wave.
 
     Nothing here can change a gate: ``_exit_code_for`` reads totals and the
-    delta, never these.
+    delta, never these — the risk grade included.
     """
     chains = stitch(report.findings)
-    return dataclasses.replace(
+    analysed = dataclasses.replace(
         report,
         chains=chains,
         principals=roll_up(report.findings, chains),
         remediation=remediation_for_queries(f.query for f in report.findings),
     )
+    # Scored from the fully-analysed summary, not the bare one: ``score`` takes a
+    # whole ReportSummary, and handing it a half-built one would be a trap the
+    # day it starts reading a block other than ``findings``.
+    return dataclasses.replace(analysed, risk=risk_score(analysed))
 
 
 @dataclasses.dataclass(frozen=True)

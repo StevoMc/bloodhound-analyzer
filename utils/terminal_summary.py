@@ -21,6 +21,7 @@ from utils.findings import (
 from utils.formatting import print_title
 from utils.redaction import redact
 from utils.reporters.base import flatten_line_breaks, strip_ansi
+from utils.risk import risk_prose
 
 # Terminal colour per severity tier for the end-of-run Summary. Values are
 # ``utils.colors.C`` attribute *names*, resolved via ``getattr(C, ...)`` at
@@ -33,6 +34,34 @@ _TIER_COLORS: dict[str, str] = {
     "low": "BLUE",
     "info": "GREEN",
 }
+
+# Same rule as _TIER_COLORS: attribute NAMES, resolved through getattr at print
+# time, because configure() rebinds the escapes after this module is imported.
+_GRADE_COLORS: dict[str, str] = {
+    "A": "GREEN",
+    "B": "GREEN",
+    "C": "YELLOW",
+    "D": "BRIGHT_RED",
+    "F": "RED",
+}
+
+
+def print_risk(report: ReportSummary) -> None:
+    """Lead the findings roll-up with the run's grade, when one was computed.
+
+    Printed BELOW the scope/error block and above the tier rows: a grade is a
+    statement about findings, and a run that could not see the graph has to say
+    so first. Nothing is printed when ``risk`` is None — an absent measurement
+    must not render as an A.
+    """
+    risk = report.risk
+    if risk is None:
+        return
+    headline, detail = risk_prose(risk)
+    color = getattr(C, _GRADE_COLORS.get(risk.grade, "YELLOW"))
+    print(f"  {color}[+] {headline}{C.RESET}")
+    print(f"  {C.GRAY}{detail}{C.RESET}")
+    print()
 
 
 def print_scope_banner(state: str, domain_filter: str) -> None:
@@ -78,6 +107,7 @@ def print_summary(
         domain_filter_state=domain_filter_state,
         domain_filter=domain_filter,
     )
+    print_risk(report)
     # ``report.queries`` now carries a count-0 row for every attempted
     # query (the reports need them for the telemetry columns), so "did we
     # find anything" is asked of the counts, not of the row list — the
