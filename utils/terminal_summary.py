@@ -10,14 +10,17 @@ from __future__ import annotations
 
 from utils.colors import C
 from utils.findings import (
+    FIXED_WITHHELD_NOTE,
     SCOPE_MATCHED,
     SCOPE_UNFILTERED,
     SEVERITY_ORDER,
     ReportSummary,
+    delta_warning_prose,
     scope_prose,
 )
 from utils.formatting import print_title
 from utils.redaction import redact
+from utils.reporters.base import flatten_line_breaks, strip_ansi
 
 # Terminal colour per severity tier for the end-of-run Summary. Values are
 # ``utils.colors.C`` attribute *names*, resolved via ``getattr(C, ...)`` at
@@ -81,6 +84,10 @@ def print_summary(
     # terminal tier table stays what it was: queries with findings only.
     if not any(row.count for row in report.queries):
         print("[+] No findings recorded.")
+        # Still printed: zero findings against a 200-finding baseline is the
+        # most interesting delta there is, and the operator would otherwise be
+        # shown "no findings" with no word about what that means run-over-run.
+        print_delta_and_suppressions(report)
         return
 
     # report.queries is already sorted by severity rank, so iterating the
@@ -95,6 +102,45 @@ def print_summary(
     )
     hidden = _print_tier_rows(report, threshold)
     _print_totals(report, hidden=hidden, min_severity=min_severity)
+    print_delta_and_suppressions(report)
+
+
+def print_delta_and_suppressions(report: ReportSummary) -> None:
+    """Print the baseline delta and the suppression count, when either applies.
+
+    Nothing is printed for a run given neither ``--baseline`` nor
+    ``--suppress``: unlike the scope and run-status banners, whose absence
+    would be indistinguishable from a reporter that forgot them, these two
+    blocks are unambiguously scoped to flags the operator either passed or
+    did not.
+    """
+    delta = report.delta
+    if delta is not None:
+        counts = delta.counts()
+        print()
+        print(
+            f"  Baseline: {C.RED}{counts['new']} new{C.RESET}, "
+            f"{C.BRIGHT_RED}{counts['escalated']} escalated{C.RESET}, "
+            f"{counts['persisting']} persisting, "
+            f"{C.GREEN}{counts['fixed']} fixed{C.RESET} "
+            f"(vs {_one_line(delta.baseline_path)}, {delta.baseline_total} finding(s))"
+        )
+        if delta.fixed_withheld:
+            print(f"  {C.YELLOW}[!]{C.RESET} {FIXED_WITHHELD_NOTE}")
+        for slug in delta.warnings:
+            print(f"  {C.YELLOW}[!] {slug}{C.RESET} — {delta_warning_prose(slug)}")
+    if report.suppressed:
+        counts = report.suppression_counts()
+        print(
+            f"  {C.YELLOW}[!] {counts['suppressed']} finding(s) suppressed{C.RESET} "
+            f"({counts['new_suppressed']} of them new; {counts['listed']} fingerprint(s) "
+            f"listed) — still in every report, excluded from --fail-on"
+        )
+
+
+def _one_line(text: str) -> str:
+    """A baseline-supplied string, safe on a terminal and on one line."""
+    return flatten_line_breaks(strip_ansi(redact(text)))
 
 
 def _print_scope_and_errors(

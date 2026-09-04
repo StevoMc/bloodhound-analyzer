@@ -20,9 +20,18 @@ from typing import Any
 from cli import __version__ as _CLI_VERSION  # noqa: N812 - a module constant
 from cli import parse_args
 from core import BloodHoundAnalyzer, list_queries
+from utils.baseline import (
+    Baseline,
+    BaselineError,
+    compute_delta,
+    encodable,
+    load_baseline,
+    load_suppressions,
+    render_diff_lines,
+)
 from utils.colors import C
 from utils.colors import configure as _configure_colors
-from utils.findings import ReportSummary, RunMeta
+from utils.findings import ReportSummary, RunMeta, count_at_or_above
 from utils.formatting import print_banner
 from utils.hardening import _LOG_FORMAT as _LOG_FORMAT
 from utils.hardening import _attach_log_file as _attach_log_file
@@ -72,12 +81,17 @@ def _exit_code_for(args: argparse.Namespace, report: ReportSummary) -> int:
     if policy == "never":
         return 0
     # "any" trips on any finding at all (including info); every named tier trips
-    # on a finding at that tier or a more-severe one. Evaluated on the totals,
-    # which always cover every finding — the terminal --min-severity filter
-    # never reaches here, so a display filter cannot manufacture a clean gate.
+    # on a finding at that tier or a more-severe one. Evaluated on the gate
+    # totals, which cover every finding unless this run *asked* to narrow the
+    # gate with --suppress / --fail-on-new — the terminal --min-severity filter
+    # never reaches here, so a display filter still cannot manufacture a clean
+    # gate. Both narrowings sit BELOW the exit-3 guard above on purpose:
+    # "nothing new" is not an answer a run that could not see the graph is
+    # entitled to give.
+    totals = report.gate_totals(new_only=bool(getattr(args, "fail_on_new", False)))
     if policy == "any":
-        return 2 if report.total_findings > 0 else 0
-    return 2 if report.count_at_or_above(policy) > 0 else 0
+        return 2 if sum(totals.values()) > 0 else 0
+    return 2 if count_at_or_above(totals, policy) > 0 else 0
 
 
 def _emit_legacy_json(report: ReportSummary) -> None:
@@ -105,7 +119,13 @@ def _emit_legacy_json(report: ReportSummary) -> None:
 # drawn from the query registry — cli._query_selection rejects anything not
 # already a registered name — so, like ``heavy``/``limit``, they cannot carry
 # a credential; classified here on the same "came from an argument" basis.
-_USER_INPUT_META_FIELDS = frozenset({"domain_filter", "heavy", "limit", "only", "skip"})
+# ``baseline``/``suppress`` are free-form paths an operator typed, so they can
+# embed the credential exactly as ``--output-dir`` and ``--domain`` can, and
+# they are scrubbed by the same by-value pass. ``fail_on_new`` is a bool and
+# is classified here on the same "came from an argument" basis as ``heavy``.
+_USER_INPUT_META_FIELDS = frozenset(
+    {"domain_filter", "heavy", "limit", "only", "skip", "baseline", "suppress", "fail_on_new"}
+)
 # User input whose credential is removed *structurally* at construction —
 # ``sanitize_url`` for ``bolt_url``, ``_redact_argv`` for ``argv`` — keeping the
 # scheme, host, port and path byte-exact. Blind replacement on top would protect
@@ -129,6 +149,7 @@ _GENERATED_META_FIELDS = frozenset(
         "complete",
         "truncated",
         "domain_filter_state",
+        "fingerprint_scheme",
     }
 )
 
@@ -140,6 +161,29 @@ def _redact_meta(meta: RunMeta, secrets: Sequence[str]) -> RunMeta:
         value = getattr(meta, name)
         if isinstance(value, str):
             scrubbed[name] = _strip_secrets(value, secrets)
+    return dataclasses.replace(meta, **scrubbed)
+
+
+def _encodable_meta(meta: RunMeta) -> RunMeta:
+    """Replace every lone surrogate in ``meta`` with U+FFFD.
+
+    ``sys.argv`` and a ``--baseline``/``--suppress`` path decode undecodable
+    bytes to lone surrogates via ``surrogateescape``, so an ordinary mojibake
+    filename reaches the reporters as a string that cannot be encoded back out —
+    ``UnicodeEncodeError`` part-way through writing the report set. Scrubbing
+    the whole dataclass rather than the user-input fields alone is deliberate:
+    the path lands in ``baseline`` *and* in ``argv``, which live in different
+    field sets, so fixing either one alone still crashes.
+    """
+    scrubbed: dict[str, Any] = {}
+    for f in dataclasses.fields(meta):
+        value = getattr(meta, f.name)
+        if isinstance(value, str):
+            scrubbed[f.name] = encodable(value)
+        elif isinstance(value, tuple):
+            scrubbed[f.name] = tuple(
+                encodable(item) if isinstance(item, str) else item for item in value
+            )
     return dataclasses.replace(meta, **scrubbed)
 
 
@@ -165,8 +209,11 @@ def _build_run_meta(args: argparse.Namespace, started_at: float) -> RunMeta:
         skip=tuple(args.skip) if args.skip else (),
         host=host,
         argv=tuple(_redact_argv(sys.argv, secrets)),
+        baseline=getattr(args, "baseline", None) or "",
+        suppress=getattr(args, "suppress", None) or "",
+        fail_on_new=bool(getattr(args, "fail_on_new", False)),
     )
-    return _redact_meta(meta, secrets)
+    return _encodable_meta(_redact_meta(meta, secrets))
 
 
 def _resolve_report_dir(args: argparse.Namespace) -> Path:
@@ -209,6 +256,69 @@ def _write_reports(
     logger.info("Wrote %d report file(s) to %s", len(written), out_dir)
     for p in written:
         logger.info("  - %s", p)
+
+
+@dataclasses.dataclass(frozen=True)
+class _GateInputs:
+    """The two untrusted files ``--baseline`` / ``--suppress`` supply.
+
+    Loaded before anything connects, so a malformed baseline costs a start-up
+    error rather than a full run whose delta is then silently "everything is
+    new". Empty when neither flag was given, in which case the report carries
+    no delta and no suppression block at all.
+    """
+
+    baseline: Baseline | None = None
+    suppressed: frozenset[str] = frozenset()
+
+
+def _load_gate_inputs(args: argparse.Namespace) -> _GateInputs:
+    """Read and validate ``--baseline`` / ``--suppress``, or abort the run.
+
+    Never degrades to an empty baseline: "the file could not be read" and
+    "the file listed nothing" would then be one answer, and that answer
+    reports every finding as new — a gate that fires on everything is as
+    useless as one that fires on nothing, and neither is what was asked for.
+    """
+    try:
+        baseline = load_baseline(args.baseline) if getattr(args, "baseline", None) else None
+        suppress = getattr(args, "suppress", None)
+        suppressed = load_suppressions(suppress) if suppress else frozenset()
+    except BaselineError as e:
+        # Same seam as _resolve_report_dir: SystemExit's message goes to stderr
+        # unformatted, so no handler's formatter scrubs it later, and the path
+        # it quotes is user input that may itself embed the credential.
+        raise SystemExit(redact(str(e))) from e
+    return _GateInputs(baseline=baseline, suppressed=suppressed)
+
+
+def _run_diff(args: argparse.Namespace) -> int:
+    """``--diff OLD NEW``: compare two report files offline and exit 0.
+
+    Runs before the password is resolved, before any connection, and before the
+    stdout tee is installed — so ``utils.baseline`` ANSI-strips and width-caps
+    every field it prints itself rather than relying on a redirect that is not
+    there.
+    """
+    try:
+        lines = render_diff_lines(args.diff[0], args.diff[1])
+    except BaselineError as e:
+        raise SystemExit(redact(str(e))) from e
+    for line in lines:
+        print(line)
+    return 0
+
+
+def _apply_gate_inputs(report: ReportSummary, gate: _GateInputs) -> ReportSummary:
+    """Attach the baseline delta and the suppression set to a finished report."""
+    if gate.baseline is None and not gate.suppressed:
+        return report
+    delta = (
+        compute_delta(report.findings, gate.baseline, meta=report.meta)
+        if gate.baseline is not None
+        else None
+    )
+    return dataclasses.replace(report, delta=delta, suppressed=gate.suppressed)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -297,6 +407,7 @@ def _finalize_run(
     out_dir: Path | None,
     stdout_sink: io.StringIO | None,
     started_at: float,
+    gate: _GateInputs,
 ) -> int:
     """Emit the duration line, any legacy JSON and report files, and the code.
 
@@ -313,7 +424,7 @@ def _finalize_run(
         # print_stats()/print_summary() via the redirect above, so this line
         # disappears under --quiet exactly like they do.
         print(f"  {C.GRAY}Duration: {meta.duration_seconds:.3f}s{C.RESET}")
-    report = analyzer.summary_data(meta=meta)
+    report = _apply_gate_inputs(analyzer.summary_data(meta=meta), gate)
 
     if cfg.legacy_json and not cfg.want_reports:
         _emit_legacy_json(report)
@@ -359,12 +470,23 @@ def main() -> int:
             list_queries()
             return 0
 
+        if args.diff is not None:
+            # Offline like --list-queries: two files the operator already has,
+            # no credential resolved, nothing to register, no log file, no
+            # connection. cli.parse_args skipped password resolution for it.
+            return _run_diff(args)
+
         # Teach every log handler both resolved credentials — the one the CLI
         # resolved and the one embedded in the bolt URL — before anything can
         # log.
         secrets = _resolved_secrets(args)
         for value in secrets:
             register_secret(value)
+
+        # After the secrets are registered so redact() can scrub the paths out
+        # of a load failure, and before anything connects so a bad baseline
+        # costs a start-up error rather than a discarded full run.
+        gate = _load_gate_inputs(args)
 
         cfg = _RunConfig.from_args(args)
         # Before the log file is opened (its path may sit inside this very
@@ -385,7 +507,7 @@ def main() -> int:
         if isinstance(result, int):
             # --list-domains short-circuited with its own exit code.
             return result
-        return _finalize_run(args, result, cfg, out_dir, stdout_sink, started_at)
+        return _finalize_run(args, result, cfg, out_dir, stdout_sink, started_at, gate)
 
     except Neo4jConnectionError as e:
         # utils.neo4j already sanitises; redact again so a future raiser cannot regress this.

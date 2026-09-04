@@ -322,8 +322,17 @@ def test_unpaired_surrogate_aborts_that_file_and_leaves_no_temp(
     tmp_path: Path, reporter: type, lost: str
 ):
     """H10/U3: an unencodable field aborts the write. Documented, not fixed —
-    a lone surrogate cannot arrive from UTF-8-decoded Neo4j data. What must
-    hold is per-file atomicity: no partial file, no ``.tmp-*`` residue."""
+    a lone surrogate cannot arrive from UTF-8-decoded Neo4j data.
+
+    Wave B opened the one other channel: ``"\\ud800"`` is a legal escape inside
+    a legal UTF-8 ``--baseline``/``--diff`` file, and a baseline entry renders
+    into these same reporters. That channel is closed at the loader
+    (``utils.baseline.encodable``), which is the trust boundary, so this
+    acceptance still describes every way a surrogate can reach a reporter —
+    and the abort below is still what happens if one ever does.
+
+    What must hold either way is per-file atomicity: no partial file, no
+    ``.tmp-*`` residue."""
     finding = Finding(query="q", severity="info", title="lone \udcff surrogate")
     with pytest.raises(UnicodeEncodeError):
         reporter().write(_one_finding_summary(finding), _ctx(tmp_path))

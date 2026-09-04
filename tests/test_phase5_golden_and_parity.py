@@ -202,7 +202,11 @@ def test_csv_golden_headers_and_rollup(tmp_path: Path, fixed_summary: ReportSumm
     rollup_header = rollup_text.splitlines()[0]
     assert rollup_header.startswith("severity,query,title,source,target,domain,flags,detail")
     assert ",extra_json," in rollup_header
-    assert rollup_header.endswith("fingerprint")
+    assert ",fingerprint," in rollup_header
+    # v5 appended the two baseline columns after ``fingerprint``; every column
+    # that existed before it keeps its index, which is what the startswith and
+    # the two "in" assertions above are actually pinning.
+    assert rollup_header.endswith("fingerprint,baseline_state,suppressed")
 
 
 def test_html_golden_contains_meta_and_findings(

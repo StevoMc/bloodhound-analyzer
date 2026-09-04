@@ -168,6 +168,8 @@ Examples:
   bhqc -u neo4j --password-stdin <<< "$PW"
   bhqc -d CORP.LOCAL --heavy --report all
   bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,...csv}
+  bhqc --baseline last/report.json --fail-on critical --fail-on-new
+  bhqc --diff last/report.json new/report.json   # offline, no database
 
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
@@ -317,6 +319,16 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         action="store_true",
         help="list every registered query (name, critical/heavy) and exit; no database connection",
     )
+    actions.add_argument(
+        "--diff",
+        nargs=2,
+        default=None,
+        metavar=("OLD", "NEW"),
+        help=(
+            "compare two report.json files by finding fingerprint and exit; "
+            "offline, no database connection and no report files"
+        ),
+    )
 
     # -- Output -----------------------------------------------------------
     out = parser.add_argument_group(
@@ -423,6 +435,38 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         ),
     )
     behav.add_argument(
+        "--baseline",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help=(
+            "a previous report.json to compare this run against by finding "
+            "fingerprint. Every format then reports new / escalated / persisting "
+            "/ fixed counts; the run itself is unchanged"
+        ),
+    )
+    behav.add_argument(
+        "--fail-on-new",
+        action="store_true",
+        help=(
+            "evaluate --fail-on over only the findings the --baseline did not "
+            "already carry. A finding that got MORE SEVERE counts as new "
+            "(severity is not part of the fingerprint). Requires --baseline and "
+            "a --fail-on tier other than 'never'"
+        ),
+    )
+    behav.add_argument(
+        "--suppress",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help=(
+            "fingerprints to drop from the --fail-on gate: one 64-character "
+            "sha256 per line, '#' comments allowed. Suppressed findings stay in "
+            "every report, flagged 'suppressed'; a malformed line is an error"
+        ),
+    )
+    behav.add_argument(
         "--min-severity",
         choices=("critical", "high", "medium", "low", "info"),
         default="info",
@@ -497,11 +541,41 @@ def _reject_reports_on_terminal_actions(
         parser.error("-l/--list-domains does not produce reports; drop -r/-o/-oA")
     if args.list_queries:
         parser.error("--list-queries does not produce reports; drop -r/-o/-oA")
+    if args.diff is not None:
+        parser.error("--diff does not produce reports; drop -r/-o/-oA")
+
+
+def _validate_gate_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Refuse the ``--fail-on-new`` / ``--diff`` combinations that do nothing.
+
+    Both refusals exist because the alternative is a *silent* exit 0. A gate
+    that quietly always passes is worse than no gate at all: CI goes green, and
+    nobody learns that the flag they added never had a baseline to compare
+    against, or that ``--fail-on never`` had already switched it off.
+    """
+    if args.diff is not None:
+        if args.baseline is not None or args.suppress is not None:
+            parser.error("--diff compares the two files it is given; drop --baseline/--suppress")
+        if args.fail_on_new:
+            parser.error("--diff gates nothing and always exits 0; drop --fail-on-new")
+    if not args.fail_on_new:
+        return
+    if args.baseline is None:
+        parser.error(
+            "--fail-on-new requires --baseline: with nothing to compare against, "
+            "every finding is new and the flag changes nothing"
+        )
+    if args.fail_on == "never":
+        parser.error(
+            "--fail-on-new needs --fail-on with a tier: under 'never' the gate "
+            "can never trip, which is a silent pass rather than a new-findings gate"
+        )
 
 
 def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Apply cross-argument validation and normalise the namespace."""
     _reject_reports_on_terminal_actions(args, parser)
+    _validate_gate_flags(args, parser)
 
     # --no-limit collapses --limit to None for downstream consumers.
     if args.no_limit:
@@ -607,10 +681,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = _build_parser()
     args = parser.parse_args(argv)
     _post_validate(args, parser)
-    if args.list_queries:
-        # Offline listing: no database, so no password to resolve — resolving
+    if args.list_queries or args.diff is not None:
+        # Offline actions: no database, so no password to resolve — resolving
         # one anyway would demand a credential (or block on an interactive
-        # prompt) for a flag whose entire point is working without either.
+        # prompt) for flags whose entire point is working without either.
+        # ``--diff`` reads two report files the operator already has.
         return args
     try:
         args.password = resolve_password(args)

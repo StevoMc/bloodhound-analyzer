@@ -2565,3 +2565,25 @@ def test_main_maps_a_matched_domain_filter_to_exit_zero(monkeypatch, stub_analyz
     )
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "-d", "WRAITH.CORP"])
     assert main.main() == 0
+
+
+def test_a_mojibake_path_never_reaches_a_reporter_as_an_unencodable_string(monkeypatch):
+    """An ordinary filename carrying a non-UTF-8 byte decodes to a lone surrogate
+    via ``surrogateescape``, and every reporter that writes text then raises
+    ``UnicodeEncodeError`` part-way through the report set. The path lands in
+    ``RunMeta.baseline`` *and* in ``RunMeta.argv``, which are in different field
+    sets, so scrubbing either alone still crashes — hence the whole dataclass.
+    """
+    bad = os.fsdecode(b"/tmp/base\xff.json")
+    monkeypatch.setattr(sys, "argv", ["bhqc", "--baseline", bad])
+    args = _args(baseline=bad, suppress="", fail_on_new=False)
+
+    meta = main._build_run_meta(args, 0.0)
+
+    for name in vars(meta):
+        value = getattr(meta, name)
+        for item in value if isinstance(value, tuple) else [value]:
+            if isinstance(item, str):
+                item.encode("utf-8")  # would raise UnicodeEncodeError unscrubbed
+    assert "�" in meta.baseline
+    assert any("�" in token for token in meta.argv)

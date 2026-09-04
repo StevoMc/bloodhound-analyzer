@@ -765,6 +765,8 @@ Examples:
   bhqc -u neo4j --password-stdin <<< "$PW"
   bhqc -d CORP.LOCAL --heavy --report all
   bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,...csv}
+  bhqc --baseline last/report.json --fail-on critical --fail-on-new
+  bhqc --diff last/report.json new/report.json   # offline, no database
 
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,

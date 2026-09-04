@@ -81,6 +81,10 @@ Key flags:
 - `--quiet`             Suppress stdout (reports still written)
 - `--fail-on {never,critical,high,medium,low,any}` Exit-code policy for CI. A named tier trips on a finding **at that tier or above** (`critical` on critical only; `low` on anything low-or-worse); `any` trips on any finding at all including `info`; `never` never trips on findings (default)
 - `--min-severity {critical,high,medium,low,info}` Filter the **terminal display only** (default `info` = show every tier). On-disk reports and `--fail-on` always see every finding, so a display filter can never change the exit code
+- `--baseline FILE`     A previous `report.json` to compare this run against by finding fingerprint. Every format then reports new / escalated / persisting / fixed counts
+- `--fail-on-new`       Evaluate `--fail-on` over only what the baseline did not already carry. Requires `--baseline` **and** a `--fail-on` tier other than `never`
+- `--suppress FILE`     Fingerprints to drop from the `--fail-on` gate (one sha256 per line, `#` comments). Suppressed findings stay in every report, flagged
+- `--diff OLD NEW`      Compare two `report.json` files offline and exit; no database connection, no report files
 - `--log-file PATH`     Mirror logger output to a file
 - `--connect-timeout S` Neo4j connect timeout (default 10s)
 
@@ -108,6 +112,100 @@ not "do not fail on blindness". Every report format names the failed queries
 text, `run_status` rows plus `errors.csv` in CSV) and any unmatched `--domain`
 filter (`meta.domain_filter_state` in JSON, a banner in Markdown/HTML, a
 header line in text, a `run_scope` row in `summary.csv`).
+
+### Fingerprints and run-over-run deltas
+
+Every finding carries a `fingerprint` — a sha256 over the *identity* of the
+thing found, never over its display text. Where the finding is about one
+principal the basis is `(query, objectid)`; otherwise it is
+`(query, source-id, target-id, domain, title, relation)`, preferring the
+captured objectids over the display names so a rename does not fork the
+identity. The algorithm is named by the constant `bhqcFingerprint/v1`, which
+v5 reports emit as `meta.fingerprint_scheme` and SARIF has always used as its
+`partialFingerprints` key.
+
+```sh
+bhqc -oA baselines/2026-09-01                       # today's run
+bhqc --baseline baselines/2026-09-01.json -r all    # next week's, compared
+bhqc --diff baselines/2026-09-01.json new/report.json   # offline, no database
+```
+
+With `--baseline` every format gains four counts:
+
+| Bucket | Meaning |
+| --- | --- |
+| `new` | This fingerprint is not in the baseline at all |
+| `escalated` | It *is* in the baseline, at a **less severe** tier than today |
+| `persisting` | In the baseline, and no worse |
+| `fixed` | In the baseline, and not in this run |
+
+**`escalated` exists because severity is deliberately not part of the
+fingerprint basis.** A finding that was `info` last week and is `critical`
+today is byte-identical by identity, so "new = absent from the baseline" alone
+would gate that escalation as clean. `--fail-on-new` therefore evaluates
+`--fail-on` over **new + escalated**.
+
+`--fail-on-new` requires `--baseline` and a `--fail-on` tier: with neither
+partner it could only ever pass, and a gate that quietly always passes is worse
+than no gate. Both spellings are rejected at argument-parse time.
+
+**`fixed` is withheld when this run was narrower than the baseline** — a
+different `--domain`, a narrower `--only`/`--skip`, `--heavy` dropped, or a
+baseline whose own run was incomplete. A scoped run must never claim a finding
+was remediated when it simply did not look. The withholding is stated in every
+format, alongside a `baseline_incomplete` / `baseline_scope_mismatch` /
+`baseline_host_mismatch` warning. **A baseline mismatch never changes the exit
+code**: exit `3` measures whether *this* run saw the graph, and a stale baseline
+says nothing about that.
+
+`--suppress FILE` takes one 64-character sha256 per line (`#` comments, blank
+lines ignored; a malformed line is an error, never a silently skipped one).
+Suppressed findings **leave the `--fail-on` gate and stay in every report**,
+flagged `suppressed` — the gate is narrowed, the evidence is not. A suppressed
+finding that is also new reads as `suppressed (new)`: the operator already
+ruled on it. Every format also states how many fingerprints the file listed, so
+a stale suppression file that no longer matches anything is visible rather than
+silent.
+
+A baseline and a suppression file are **untrusted input**: a baseline is
+generated from a graph an attacker populates and is usually committed to a
+shared repository. Both are opened-then-`fstat`ed (never stat-then-open),
+refused unless they are regular files under a 64 MiB cap, and validated
+structurally — a fingerprint must be exactly 64 hex characters and a severity
+must name a real tier. A baseline entry is never rebuilt into a `Finding`
+(its fingerprint would be recomputed and disagree with the stored one), and any
+load failure aborts the run before it connects rather than degrading to
+"everything is new".
+
+### Migration — v4→v5 (baseline delta and suppressions)
+
+`report.json`'s `schema_version` is now **5**. Everything v5 adds is
+**optional**, and a consumer must tolerate its absence:
+
+- **`meta` gained `fingerprint_scheme`, `baseline`, `suppress` and
+  `fail_on_new`** — always present, recording how identity was computed and
+  which gate flags the run used.
+- **A top-level `delta` block**, emitted only for a run given `--baseline`:
+  `counts`, the `new`/`escalated`/`persisting` fingerprint lists, the `fixed`
+  entries, `fixed_withheld`, and any `warnings`. `meta.json`, the HTML
+  `#bha-data` payload, `run_delta*` rows in `summary.csv` and a
+  `runs[0].properties.bhqcBaselineDelta` bag in SARIF carry the same record.
+- **A top-level `suppressed` block**, emitted only for a run given
+  `--suppress`, plus `runs[0].properties.bhqcSuppressed` in SARIF.
+- **Findings gain `baseline_state` and `suppressed`** — again only when the run
+  has something to say, so a run without either flag emits byte-identical
+  findings to v4. `findings.csv` gains two trailing columns
+  (`baseline_state`, `suppressed`); every column that existed in v4 keeps its
+  index.
+- **SARIF results gain `baselineState`** (`new` / `updated` / `unchanged`) and
+  `suppressions: [{"kind": "external"}]`. A `fixed` finding is not in this run,
+  so it produces no result at all.
+
+v5 is the version under which top-level *analysis blocks* are additive and
+optional. Any further block added under v5 follows the same rule — present only
+when the run produced it — so a consumer written against v5 today stays valid:
+read the blocks you know, tolerate the ones you do not, and never read an absent
+block as an error or as a zero.
 
 ### Migration — v3→v4 (per-query telemetry)
 
