@@ -581,6 +581,15 @@ class QueryError:
         return {"query": self.query, "kind": self.kind, "message": self.message}
 
 
+#: How many override SIDs a report records verbatim. The loader accepts up to
+#: ``overrides.MAX_SID_LIST_ENTRIES`` (100k), which is a bound on what may be
+#: LOADED, not on what belongs inside every report file; a real tier-0 set is
+#: hundreds of principals (the reference forest tags 280). Past this the list is
+#: truncated and ``RunMeta.tier0_sids_truncated`` says so, so a capped list is
+#: never mistaken for a complete one.
+MAX_META_SIDS = 512
+
+
 @dataclass(frozen=True)
 class RunMeta:
     """Execution metadata recorded with every report."""
@@ -626,6 +635,46 @@ class RunMeta:
     suppress: str = ""
     fail_on_new: bool = False
     fingerprint_scheme: str = FINGERPRINT_SCHEME
+    # Wave E1. Appended, again, so every existing positional caller is unmoved.
+    #
+    # A run whose Tier-0 or owned set was widened off-graph, whose statements
+    # were capped server-side, or whose defaults came out of a committed file is
+    # a DIFFERENT scan from the same command line without them — so each of
+    # those facts travels into every report rather than living only in the
+    # operator's shell. ``row_cap`` in particular is never the whole story on
+    # its own: a cap that actually bit also lands in ``errors`` and takes
+    # ``complete`` with it.
+    tier0: str = ""
+    tier0_count: int = 0
+    owned_from_file: str = ""
+    owned_count: int = 0
+    row_cap: int | None = None
+    config: str = ""
+    # The SIDs themselves, not just the path and the count. A ``--tier0`` list
+    # SUPPRESSES the listed principals' source-side findings (Tier-0 principals
+    # are excluded as attack sources), so a report that names the file but not
+    # its contents cannot tell a reader WHICH principals were reclassified — the
+    # one question an auditor comparing two runs has. Bounded at
+    # :data:`MAX_META_SIDS`; ``*_count`` above stays the FULL count, so a
+    # recorded list shorter than its count is a truncated list and
+    # ``*_sids_truncated`` says so in ``as_dict``.
+    tier0_sids: tuple[str, ...] = ()
+    owned_sids: tuple[str, ...] = ()
+
+    @property
+    def tier0_sids_truncated(self) -> bool:
+        """True when more Tier-0 SIDs were loaded than are recorded here.
+
+        Derived, never stored, for the reason :attr:`domain_filter_matched`
+        gives: a stored boolean beside the two numbers is a third record of one
+        fact that a caller can set into disagreement with them.
+        """
+        return len(self.tier0_sids) < self.tier0_count
+
+    @property
+    def owned_sids_truncated(self) -> bool:
+        """True when more owned SIDs were loaded than are recorded here."""
+        return len(self.owned_sids) < self.owned_count
 
     @property
     def domain_filter_matched(self) -> bool:
@@ -663,6 +712,16 @@ class RunMeta:
             "suppress": self.suppress,
             "fail_on_new": self.fail_on_new,
             "fingerprint_scheme": self.fingerprint_scheme,
+            "tier0": self.tier0,
+            "tier0_count": self.tier0_count,
+            "owned_from_file": self.owned_from_file,
+            "owned_count": self.owned_count,
+            "row_cap": self.row_cap,
+            "config": self.config,
+            "tier0_sids": list(self.tier0_sids),
+            "tier0_sids_truncated": self.tier0_sids_truncated,
+            "owned_sids": list(self.owned_sids),
+            "owned_sids_truncated": self.owned_sids_truncated,
         }
 
 

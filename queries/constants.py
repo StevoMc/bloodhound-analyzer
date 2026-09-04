@@ -201,6 +201,36 @@ CRITICAL_ACL_EDGES = frozenset(
 # ``CONTAINS`` — never equality — since the field can hold several tags.
 TIER0_SYSTEM_TAG = "admin_tier_0"
 
+# Bolt parameter names for the operator's ``--tier0`` / ``--owned-from-file``
+# override lists and the ``--row-cap`` bound. ``BaseQuery.run_query`` binds all
+# of them; the predicates below name them as LITERAL Cypher text, so no
+# AD-derived (or operator-derived) value is ever interpolated and the D9 sweep
+# stays green.
+#
+# The two SID lists are ADDITIVE ONLY, and structurally so: each appears
+# exactly once, as one more ``OR`` arm beside BloodHound's own markings. A list
+# can therefore add a principal to the Tier-0 / owned set and can never remove
+# one the graph already marks — which matters because these lists can come from
+# a repo-committed file a second party edits, and a subtractive override would
+# let that file hide a real finding.
+TIER0_SIDS_PARAM = "tier0_sids"
+OWNED_SIDS_PARAM = "owned_sids"
+ROW_CAP_PARAM = "row_cap"
+DOMAIN_PARAM = "domain"
+
+
+def _sid_override(alias: str, parameter: str) -> str:
+    """Cypher predicate: is ``alias``'s objectid in an operator override list?
+
+    ``coalesce(..., '')`` and not a bare property read: an uncollected
+    ``objectid`` is NULL, and ``NULL IN $list`` is NULL rather than false, which
+    Cypher's three-valued logic then propagates through ``NOT (...)`` so the
+    node drops out of BOTH sides of an include/exclude partition — the same
+    trap :func:`_is_dc` documents. With the coalesce an empty list is a plain
+    ``false``, so an unused override changes no plan and no result.
+    """
+    return f"coalesce({alias}.objectid, '') IN ${parameter}"
+
 
 def _is_tier0(alias: str) -> str:
     """Cypher predicate: is node ``alias`` a Tier-0 principal?
@@ -208,10 +238,13 @@ def _is_tier0(alias: str) -> str:
     A node is Tier-0 when it carries the BloodHound CE ``:Tag_Tier_Zero`` node
     label, when BHE has tagged it (``system_tags`` CONTAINS the tag string —
     ``CONTAINS`` not equality, the field holds several tags), or when its
-    ``objectid`` RID is a built-in Tier-0 group (512/519/544). The label is the
-    CE-native representation (verified identical to the ``admin_tier_0`` tag on
-    the live graph); the RID fallback keys on the unforgeable SID tail, so a
-    renamed or localized ``name`` cannot hide the target.
+    ``objectid`` RID is a built-in Tier-0 group (512/519/544), or when the
+    operator listed its SID in ``--tier0``. The label is the CE-native
+    representation (verified identical to the ``admin_tier_0`` tag on the live
+    graph); the RID fallback keys on the unforgeable SID tail, so a renamed or
+    localized ``name`` cannot hide the target. The override is the last ``OR``
+    arm and nothing else changes, so it can only ever ADD to what BloodHound
+    already marks.
 
     Built solely from the two module constants above plus the literal label, so
     a value it produces carries no AD-derived text: a caller precomputes it at
@@ -221,7 +254,8 @@ def _is_tier0(alias: str) -> str:
     return (
         f"{alias}:Tag_Tier_Zero "
         f"OR coalesce({alias}.system_tags, '') CONTAINS '{TIER0_SYSTEM_TAG}' "
-        f"OR coalesce({alias}.objectid, '') =~ '{DOMAIN_ADMIN_RIDS_RE}'"
+        f"OR coalesce({alias}.objectid, '') =~ '{DOMAIN_ADMIN_RIDS_RE}' "
+        f"OR {_sid_override(alias, TIER0_SIDS_PARAM)}"
     )
 
 
@@ -229,12 +263,32 @@ def _is_tier0(alias: str) -> str:
 # ``:Tag_Owned`` — NOT the legacy ``owned = true`` property BloodHound Legacy
 # used. A CE graph carries ``owned`` as a property on zero nodes, so every read
 # that keyed on the property alone silently never fired. The single source of
-# truth for the label name; every owned read is widened to the superset
-# ``(<alias>:Tag_Owned OR coalesce(<alias>.owned, false) = true)`` so it fires
-# on both representations. The query modules spell that predicate inline as
-# LITERAL Cypher text (the label is a literal, never an interpolated value —
-# interpolating one would trip the D9 no-AD-value-in-Cypher invariant).
+# truth for the label name; :func:`_is_owned` below is the one widened predicate
+# every positive owned read uses, so the label is a literal there and never an
+# interpolated value (interpolating one would trip the D9 no-AD-value-in-Cypher
+# invariant).
 OWNED_TAG_LABEL = "Tag_Owned"
+
+
+def _is_owned(alias: str) -> str:
+    """Cypher predicate: is node ``alias`` owned?
+
+    The CE label, the legacy property, and the operator's ``--owned-from-file``
+    SID list, in that order — a superset, never a filter. Every call site is a
+    RETURN column or a positive flag test: the override deliberately does not
+    reach the one *negative* owned predicate in the tree
+    (``privilege_escalation``'s "admin path to an un-owned computer"), because
+    a list that can be supplied by a repo-committed file must not be able to
+    make rows disappear from a detection.
+
+    Built solely from module constants and literal Cypher, so a caller
+    precomputes it at module scope and interpolates that constant (D9-safe).
+    """
+    return (
+        f"({alias}:{OWNED_TAG_LABEL} OR coalesce({alias}.owned, false) = true "
+        f"OR {_sid_override(alias, OWNED_SIDS_PARAM)})"
+    )
+
 
 # Edges an attacker can traverse to escalate privilege or move laterally toward
 # a Tier-0 principal. ``MemberOf`` is included so a control edge can extend

@@ -24,6 +24,15 @@ from urllib.parse import urlsplit
 
 from queries import all_queries
 from queries.constants import DOMAIN_FILTER_RE
+from utils.config import (
+    MAX_ROW_CAP,
+    SOURCE_CLI,
+    Config,
+    ConfigError,
+    effective_sources,
+    load_config,
+    settable_keys,
+)
 from utils.redaction import has_ambiguous_userinfo
 
 __all__ = ["CliError", "parse_args", "resolve_password"]
@@ -60,6 +69,10 @@ _BOLT_SCHEME_RE = re.compile(
     r"^(?:" + "|".join(re.escape(s) for s in _BOLT_SCHEMES) + r")://",
     re.IGNORECASE,
 )
+
+
+#: The two actions that must keep working whatever a config file says.
+_HELP_FLAGS = frozenset({"-h", "--help", "-V", "--version"})
 
 
 class CliError(Exception):
@@ -118,6 +131,21 @@ def _positive_int(value: str) -> int:
     return n
 
 
+def _row_cap_int(value: str) -> int:
+    """``--row-cap``: a positive int with a CEILING, checked at parse time.
+
+    The cap is bound as a Bolt INTEGER (``$row_cap`` = N + 1), which is int64,
+    so an absurd ``--row-cap 10**23`` used to parse cleanly and then raise
+    ``OverflowError`` inside the packer on every statement — a run that reported
+    25 query failures and exit 3 when the honest answer was "that is not a row
+    count". One number, shared with the config key, in ``utils.config``.
+    """
+    n = _positive_int(value)
+    if n > MAX_ROW_CAP:
+        raise argparse.ArgumentTypeError(f"must be <= {MAX_ROW_CAP}")
+    return n
+
+
 def _positive_float(value: str) -> float:
     try:
         f = float(value)
@@ -126,6 +154,17 @@ def _positive_float(value: str) -> float:
     if f <= 0:
         raise argparse.ArgumentTypeError("must be > 0")
     return f
+
+
+def _sid_list_path(value: str) -> str:
+    """``--tier0`` / ``--owned-from-file``: keep the path, load it later.
+
+    Deliberately not loaded here. ``main`` reads both files through
+    ``utils.overrides`` at the same point it reads ``--baseline`` — after the
+    resolved credential is registered, so a refusal quoting the operator's path
+    is redacted, and still before anything connects.
+    """
+    return value
 
 
 def _query_selection(value: str) -> tuple[str, ...]:
@@ -174,6 +213,15 @@ Examples:
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
   BLOODHOUND_PASSWORD_FILE
+
+Configuration (strongest first):
+  command line > environment > --config FILE > ./.bhqc.toml
+  > ~/.config/bhqc/config.toml > built-in defaults
+  A config file may not set a password, a credential-bearing bolt URL, the
+  --tier0/--owned-from-file overrides, --domain, the gate-narrowing flags, or
+  anything that writes outside the working directory (--log-file, --output-dir,
+  --force). Run --show-config for the effective value and source of every
+  setting.
 
 Exit codes:
   0  complete run, in scope, nothing met the --fail-on threshold
@@ -302,6 +350,31 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         metavar="NAME[,NAME,...]",
         help="skip these queries, comma-separated (see --list-queries)",
     )
+    scope.add_argument(
+        "--tier0",
+        type=_sid_list_path,
+        default=None,
+        metavar="FILE",
+        help=(
+            "extra Tier-0 SIDs, one per line ('#' comments). ADDED to what "
+            "BloodHound already tags - an override can never unmark a node the "
+            "graph tags Tier-0. SUPPRESSES FINDINGS: Tier-0 principals are "
+            "excluded as attack SOURCES, so listing a SID removes that "
+            "principal's own source-side rows from 9 detections, and listing a "
+            "GROUP SID removes every member of it. The SIDs are recorded in "
+            "every report. Command line only: not settable from a config file"
+        ),
+    )
+    scope.add_argument(
+        "--owned-from-file",
+        type=_sid_list_path,
+        default=None,
+        metavar="FILE",
+        help=(
+            "extra owned SIDs, one per line ('#' comments), added to BloodHound's "
+            "own :Tag_Owned marking. Adds the OWNED badge; never removes a row"
+        ),
+    )
 
     # -- Actions ----------------------------------------------------------
     actions = parser.add_argument_group(
@@ -318,6 +391,14 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         "--list-queries",
         action="store_true",
         help="list every registered query (name, critical/heavy) and exit; no database connection",
+    )
+    actions.add_argument(
+        "--show-config",
+        action="store_true",
+        help=(
+            "print the effective configuration and the source of every setting, "
+            "then exit; offline, no database connection and no password resolved"
+        ),
     )
     actions.add_argument(
         "--diff",
@@ -392,6 +473,19 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         "--no-limit",
         action="store_true",
         help="disable the per-section row limit",
+    )
+    behav.add_argument(
+        "--row-cap",
+        type=_row_cap_int,
+        default=None,
+        metavar="N",
+        help=(
+            f"bound each Cypher statement to N rows SERVER-side (1..{MAX_ROW_CAP}; default: "
+            "unbounded). Unlike -n/--limit this changes what is fetched, so a "
+            "statement that hits the cap makes the run partial: it is recorded "
+            "as a 'capped' failure and the run exits 3. Nothing is truncated "
+            "silently"
+        ),
     )
     behav.add_argument(
         "-q",
@@ -486,6 +580,29 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         help=argparse.SUPPRESS,
     )
 
+    # -- Configuration ----------------------------------------------------
+    cfg = parser.add_argument_group(
+        "Configuration",
+        "Where defaults come from. A flag typed here always wins over a file.",
+    )
+    cfg.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help=(
+            "read defaults from this TOML file, layered over ./.bhqc.toml and "
+            f"~/.config/bhqc/config.toml. Settable keys: {', '.join(settable_keys())}"
+        ),
+    )
+    cfg.add_argument(
+        "--profile",
+        type=str,
+        default="",
+        metavar="NAME",
+        help="apply the [profile.NAME] table of each config file over its top-level keys",
+    )
+
     return parser
 
 
@@ -513,9 +630,11 @@ def _expand_report_formats(values: list[str]) -> list[str]:
 
 def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Translate ``-oA BASENAME`` into the equivalent ``--report``/``--output-dir``."""
-    if args.report:
+    # Only a TYPED conflict is an error. A config-supplied ``report`` /
+    # ``output_dir`` is a default, and -oA is an explicit override of one.
+    if args.report and _was_typed(args, "report"):
         parser.error("-oA/--output-all is mutually exclusive with -r/--report")
-    if args.output_dir is not None:
+    if args.output_dir is not None and _was_typed(args, "output_dir"):
         parser.error("-oA/--output-all is mutually exclusive with -o/--output-dir")
 
     target = Path(args.output_all).expanduser()
@@ -528,6 +647,33 @@ def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser)
     args.report = list(_REPORT_FORMATS)
 
 
+def _was_typed(args: argparse.Namespace, dest: str) -> bool:
+    """True when ``dest``'s value came from the command line, not a config file.
+
+    The two mutual-exclusion guards below refuse combinations that would
+    silently do nothing, and that reasoning only holds for a flag the operator
+    actually typed. A ``.bhqc.toml`` that sets ``report`` is the normal way to
+    configure a repository's scans; refusing ``--show-config`` because of it
+    would make the flag whose whole purpose is explaining that file impossible
+    to run against the file, and refusing ``-oA`` would break an explicit
+    override of a default.
+
+    Fail-closed when the provenance is unavailable (a hand-built ``Namespace``
+    from a library caller or a gate test): the guards then behave exactly as
+    they did before configs existed.
+    """
+    sources = getattr(args, "config_sources", None)
+    return True if sources is None else bool(sources.get(dest) == SOURCE_CLI)
+
+
+def _report_was_typed(args: argparse.Namespace) -> bool:
+    """True when a report DESTINATION was named on the command line."""
+    if getattr(args, "config_sources", None) is None or args.output_all is not None:
+        # -oA is command-line only: it has no config key at all.
+        return True
+    return _was_typed(args, "report") or _was_typed(args, "output_dir")
+
+
 def _reject_reports_on_terminal_actions(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> None:
@@ -535,12 +681,14 @@ def _reject_reports_on_terminal_actions(
     a report flag alongside them would silently do nothing. Catch that here,
     on the raw (pre-normalisation) values, rather than let it evaporate."""
     wants_report = args.report or args.output_dir is not None or args.output_all is not None
-    if not wants_report:
+    if not wants_report or not _report_was_typed(args):
         return
     if args.list_domains:
         parser.error("-l/--list-domains does not produce reports; drop -r/-o/-oA")
     if args.list_queries:
         parser.error("--list-queries does not produce reports; drop -r/-o/-oA")
+    if args.show_config:
+        parser.error("--show-config does not produce reports; drop -r/-o/-oA")
     if args.diff is not None:
         parser.error("--diff does not produce reports; drop -r/-o/-oA")
 
@@ -596,6 +744,84 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
             DeprecationWarning,
             stacklevel=2,
         )
+
+
+# ---------------------------------------------------------------------------
+# Configuration layering
+# ---------------------------------------------------------------------------
+
+
+def _config_selection(argv: list[str]) -> tuple[str | None, str]:
+    """Read ``--config``/``--profile`` before the real parse.
+
+    They decide what the real parser's defaults *are*, so they cannot be read
+    from its own result. A throwaway parser over the same tokens is the
+    standard idiom and keeps one spelling of each flag.
+    """
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=str, default=None)
+    pre.add_argument("--profile", type=str, default="")
+    known, _ = pre.parse_known_args(argv)
+    return cast("str | None", known.config), cast(str, known.profile)
+
+
+def _cli_supplied_dests(parser: argparse.ArgumentParser, argv: list[str]) -> frozenset[str]:
+    """Which settings the operator actually typed on the command line.
+
+    ``--show-config`` has to be able to say "this value came from the command
+    line, not from the file" — that claim is the whole reason a repo-committed
+    config is safe to have — and argparse keeps no record of which options it
+    saw. Reading the parser's own option strings (rather than a second hand-
+    written table) is what keeps the answer correct as flags are added.
+    """
+    lookup = {option: action.dest for action in parser._actions for option in action.option_strings}
+    seen: set[str] = set()
+    for token in argv:
+        if token == "--":
+            break
+        head = token.split("=", 1)[0]
+        if head in lookup:
+            seen.add(lookup[head])
+            continue
+        if head.startswith("--"):
+            # argparse accepts unambiguous prefixes; so does this.
+            matches = {dest for option, dest in lookup.items() if option.startswith(head)}
+            if len(matches) == 1:
+                seen |= matches
+            continue
+        if len(head) > 1 and head.startswith("-"):
+            # Bundled short flags (``-Hq``); stop at the first non-flag, which
+            # is where argparse would start reading an attached value.
+            for char in head[1:]:
+                dest = lookup.get(f"-{char}")
+                if dest is None:
+                    break
+                seen.add(dest)
+    return frozenset(seen)
+
+
+def _apply_config(parser: argparse.ArgumentParser, argv: list[str]) -> Config:
+    """Resolve the config layers and install them as parser defaults.
+
+    ``set_defaults`` is the mechanism on purpose: precedence then holds
+    structurally — argparse overwrites a default with a supplied value and never
+    the other way round — instead of resting on a conditional that a later edit
+    could invert. It also means each flag's own ``type=`` validator still runs
+    over the config-supplied value.
+    """
+    if any(token in _HELP_FLAGS for token in argv):
+        # ``--help`` and ``--version`` must work in a directory whose
+        # ``.bhqc.toml`` is broken — that is exactly when an operator reaches for
+        # them. They print and exit before any default is consulted, so skipping
+        # the config here changes nothing they would have shown.
+        return Config()
+    explicit, profile = _config_selection(argv)
+    try:
+        config = load_config(explicit=explicit, profile=profile)
+    except ConfigError as e:
+        parser.error(str(e))
+    parser.set_defaults(**config.defaults)
+    return config
 
 
 # ---------------------------------------------------------------------------
@@ -678,10 +904,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     The resolved password lives on ``args.password`` to preserve the contract
     used by ``main.py``.
     """
+    tokens = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    config = _apply_config(parser, tokens)
+    args = parser.parse_args(tokens)
+    # Attached before validation, because ``_post_validate`` needs to tell a
+    # report flag the operator typed from one a config file supplied. Read by
+    # --show-config; ``main._exit_code_for`` reads none of it, so a config file
+    # cannot reach the exit code except through the flags it legitimately sets.
+    args.config_layers = config
+    args.config_sources = effective_sources(config, cli_dests=_cli_supplied_dests(parser, tokens))
     _post_validate(args, parser)
-    if args.list_queries or args.diff is not None:
+    if args.show_config or args.list_queries or args.diff is not None:
         # Offline actions: no database, so no password to resolve — resolving
         # one anyway would demand a credential (or block on an interactive
         # prompt) for flags whose entire point is working without either.

@@ -41,7 +41,11 @@ locked environment is used.
   `_registry.register_query` registers subclasses in declaration order.
 - `utils/` — `findings` (`Finding`, `FindingSink`, `ReportSummary`,
   `ReportContext`), `neo4j` (connection wrapper), `row_processor`
-  (`process_rows`, safe row iteration), `formatting`, `colors`, `timestamp`.
+  (`process_rows`, safe row iteration), `formatting`, `colors`, `timestamp`;
+  `baseline` (untrusted `--baseline`/`--suppress` files, the shared bounded
+  `read_capped` reader, and the delta), `overrides` (the `--tier0` /
+  `--owned-from-file` SID lists, read through that same reader), `config`
+  (`.bhqc.toml` layering and `--show-config`).
 - `utils/reporters/` — one reporter per format behind a common `Reporter` base,
   orchestrated by `writer.ReportWriter`.
 

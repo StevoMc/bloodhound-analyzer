@@ -431,7 +431,9 @@ def graph_connection(
     population = POPULATION if users is None else users
     machines = COMPUTERS if computers is None else computers
 
-    def dispatch(query: str) -> list[Any]:
+    def dispatch(query: str, *, parameters: dict | None = None) -> list[Any]:
+        # ``parameters`` is accepted and ignored: BaseQuery.run_query now binds
+        # the override lists on every call, filtered or not.
         if "count(u) AS users_all" in query:
             return [evaluate(query, population)]
         if "count(c) AS computers_all" in query:

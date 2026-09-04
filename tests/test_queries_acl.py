@@ -673,9 +673,15 @@ def test_both_owned_columns_recognise_the_ce_tag_owned_label(run_query_class):
     group_q, user_q = connection.queries
 
     for alias in ("g", "u"):
-        assert f"({alias}:{OWNED_TAG_LABEL} OR coalesce({alias}.owned, false) = true)" in group_q
+        assert (
+            f"({alias}:{OWNED_TAG_LABEL} OR coalesce({alias}.owned, false) = true"
+            f" OR coalesce({alias}.objectid, '') IN $owned_sids)"
+        ) in group_q
     for alias in ("u1", "u2"):
-        assert f"({alias}:{OWNED_TAG_LABEL} OR coalesce({alias}.owned, false) = true)" in user_q
+        assert (
+            f"({alias}:{OWNED_TAG_LABEL} OR coalesce({alias}.owned, false) = true"
+            f" OR coalesce({alias}.objectid, '') IN $owned_sids)"
+        ) in user_q
 
 
 def test_the_target_exclusion_carries_the_locale_independent_sid_backstop(run_query_class):

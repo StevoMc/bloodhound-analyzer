@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import _is_tier0
+from queries.constants import _is_owned, _is_tier0
 from utils.formatting import flag_is_set, print_critical
 
 # Tier-0 predicates precomputed at import so the Cypher bodies below interpolate
@@ -15,6 +15,8 @@ from utils.formatting import flag_is_set, print_critical
 # that replaces the over-selecting ``g.admincount = TRUE`` AdminSDHolder bit.
 _TIER0_U = _is_tier0("u")
 _TIER0_G = _is_tier0("g")
+_OWNED_C = _is_owned("c")
+_OWNED_U = _is_owned("u")
 
 
 @register_query("privilege_escalation", critical=True)
@@ -60,13 +62,18 @@ class HighPrivilegeChainQuery(BaseQuery):
         # A BloodHound CE graph marks owned with the ``:Tag_Owned`` node label
         # (see constants.OWNED_TAG_LABEL), not the legacy property, so the
         # exclusion drops label-owned targets too and the returned ``owned``
-        # boolean recognizes both representations. ``Tag_Owned`` is a literal.
+        # boolean (``constants._is_owned``) recognizes both representations plus
+        # the ``--owned-from-file`` list. The EXCLUSION deliberately stays on
+        # BloodHound's own two markings: the override list can be supplied by a
+        # repo-committed config, and a file that can delete rows from a
+        # detection is a false-clean channel. Adding a SID here can only ever
+        # add an OWNED badge, never remove a target.
         print("\n[*] Computers with direct admin path to critical servers")
         query = f"""
         MATCH p=(c:Computer{self.domain_filter})-[r:AdminTo]->(target:Computer{self.domain_filter})
         WHERE coalesce(target.owned, false) = false AND NOT target:Tag_Owned
         AND c.enabled = TRUE
-        RETURN DISTINCT c.name, target.name, (c:Tag_Owned OR coalesce(c.owned, false) = true) AS owned
+        RETURN DISTINCT c.name, target.name, {_OWNED_C} AS owned
         ORDER BY owned DESC, c.name
         """
         self._render_admin_to(self.run_query(query))
@@ -78,7 +85,7 @@ class HighPrivilegeChainQuery(BaseQuery):
         WHERE u.admincount = FALSE
         AND u.enabled = TRUE
         AND (target:User OR target:Computer OR target:Group)
-        RETURN DISTINCT u.name, target.name, labels(target) as target_type, (u:Tag_Owned OR coalesce(u.owned, false) = true) AS owned
+        RETURN DISTINCT u.name, target.name, labels(target) as target_type, {_OWNED_U} AS owned
         ORDER BY owned DESC, u.name
         """
         self._render_generic_all(self.run_query(query))

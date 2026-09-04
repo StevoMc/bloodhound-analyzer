@@ -85,8 +85,147 @@ Key flags:
 - `--fail-on-new`       Evaluate `--fail-on` over only what the baseline did not already carry. Requires `--baseline` **and** a `--fail-on` tier other than `never`
 - `--suppress FILE`     Fingerprints to drop from the `--fail-on` gate (one sha256 per line, `#` comments). Suppressed findings stay in every report, flagged
 - `--diff OLD NEW`      Compare two `report.json` files offline and exit; no database connection, no report files
+- `--tier0 FILE`        Extra Tier-0 SIDs, one per line (`#` comments). **Added** to what BloodHound already tags — never subtracted
+- `--owned-from-file FILE` Extra owned SIDs, added to BloodHound's own `:Tag_Owned` marking
+- `--row-cap N`         Bound each Cypher statement to N rows **server-side**. A statement that hits the cap makes the run partial (exit `3`); nothing is truncated silently
+- `--config FILE` / `--profile NAME` Read defaults from a TOML file / apply its `[profile.NAME]` table
+- `--show-config`       Print the effective configuration and the source of every setting, then exit; offline
 - `--log-file PATH`     Mirror logger output to a file
 - `--connect-timeout S` Neo4j connect timeout (default 10s)
+
+### Tier-0 and owned overrides
+
+BloodHound's own Tier-0 tagging is a good default and rarely the tier-0 set an
+organisation actually operates to. `--tier0 FILE` and `--owned-from-file FILE`
+take a flat list of SIDs — one per line, `#` comments, blank lines ignored:
+
+```text
+# our real tier-0, beyond what SharpHound derived
+S-1-5-21-1111111111-2222222222-3333333333-1104
+S-1-5-21-1111111111-2222222222-3333333333-1105
+```
+
+Two rules govern them.
+
+**They add to the set — and `--tier0` therefore suppresses findings.** Each list
+is one extra `OR` arm beside BloodHound's own markings, so it can add a
+principal to the Tier-0 or owned set and can never unmark one the graph already
+tags. That is a statement about set *membership*, not about finding *counts*:
+detections that name an attacking **source** exclude Tier-0 principals as
+tautological noise ("a Domain Admin can compromise the domain"), so listing a
+SID in `--tier0` removes that principal's own source-side rows from **nine**
+registered detections: `adcs_escalation`, `read_gmsa_password`,
+`sync_laps_password`, `dump_smsa_password`, `privilege_escalation` and
+`tier_zero_reach` negate it directly, and `acl_analysis`, `dcsync` and `rbcd`
+collect Tier-0 principals into an exclusion set. Those collectors walk
+`MemberOf*0..`, so listing one **group** SID removes every member of that group
+as a source. That is what declaring a principal Tier-0
+means — but it is a subtraction, so treat the file as part of the finding count
+and read the SIDs back out of the report.
+
+`--owned-from-file` carries no such consequence: it reaches only the *positive*
+owned reads (the `OWNED` badge), never the one exclusion predicate in the tree,
+so it can add a badge and can never make a row disappear from a detection.
+
+**They are untrusted input.** A SID list is normally committed to a shared
+repository, so it gets `--baseline`'s hardening: opened non-blocking and
+`fstat`ed on that descriptor, bounded in bytes and entries, and every line
+validated against `S-1-<authority>-<sub>…`. A malformed line is an error, not a
+skipped one — silently dropping a typo'd SID would leave you believing a
+principal is marked when the run never saw it. The values reach Cypher as the
+`$tier0_sids` / `$owned_sids` Bolt parameters and never as statement text.
+
+A run using either list says so on the terminal and records the path, the count
+**and the SIDs themselves** (`meta.tier0_sids` / `meta.owned_sids`) in every
+report, because a run whose Tier-0 set was widened off-graph is not comparable
+with one that was not — and because "which principals were reclassified?" is
+the question an auditor comparing two runs actually asks. The recorded list is
+capped at 512 SIDs; past that `meta.tier0_sids_truncated` is `true` and the
+count stays the full one.
+
+A SID list is parsed line by line, so a character Python treats as a line break
+but a diff viewer does not (`U+2028`, `U+0085`, a form feed, …) is refused
+outright: `# harmless note<U+2028>S-1-5-21-…` would otherwise read as a comment
+in review and load as a Tier-0 SID that suppresses findings.
+
+Neither flag is settable from a config file — see below.
+
+### `--row-cap`: a server-side bound that fails loud
+
+`-n/--limit` caps what is *printed*; every row still reaches the reports, which
+is why its notice can honestly say "rerun with `--no-limit`". `--row-cap N`
+(`1 <= N <= 1000000000`, checked at parse time because the cap is sent as a Bolt
+int64) caps what is *fetched*: `LIMIT $row_cap` is appended to every statement
+and the rows past the cap never leave the server, so no flag can recover them
+from that run.
+
+That makes a capped run a **partial** run. bhqc asks for `N + 1` rows, drops the
+extra, and records a `capped` failure — its own failure kind, never the display
+cap's `truncated` — which makes `complete: false` and the process exit `3`, with
+the reason named in the terminal and in all six report formats (SARIF carries it
+as `invocations[0].executionSuccessful: false` plus a
+`toolExecutionNotifications` entry). Use it to bound memory on a very large
+collection, not to make a scan finish faster with a clean exit code.
+
+The domain-scope probes stay uncapped: they are the run's own bookkeeping, and a
+truncated probe would answer "this database holds no such domain".
+
+### Configuration file (`.bhqc.toml`)
+
+Defaults can come from a TOML file. Precedence, strongest first:
+
+```text
+command line > environment > --config FILE > ./.bhqc.toml
+> ~/.config/bhqc/config.toml > built-in defaults
+```
+
+```toml
+# .bhqc.toml
+heavy    = true
+report   = ["json", "sarif"]
+fail_on  = "critical"
+
+[profile.ci]
+quiet    = true
+row_cap  = 200000
+```
+
+`--profile ci` overlays that table on the file's top-level keys. A profile needs
+to be defined in only *one* of the layers — an unrelated
+`~/.config/bhqc/config.toml` does not make `--profile ci` unusable against the
+project file that defines it — and a profile no layer defines is an error.
+
+A config file is normally committed to a repository, which makes it a channel a
+second party can write to, so what it may do is bounded:
+
+- **a flag you typed always wins.** The resolved config is installed with
+  argparse's `set_defaults`, so precedence is structural rather than a
+  conditional somebody can invert.
+- **it cannot weaken the gate.** `fail_on`'s built-in default is `never`, the
+  weakest value there is, so a file can only ever make a flagless run stricter.
+- **an unknown key is an error**, never a shrug — a `fial_on` typo would
+  otherwise leave CI ungated while its author believed the opposite. So is a
+  value the flag itself would have rejected.
+- **credentials are refused.** A `password` key, and a `bolt` URL carrying a
+  password in its userinfo, are rejected outright.
+- **nothing that can shrink a detection or narrow the gate is settable**:
+  `tier0`, `owned_from_file`, `domain`, `baseline`, `suppress` and `fail_on_new`
+  stay command-line only. `domain` is in that list because a scope filter that
+  *matches* prints no banner at all, so a committed file could scan one domain
+  of a forest and exit `0` looking like a full run. `only`/`skip` narrow the
+  plan and *are* settable — they are the exception because a selection that
+  drops a critical query under a live gate already records a failure and forces
+  exit `3`.
+- **a config file gets no write authority outside the working directory**:
+  `log_file` (which appends to, and `chmod`s, any path it names), `output_dir`
+  and `force` stay command-line only. `report` remains settable; without
+  `output_dir` it writes to a fresh timestamped directory under the working
+  directory.
+
+`--show-config` prints the effective value and the source of every setting
+(command line / environment / which file / built-in default) and exits. It is
+offline, resolves no password, and prints the bolt URL through the same
+sanitiser the reports use.
 
 ### Exit codes
 
@@ -184,7 +323,16 @@ load failure aborts the run before it connects rather than degrading to
 
 - **`meta` gained `fingerprint_scheme`, `baseline`, `suppress` and
   `fail_on_new`** — always present, recording how identity was computed and
-  which gate flags the run used.
+  which gate flags the run used. It has since gained `tier0`, `tier0_count`,
+  `owned_from_file`, `owned_count`, `row_cap` and `config` on the same
+  always-present basis: they record the operator inputs that make two runs of
+  the same command line different runs. `meta` keys are additive under v5 —
+  read the ones you know, tolerate the ones you do not.
+- **SARIF gained `runs[0].invocations[0]`**, carrying
+  `executionSuccessful` (bound to the same `complete` that decides exit `3`) and
+  one `toolExecutionNotifications` entry per recorded error. Before it, a run
+  whose queries failed produced a shorter results list and no other signal, so a
+  code-scanning dashboard read the incompleteness as an improvement.
 - **A top-level `delta` block**, emitted only for a run given `--baseline`:
   `counts`, the `new`/`escalated`/`persisting` fingerprint lists, the `fixed`
   entries, `fixed_withheld`, and any `warnings`. `meta.json`, the HTML
@@ -438,7 +586,8 @@ cli.py            argparse front-end (validation, env-var fallback)
 core.py           Orchestrator: discovers queries, runs them, aggregates findings
 main.py           Entry point (`bhqc` / `bloodhound-quickwin` console scripts)
 queries/          One module per detection; auto-discovered via _registry.py
-utils/            Shared helpers: neo4j client, formatting, findings, reporters
+utils/            Shared helpers: neo4j client, formatting, findings, reporters,
+                  baseline/overrides (untrusted operator files), config (.bhqc.toml)
 tests/            pytest suite (no live Neo4j required — uses mocks)
 pyproject.toml    Single source of truth for deps, build, lint, test, type config
 uv.lock           Fully-resolved lockfile (commit this!)

@@ -347,19 +347,32 @@ def test_d10_the_raw_domain_value_travels_only_as_a_bolt_parameter(mock_neo4j_co
     sent_cypher = call.args[0]
     assert "CORP.LOCAL" not in sent_cypher
     assert " {domain: $domain}" in sent_cypher
-    assert call.kwargs["parameters"] == {"domain": "CORP.LOCAL"}
+    assert call.kwargs["parameters"] == {
+        "tier0_sids": [],
+        "owned_sids": [],
+        "domain": "CORP.LOCAL",
+    }
 
 
-def test_d11_an_unfiltered_query_sends_no_parameter_channel_at_all(mock_neo4j_connection):
-    """REG (A1): the unfiltered path is byte-identical to the old contract —
-    one positional argument, no ``parameters`` kwarg — so duck-typed
-    connections with the historic one-argument signature keep working."""
+def test_d11_an_unfiltered_query_binds_no_domain_but_still_binds_the_overrides(
+    mock_neo4j_connection,
+):
+    """REG (A1/E1): the raw domain value never travels on an unfiltered run.
+
+    ``$domain`` is bound only when there is a filter, which is what keeps the
+    unfiltered statement free of a value that was never given. The two override
+    lists ARE bound unconditionally, and have to be: the shared Tier-0 and owned
+    predicates name ``$tier0_sids``/``$owned_sids`` in every statement they
+    appear in, and Neo4j rejects a statement whose parameter is unbound rather
+    than treating it as an empty list. Empty lists change no plan and no row.
+    """
     query = ConcreteQuery(connection=mock_neo4j_connection, domain_filter="")
     query.run_query("MATCH (u:User) RETURN u.name")
 
     call = mock_neo4j_connection.run_query.call_args
     assert call.args == ("MATCH (u:User) RETURN u.name",)
-    assert call.kwargs == {}
+    assert call.kwargs["parameters"] == {"tier0_sids": [], "owned_sids": []}
+    assert "domain" not in call.kwargs["parameters"]
 
 
 def test_db_rows_sums_across_every_statement_a_query_sends(mock_neo4j_connection):
@@ -500,7 +513,7 @@ def test_db1_debug_echoes_the_query_exactly_once_before_execution(capsys):
     order: list[str] = []
     conn = MagicMock(spec=Neo4jConnection)
 
-    def _record(_query: str) -> list[object]:
+    def _record(_query: str, *, parameters: dict | None = None) -> list[object]:
         order.append("run")
         return []
 

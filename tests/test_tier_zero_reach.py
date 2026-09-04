@@ -264,4 +264,7 @@ def test_owned_recognises_the_ce_tag_owned_label_and_the_legacy_property() -> No
     assert OWNED_TAG_LABEL == "Tag_Owned"
     stmt = statement()
     # Built from the constant so a rename in one place without the other fails.
-    assert f"s:{OWNED_TAG_LABEL} OR coalesce(s.owned, false) = true" in stmt
+    assert (
+        f"s:{OWNED_TAG_LABEL} OR coalesce(s.owned, false) = true"
+        " OR coalesce(s.objectid, '') IN $owned_sids"
+    ) in stmt

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from time import perf_counter
 from typing import Any
 
@@ -84,6 +84,9 @@ class BloodHoundAnalyzer:
         limit: int | None = None,
         connect_timeout: float = 10.0,
         query_timeout: float | None = None,
+        tier0_sids: Sequence[str] = (),
+        owned_sids: Sequence[str] = (),
+        row_cap: int | None = None,
     ) -> None:
         """Connect to Neo4j and instantiate every registered query.
 
@@ -98,6 +101,13 @@ class BloodHoundAnalyzer:
                 :class:`~utils.neo4j.Neo4jConnection` unchanged. ``None``
                 (the default) leaves statements unbounded, exactly as before
                 the flag existed.
+            tier0_sids: ``--tier0`` overrides, handed to every query as the
+                ``$tier0_sids`` Bolt parameter. Additive only.
+            owned_sids: ``--owned-from-file`` overrides (``$owned_sids``).
+            row_cap: Optional server-side row bound per statement. The scope
+                probes below stay uncapped on purpose — they are the run's
+                own bookkeeping, not a detection, and a capped probe would
+                answer "this domain holds nothing" from a truncated read.
 
         Raises:
             utils.neo4j.Neo4jConnectionError: If the Neo4j connection fails.
@@ -146,6 +156,9 @@ class BloodHoundAnalyzer:
                 sink=self.sink,
                 query_name=name,
                 severity="critical" if name in critical_set else "info",
+                tier0_sids=tier0_sids,
+                owned_sids=owned_sids,
+                row_cap=row_cap,
             )
             for name, cls in all_queries().items()
         }

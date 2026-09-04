@@ -29,6 +29,7 @@ from utils.findings import (
     BASELINE_NEW,
     FINGERPRINT_SCHEME,
     Finding,
+    QueryError,
     ReportContext,
     ReportSummary,
 )
@@ -96,7 +97,8 @@ class SarifReporter(Reporter):
     One ``run`` with ``tool.driver.name = 'bhqc'``; ``rules`` derived from the
     distinct query names in first-seen order; one ``result`` per finding
     carrying its severity level, message, ``bhqcFingerprint/v1`` partial
-    fingerprint and a synthetic location.
+    fingerprint and a synthetic location; and one ``invocation`` carrying the
+    run's own status, so a partial scan cannot be read as a clean one.
     """
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
@@ -109,7 +111,11 @@ class SarifReporter(Reporter):
             driver["version"] = version
         driver["rules"] = rules
 
-        run: dict[str, object] = {"tool": {"driver": driver}, "results": results}
+        run: dict[str, object] = {
+            "tool": {"driver": driver},
+            "invocations": [self._invocation(report)],
+            "results": results,
+        }
         properties = self._run_properties(report)
         if properties:
             run["properties"] = properties
@@ -123,6 +129,42 @@ class SarifReporter(Reporter):
         target = ctx.out_dir / f"{ctx.basename or 'report'}.sarif"
         atomic_write_text(target, json.dumps(log, indent=2) + "\n")
         return [target]
+
+    @staticmethod
+    def _invocation(report: ReportSummary) -> dict[str, object]:
+        """SARIF's own record of whether the run succeeded.
+
+        Without it a SARIF consumer cannot tell a complete scan from one whose
+        queries failed: the results list is simply shorter, and a shorter list
+        of alerts reads as an improvement. Every other format has said so since
+        the exit-3 contract existed; this is the one boundary a code-scanning
+        dashboard actually reads, and it said nothing at all.
+
+        ``executionSuccessful`` is SARIF's required field for exactly this, and
+        it is bound to ``report.complete`` — the same value ``main`` turns into
+        exit 3 — so the dashboard and the pipeline cannot disagree. Each recorded
+        error becomes a ``toolExecutionNotifications`` entry so the *reason* is
+        readable too.
+        """
+        invocation: dict[str, object] = {"executionSuccessful": report.complete}
+        notifications = [SarifReporter._notification(e) for e in report.errors]
+        if notifications:
+            invocation["toolExecutionNotifications"] = notifications
+        return invocation
+
+    @staticmethod
+    def _notification(error: QueryError) -> dict[str, object]:
+        """One run-level failure, as a SARIF notification.
+
+        ``level: "error"`` for all of them: every entry in ``report.errors`` is
+        a reason the totals are not an answer, and downgrading any of them to a
+        warning would let a consumer filter away the incompleteness itself.
+        """
+        return {
+            "level": "error",
+            "message": {"text": f"{error.query}: {error.message}"},
+            "properties": {"query": error.query, "kind": error.kind},
+        }
 
     @staticmethod
     def _run_properties(report: ReportSummary) -> dict[str, object]:

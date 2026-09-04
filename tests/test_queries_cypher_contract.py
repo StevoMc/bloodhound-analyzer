@@ -26,6 +26,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from queries import all_queries
 from queries.acl_analysis import ACLAnalysisQuery
 from queries.adcs import ADCSControlQuery, ADCSEscalationQuery
 from queries.base import BaseQuery
@@ -74,12 +75,19 @@ ALL_PATH_SHAPE = [
 
 def statements(query_cls: type[BaseQuery], domain_filter: str = "") -> list[str]:
     """Every Cypher statement ``query_cls.execute()`` sends, in order."""
+    return [call.args[0] for call in _calls(query_cls, domain_filter=domain_filter)]
+
+
+def _calls(
+    query_cls: type[BaseQuery], *, domain_filter: str = "", row_cap: int | None = None
+) -> list:
+    """Every ``run_query`` call ``query_cls.execute()`` makes, statement and map."""
     connection = MagicMock(spec=Neo4jConnection)
     connection.run_query.return_value = []
-    query = query_cls(connection=connection, domain_filter=domain_filter)
+    query = query_cls(connection=connection, domain_filter=domain_filter, row_cap=row_cap)
     with contextlib.redirect_stdout(io.StringIO()):
         query.execute()
-    return [call.args[0] for call in connection.run_query.call_args_list]
+    return list(connection.run_query.call_args_list)
 
 
 # ---------------------------------------------------------------------------
@@ -102,6 +110,51 @@ def test_no_query_carries_a_hardcoded_cypher_limit(query_cls: type[BaseQuery]) -
     """
     offenders = [text for text in statements(query_cls) if _LIMIT_RE.search(text)]
     assert offenders == []
+
+
+_UNION_RE = re.compile(r"\bUNION\b", re.IGNORECASE)
+
+#: EVERY registered query, not the two curated lists above. ``--row-cap``
+#: appends its suffix at the ``BaseQuery`` boundary, so it reaches all of them
+#: — a sweep over a subset would bless a statement the cap actually breaks.
+ALL_REGISTERED = sorted(all_queries().values(), key=lambda c: c.__name__)
+
+
+@pytest.mark.parametrize("query_cls", ALL_REGISTERED, ids=lambda c: c.__name__)
+def test_no_query_uses_union(query_cls: type[BaseQuery]) -> None:
+    """``--row-cap`` appends ``LIMIT $row_cap`` blindly, and ``UNION`` breaks it.
+
+    ``a UNION b LIMIT n`` binds the cap to ``b`` alone in Cypher, so the first
+    branch stays unbounded while the combined result can never reach N+1 — the
+    detector that makes the cap fail loud would simply never fire, and the run
+    would report ``complete`` over a truncated read. The suffix is safe only
+    while no statement is a union, so that is pinned rather than assumed. A
+    future query that needs one must wrap it in a ``CALL { ... }`` subquery, or
+    teach ``_apply_row_cap`` about branches.
+    """
+    offenders = [text for text in statements(query_cls) if _UNION_RE.search(text)]
+    assert offenders == []
+
+
+@pytest.mark.parametrize("query_cls", ALL_REGISTERED, ids=lambda c: c.__name__)
+def test_row_cap_appends_exactly_one_limit_and_binds_n_plus_one(
+    query_cls: type[BaseQuery],
+) -> None:
+    """The other half of the ``LIMIT`` ban: opted in, the cap must actually reach
+    every statement, exactly once, bound to N+1.
+
+    ``LIMIT`` appearing zero times means the statement escaped the cap; twice
+    means a hand-written cap survived somewhere and the two disagree; and a
+    bound of N rather than N+1 makes "exactly N rows" and "N of thousands" the
+    same observation, which is the false green the whole flag exists to avoid.
+    """
+    calls = _calls(query_cls, row_cap=10)
+    assert calls
+    for call in calls:
+        text = call.args[0]
+        assert text.endswith("\nLIMIT $row_cap")
+        assert len(_LIMIT_RE.findall(text)) == 1
+        assert call.kwargs["parameters"]["row_cap"] == 11
 
 
 def test_privilege_escalation_sends_all_four_uncapped_sections() -> None:
@@ -177,7 +230,15 @@ def test_every_statement_carries_the_domain_selector_when_filtering(
     for call in connection.run_query.call_args_list:
         assert SELECTOR in call.args[0]
         assert DOMAIN not in call.args[0]
-        assert call.kwargs["parameters"] == {"domain": DOMAIN}
+        # Exact equality, deliberately: a parameter map that grows silently is a
+        # statement whose meaning changed without a test noticing. The two SID
+        # lists are bound on every call (see ``BaseQuery._bound_parameters``);
+        # ``row_cap`` is absent because no cap was asked for.
+        assert call.kwargs["parameters"] == {
+            "tier0_sids": [],
+            "owned_sids": [],
+            "domain": DOMAIN,
+        }
 
 
 @pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
