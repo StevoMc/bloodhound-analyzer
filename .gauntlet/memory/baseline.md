@@ -487,3 +487,31 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
 - `fixed` is **withheld** when this run looked at less than the baseline did (narrower `--only`/`--skip`,
   a different domain, an incomplete baseline). A host mismatch alone warns but does **not** withhold — the
   same scope from another workstation still checked everything.
+
+## A rewritten RETURN needs a projection pin (do not regress) — wave C, `fd066b0`
+
+- `process_rows` **skips** every row shorter than `min_columns`. So dropping or reordering a column in a
+  `RETURN` clause while `min_columns` stays put yields **`findings=0, rows_failed=0, failures=[],
+  complete=true, exit 0`** — a silent false clean on a critical detection, with no test failing. Measured
+  on `read_secret` (11 columns -> 10) and on `rbcd`.
+- Every statement whose projection this wave touched now has an **exact-tuple pin** asserting column order
+  **and** width against the fixture rows the other tests use (`tests/test_queries_rbcd.py`,
+  `tests/test_read_secret.py`, `tests/test_laps.py`, `tests/test_adcs.py`), and the
+  `min_columns`-vs-parsed-arity sweep in `tests/test_queries_cypher_contract.py` now covers the path-shape
+  classes as well as `ALL_BATCH_D`. Do not add a projection without one.
+- Related: `queries/read_secret.py` used to read its labels column as `row[7] if len(row) > 7`. Positional
+  guesses break silently the moment a projection grows. Index explicitly.
+
+## Chain stitching joins on objectids only, and is bounded (do not regress) — wave C, `fd066b0`
+
+- `utils/chains.py` joins findings **only** on objectid. Display names are attacker-forgeable and two
+  principals can legitimately share one; mutating the join to names is killed three ways.
+- Bounded on **depth, chain count and total expansions**, with `partial: true` when a bound is hit. The
+  default `MAX_EXPANSIONS` is itself pinned, not just the parameter — raising the constant to 10^12 once
+  survived the whole suite. Verified against a complete digraph (90k edges), a 60k-spoke hub and a
+  200k-node line graph: each hits a bound and returns in under a second. The live forest has 6,200 ACL
+  edges onto Containers, so an unbounded enumerator is a denial of service on real data.
+- `queries/remediation.py` must stay structurally incapable of interpolating AD data: an AST pin rejects
+  f-strings, `.format`, `%` **and** `+`, and an import allow-list keeps `Finding` out of the module.
+- Any rollup that truncates must sort first. `extra['hops']` kept the first 64 in row order from a
+  statement with no `ORDER BY`; harmless until `--diff` shipped, then it churned run-over-run diffs.
