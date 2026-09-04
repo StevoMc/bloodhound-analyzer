@@ -6,6 +6,7 @@ from queries._registry import register_query
 from queries.base import BaseQuery, Row
 from queries.constants import (
     ESCALATION_EDGES_RE,
+    _is_owned,
     _is_tier0,
 )
 from utils.formatting import flag_is_set, print_critical
@@ -18,6 +19,7 @@ from utils.formatting import flag_is_set, print_critical
 # same predicate over ``s``, negated to drop Tier-0 principals as sources.
 _TIER0_TARGET = _is_tier0("t")
 _TIER0_SOURCE = _is_tier0("s")
+_OWNED_S = _is_owned("s")
 
 
 @register_query("tier_zero_reach", critical=True)
@@ -37,10 +39,10 @@ class TierZeroReachQuery(BaseQuery):
     def execute(self) -> None:
         # No Cypher ``LIMIT``: a server-side cap silently truncates a critical
         # path that ``--no-limit`` cannot recover (see privilege_escalation.py).
-        # ``owned`` is the CE-aware superset: a ``:Tag_Owned`` node label (how
-        # BloodHound CE records owned; see constants.OWNED_TAG_LABEL) OR the
-        # legacy ``owned = true`` property. ``Tag_Owned`` is a literal, so the
-        # predicate carries no interpolated value (D9-safe).
+        # ``owned`` is ``constants._is_owned``: the CE ``:Tag_Owned`` node label,
+        # the legacy ``owned = true`` property, or the operator's
+        # ``--owned-from-file`` SID list. Precomputed at module scope, so the
+        # body interpolates only a constant (D9-safe).
         print("\n[*] Users/groups that can reach Tier-0 (1 <= path length <= 3)")
         query = f"""
         MATCH (t{self.domain_filter})
@@ -52,7 +54,7 @@ class TierZeroReachQuery(BaseQuery):
           AND any(rel IN relationships(p) WHERE type(rel) <> 'MemberOf')
           AND (s:Group OR type(relationships(p)[0]) <> 'MemberOf')
         WITH s, min(length(p)) AS path_length, head(collect(DISTINCT t)) AS reached,
-             (s:Tag_Owned OR coalesce(s.owned, false) = true) AS owned,
+             {_OWNED_S} AS owned,
              s.objectid AS sid, labels(s) AS lbls, s.domain AS dom
         RETURN s.name, path_length, reached.name, owned, sid, lbls, dom
         ORDER BY owned DESC, path_length ASC, s.name

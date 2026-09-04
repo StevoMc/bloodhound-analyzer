@@ -33,7 +33,8 @@ from utils.baseline import (
 from utils.chains import stitch
 from utils.colors import C
 from utils.colors import configure as _configure_colors
-from utils.findings import ReportSummary, RunMeta, count_at_or_above
+from utils.config import render_config_lines
+from utils.findings import MAX_META_SIDS, ReportSummary, RunMeta, count_at_or_above
 from utils.formatting import print_banner
 from utils.hardening import _LOG_FORMAT as _LOG_FORMAT
 from utils.hardening import _attach_log_file as _attach_log_file
@@ -46,6 +47,7 @@ from utils.hardening import _strip_secrets
 from utils.hardening import _TeeStdout as _TeeStdout
 from utils.hardening import _write_degrading as _write_degrading
 from utils.neo4j import Neo4jConnectionError
+from utils.overrides import SidList, load_sid_list
 from utils.principals import roll_up
 from utils.redaction import MASK as MASK
 from utils.redaction import RedactingFormatter, redact, register_secret, unregister_secret
@@ -127,8 +129,32 @@ def _emit_legacy_json(report: ReportSummary) -> None:
 # embed the credential exactly as ``--output-dir`` and ``--domain`` can, and
 # they are scrubbed by the same by-value pass. ``fail_on_new`` is a bool and
 # is classified here on the same "came from an argument" basis as ``heavy``.
+# ``tier0``/``owned_from_file``/``config`` are free-form paths an operator
+# typed, exactly like ``baseline``; ``row_cap`` is an int on the same
+# "came from an argument" basis as ``limit``.
 _USER_INPUT_META_FIELDS = frozenset(
-    {"domain_filter", "heavy", "limit", "only", "skip", "baseline", "suppress", "fail_on_new"}
+    {
+        "domain_filter",
+        "heavy",
+        "limit",
+        "only",
+        "skip",
+        "baseline",
+        "suppress",
+        "fail_on_new",
+        "tier0",
+        "owned_from_file",
+        "row_cap",
+        "config",
+        # The SID lists the operator's own files supplied. Tuples, so the
+        # by-value pass below (which rewrites strings) does not reach them —
+        # classified here on provenance, exactly like ``only``/``skip``, and
+        # safe for the same reason: ``overrides._SID_RE`` accepts only
+        # ``S-1-<digits>``, which no Neo4j credential this tool ever resolves
+        # could be mistaken for.
+        "tier0_sids",
+        "owned_sids",
+    }
 )
 # User input whose credential is removed *structurally* at construction —
 # ``sanitize_url`` for ``bolt_url``, ``_redact_argv`` for ``argv`` — keeping the
@@ -154,6 +180,10 @@ _GENERATED_META_FIELDS = frozenset(
         "truncated",
         "domain_filter_state",
         "fingerprint_scheme",
+        # Counted from the override files' CONTENTS by this process, not echoed
+        # from an argument, so they belong here rather than in the by-value pass.
+        "tier0_count",
+        "owned_count",
     }
 )
 
@@ -191,7 +221,9 @@ def _encodable_meta(meta: RunMeta) -> RunMeta:
     return dataclasses.replace(meta, **scrubbed)
 
 
-def _build_run_meta(args: argparse.Namespace, started_at: float) -> RunMeta:
+def _build_run_meta(
+    args: argparse.Namespace, started_at: float, gate: _GateInputs | None = None
+) -> RunMeta:
     """Construct a :class:`RunMeta` for the current run."""
     started = _dt.datetime.fromtimestamp(started_at, tz=_dt.UTC)
     finished = _dt.datetime.now(tz=_dt.UTC)
@@ -200,6 +232,7 @@ def _build_run_meta(args: argparse.Namespace, started_at: float) -> RunMeta:
     except OSError:
         host = ""
     secrets = _resolved_secrets(args)
+    overrides = gate.overrides if gate is not None else _Overrides()
     meta = RunMeta(
         tool_version=_CLI_VERSION,
         started_at=started.isoformat(timespec="seconds"),
@@ -216,8 +249,27 @@ def _build_run_meta(args: argparse.Namespace, started_at: float) -> RunMeta:
         baseline=getattr(args, "baseline", None) or "",
         suppress=getattr(args, "suppress", None) or "",
         fail_on_new=bool(getattr(args, "fail_on_new", False)),
+        tier0=overrides.tier0.path,
+        tier0_count=len(overrides.tier0),
+        tier0_sids=overrides.tier0.sids[:MAX_META_SIDS],
+        owned_from_file=overrides.owned.path,
+        owned_count=len(overrides.owned),
+        owned_sids=overrides.owned.sids[:MAX_META_SIDS],
+        row_cap=getattr(args, "row_cap", None),
+        config=_config_record(args),
     )
     return _encodable_meta(_redact_meta(meta, secrets))
+
+
+def _config_record(args: argparse.Namespace) -> str:
+    """The config files that shaped this run, strongest first.
+
+    Recorded because a committed ``.bhqc.toml`` makes two runs of the same
+    command line different runs; a report that cannot say which file was in
+    effect cannot explain the difference.
+    """
+    layers = getattr(args, "config_layers", None)
+    return "; ".join(getattr(layers, "files", ()) or ())
 
 
 def _resolve_report_dir(args: argparse.Namespace) -> Path:
@@ -263,37 +315,78 @@ def _write_reports(
 
 
 @dataclasses.dataclass(frozen=True)
+class _Overrides:
+    """The two operator SID lists ``--tier0`` / ``--owned-from-file`` supply.
+
+    Empty by default, which is the shape every existing invocation keeps: an
+    empty list binds as an empty Bolt parameter and changes no plan and no row.
+    """
+
+    tier0: SidList = dataclasses.field(default_factory=SidList)
+    owned: SidList = dataclasses.field(default_factory=SidList)
+
+
+@dataclasses.dataclass(frozen=True)
 class _GateInputs:
-    """The two untrusted files ``--baseline`` / ``--suppress`` supply.
+    """The untrusted files the operator points bhqc at before it connects.
 
     Loaded before anything connects, so a malformed baseline costs a start-up
     error rather than a full run whose delta is then silently "everything is
-    new". Empty when neither flag was given, in which case the report carries
-    no delta and no suppression block at all.
+    new". Empty when no flag was given, in which case the report carries no
+    delta, no suppression block and no override record at all.
     """
 
     baseline: Baseline | None = None
     suppressed: frozenset[str] = frozenset()
+    overrides: _Overrides = dataclasses.field(default_factory=_Overrides)
 
 
 def _load_gate_inputs(args: argparse.Namespace) -> _GateInputs:
-    """Read and validate ``--baseline`` / ``--suppress``, or abort the run.
+    """Read and validate every operator-supplied file, or abort the run.
 
     Never degrades to an empty baseline: "the file could not be read" and
     "the file listed nothing" would then be one answer, and that answer
     reports every finding as new — a gate that fires on everything is as
     useless as one that fires on nothing, and neither is what was asked for.
+    The same rule governs the two override lists: a half-read Tier-0 list is a
+    silently different scan, so a refusal is fatal rather than a warning.
     """
     try:
         baseline = load_baseline(args.baseline) if getattr(args, "baseline", None) else None
         suppress = getattr(args, "suppress", None)
         suppressed = load_suppressions(suppress) if suppress else frozenset()
+        overrides = _Overrides(
+            tier0=_load_override(args, "tier0", "--tier0"),
+            owned=_load_override(args, "owned_from_file", "--owned-from-file"),
+        )
     except BaselineError as e:
         # Same seam as _resolve_report_dir: SystemExit's message goes to stderr
         # unformatted, so no handler's formatter scrubs it later, and the path
         # it quotes is user input that may itself embed the credential.
         raise SystemExit(redact(str(e))) from e
-    return _GateInputs(baseline=baseline, suppressed=suppressed)
+    return _GateInputs(baseline=baseline, suppressed=suppressed, overrides=overrides)
+
+
+def _load_override(args: argparse.Namespace, dest: str, label: str) -> SidList:
+    path = getattr(args, dest, None)
+    return load_sid_list(path, label=label) if path else SidList()
+
+
+def _announce_overrides(overrides: _Overrides) -> None:
+    """Say, on the terminal, that this run's Tier-0/owned set is not the graph's.
+
+    Loud on purpose. These lists change which principals a detection treats as
+    attackers and as targets, so a run using one is not comparable with a run
+    that does not — and the operator must not have to remember that from their
+    shell history. The counts also travel into ``RunMeta``, for the reader who
+    only ever sees ``report.json``.
+    """
+    for kind, sids in (("Tier-0", overrides.tier0), ("owned", overrides.owned)):
+        if sids.sids:
+            print(
+                f"{C.YELLOW}[!] {len(sids)} operator {kind} SID(s) added to what "
+                f"BloodHound marks{C.RESET}"
+            )
 
 
 def _run_diff(args: argparse.Namespace) -> int:
@@ -384,6 +477,7 @@ def _run_analysis_within(
     args: argparse.Namespace,
     *,
     quiet: bool,
+    overrides: _Overrides,
 ) -> int | BloodHoundAnalyzer:
     """Run banner → connect → analysis → summary inside the capture ``ctx``.
 
@@ -410,7 +504,11 @@ def _run_analysis_within(
             limit=args.limit,
             connect_timeout=args.connect_timeout,
             query_timeout=args.query_timeout,
+            tier0_sids=overrides.tier0.sids,
+            owned_sids=overrides.owned.sids,
+            row_cap=getattr(args, "row_cap", None),
         )
+        _announce_overrides(overrides)
 
         if args.list_domains:
             # Non-zero when the listing failed: returning 0 on a dead
@@ -444,7 +542,7 @@ def _finalize_run(
     the real terminal just as before, and the transcript is redacted at this one
     point — the single seam where the captured stdout becomes an artefact.
     """
-    meta = _build_run_meta(args, started_at)
+    meta = _build_run_meta(args, started_at, gate)
     if not cfg.quiet:
         # The terminal summary above never showed how long the run took, even
         # though duration_seconds is already computed for the JSON/report
@@ -499,6 +597,13 @@ def main() -> int:
             list_queries()
             return 0
 
+        if getattr(args, "show_config", False):
+            # Offline, and before anything that could resolve a credential: the
+            # whole point of the flag is to explain a run that has not started.
+            for line in render_config_lines(vars(args), args.config_sources, args.config_layers):
+                print(line)
+            return 0
+
         if args.diff is not None:
             # Offline like --list-queries: two files the operator already has,
             # no credential resolved, nothing to register, no log file, no
@@ -532,7 +637,7 @@ def main() -> int:
 
         ctx, stdout_sink = _make_stdout_redirect(quiet=cfg.quiet, capture=cfg.capture_for_txt)
 
-        result = _run_analysis_within(ctx, args, quiet=cfg.quiet)
+        result = _run_analysis_within(ctx, args, quiet=cfg.quiet, overrides=gate.overrides)
         if isinstance(result, int):
             # --list-domains short-circuited with its own exit code.
             return result

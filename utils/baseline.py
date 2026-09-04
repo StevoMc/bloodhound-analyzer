@@ -133,6 +133,11 @@ class Baseline:
 # UnicodeEncodeError in every consumer that writes it out.
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
+# Characters ``str.splitlines()`` treats as line breaks but a reviewer's eye,
+# ``cat`` and ``wc -l`` do not. Shared by every loader that parses one entry per
+# line, so a smuggled entry is refused identically wherever it is tried.
+INVISIBLE_BREAK_RE = re.compile(r"[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
 
 def encodable(value: str) -> str:
     """``value`` with every lone surrogate replaced by U+FFFD.
@@ -162,8 +167,13 @@ def _read_bounded(fd: int, limit: int) -> bytes:
     return b"".join(chunks)
 
 
-def _read_capped(path: str, *, max_bytes: int, label: str) -> str:
+def read_capped(path: str, *, max_bytes: int, label: str) -> str:
     """Return ``path``'s text, refusing anything that is not a small regular file.
+
+    Public because ``utils.overrides`` reads the ``--tier0`` /
+    ``--owned-from-file`` lists through this exact function: they are untrusted
+    for the same reasons, and a second hand-written reader is a second place for
+    the guards below to go missing.
 
     The descriptor is opened first and ``fstat``ed second, so there is no
     stat-then-open window in which a checked path becomes a symlink to
@@ -278,7 +288,7 @@ def load_baseline(
     then be one answer, and that answer reports the whole run as new.
     """
     shown = _quote_path(path)
-    text = _read_capped(path, max_bytes=max_bytes, label="--baseline")
+    text = read_capped(path, max_bytes=max_bytes, label="--baseline")
     try:
         payload = json.loads(text)
     except ValueError as e:
@@ -333,7 +343,17 @@ def load_suppressions(
     suppressed when they meant a different one.
     """
     shown = _quote_path(path)
-    text = _read_capped(path, max_bytes=max_bytes, label="--suppress")
+    text = read_capped(path, max_bytes=max_bytes, label="--suppress")
+    # Same refusal the SID loaders make, for the same reason: `str.splitlines()`
+    # breaks on characters a reviewer's newline does not, so
+    # `# harmless note<U+2028><fingerprint>` reads as one comment and silently
+    # suppresses a real finding. Checked before splitting, because afterwards a
+    # smuggled line is indistinguishable from an honest one.
+    if INVISIBLE_BREAK_RE.search(text):
+        raise BaselineError(
+            "--suppress contains a line break that is invisible in review "
+            f"(U+000B/000C/001C-001E/0085/2028/2029); use newlines only: {shown}"
+        )
     out: set[str] = set()
     for number, raw in enumerate(text.splitlines(), start=1):
         line = raw.split("#", 1)[0].strip()

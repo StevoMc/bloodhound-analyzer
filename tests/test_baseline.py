@@ -1781,3 +1781,28 @@ def test_end_to_end_an_incomplete_run_with_a_baseline_still_exits_3(
     full = _baseline_file(tmp_path, report, keep=2)
     argv = ["-p", "pw", "--baseline", full, "--fail-on", "critical", "--fail-on-new"]
     assert _run_main(monkeypatch, argv, incomplete) == 3
+
+
+@pytest.mark.parametrize("sep", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " ", " "])
+def test_a_suppression_smuggled_behind_an_invisible_line_break_is_refused(tmp_path, sep):
+    """``str.splitlines()`` breaks on characters ``cat``, ``wc -l`` and a reviewer
+    do not, so ``# harmless note<U+2028><fingerprint>`` reads as a single comment
+    and silently suppresses a real finding. A suppression file is the one channel
+    whose only control IS review, so the file is refused rather than split --
+    collapsing it instead would let the ``#`` swallow the fingerprint and drop it,
+    which this loader forbids for the same reason.
+    """
+    path = tmp_path / "suppress.txt"
+    path.write_text(f"# harmless note{sep}{'a' * 64}\n", encoding="utf-8")
+
+    with pytest.raises(BaselineError, match="invisible in review"):
+        load_suppressions(str(path))
+
+
+def test_ordinary_newlines_in_a_suppression_file_still_parse(tmp_path):
+    """The refusal above must not cost the honest file: LF, CR and CRLF are the
+    line breaks a reviewer actually sees, and all three keep working."""
+    path = tmp_path / "suppress.txt"
+    path.write_text(f"# a real comment\n{'a' * 64}\n{'b' * 64}\r\n{'c' * 64}\r", encoding="utf-8")
+
+    assert load_suppressions(str(path)) == frozenset({"a" * 64, "b" * 64, "c" * 64})

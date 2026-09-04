@@ -12,6 +12,7 @@ from pathlib import Path
 
 from utils.findings import (
     Finding,
+    QueryError,
     QuerySummaryRow,
     ReportContext,
     ReportSummary,
@@ -30,6 +31,17 @@ def _summary(*findings: Finding, meta: RunMeta | None = None) -> ReportSummary:
         queries=rows,
         findings=findings,
         meta=meta,
+    )
+
+
+def _partial(*errors: QueryError) -> ReportSummary:
+    """A run that could not look everywhere: one finding, N recorded failures."""
+    return ReportSummary(
+        critical_total=0,
+        info_total=1,
+        queries=(QuerySummaryRow("acl_analysis", "info", 1),),
+        findings=(Finding(query="acl_analysis", severity="info", title="A"),),
+        errors=errors,
     )
 
 
@@ -196,3 +208,62 @@ def test_hostile_name_round_trips_without_breaking_structure(tmp_path):
     # neutralised them as escapes, it did not corrupt or drop them.
     assert res["locations"][0]["logicalLocations"][0]["fullyQualifiedName"] == hostile
     assert res["message"]["text"] == f"{hostile}: {hostile}"
+
+
+# ---------------------------------------------------------------------------
+# Run status — a partial scan must not read as a clean one (wave E1)
+# ---------------------------------------------------------------------------
+
+
+def test_a_clean_run_reports_execution_successful(tmp_path):
+    """The positive half: SARIF now always carries a run status."""
+    doc = _write(tmp_path, _summary(Finding(query="q", severity="info", title="A")))
+    invocations = doc["runs"][0]["invocations"]
+    assert len(invocations) == 1
+    assert invocations[0]["executionSuccessful"] is True
+    # Nothing failed, so there is nothing to notify about.
+    assert "toolExecutionNotifications" not in invocations[0]
+
+
+def test_an_incomplete_run_is_not_execution_successful(tmp_path):
+    """The false green this closes: before ``invocations`` existed, a run whose
+    queries failed produced a SHORTER results list and no other signal, so a
+    code-scanning dashboard read the incompleteness as an improvement — the same
+    class the exit-3 contract exists to prevent, at the one boundary a dashboard
+    actually reads.
+
+    Mutation target: binding ``executionSuccessful`` to ``True`` (or dropping
+    the ``invocations`` block) fails here.
+    """
+    doc = _write(tmp_path, _partial(QueryError(query="rbcd", kind="statement", message="boom")))
+    assert doc["runs"][0]["invocations"][0]["executionSuccessful"] is False
+
+
+def test_a_capped_run_names_the_reason_in_the_notifications(tmp_path):
+    """``executionSuccessful: false`` says the run is not an answer; the
+    notifications say why. One entry per recorded error, at ``level: error``:
+    downgrading any of them would let a consumer filter the incompleteness away.
+    """
+    doc = _write(
+        tmp_path,
+        _partial(
+            QueryError(query="acl_analysis", kind="capped", message="--row-cap 5: too many rows"),
+            QueryError(query="rbcd", kind="statement", message="rejected"),
+        ),
+    )
+    notifications = doc["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+    assert [n["properties"]["kind"] for n in notifications] == ["capped", "statement"]
+    assert [n["level"] for n in notifications] == ["error", "error"]
+    assert "--row-cap 5" in notifications[0]["message"]["text"]
+    assert notifications[0]["properties"]["query"] == "acl_analysis"
+
+
+def test_a_hostile_error_message_stays_inside_its_json_field(tmp_path):
+    """Notifications carry ``QueryError.message``, which can embed an AD name.
+    It is placed in a dict and serialised, never concatenated, so a payload that
+    tries to close the string round-trips as data."""
+    hostile = '"}],"executionSuccessful":true,"x":["'
+    doc = _write(tmp_path, _partial(QueryError(query="q", kind="k", message=hostile)))
+    invocation = doc["runs"][0]["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    assert hostile in invocation["toolExecutionNotifications"][0]["message"]["text"]

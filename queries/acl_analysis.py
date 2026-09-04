@@ -36,9 +36,12 @@ from queries.constants import (
     CRITICAL_ACL_EDGES,
     PRIVILEGED_GROUP_NAMES_RE,
     PRIVILEGED_RIDS_RE,
+    TIER0_SIDS_PARAM,
     TIER0_SYSTEM_TAG,
     WELL_KNOWN_NOISE_SID_RE,
+    _is_owned,
     _is_tier0,
+    _sid_override,
     _wellknown_noise,
 )
 from utils.colors import C
@@ -88,14 +91,26 @@ def _target_tier0(alias: str) -> str:
     HIGH finding, but ``admincount`` — the previous sole signal — is set on only
     62 of 280 live Tier-0 nodes, so ~111 of them were mis-tiered ``info``. Keys
     on the CE Tier-0 label plus the ``system_tags`` marker (built from the
-    module constant ``TIER0_SYSTEM_TAG`` — D9-safe, no AD-derived value).
+    module constant ``TIER0_SYSTEM_TAG`` — D9-safe, no AD-derived value), and
+    on the operator's ``--tier0`` list, so one flag means one thing everywhere.
+    The override is an extra ``OR`` arm: it can raise a target to Tier-0, never
+    demote one the graph already tags.
     """
-    return f"({alias}:Tag_Tier_Zero OR coalesce({alias}.system_tags, '') CONTAINS '{TIER0_SYSTEM_TAG}')"
+    return (
+        f"({alias}:Tag_Tier_Zero "
+        f"OR coalesce({alias}.system_tags, '') CONTAINS '{TIER0_SYSTEM_TAG}' "
+        f"OR {_sid_override(alias, TIER0_SIDS_PARAM)})"
+    )
 
 
 # Precomputed at import so the Cypher below interpolates only module constants.
 _TIER0_TARGET_U = _target_tier0("u")
 _TIER0_TARGET_U2 = _target_tier0("u2")
+# The four owned columns, one per (section, alias) pair.
+_OWNED_G = _is_owned("g")
+_OWNED_U = _is_owned("u")
+_OWNED_U1 = _is_owned("u1")
+_OWNED_U2 = _is_owned("u2")
 
 
 def _rid_from_objectid(objectid: object) -> int | None:
@@ -412,7 +427,7 @@ class ACLAnalysisQuery(BaseQuery):
             MATCH (g)-[rr]->(u{self.domain_filter})
                 WHERE NOT g.name = u.name AND type(rr) <> "MemberOf"
                 AND {_TARGET_EXCLUDE_CLAUSE} AND NOT ({_NOISE_SID_U})
-            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,(g:Tag_Owned OR coalesce(g.owned, false) = true),(u:Tag_Owned OR coalesce(u.owned, false) = true),u.objectid,{_TIER0_TARGET_U},g.objectid
+            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,{_OWNED_G},{_OWNED_U},u.objectid,{_TIER0_TARGET_U},g.objectid
             ORDER BY g.domain,g.name
         """
         groups = _SectionRollup()
@@ -453,7 +468,7 @@ class ACLAnalysisQuery(BaseQuery):
             MATCH (u1)-[rr]->(u2{self.domain_filter})
                 WHERE NOT u1.name = u2.name AND type(rr) <> "MemberOf"
                 AND {_TARGET_EXCLUDE_CLAUSE.replace("u.name", "u2.name")} AND NOT ({_NOISE_SID_U2})
-            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,(u1:Tag_Owned OR coalesce(u1.owned, false) = true),(u2:Tag_Owned OR coalesce(u2.owned, false) = true),u1.domain,u2.objectid,{_TIER0_TARGET_U2},u1.objectid
+            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,{_OWNED_U1},{_OWNED_U2},u1.domain,u2.objectid,{_TIER0_TARGET_U2},u1.objectid
             ORDER BY u1.domain,u1.name
         """
         users = _SectionRollup()

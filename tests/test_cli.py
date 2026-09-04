@@ -772,6 +772,15 @@ Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
   BLOODHOUND_PASSWORD_FILE
 
+Configuration (strongest first):
+  command line > environment > --config FILE > ./.bhqc.toml
+  > ~/.config/bhqc/config.toml > built-in defaults
+  A config file may not set a password, a credential-bearing bolt URL, the
+  --tier0/--owned-from-file overrides, --domain, the gate-narrowing flags, or
+  anything that writes outside the working directory (--log-file, --output-dir,
+  --force). Run --show-config for the effective value and source of every
+  setting.
+
 Exit codes:
   0  complete run, in scope, nothing met the --fail-on threshold
   1  could not start (connection refused, bad credentials, unusable output dir)

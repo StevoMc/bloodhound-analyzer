@@ -423,7 +423,10 @@ def test_sync_laps_and_dump_smsa_exclude_a_tier0_source(cls: type[BaseQuery]) ->
     when Tier-0 by tag or built-in RID."""
     sent = statement(cls)
     assert "AND NOT (g:Tag_Tier_Zero OR coalesce(g.system_tags, '') CONTAINS 'admin_tier_0'" in sent
-    assert "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)')" in sent
+    assert (
+        "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)'"
+        " OR coalesce(g.objectid, '') IN $tier0_sids)"
+    ) in sent
 
 
 def test_read_gmsa_also_excludes_a_tier0_source() -> None:
@@ -436,7 +439,10 @@ def test_read_gmsa_also_excludes_a_tier0_source() -> None:
     """
     sent = statement(ReadGMSAPasswordQuery)
     assert "AND NOT (g:Tag_Tier_Zero OR coalesce(g.system_tags, '') CONTAINS 'admin_tier_0'" in sent
-    assert "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)')" in sent
+    assert (
+        "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)'"
+        " OR coalesce(g.objectid, '') IN $tier0_sids)"
+    ) in sent
 
 
 # ---------------------------------------------------------------------------

@@ -729,7 +729,10 @@ def test_escalation_excludes_a_tier0_source_principal() -> None:
     tag or built-in RID; the control statement must NOT carry this exclusion."""
     esc = statement(ADCSEscalationQuery)
     assert "AND NOT (g:Tag_Tier_Zero OR coalesce(g.system_tags, '') CONTAINS 'admin_tier_0'" in esc
-    assert "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)')" in esc
+    assert (
+        "coalesce(g.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)'"
+        " OR coalesce(g.objectid, '') IN $tier0_sids)"
+    ) in esc
     assert "system_tags" not in statement(ADCSControlQuery)
 
 

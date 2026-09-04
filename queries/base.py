@@ -8,7 +8,13 @@ from collections.abc import Callable, Iterable, Sequence, Sized
 from time import perf_counter
 from typing import Any
 
-from queries.constants import DOMAIN_FILTER_RE
+from queries.constants import (
+    DOMAIN_FILTER_RE,
+    DOMAIN_PARAM,
+    OWNED_SIDS_PARAM,
+    ROW_CAP_PARAM,
+    TIER0_SIDS_PARAM,
+)
 from utils.findings import SEVERITY_ORDER as _SEVERITY_ORDER
 from utils.findings import Finding, FindingSink
 from utils.formatting import print_debug
@@ -48,6 +54,37 @@ _DOMAIN_SELECTOR = " {domain: $domain}"
 # Kept in lock-step with ``utils.findings.SEVERITY_ORDER`` (the 5-tier model).
 _SEVERITY_TIERS = frozenset(_SEVERITY_ORDER)
 
+# ``--row-cap``'s server-side bound, appended to every statement by
+# CONCATENATION of this constant — never an f-string. The D9 sweep walks this
+# module too, and an f-string here would put ``{query}`` (a value assembled by a
+# detection module) into an interpolation the sweep has to allow.
+#
+# Safe as a blind suffix only because two contract pins hold: every statement
+# ends in ``RETURN``/``ORDER BY``, and no statement uses ``UNION`` (which would
+# cap only its last branch, so the N+1 detector would never trip and the run
+# would report complete over a truncated result).
+_ROW_CAP_SUFFIX = "\nLIMIT $" + ROW_CAP_PARAM
+
+# Failure kind for a run the server-side cap actually truncated. Deliberately
+# NOT the display-cap's ``truncated``: that one means "printed fewer lines than
+# the reports hold, rerun with --no-limit", which is a promise this cap makes
+# false — the rows never left the server, and no flag can print what was never
+# fetched. Its own kind keeps the two apart in every reporter.
+ROW_CAP_FAILURE_KIND = "capped"
+
+
+def _row_cap_message(cap: int) -> str:
+    """The one wording for a capped statement.
+
+    Says *rows*, never *findings*: the aggregating queries collapse many rows
+    into one finding, so "more than N findings" would be a number about nothing.
+    """
+    return (
+        f"--row-cap {cap}: the server returned more than {cap} rows for one "
+        f"statement; the rows past the cap were never fetched, so this run is "
+        f"partial and its totals are not an answer"
+    )
+
 
 class BaseQuery(ABC):
     """Abstract base for all BloodHound Cypher queries.
@@ -71,6 +108,9 @@ class BaseQuery(ABC):
         *,
         query_name: str | None = None,
         severity: str = "info",
+        tier0_sids: Sequence[str] = (),
+        owned_sids: Sequence[str] = (),
+        row_cap: int | None = None,
     ) -> None:
         """Initialize the base query.
 
@@ -89,11 +129,23 @@ class BaseQuery(ABC):
                 three times ``limit``). ``None`` disables truncation. The cap
                 bounds *display only*: every row is still recorded into the
                 sink, so a limited run's report is complete.
+            tier0_sids: Operator ``--tier0`` overrides, bound as the
+                ``$tier0_sids`` Bolt parameter. Additive: they widen the shared
+                Tier-0 predicate and can never unmark a node BloodHound tags.
+            owned_sids: Operator ``--owned-from-file`` overrides, bound as
+                ``$owned_sids``. Additive in the same way.
+            row_cap: Optional SERVER-side row bound, unrelated to ``limit``.
+                ``None`` (the default) fetches everything, exactly as before the
+                flag existed. When set, ``N + 1`` rows are asked for and the
+                extra one is the proof the server had more: it is dropped, the
+                statement is recorded as a ``capped`` failure, and the run is
+                incomplete (exit 3). Nothing is ever silently truncated.
 
         Raises:
             ValueError: If ``domain_filter`` contains characters outside the
                 ``[A-Za-z0-9._-]`` allow-list (defense in depth against
-                Cypher injection), or if ``limit`` is not a positive int.
+                Cypher injection), or if ``limit`` / ``row_cap`` is not a
+                positive int.
         """
         self.connection = connection
         # The raw, validated value — what ``run_query`` binds to ``$domain``.
@@ -106,6 +158,12 @@ class BaseQuery(ABC):
         self.domain_filter = _DOMAIN_SELECTOR if self._domain_value else ""
         self.debug = debug
         self.limit = self._validate_limit(limit)
+        # Materialised once: the Bolt parameter map is rebuilt per statement and
+        # a caller may hand any Sequence (a tuple from argparse, a list from a
+        # library caller).
+        self.tier0_sids: tuple[str, ...] = tuple(tier0_sids)
+        self.owned_sids: tuple[str, ...] = tuple(owned_sids)
+        self.row_cap = self._validate_limit(row_cap, name="row_cap")
         self.finding_count = 0
         self.sink = sink
         # Execution telemetry. ``core`` (Wave 3) reads these to tell an
@@ -160,13 +218,15 @@ class BaseQuery(ABC):
         return value
 
     @staticmethod
-    def _validate_limit(limit: int | None) -> int | None:
+    def _validate_limit(limit: int | None, *, name: str = "limit") -> int | None:
         # ``limit=0``/negative silenced every section while announcing
         # "truncated at 0 rows"; cli.py rejects it, library callers did not.
+        # ``row_cap`` shares the check: ``LIMIT 0`` returns nothing while the
+        # N+1 detector never trips, which is a silently empty report.
         if limit is None:
             return None
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-            raise ValueError(f"limit must be a positive int or None, got {limit!r}")
+            raise ValueError(f"{name} must be a positive int or None, got {limit!r}")
         return limit
 
     @abstractmethod
@@ -296,7 +356,10 @@ class BaseQuery(ABC):
             nothing, or rejected this one statement (``utils.neo4j`` contains
             that case so one bad query cannot abort a 17-query run). A contained
             rejection still lands in :attr:`failures` under the ``"statement"``
-            kind, so an empty list never has to stand for both outcomes.
+            kind, so an empty list never has to stand for both outcomes. Under
+            ``--row-cap N`` the list is at most ``N`` long, and a list that was
+            cut short always carries a ``capped`` entry in :attr:`failures` —
+            the run is then incomplete, never quietly short.
 
         Raises:
             ValueError: If ``query`` is empty or not a string. A programming
@@ -311,6 +374,14 @@ class BaseQuery(ABC):
         if not query or not isinstance(query, str):
             raise ValueError("Query must be a non-empty string")
 
+        # Rebound onto ``query`` deliberately, and by CONCATENATION rather than
+        # an f-string. The D9 sweep inspects every ``query = ...`` assignment in
+        # ``queries/`` and rejects an interpolation that is not a module
+        # constant, so writing this as ``f"{query}\nLIMIT $row_cap"`` fails that
+        # sweep — which is the point. Under a different local name the sweep
+        # would not look at it at all.
+        if self.row_cap is not None:
+            query = query + _ROW_CAP_SUFFIX
         if self.debug:
             print_debug(query)
         logger.debug("Executing query: %s...", query[:100])
@@ -320,18 +391,13 @@ class BaseQuery(ABC):
         # out — while ``db_rows`` moves only on success, after the try.
         started = perf_counter()
         try:
-            # The ``$domain`` parameter is bound here, once, for every query:
-            # ``self.domain_filter`` interpolates only the constant selector,
-            # so no detection module ever sees (or could mis-quote) the raw
-            # value. The unfiltered call stays a single positional argument —
-            # duck-typed connections (and ``spec``-limited doubles) with the
-            # old one-argument signature keep working when no filter is set,
-            # and the parameter channel only exists when there is a parameter
-            # to carry.
-            if self._domain_value:
-                rows = self.connection.run_query(query, parameters={"domain": self._domain_value})
-            else:
-                rows = self.connection.run_query(query)
+            # Every operator-supplied value travels here, in the parameter map,
+            # and nowhere else: ``self.domain_filter`` interpolates only the
+            # constant selector, and the Tier-0/owned predicates name only
+            # ``$tier0_sids``/``$owned_sids`` as literal text. The statement
+            # itself is therefore identical for every operator and every domain,
+            # which is both the injection defence and the plan-cache win.
+            rows = self.connection.run_query(query, parameters=self._bound_parameters())
         except Exception as exc:
             # ``kind`` is set by every utils.neo4j error class (auth/network/
             # protocol) so a caller can branch without matching message text.
@@ -343,12 +409,6 @@ class BaseQuery(ABC):
             raise
         finally:
             self.db_seconds += perf_counter() - started
-        # ``utils.neo4j`` always returns a list, but a duck-typed test
-        # connection may hand back a bare iterator; counting that would mean
-        # consuming it, which is the caller's job — so only sized results are
-        # tallied, and an unsized one simply contributes no ``db_rows``.
-        if isinstance(rows, Sized):
-            self.db_rows += len(rows)
         # A statement the server itself rejected is contained by utils.neo4j and
         # comes back as ``[]`` — the same value a clean domain returns. The
         # connection wrote the rejection down for exactly this read, which
@@ -356,11 +416,66 @@ class BaseQuery(ABC):
         # just returned. ``getattr`` with a default because a duck-typed
         # connection (or a ``spec``-limited double) has no such attribute, and a
         # connection that reports nothing must not have a failure invented for
-        # it.
+        # it. Read before the cap so a statement that both faulted and capped
+        # records the fault first.
         fault: tuple[str, str] | None = getattr(self.connection, "last_statement_error", None)
         if fault is not None:
             self.failures.append(fault)
-        return rows
+        capped = self._apply_row_cap(rows)
+        # Tallied AFTER the cap, on what the caller actually gets. The cap asks
+        # for N + 1 rows purely to detect truncation and throws the extra away,
+        # so counting before it would book N + 1 for a statement that returned
+        # N — telemetry reporting a row nothing ever saw.
+        #
+        # ``utils.neo4j`` always returns a list, but a duck-typed test
+        # connection may hand back a bare iterator; counting that would mean
+        # consuming it, which is the caller's job — so only sized results are
+        # tallied, and an unsized one simply contributes no ``db_rows``.
+        if isinstance(capped, Sized):
+            self.db_rows += len(capped)
+        return capped
+
+    def _bound_parameters(self) -> dict[str, object]:
+        """The Bolt parameter map every statement is sent with.
+
+        ``tier0_sids``/``owned_sids`` are bound UNCONDITIONALLY, even when both
+        are empty: the shared Tier-0 and owned predicates name them in every
+        statement that carries one, and an unbound parameter is a server-side
+        rejection, not an empty list. ``domain`` and ``row_cap`` are bound only
+        when the text that reads them is present.
+        """
+        parameters: dict[str, object] = {
+            TIER0_SIDS_PARAM: list(self.tier0_sids),
+            OWNED_SIDS_PARAM: list(self.owned_sids),
+        }
+        if self._domain_value:
+            parameters[DOMAIN_PARAM] = self._domain_value
+        if self.row_cap is not None:
+            # N + 1, never N. Binding N makes "exactly N rows" and "N of many"
+            # the same observation, so the run would report complete over a
+            # truncated result — the false green this cap exists to prevent.
+            parameters[ROW_CAP_PARAM] = self.row_cap + 1
+        return parameters
+
+    def _apply_row_cap(self, rows: list[Any]) -> list[Any]:
+        """Drop the N+1st row, and record that the answer is now partial.
+
+        Fails LOUD: the extra row is the proof the server had more to give, so
+        its arrival becomes a ``capped`` failure — which makes the run
+        incomplete and the process exit 3 — rather than a quietly short list.
+        ``isinstance(rows, list)`` because a duck-typed connection may return an
+        unsliceable iterator, and a cap that cannot be applied must not be
+        claimed.
+        """
+        cap = self.row_cap
+        if cap is None or not isinstance(rows, list) or len(rows) <= cap:
+            return rows
+        # The ``capped`` failure is the ONLY record. A parallel boolean beside
+        # it would be a second copy of one fact with no consumer — and the
+        # failure is the copy that reaches ``core.errors()`` ->
+        # ``ReportSummary.complete`` -> exit 3.
+        self.failures.append((ROW_CAP_FAILURE_KIND, _row_cap_message(cap)))
+        return rows[:cap]
 
     def process_rows(
         self,

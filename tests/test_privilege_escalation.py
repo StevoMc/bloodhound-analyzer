@@ -334,14 +334,20 @@ def test_admin_to_owned_recognises_tag_owned_label_and_legacy_property() -> None
     assert f"NOT target:{OWNED_TAG_LABEL}" in admin_to
     assert "coalesce(target.owned, false) = false" in admin_to
     # Returned owned boolean is the CE-aware superset for the source ``c``.
-    assert f"(c:{OWNED_TAG_LABEL} OR coalesce(c.owned, false) = true)" in admin_to
+    assert (
+        f"(c:{OWNED_TAG_LABEL} OR coalesce(c.owned, false) = true"
+        " OR coalesce(c.objectid, '') IN $owned_sids)"
+    ) in admin_to
 
 
 def test_generic_all_owned_recognises_tag_owned_label_and_legacy_property() -> None:
     """The GenericAll section (index 2) RETURNs a CE-aware owned boolean for the
     source ``u``: the ``:Tag_Owned`` label OR the legacy ``owned = true``."""
     generic_all = statements()[2]
-    assert f"(u:{OWNED_TAG_LABEL} OR coalesce(u.owned, false) = true)" in generic_all
+    assert (
+        f"(u:{OWNED_TAG_LABEL} OR coalesce(u.owned, false) = true"
+        " OR coalesce(u.objectid, '') IN $owned_sids)"
+    ) in generic_all
 
 
 # ---------------------------------------------------------------------------
@@ -359,7 +365,10 @@ def test_chain_excludes_a_tier0_source_user() -> None:
     assert (
         "AND NOT (u:Tag_Tier_Zero OR coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'" in chain
     )
-    assert "coalesce(u.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)')" in chain
+    assert (
+        "coalesce(u.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)'"
+        " OR coalesce(u.objectid, '') IN $tier0_sids)"
+    ) in chain
 
 
 def test_nested_gate_is_a_genuine_privileged_group_not_admincount() -> None:

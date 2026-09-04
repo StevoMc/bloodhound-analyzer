@@ -9,6 +9,21 @@ from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
 
 
+@pytest.fixture(autouse=True)
+def _no_developer_config(monkeypatch, tmp_path) -> None:
+    """Keep a real ``~/.config/bhqc/config.toml`` out of every test.
+
+    ``cli.parse_args`` discovers a user-level config file, so a developer who
+    has one would run a different suite from CI — and the failures would look
+    like unrelated flakes rather than "your own config changed the defaults".
+    ``os.path.expanduser`` reads ``$HOME`` first on POSIX, so redirecting it is
+    enough. The project-level ``./.bhqc.toml`` is deliberately NOT hidden: it is
+    part of the repository tree, and a committed one changing the suite is a
+    fact worth failing over.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path / "no-such-home"))
+
+
 @pytest.fixture
 def mock_neo4j_connection() -> Mock:
     """Create a mock Neo4j connection for testing.
