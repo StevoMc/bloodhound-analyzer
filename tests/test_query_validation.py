@@ -54,6 +54,7 @@ class TestQueryResultValidation:
                 ["DC1", True, False, "Windows 2019", False],
             ],
             [],  # non-DC computer results
+            [],  # wave F: CoerceToTGT section
         ]
 
         query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection)
@@ -84,6 +85,7 @@ class TestQueryResultValidation:
             ],
             [],  # no DC results
             [],  # no non-DC computer results
+            [],  # wave F: CoerceToTGT section
         ]
 
         query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection, sink=sink)
@@ -119,6 +121,7 @@ class TestQueryResultValidation:
             [],
             [["DC1.CORP", None, "Windows Server 2019", False]],
             [[None, True, "Windows 10", False]],  # null name -> not renderable
+            [],  # wave F: CoerceToTGT section
         ]
 
         query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection, sink=sink)
@@ -155,6 +158,7 @@ class TestQueryResultValidation:
             [["USER1", enabled, False, False]],
             [["DC1.CORP", enabled, "Windows Server 2019", False]],
             [],
+            [],  # wave F: CoerceToTGT section
         ]
 
         query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection, sink=sink)
@@ -194,6 +198,7 @@ class TestQueryResultValidation:
             [["USER1", True, admincount, False]],
             [],
             [],
+            [],  # wave F: CoerceToTGT section
         ]
 
         query = UnconstrainedDelegationQuery(connection=mock_neo4j_connection, sink=sink)
@@ -209,8 +214,8 @@ class TestQueryResultValidation:
         """Test ConstrainedDelegationQuery unpacks results correctly."""
         mock_neo4j_connection.run_query.side_effect = [
             [
-                ["USER1", True, True, "SERVICE1", False],
-                ["USER2", False, False, "SERVICE2", True],
+                ["USER1", True, True, "SERVICE1", False, False],
+                ["USER2", False, False, "SERVICE2", True, True],
             ],
             [],
         ]
@@ -226,9 +231,9 @@ class TestQueryResultValidation:
         """Test ConstrainedDelegationQuery handles incomplete rows."""
         mock_neo4j_connection.run_query.side_effect = [
             [
-                ["USER1"],  # Only 1 column, needs 5
-                ["USER2", True, False, "SVC"],  # Only 4 columns, needs 5
-                ["USER3", True, False, "SVC", False],  # Valid
+                ["USER1"],  # Only 1 column, needs 6
+                ["USER2", True, False, "SVC", False],  # Only 5 columns, needs 6
+                ["USER3", True, False, "SVC", False, False],  # Valid
             ],
             [],
         ]

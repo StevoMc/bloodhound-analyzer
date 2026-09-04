@@ -40,7 +40,21 @@ if TYPE_CHECKING:
 # that names a different one: two runs can only be compared by fingerprint if
 # both computed it the same way, and a silent scheme change would make every
 # finding look new.
-FINGERPRINT_SCHEME = "bhqcFingerprint/v1"
+# v1 -> v2 (wave F): the ALGORITHM is unchanged, but ``Finding.domain`` — which
+# is part of the names-branch basis below — went from empty on 14 of 25
+# detections to always populated, so an identity computed by an older run no
+# longer matches the same finding computed by this one. That is exactly what a
+# scheme name is for: ``utils.baseline`` REFUSES a baseline naming a different
+# scheme, which turns "every finding silently looks new" into one clear refusal
+# telling the operator to re-baseline.
+FINGERPRINT_SCHEME = "bhqcFingerprint/v2"
+
+#: What ``Finding.domain`` says when the graph supplies no domain for a finding
+#: and none can be read off the principal's name. An explicit marker, never an
+#: empty string: five reporters emit a domain column, and a blank cell reads as
+#: "no domain" rather than "not attributable", which is the difference between a
+#: gap in the data and a gap in the tool.
+UNATTRIBUTED_DOMAIN = "(unattributed)"
 
 # What a fingerprint is allowed to look like when it arrives from a file rather
 # than from :attr:`Finding.fingerprint`. Anchored with ``fullmatch`` at every

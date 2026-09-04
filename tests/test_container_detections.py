@@ -41,6 +41,7 @@ from queries.remediation import REMEDIATIONS
 from queries.severity_basis import SEVERITY_BASIS_VOCABULARY
 from tests.test_queries_cypher_contract import return_arity, sections, statements
 from tests.test_queries_record_rows import build_row, run_sections
+from utils.findings import UNATTRIBUTED_DOMAIN
 
 SHAPES = ("tuple", "record")
 
@@ -201,9 +202,15 @@ def test_gpo_control_does_not_badge_an_unmarked_or_stringy_source(owned: object)
     assert findings[0].flags == ()
 
 
-def test_gpo_control_leaves_the_domain_empty_when_the_gpo_carries_none() -> None:
+def test_gpo_control_marks_the_domain_unattributed_when_the_gpo_carries_none() -> None:
+    """The GPO's domain is the one this finding is about, and an uncollected
+    ``g.domain`` must not be back-filled from the acting principal: in a forest
+    a principal in one domain routinely controls a GPO in another, so a derived
+    value here would name the wrong domain. The query owns the field, so an
+    empty read records the explicit marker instead."""
     _query, findings, _ = run_sections(GPOControlQuery, [[gpo_row(dom=None)]])
-    assert findings[0].domain == ""
+    assert findings[0].domain == UNATTRIBUTED_DOMAIN
+    assert "CORP" not in findings[0].domain
 
 
 @pytest.mark.parametrize(
@@ -454,9 +461,11 @@ def test_ou_control_does_not_badge_an_unmarked_or_stringy_source(owned: object) 
     assert findings[0].flags == ()
 
 
-def test_ou_control_leaves_the_domain_empty_when_the_container_carries_none() -> None:
+def test_ou_control_marks_the_domain_unattributed_when_the_container_carries_none() -> None:
+    """Same contract as ``gpo_control``: the container's domain, never the
+    acting principal's."""
     _query, findings, _ = run_sections(OUControlQuery, [[ou_row(dom=None)]])
-    assert findings[0].domain == ""
+    assert findings[0].domain == UNATTRIBUTED_DOMAIN
 
 
 @pytest.mark.parametrize(
@@ -664,9 +673,12 @@ def test_dnsadmins_does_not_badge_an_unmarked_or_stringy_member(owned: object) -
     assert findings[0].flags == ()
 
 
-def test_dnsadmins_leaves_the_domain_empty_when_the_member_carries_none() -> None:
+def test_dnsadmins_marks_the_domain_unattributed_when_the_member_carries_none() -> None:
+    """This query's domain IS the member's, so a derived value would agree —
+    but the query owns the field, and a field its own statement returned NULL
+    for is reported as unattributed rather than reconstructed from the name."""
     _query, findings, _ = run_sections(DNSAdminsMembersQuery, [[dns_row(dom=None)]])
-    assert findings[0].domain == ""
+    assert findings[0].domain == UNATTRIBUTED_DOMAIN
 
 
 @pytest.mark.parametrize(

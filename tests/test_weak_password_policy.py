@@ -1,6 +1,6 @@
 """Contract for :class:`~queries.weak_password_policy.WeakPasswordPolicyQuery`.
 
-Three sections, three defects:
+Four sections. Three of them existed to close three defects:
 
 * the third section carried a hardcoded Cypher ``LIMIT 50``. ``--no-limit``
   cannot lift a cap the server applied, and ``BaseQuery.process_rows`` only ever
@@ -10,6 +10,11 @@ Three sections, three defects:
   with ``TypeError`` — inside the ``process_rows`` allow-list (RISK-2);
 * a null account name returned silently from the handler, which still ran the
   counter, so the summary claimed findings no report contained.
+
+The fourth section (wave F, ``passwordnotreqd``) is new signal rather than a
+fixed defect, and it can legitimately return nothing: the reference forest
+carries the bit on 6 nodes, none of them necessarily privileged. These fixtures
+are what tell that zero apart from a broken statement.
 """
 
 from __future__ import annotations
@@ -28,8 +33,9 @@ from utils.neo4j import Neo4jConnection
 
 WEAK_COLUMNS = ["m.name", "m.enabled", "m.owned", "m.hasspn"]
 EXPIRY_COLUMNS = ["u.name", "u.pwdneverexpires", "u.owned", "u.admincount"]
+NOTREQD_COLUMNS = ["u.name", "u.passwordnotreqd", "u.owned", "u.admincount"]
 
-SECTIONS = 3
+SECTIONS = 4
 
 
 def tuple_row(
@@ -46,16 +52,19 @@ def record_row(columns: list[str], *values: object) -> tuple:
 
 
 def section_connection(answers: dict[str, Any] | None = None) -> MagicMock:
-    """A connection that answers each of the three statements separately."""
+    """A connection that answers each of the four statements separately."""
     rows = answers or {}
 
     def dispatch(query: str, *, parameters: dict | None = None) -> Any:
         if "m.dontreqpreauth = TRUE" in query:
             return rows.get("domain_admin", [])
-        # Checked before the SPN section: the never-expires statement also
-        # mentions ``u.hasspn`` inside its privilege disjunction.
+        # Checked before the SPN section: the never-expires and
+        # password-not-required statements also mention ``u.hasspn`` inside
+        # their privilege disjunction.
         if "u.pwdneverexpires = TRUE" in query:
             return rows.get("never_expires", [])
+        if "u.passwordnotreqd = TRUE" in query:
+            return rows.get("password_not_required", [])
         return rows.get("service_account", [])
 
     connection = MagicMock(spec=Neo4jConnection)
@@ -251,16 +260,22 @@ def test_a_row_with_no_ownership_or_privilege_flag_records_none() -> None:
 def test_password_not_required_is_medium_and_never_expires_is_low() -> None:
     """The two ``DontReqPreAuth`` sections (Domain Admin, Service Account) are
     MEDIUM; the ``PasswordNeverExpires`` section is LOW — a weaker, but still
-    real, exposure."""
+    real, exposure. ``PASSWD_NOTREQD`` joins the MEDIUM band: like
+    ``DontReqPreAuth`` it is a policy exemption an attacker sprays against
+    directly, where a never-expiring password still has to be cracked first."""
     _query, findings, _ = run_all_sections([tuple_row()])
     by_title = {f.title: f.severity for f in findings}
     assert by_title["Domain Admin DontReqPreAuth"] == "medium"
     assert by_title["Service Account DontReqPreAuth"] == "medium"
     assert by_title["Password never expires"] == "low"
+    assert by_title["Password not required"] == "medium"
     assert len(findings) == SECTIONS
 
 
-@pytest.mark.parametrize("section", ["domain_admin", "service_account", "never_expires"])
+@pytest.mark.parametrize(
+    "section",
+    ["domain_admin", "service_account", "never_expires", "password_not_required"],
+)
 def test_a_null_name_row_is_not_counted_as_a_finding(section: str) -> None:
     connection = section_connection({section: [tuple_row(name=None)]})
     query, findings, _ = run(connection)
@@ -284,6 +299,7 @@ def test_each_empty_section_says_so_exactly_once() -> None:
     assert stdout.count("No domain admin accounts with weak password policy found") == 1
     assert stdout.count("No service account accounts with weak password policy found") == 1
     assert stdout.count("No accounts with password never expires found") == 1
+    assert stdout.count("No privileged accounts with password not required found") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -311,8 +327,9 @@ def test_an_unfiltered_run_sends_no_selector() -> None:
         ("m.dontreqpreauth = TRUE", "m.name IS NOT NULL"),
         ("u.hasspn = TRUE", "u.name IS NOT NULL"),
         ("u.pwdneverexpires = TRUE", "u.name IS NOT NULL"),
+        ("u.passwordnotreqd = TRUE", "u.name IS NOT NULL"),
     ],
-    ids=["domain-admin", "service-account", "never-expires"],
+    ids=["domain-admin", "service-account", "never-expires", "password-not-required"],
 )
 def test_no_section_returns_a_null_named_account(marker: str, clause: str) -> None:
     """A null-named principal reaching the handler lands in ``failed``, not
@@ -330,13 +347,14 @@ def test_no_section_returns_a_null_named_account(marker: str, clause: str) -> No
         ("m.dontreqpreauth = TRUE", "m", WEAK_COLUMNS),
         ("u.dontreqpreauth = TRUE", "u", WEAK_COLUMNS),
         ("u.pwdneverexpires = TRUE", "u", EXPIRY_COLUMNS),
+        ("u.passwordnotreqd = TRUE", "u", NOTREQD_COLUMNS),
     ],
-    ids=["domain-admin", "service-account", "never-expires"],
+    ids=["domain-admin", "service-account", "never-expires", "password-not-required"],
 )
 def test_each_sections_fixture_columns_mirror_its_return_clause(
     marker: str, binding: str, columns: list[str]
 ) -> None:
-    """All three handlers read `row[0]`..`row[3]` positionally.
+    """All four handlers read `row[0]`..`row[3]` positionally.
 
     Both column lists are hardcoded literals that nothing cross-checked, so
     swapping `m.owned` with `m.hasspn` — or `u.owned` with `u.admincount` in the
@@ -454,7 +472,10 @@ def test_the_never_expires_section_keeps_every_filter_it_needs(clause: str) -> N
     assert clause in statement
 
 
-@pytest.mark.parametrize("section", ["domain_admin", "service_account", "never_expires"])
+@pytest.mark.parametrize(
+    "section",
+    ["domain_admin", "service_account", "never_expires", "password_not_required"],
+)
 def test_a_row_shorter_than_the_return_clause_is_skipped_not_mis_indexed(section: str) -> None:
     """`min_columns=4` matches the four-column RETURN; lower, the handler indexes
     off the end of the row and the account is filed as a render failure."""
@@ -465,7 +486,10 @@ def test_a_row_shorter_than_the_return_clause_is_skipped_not_mis_indexed(section
     assert query.finding_count == 0
 
 
-@pytest.mark.parametrize("section", ["domain_admin", "service_account", "never_expires"])
+@pytest.mark.parametrize(
+    "section",
+    ["domain_admin", "service_account", "never_expires", "password_not_required"],
+)
 def test_an_exhausted_iterator_does_not_add_a_second_empty_sentence(section: str) -> None:
     """`on_empty=None`: each section already prints its own wording, and
     "No entries found" underneath it says the same thing in the wrong words."""

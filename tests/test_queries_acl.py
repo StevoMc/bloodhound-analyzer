@@ -23,6 +23,7 @@ from queries.acl_analysis import (
 )
 from queries.constants import CRITICAL_ACL_EDGES, OWNED_TAG_LABEL, WELL_KNOWN_NOISE_SID_RE
 from tests.conftest import neo4j_record
+from utils.findings import UNATTRIBUTED_DOMAIN
 
 
 def test_control_over_a_tier0_target_is_high_even_without_admincount(run_query_class):
@@ -556,13 +557,19 @@ def test_a_row_missing_a_principal_or_a_relation_records_nothing(run_query_class
     assert sink.all() == []
 
 
-def test_a_row_with_no_domain_records_an_empty_domain_not_the_word_none(run_query_class):
-    """``str(None)`` in a report column is worse than an empty one."""
+def test_a_row_with_no_domain_records_the_marker_not_the_word_none(run_query_class):
+    """``str(None)`` in a report column is worse than no answer at all.
+
+    This query owns its ``domain`` field (it returns the SOURCE's ``g.domain``),
+    so an uncollected value records the explicit marker rather than being
+    reconstructed from the name — the same rule ``gpo_control`` follows, and the
+    reason the recorded value can never become the literal string ``"None"``."""
     row = ("SRC@CORP.LOCAL", "DST@CORP.LOCAL", "WriteDacl", None, None, None, None, None)
 
     _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
-    assert sink.all()[0].domain == ""
+    assert sink.all()[0].domain == UNATTRIBUTED_DOMAIN
+    assert sink.all()[0].domain != "None"
 
 
 def test_duplicate_rows_for_one_pair_collapse_into_one_finding(run_query_class):

@@ -92,6 +92,28 @@ REMEDIATIONS: dict[str, Remediation] = {
         ),
         since=CATALOGUE_REVIEWED,
     ),
+    "adcs_golden_cert": Remediation(
+        summary=(
+            "The Enterprise CA can mint an authentication certificate for any principal "
+            "in the domain, so whoever reaches the CA host owns the domain. Protect the "
+            "key and constrain what a certificate can assert."
+        ),
+        steps=(
+            "Treat the CA host as a Tier-0 asset: restrict interactive and remote logon "
+            "to Tier-0 administrators, and keep it off general-purpose management tools.",
+            "Move the CA private key into an HSM, or at minimum mark it non-exportable, "
+            "so a host compromise does not hand over the signing key itself.",
+            "Enable strong certificate mapping on every domain controller so a forged "
+            "subject alternative name is not honoured for Kerberos authentication.",
+            "If the CA does not need to issue client-authentication certificates for "
+            "this domain, remove it from the NTAuth store instead.",
+        ),
+        references=(
+            "Microsoft: KB5014754 - certificate-based authentication changes",
+            "SpecterOps: Certified Pre-Owned - Golden Certificates",
+        ),
+        since=CATALOGUE_REVIEWED,
+    ),
     "asrep_roast": Remediation(
         summary=(
             "Re-enable Kerberos pre-authentication on the account; its password hash "
@@ -329,6 +351,31 @@ REMEDIATIONS: dict[str, Remediation] = {
             "Remove user accounts and broad groups from that list.",
         ),
         references=("Microsoft: Group and standalone managed service accounts",),
+        since=CATALOGUE_REVIEWED,
+    ),
+    "sid_history": Remediation(
+        summary=(
+            "The account carries a populated sIDHistory, so every SID in that "
+            "attribute lands in its logon token. Confirm the migration it came from, "
+            "then clear it."
+        ),
+        steps=(
+            "Read the sIDHistory attribute on the account and resolve each SID; a "
+            "value pointing at a deleted object, or at a domain outside the current "
+            "forest, is not a migration artefact.",
+            "For a genuine migration that has completed, clear the attribute - "
+            "there is no supported way to remove a single entry, and DSInternals or "
+            "the ADMT cleanup wizard is the usual route.",
+            "Treat a privileged SID in the history of an unprivileged account as an "
+            "active persistence implant: rotate the account, audit the directory "
+            "changes that wrote the attribute, and check every other principal.",
+            "Enable SID Filtering on trusts where migration is finished, so a foreign "
+            "history entry cannot be honoured at all.",
+        ),
+        references=(
+            "Microsoft: Security considerations for trusts - SID filtering",
+            "MITRE ATT&CK T1134.005 - Access Token Manipulation: SID-History Injection",
+        ),
         since=CATALOGUE_REVIEWED,
     ),
     "spn_privileges": Remediation(

@@ -1,10 +1,29 @@
-"""Unconstrained delegation enumeration (users, DCs, non-DC computers)."""
+"""Unconstrained delegation enumeration (users, DCs, non-DC computers, CoerceToTGT).
+
+The first three sections read the ``unconstraineddelegation`` node property.
+The fourth reads BloodHound CE's post-processed ``CoerceToTGT`` composite, which
+nothing in this tool looked at: CE draws it from a principal configured for
+unconstrained delegation to a ``Domain`` when the coercion actually leads to
+domain compromise — force a Domain Controller to authenticate to the delegating
+host (PrinterBug, PetitPotam, …), the host caches the DC's TGT because
+unconstrained delegation caches every TGT presented to it, and that TGT
+replicates the directory.
+
+It is kept here, not in ``adcs.py``, because it is a *coercion* primitive rather
+than certificate abuse; the two composites wave F added share only the fact that
+both were collected and unread. The property sections and this one deliberately
+overlap on the same host, and that is the point: the property says how the host
+is configured, CE's edge says the configuration reaches a specific domain, and
+either can be present without the other (a graph without post-processing has no
+edge; a host whose property was not collected still gets the edge). The two
+findings carry different titles, so their fingerprints do not collide.
+"""
 
 from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import DC_GROUP_SID_RE, _is_dc
+from queries.constants import DC_GROUP_SID_RE, _is_dc, _is_owned
 from utils.colors import C
 from utils.formatting import (
     admincount_owned_flags,
@@ -12,6 +31,7 @@ from utils.formatting import (
     flag_is_set,
     format_flags,
     print_finding,
+    print_relationship_row,
     status_label,
 )
 
@@ -27,6 +47,14 @@ from utils.formatting import (
 # has the membership while ``isdc`` is not true, so neither signal is complete
 # and the two are OR-ed, never swapped.
 _IS_DC = _is_dc("c")
+
+# The owned SUPERSET for the CoerceToTGT source: BloodHound CE records an owned
+# principal as the ``:Tag_Owned`` LABEL and sets the legacy ``owned`` property on
+# zero nodes, so a bare ``n.owned`` read is dead on a CE graph. The three
+# property sections above still read the bare property — pre-existing, and not
+# this wave's to change — but a new row must not add a fourth dead read.
+# Precomputed at module scope so the statement interpolates only a constant (D9).
+_OWNED_N = _is_owned("n")
 
 
 def _status(enabled: bool | None) -> tuple[str, str]:
@@ -113,6 +141,71 @@ class UnconstrainedDelegationQuery(BaseQuery):
             ),
             min_columns=4,
             context="unconstrained non-DC row",
+        )
+
+        # CoerceToTGT (BHCE post-processing). UNDIRECTED and with the far end
+        # refused a ``:Domain`` label, exactly as ``adcs_golden_cert`` does it
+        # and for ``gpo_control``'s ``GPLink`` reason: a backwards arrow returns
+        # zero rows and reads as "no such edge on this graph", which is the one
+        # failure a live run cannot tell from a clean result. One end anchored
+        # and the other refused means the edge is admitted whichever way BHCE
+        # draws it, and exactly once either way.
+        #
+        # Literal edge type, so only
+        # ``self.domain_filter`` is interpolated (D9). The filter is applied to
+        # the DOMAIN end only: a host with unconstrained delegation in one
+        # domain of a forest can coerce and capture the TGT of a DC in another,
+        # and filtering the source would silently drop exactly that cross-domain
+        # case — the same reasoning ``stale_accounts`` records for keeping a
+        # cross-domain admin visible. Absent from a graph uploaded without
+        # post-processing, where it returns no rows and no error.
+        print("\n[*] Enumerating CoerceToTGT (coerce a DC, capture its TGT)")
+        query = f"""
+        MATCH (n)-[r:CoerceToTGT]-(d:Domain{self.domain_filter})
+        WHERE NOT n:Domain
+        AND n.name IS NOT NULL AND d.name IS NOT NULL
+        RETURN DISTINCT n.name, d.name, n.objectid, d.objectid, {_OWNED_N} AS owned, d.domain
+        ORDER BY n.name, d.name
+        """
+        self.process_rows(
+            self.run_query(query),
+            self._render_coercion,
+            min_columns=6,
+            on_empty="No principal carries a CoerceToTGT edge",
+            context="CoerceToTGT row",
+        )
+
+    @staticmethod
+    def _render_coercion(row: Row) -> None:
+        # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
+        name, domain_name, source_sid = row[0], row[1], row[2]
+        target_sid, owned, dom = row[3], row[4], row[5]
+        if name is None or domain_name is None:
+            # Filtered out by the statement; raised rather than returned so a
+            # driver that yields one anyway lands a ``failures`` entry.
+            raise ValueError("CoerceToTGT edge with a null principal or domain name")
+        print_relationship_row(
+            "[+] CoerceToTGT",
+            str(name),
+            "CoerceToTGT",
+            str(domain_name),
+            source_flags=["OWNED"] if flag_is_set(owned) else None,
+            # HIGH, the same tier the non-DC property row carries, and not
+            # CRITICAL: the abuse still needs the delegating host compromised
+            # first and a DC coerced into authenticating to it. Naming the
+            # domain is what this row adds over the property sections.
+            severity="high",
+            detail="coerce a DC to authenticate here and capture its TGT",
+            domain=str(dom) if dom else "",
+            extra={
+                # Both SIDs: one host that can coerce two domains stays two
+                # findings, and a rename of either end keeps the identity.
+                "relation": "CoerceToTGT",
+                "source_objectid": source_sid,
+                "target_objectid": target_sid,
+                "severity_basis": "coerce_to_tgt",
+                "reaches_tier0": True,
+            },
         )
 
     @staticmethod

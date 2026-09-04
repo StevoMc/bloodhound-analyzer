@@ -112,6 +112,10 @@ def unconstrained_sections(shape: str) -> list[list[Any]]:
         [build_row(UD_USER_KEYS, ["USER1@CORP", True, False, None], shape)],
         [build_row(UD_COMPUTER_KEYS, ["DC01.CORP", True, "Windows Server 2019", None], shape)],
         [build_row(UD_COMPUTER_KEYS, ["WS01.CORP", True, "Windows 10", None], shape)],
+        # Wave F's CoerceToTGT section. Left empty here: this module tests the
+        # positional unpack of the three property sections, and the composite
+        # edge has its own fixtures in tests/test_composite_edges.py.
+        [],
     ]
 
 

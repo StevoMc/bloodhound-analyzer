@@ -18,7 +18,7 @@ import pytest
 
 from queries.domain_admins import DomainAdminsQuery
 from tests.test_timestamp import HOSTILE_LASTLOGON, case_id, ft
-from utils.findings import FindingSink
+from utils.findings import UNATTRIBUTED_DOMAIN, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
 from utils.row_processor import process_rows
@@ -222,11 +222,25 @@ def test_nameless_row_is_skipped_without_stopping_the_rest() -> None:
     assert [finding.source for finding in sink.all()] == ["DA@CORP"]
 
 
-def test_name_without_domain_suffix_leaves_domain_empty() -> None:
-    """REG: the ``name@DOMAIN`` split is skipped when there is no ``@``."""
+def test_name_with_neither_an_at_nor_a_dot_is_marked_unattributed() -> None:
+    """REG: a name carrying no domain at all.
+
+    ``BaseQuery.record`` reads the domain off ``SAM@DOMAIN`` or off a computer's
+    ``HOST.DOMAIN`` FQDN; ``LOCALADMIN`` is neither, so there is nothing to read
+    and the finding says so explicitly rather than leaving a blank cell in five
+    reporters' domain column."""
     _, sink, _ = run_rows([row("LOCALADMIN", 1700000000)])
     (finding,) = sink.all()
-    assert finding.domain == ""
+    assert finding.domain == UNATTRIBUTED_DOMAIN
+
+
+def test_a_computer_row_is_now_attributed_from_its_fqdn() -> None:
+    """The gap wave F closed here: a computer's ``name`` is its DNS FQDN and
+    carries no ``@``, so every computer row in this module used to record an
+    empty domain."""
+    _, sink, _ = run_rows([row("WS01.CORP.LOCAL", 1700000000)])
+    (finding,) = sink.all()
+    assert finding.domain == "CORP.LOCAL"
 
 
 def test_domain_is_the_last_at_separated_field_not_the_first() -> None:

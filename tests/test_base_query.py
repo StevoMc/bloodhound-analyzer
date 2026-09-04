@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from queries.base import BaseQuery
-from utils.findings import FindingSink
+from utils.findings import UNATTRIBUTED_DOMAIN, FindingSink
 from utils.neo4j import Neo4jConnection, Neo4jNetworkError
 
 
@@ -631,7 +631,7 @@ def test_rc2b_the_handler_guard_is_released_when_the_row_is_done():
     assert query.finding_count == len(sink.all()) == 3
 
 
-@pytest.mark.parametrize("field", ["source", "target", "domain", "detail"])
+@pytest.mark.parametrize("field", ["source", "target", "detail"])
 def test_rc6b_a_null_text_field_is_normalised_not_rejected(field):
     """The complement of RC6. 18 of 1520 live nodes carry a null ``name``, and
     a query that forwards one must record an empty string rather than raise —
@@ -642,6 +642,21 @@ def test_rc6b_a_null_text_field_is_normalised_not_rejected(field):
 
     (finding,) = sink.all()
     assert getattr(finding, field) == ""
+
+
+def test_rc6b_a_null_domain_is_the_unattributed_marker_not_an_empty_string():
+    """``domain`` is the one text field that is NOT normalised to ``""``.
+
+    ``None`` is its "caller has no opinion" state, and with no source or target
+    to read a domain off, the finding is marked unattributed. Five reporters
+    emit this column, and a blank cell reads as "no domain" where the truth is
+    "not attributable" — the distinction the wave-F fill exists to make."""
+    query, sink = _rows_query()
+
+    query.record("t", domain=None)
+
+    (finding,) = sink.all()
+    assert finding.domain == UNATTRIBUTED_DOMAIN
 
 
 @pytest.mark.parametrize("given", ["CRITICAL", "Critical", " critical ", "cRiTiCaL"])

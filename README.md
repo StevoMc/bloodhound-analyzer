@@ -181,6 +181,32 @@ is indistinguishable from a clean result — pass the group's SID through
 record nodes, so an ADIDNS detection would have nothing to match and would be
 indistinguishable from dead code. It is a gap in the collector, not in `bhqc`.
 
+### Post-processed composites and the account flags
+
+| Query / section | Severity | Fires when |
+| --- | --- | --- |
+| `adcs_golden_cert` | high | BloodHound CE draws a `GoldenCert` edge from an `EnterpriseCA` to a `Domain`: the CA is trusted for NT authentication there and can mint a certificate for **any** principal in it. Whoever reaches the CA host owns the domain, and the certificate survives every password reset |
+| `unconstrained_delegation` (CoerceToTGT) | high | CE draws a `CoerceToTGT` edge to a `Domain`: coerce a DC into authenticating to the delegating host and capture its TGT. The three property sections say how a host is configured; this one says which domain that configuration reaches |
+| `sid_history` | medium | a user or computer carries a populated `sIDHistory`. Every SID in it lands in the logon token, so it is either a migration artefact or a very quiet persistence implant. Reported as a **count**, never as the historical SIDs |
+| `constrained_delegation` | high (was medium) | the row carries `trustedtoauth` — constrained delegation **with protocol transition**, which mints a ticket for any principal with no victim interaction. Without the flag the row stays `medium` |
+| `weak_password_policy` (4th section) | medium | a privileged, enabled account carries `PASSWD_NOTREQD`, so the domain password policy is not enforced for it. Reported as the flag being set — it does **not** mean the password is empty |
+| `protected_users` | unchanged | the finding now records whether the account is marked *sensitive and cannot be delegated*. Recorded, never used to lower the tier: it closes the delegation leg of what Protected Users buys and none of the others |
+
+`GoldenCert` and `CoerceToTGT` are only present on a graph BloodHound CE has
+post-processed. On one uploaded without it they match nothing and the sections
+report a clean zero — a false negative, never an error. Both patterns are
+**undirected** with one end anchored on `:Domain` and the other refused that
+label, for the reason `gpo_control`'s `GPLink` records: a backwards arrow
+returns zero rows, which on a live run reads as "this graph has no such edge".
+Undirected admits the edge whichever way CE draws it and exactly once either
+way, so nothing extra is admitted.
+
+`dcsync` requires **both** replication rights. `GetChanges` alone replicates
+ordinary attributes and cannot pull a secret; only `GetChanges` **and**
+`GetChangesAll` on the same domain is DCSync. CE's composite `DCSync` edge is
+matched as an additive third arm and never as the only source, so a graph
+without post-processing keeps the detection.
+
 ### `--row-cap`: a server-side bound that fails loud
 
 `-n/--limit` caps what is *printed*; every row still reaches the reports, which
@@ -283,6 +309,38 @@ text, `run_status` rows plus `errors.csv` in CSV) and any unmatched `--domain`
 filter (`meta.domain_filter_state` in JSON, a banner in Markdown/HTML, a
 header line in text, a `run_scope` row in `summary.csv`).
 
+### The `domain` column is populated on every finding
+
+Five reporters emit a domain column, and fourteen detection modules never filled
+it — so on a multi-domain engagement it was blank on exactly the rows that most
+needed routing to a domain owner. Every finding now carries one:
+
+* the value a query reads from the graph wins, always. `dcsync`'s domain is the
+  domain being **replicated** and `gpo_control`'s is the **GPO's**, so those are
+  never back-filled from the acting principal — that would assert a cross-domain
+  answer the graph never gave;
+* otherwise it is read off the principal's own name, which BloodHound writes in
+  one of two shapes that both carry it: `SAM@DOMAIN.FQDN`, or a computer's
+  `HOST.DOMAIN.FQDN`. With a disjoint DNS namespace the second is the DNS suffix
+  rather than the AD domain — an accepted, documented approximation that only
+  ever fills a blank;
+* a **derived** value — and only a derived one — must clear three checks or it
+  is dropped: the same `^[A-Za-z0-9._-]+$` allow-list `--domain` is validated
+  against, a 253-character cap (a DNS name's presentation-form limit), and at
+  least one alphanumeric, so a string of nothing but separators cannot become a
+  domain. Object names are attacker-controlled, and a line terminator, an ANSI
+  introducer, a 5,000-character field or a name-shaped nothing must not reach a
+  report column;
+* a value the **graph** supplied is recorded exactly as the graph gave it. That
+  is deliberate and pre-dates this wave — it is the authoritative answer, and
+  `dcsync` pins it with `test_a_hostile_target_domain_is_captured_verbatim` —
+  and it is safe for the same reason every other AD-supplied string is: each
+  reporter escapes at its own output boundary. The allow-list above is a filter
+  on a value *this tool invented*, not a claim that the column is sanitised;
+* anything still unattributable is recorded as the literal `(unattributed)`,
+  never as an empty cell. A blank reads as "no domain"; the truth is "not
+  attributable", and the two are different answers.
+
 ### Fingerprints and run-over-run deltas
 
 Every finding carries a `fingerprint` — a sha256 over the *identity* of the
@@ -290,9 +348,29 @@ thing found, never over its display text. Where the finding is about one
 principal the basis is `(query, objectid)`; otherwise it is
 `(query, source-id, target-id, domain, title, relation)`, preferring the
 captured objectids over the display names so a rename does not fork the
-identity. The algorithm is named by the constant `bhqcFingerprint/v1`, which
+identity. The algorithm is named by the constant `bhqcFingerprint/v2`, which
 v5 reports emit as `meta.fingerprint_scheme` and SARIF has always used as its
 `partialFingerprints` key.
+
+**`v1` baselines are refused, on purpose.** The algorithm did not change; its
+input did. `Finding.domain` is part of the second basis above, and it used to be
+empty on fourteen detections — including every top critical producer — so an
+identity computed by a `v1` run does not match the same finding computed now.
+`--baseline` and `--diff` refuse rather than compare them anyway, which would
+report every finding as new and every old one as fixed. Re-baseline once against
+a current run.
+
+That refusal covers a file that **names no scheme at all**, which is every
+report written before v5 — `meta.fingerprint_scheme` did not exist until then,
+and `bhqcFingerprint/v1` was the only basis there had ever been, so "absent" is
+a scheme rather than the absence of one. Reading absent as "no opinion" is what
+let a real 398-finding v4 baseline through this wave's basis change and report
+**193 still-live findings as `fixed`**, with `fixed_withheld=false`, no
+warnings, at exit 0. The rule is now stated the durable way round — an identity
+is comparable only when the file itself says which scheme produced it *and* that
+is the scheme this build computes — because the guard it replaced stated the
+facts of the day under a promise to revisit them "at the next change", and when
+the change came nothing moved.
 
 ```sh
 bhqc -oA baselines/2026-09-01                       # today's run

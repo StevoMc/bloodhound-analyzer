@@ -6,7 +6,7 @@ decorator side-effect, populating :mod:`queries._registry`.
 
 from queries._registry import all_queries, critical_queries, heavy_queries
 from queries.acl_analysis import ACLAnalysisQuery
-from queries.adcs import ADCSControlQuery, ADCSEscalationQuery
+from queries.adcs import ADCSControlQuery, ADCSEscalationQuery, ADCSGoldenCertQuery
 from queries.asrep_roast import ASRepRoastQuery
 from queries.base import BaseQuery
 from queries.constrained_delegation import ConstrainedDelegationQuery
@@ -27,6 +27,7 @@ from queries.read_secret import (
     ReadGMSAPasswordQuery,
     SyncLAPSPasswordQuery,
 )
+from queries.sid_history import SIDHistoryQuery
 from queries.spn_privileges import SPNPrivilegesQuery
 from queries.stale_accounts import StaleAccountsQuery
 from queries.stats import StatsQuery
@@ -40,6 +41,7 @@ __all__ = [
     "ACLAnalysisQuery",
     "ADCSControlQuery",
     "ADCSEscalationQuery",
+    "ADCSGoldenCertQuery",
     "ASRepRoastQuery",
     "BaseQuery",
     "ConstrainedDelegationQuery",
@@ -57,6 +59,7 @@ __all__ = [
     "ProtectedUsersQuery",
     "RBCDQuery",
     "ReadGMSAPasswordQuery",
+    "SIDHistoryQuery",
     "SPNPrivilegesQuery",
     "StaleAccountsQuery",
     "StatsQuery",

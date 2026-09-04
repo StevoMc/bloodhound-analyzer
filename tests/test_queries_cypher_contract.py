@@ -28,9 +28,10 @@ import pytest
 
 from queries import all_queries
 from queries.acl_analysis import ACLAnalysisQuery
-from queries.adcs import ADCSControlQuery, ADCSEscalationQuery
+from queries.adcs import ADCSControlQuery, ADCSEscalationQuery, ADCSGoldenCertQuery
 from queries.base import BaseQuery
 from queries.constants import _is_tier0
+from queries.constrained_delegation import ConstrainedDelegationQuery
 from queries.dcsync import DCSyncQuery
 from queries.dnsadmins_members import DNSAdminsMembersQuery
 from queries.domain_admins import DomainAdminsQuery
@@ -40,14 +41,17 @@ from queries.laps import LAPSQuery
 from queries.missing_laps import MissingLAPSQuery
 from queries.ou_control import OUControlQuery
 from queries.privilege_escalation import HighPrivilegeChainQuery
+from queries.protected_users import ProtectedUsersQuery
 from queries.rbcd import RBCDQuery
 from queries.read_secret import (
     DumpSMSAPasswordQuery,
     ReadGMSAPasswordQuery,
     SyncLAPSPasswordQuery,
 )
+from queries.sid_history import SIDHistoryQuery
 from queries.stale_accounts import StaleAccountsQuery
 from queries.unconstrained_delegation import UnconstrainedDelegationQuery
+from queries.weak_password_policy import WeakPasswordPolicyQuery
 from tests.test_queries_record_rows import run_sections
 from utils.neo4j import Neo4jConnection
 
@@ -85,6 +89,24 @@ ALL_WAVE_E2 = [
     GPOControlQuery,
     OUControlQuery,
     DNSAdminsMembersQuery,
+]
+
+#: Wave F's rewritten projections, none of which any arity pin had ever
+#: covered. Four grew a column (``dcsync`` the rights list its both-rights
+#: conjunction is computed from, ``constrained_delegation`` ``trustedtoauth``,
+#: ``protected_users`` ``sensitive``, ``weak_password_policy`` a whole fourth
+#: section) and ``sid_history`` is new. Every one of them is the failure this
+#: sweep exists for: a ``min_columns`` one too high skips every healthy row in
+#: silence and the run still reports ``findings=0, failures=[], complete=true,
+#: exit 0`` — and three of the five legitimately return zero rows on the
+#: reference forest, where that is indistinguishable from a clean domain.
+ALL_WAVE_F = [
+    ADCSGoldenCertQuery,
+    DCSyncQuery,
+    ConstrainedDelegationQuery,
+    ProtectedUsersQuery,
+    WeakPasswordPolicyQuery,
+    SIDHistoryQuery,
 ]
 
 
@@ -303,10 +325,16 @@ def test_subject_scoped_queries_filter_the_principal_they_report() -> None:
 
     assert f"(c:Computer{SELECTOR})" in statements(MissingLAPSQuery, DOMAIN)[0]
     assert f"(u:User{SELECTOR})" in statements(KrbtgtPasswordQuery, DOMAIN)[0]
-    users, dcs, non_dcs = statements(UnconstrainedDelegationQuery, DOMAIN)
+    users, dcs, non_dcs, coercion = statements(UnconstrainedDelegationQuery, DOMAIN)
     assert f"(u:User{SELECTOR})" in users
     assert f"(dc:Computer{SELECTOR})" in dcs
     assert f"(c:Computer{SELECTOR})" in non_dcs
+    # The CoerceToTGT section scopes the DOMAIN it names, not the coercing
+    # principal: an unconstrained-delegation host in one domain of a forest
+    # can capture a DC's TGT in another, and filtering the source end would
+    # drop that cross-domain row silently.
+    assert f"(d:Domain{SELECTOR})" in coercion
+    assert f"(n{SELECTOR})" not in coercion
 
 
 def test_stale_accounts_spn_and_computer_sections_filter_their_own_subject() -> None:
@@ -375,8 +403,9 @@ def test_stale_accounts_labels_the_domain_of_every_at_shaped_row() -> None:
     in all five report formats. Deriving it the way ``domain_admins`` already
     does labels 23 of those 54 (both cross-domain rows among them:
     ``JD@PHANTOM.CORP`` under ``-d WRAITH.CORP`` and ``DU@WRAITH.CORP`` under
-    ``-d PHANTOM.CORP``). The remaining 31 are computer rows, whose FQDN names
-    carry no ``@`` — the same rows ``domain_admins`` leaves unlabelled.
+    ``-d PHANTOM.CORP``). The remaining 31 were computer rows, whose FQDN names
+    carry no ``@`` and which stayed unlabelled — wave F closed that half too, in
+    ``BaseQuery.record``, by reading a computer's domain off the FQDN suffix.
     """
     rows = [
         ("JD@PHANTOM.CORP", 1000000000, True, False),
@@ -385,7 +414,7 @@ def test_stale_accounts_labels_the_domain_of_every_at_shaped_row() -> None:
     _, findings, _ = run_sections(StaleAccountsQuery, [rows, [], []])
     assert [(f.source, f.domain) for f in findings] == [
         ("JD@PHANTOM.CORP", "PHANTOM.CORP"),
-        ("WS01.WRAITH.CORP", ""),
+        ("WS01.WRAITH.CORP", "WRAITH.CORP"),
     ]
 
 
@@ -526,7 +555,7 @@ EXPECTED_MIN_COLUMNS: dict[str, list[int]] = {
     "StaleAccountsQuery": [4, 4, 4],  # DA, SPN, computer
     "MissingLAPSQuery": [4],
     "KrbtgtPasswordQuery": [3],
-    "UnconstrainedDelegationQuery": [4, 4, 4],  # users, DCs, non-DC computers
+    "UnconstrainedDelegationQuery": [4, 4, 4, 6],  # users, DCs, non-DCs, CoerceToTGT
     "ADCSEscalationQuery": [12],
     "ADCSControlQuery": [7],
     "LAPSQuery": [10],
@@ -537,11 +566,19 @@ EXPECTED_MIN_COLUMNS: dict[str, list[int]] = {
     "GPOControlQuery": [8],
     "OUControlQuery": [10],
     "DNSAdminsMembersQuery": [8],
+    "DCSyncQuery": [5],  # + rights, wave F
+    "ConstrainedDelegationQuery": [6, 6],  # + trustedtoauth, wave F
+    "ProtectedUsersQuery": [4],  # + sensitive, wave F
+    "WeakPasswordPolicyQuery": [4, 4, 4, 4],  # + passwordnotreqd section, wave F
+    "SIDHistoryQuery": [6, 6],  # new, wave F
+    "ADCSGoldenCertQuery": [6],  # new, wave F
 }
 
 
 @pytest.mark.parametrize(
-    "query_cls", ALL_BATCH_D + ALL_PATH_SHAPE + ALL_WAVE_E2, ids=lambda c: c.__name__
+    "query_cls",
+    ALL_BATCH_D + ALL_PATH_SHAPE + ALL_WAVE_E2 + ALL_WAVE_F,
+    ids=lambda c: c.__name__,
 )
 def test_min_columns_matches_the_arity_of_its_own_statement(query_cls: type[BaseQuery]) -> None:
     """``min_columns`` is the one number that decides *how* a short row is lost.
@@ -897,24 +934,17 @@ _VAR_LENGTH_DETAIL_RE = re.compile(r"\[(?P<detail>[^\][]*\*[^\][]*)\]")
 # The quantifier after the ``*``: ``2..3`` / ``1..`` / ``0..`` / ``3`` / "".
 _HOP_QUANTIFIER_RE = re.compile(r"^\s*(?P<lo>\d*)\s*(?:(?P<dots>\.\.)\s*(?P<hi>\d*))?\s*$")
 
-# ``dcsync`` sends ONE unbounded walk that is NOT a pure MemberOf closure —
-# ``[:MemberOf|GetChanges|GetChangesAll*0..]`` — BloodHound's canonical DCSync
-# alternation (group nesting may interleave with the two directory-replication
-# edges on the way to the Domain node). Escalated by the builder and MEASURED
-# on the reference forest (2026-09-03) rather than assumed: it is NOT the
-# cartesian pathology, because its target endpoint is anchored — ``(u:Domain)``
-# selects 5 nodes, and the graph holds 19 GetChanges/GetChangesAll edges in
-# total. Whole query: 2.4 ms / 1,712 db_hits / 1 row, and dropping the
-# ``:Domain`` anchor alone costs 10x (0.9 ms -> 8.8 ms for the path clause).
-# So it stays unbounded and unrewritten: the transitive closure IS the DCSync
-# semantics, and a hop bound would risk a false negative on deep group nesting
-# for no measured gain. It is exempted HERE, BY NAME rather than by a
-# structural "has an anchor" rule, deliberately: a name forces a human to
-# review the seventeenth site instead of letting any labelled walk license
-# itself.
-_KNOWN_NON_MEMBEROF_UNBOUNDED: frozenset[tuple[str, tuple[str, ...]]] = frozenset(
-    {("dcsync", ("GetChanges", "GetChangesAll", "MemberOf"))}
-)
+# EMPTY, and that is the point. ``dcsync`` held the one exemption here — its
+# ``[:MemberOf|GetChanges|GetChangesAll*0..]`` alternation, measured at 2.4 ms /
+# 1,712 db_hits on the reference forest and argued as "not the cartesian
+# pathology because ``(u:Domain)`` anchors the far end". Wave F's both-rights
+# rewrite split that alternation into a pure ``MemberOf*0..`` closure feeding a
+# single-hop replication edge, so the walk is now MemberOf-only and the
+# exemption retired with it: the contract below has no exceptions left.
+# The set stays as the mechanism — a future offender argues its case here, BY
+# NAME rather than through a structural "has an anchor" rule, so a human reviews
+# the site instead of letting any labelled walk license itself.
+_KNOWN_NON_MEMBEROF_UNBOUNDED: frozenset[tuple[str, tuple[str, ...]]] = frozenset()
 
 
 def _unbounded_walks() -> list[tuple[str, tuple[str, ...], str]]:
@@ -968,10 +998,11 @@ def test_every_unbounded_var_length_walk_traverses_only_memberof() -> None:
 def test_the_unbounded_walk_harvest_still_sees_the_known_sites() -> None:
     """Anti-blindness pin for the sweep above: a regex drift that stops
     matching the real patterns would pass it vacuously. The sixteen sites
-    known on 2026-09-03 (the nine ``*1..`` MemberOf closures, the six ``*0..``
-    ones, and dcsync's exempted alternation) must all still be found; the
-    bounded ``*1..3`` sites (laps, read_secret, adcs, tier_zero_reach,
-    privilege_escalation's chain) must NOT be."""
+    known on 2026-09-03 (the nine ``*1..`` MemberOf closures and the seven
+    ``*0..`` ones — dcsync's former alternation is now the second of its two
+    MemberOf closures) must all still be found; the bounded ``*1..3`` sites
+    (laps, read_secret, adcs, tier_zero_reach, privilege_escalation's chain)
+    must NOT be."""
     walks = _unbounded_walks()
     by_query: dict[str, int] = {}
     for name, _types, _pattern in walks:
@@ -991,9 +1022,11 @@ def test_the_unbounded_walk_harvest_still_sees_the_known_sites() -> None:
         "unconstrained_delegation": 2,
         "weak_password_policy": 1,
     }
-    assert ("dcsync", ("GetChanges", "GetChangesAll", "MemberOf")) in {
-        (name, types) for name, types, _pattern in walks
-    }
+    # Both of dcsync's walks are pure MemberOf since the both-rights rewrite:
+    # the replication edge is a single typed hop off the end of the closure, so
+    # the alternation that needed an exemption no longer exists.
+    assert {types for name, types, _pattern in walks if name == "dcsync"} == {("MemberOf",)}
+    assert _KNOWN_NON_MEMBEROF_UNBOUNDED == frozenset()
     assert "laps" not in by_query  # its walk is the bounded *1..3 rewrite
     # Wave E2 added three statements carrying var-length walks. All three are
     # bounded (``Contains*1..5``, ``MemberOf*1..3``), so none may appear here:
