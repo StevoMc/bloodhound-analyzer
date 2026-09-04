@@ -290,6 +290,32 @@ def _is_owned(alias: str) -> str:
     )
 
 
+# ACEs that let a principal rewrite or take over a NON-principal directory
+# object — a GPO, an OU, a Container. Shared by ``gpo_control`` and
+# ``ou_control`` so the two cannot drift into disagreeing about what "write
+# control" means; the same six edge types ``acl_analysis`` treats as object
+# control over a principal.
+#
+# The ``*Raw`` variants (``OwnsRaw`` / ``WriteOwnerRaw``) are deliberately
+# ABSENT. ``rbcd`` needs them because BloodHound's owner-rights post-processing
+# drops the exploitable ``Owns``/``WriteOwner`` edge where owner-implicit rights
+# are blocked — but only together with a per-pair collapse, since on a real
+# graph the Raw and non-Raw pair sets are identical and adding them without the
+# collapse doubles every row for zero coverage. Neither container query
+# collapses pairs, so adding a Raw edge type here needs that work first.
+WRITE_CONTROL_EDGES = (
+    "GenericAll",
+    "GenericWrite",
+    "WriteDacl",
+    "WriteOwner",
+    "Owns",
+    "AllExtendedRights",
+)
+
+# Pipe-joined alternation for a Cypher ``[:a|b|c]`` relationship pattern.
+# CYPHER-only: a relationship-type list, not a Python regex.
+WRITE_CONTROL_EDGES_RE = "|".join(WRITE_CONTROL_EDGES)
+
 # Edges an attacker can traverse to escalate privilege or move laterally toward
 # a Tier-0 principal. ``MemberOf`` is included so a control edge can extend
 # through group membership to reach Tier-0; a path built *only* of ``MemberOf``
