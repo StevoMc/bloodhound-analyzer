@@ -113,11 +113,12 @@ principal to the Tier-0 or owned set and can never unmark one the graph already
 tags. That is a statement about set *membership*, not about finding *counts*:
 detections that name an attacking **source** exclude Tier-0 principals as
 tautological noise ("a Domain Admin can compromise the domain"), so listing a
-SID in `--tier0` removes that principal's own source-side rows from **nine**
+SID in `--tier0` removes that principal's own source-side rows from **twelve**
 registered detections: `adcs_escalation`, `read_gmsa_password`,
-`sync_laps_password`, `dump_smsa_password`, `privilege_escalation` and
-`tier_zero_reach` negate it directly, and `acl_analysis`, `dcsync` and `rbcd`
-collect Tier-0 principals into an exclusion set. Those collectors walk
+`sync_laps_password`, `dump_smsa_password`, `privilege_escalation`,
+`tier_zero_reach`, `gpo_control`, `ou_control` and `dnsadmins_members` negate
+it directly, and `acl_analysis`, `dcsync` and `rbcd` collect Tier-0 principals
+into an exclusion set. Those collectors walk
 `MemberOf*0..`, so listing one **group** SID removes every member of that group
 as a source. That is what declaring a principal Tier-0
 means — but it is a subtraction, so treat the file as part of the finding count
@@ -149,6 +150,34 @@ outright: `# harmless note<U+2028>S-1-5-21-…` would otherwise read as a commen
 in review and load as a Tier-0 SID that suppresses findings.
 
 Neither flag is settable from a config file — see below.
+
+### Container, GPO and DnsAdmins detections
+
+Three detections reach object classes that are not principals, and all three are
+scoped through the **Tier-0 target set** rather than through the object's own
+label — the reference forest carries 6,200 write ACEs onto bare `Container`
+nodes, so "someone can write a container" is noise until you say *which*
+container. Run `--list-queries` for the full registry.
+
+| Query | Severity | Fires when |
+| --- | --- | --- |
+| `gpo_control` | critical | a non-Tier-0, enabled principal holds `GenericAll`/`GenericWrite`/`WriteDacl`/`WriteOwner`/`Owns`/`AllExtendedRights` over a `:GPO` that is Tier-0 marked, or that `GPLink`s to a Tier-0 OU or domain. Whoever edits a GPO runs code as SYSTEM everywhere it applies |
+| `ou_control` | high | the same write ACE over an `:OU`/`:Container` that `Contains*1..5` a Tier-0 object. The finding is the **containment**, and it carries how many Tier-0 objects the container holds |
+| `dnsadmins_members` | high | a non-Tier-0, enabled principal is nested (`MemberOf*1..3`) inside a group that is Tier-0 marked **and** named `DNSADMINS@…`. A member can load an arbitrary DLL into the DNS service, which runs as SYSTEM on a DC |
+
+The DnsAdmins key is a name because DnsAdmins is a product group created by the
+DNS server role with a per-install domain RID — there is no well-known SID tail
+to key on, the same reason `PRIVILEGED_GROUP_NAMES_RE` keeps its name entries.
+The Tier-0 marking is required alongside it, so a localized DC that translated
+the name can only lose the finding, never invent one. That marking is the
+detection's on-switch: BloodHound CE does tag DnsAdmins on a normally collected
+domain, but on a graph where it is untagged this query is silent and a zero here
+is indistinguishable from a clean result — pass the group's SID through
+`--tier0` to turn it back on.
+
+**ADIDNS is deliberately not modelled.** BloodHound CE collects no DNS zone or
+record nodes, so an ADIDNS detection would have nothing to match and would be
+indistinguishable from dead code. It is a gap in the collector, not in `bhqc`.
 
 ### `--row-cap`: a server-side bound that fails loud
 

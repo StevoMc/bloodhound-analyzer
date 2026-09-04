@@ -135,6 +135,27 @@ REMEDIATIONS: dict[str, Remediation] = {
         references=("MITRE ATT&CK T1003.006 - DCSync",),
         since=CATALOGUE_REVIEWED,
     ),
+    "dnsadmins_members": Remediation(
+        summary=(
+            "Empty DnsAdmins of principals that do not administer DNS; a member can "
+            "load an arbitrary DLL into the DNS service, which runs as SYSTEM on a DC."
+        ),
+        steps=(
+            "Review DnsAdmins membership, including nested groups, and remove every "
+            "principal that does not operate the DNS server role.",
+            "Where DNS administration is genuinely delegated, give the operators a "
+            "dedicated Tier-0 account and manage it as Tier-0.",
+            "Audit the DNS service for a ServerLevelPluginDll registry value and alert "
+            "on writes to it.",
+            "Move the remaining members under the same protections as Domain Admins "
+            "(Protected Users, no logon to Tier-1/2 hosts).",
+        ),
+        references=(
+            "Microsoft: DNS Server ServerLevelPluginDll registry setting",
+            "MITRE ATT&CK T1574.001 - Hijack Execution Flow: DLL",
+        ),
+        since=CATALOGUE_REVIEWED,
+    ),
     "domain_admins": Remediation(
         summary=(
             "Keep Domain Admins as close to empty as the environment allows; every "
@@ -159,6 +180,29 @@ REMEDIATIONS: dict[str, Remediation] = {
             "the hosts that run it.",
         ),
         references=("Microsoft: Group and standalone managed service accounts",),
+        since=CATALOGUE_REVIEWED,
+    ),
+    "gpo_control": Remediation(
+        summary=(
+            "Remove the write ACE on the Group Policy Object; whoever can edit a GPO "
+            "runs code as SYSTEM on every computer the policy applies to."
+        ),
+        steps=(
+            "In the Group Policy Management Console, open the GPO's Delegation tab and "
+            "remove Edit settings / Edit, delete, modify security from every "
+            "non-Tier-0 principal.",
+            "Check the Advanced view for the same rights granted through a nested "
+            "group, and for ownership held off Tier-0.",
+            "Where the GPO links to the Domain Controllers OU or the domain root, "
+            "treat its delegation as Tier-0 and restrict it to Tier-0 admins.",
+            "Review the GPO's current contents before re-collecting: a write that has "
+            "already been used leaves a scheduled task, a startup script or a "
+            "Restricted Groups entry behind.",
+        ),
+        references=(
+            "Microsoft: Delegating Group Policy administration",
+            "MITRE ATT&CK T1484.001 - Domain Policy Modification: Group Policy",
+        ),
         since=CATALOGUE_REVIEWED,
     ),
     "guest_account": Remediation(
@@ -209,6 +253,27 @@ REMEDIATIONS: dict[str, Remediation] = {
             "local admin account.",
         ),
         references=("Microsoft: Windows LAPS deployment and delegation",),
+        since=CATALOGUE_REVIEWED,
+    ),
+    "ou_control": Remediation(
+        summary=(
+            "Remove the write ACE on the OU or Container; control of a container is "
+            "control of the Tier-0 objects it holds and of any policy linked to it."
+        ),
+        steps=(
+            "Open the OU/Container's Security tab, enable Advanced Features in ADUC, "
+            "and remove GenericAll / GenericWrite / WriteDacl / WriteOwner / Owns from "
+            "every non-Tier-0 principal.",
+            "Check inheritance: the ACE is often inherited from the domain root or a "
+            "parent OU rather than set on this container.",
+            "Move Tier-0 objects into an OU whose delegation is Tier-0-only, and block "
+            "inheritance on it.",
+            "Confirm no GPO has been linked to the container since the ACE was granted.",
+        ),
+        references=(
+            "Microsoft: Delegating administration by using OU objects",
+            "MITRE ATT&CK T1222 - File and Directory Permissions Modification",
+        ),
         since=CATALOGUE_REVIEWED,
     ),
     "privilege_escalation": Remediation(

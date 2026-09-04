@@ -11,11 +11,14 @@ from queries.asrep_roast import ASRepRoastQuery
 from queries.base import BaseQuery
 from queries.constrained_delegation import ConstrainedDelegationQuery
 from queries.dcsync import DCSyncQuery
+from queries.dnsadmins_members import DNSAdminsMembersQuery
 from queries.domain_admins import DomainAdminsQuery
+from queries.gpo_control import GPOControlQuery
 from queries.guest_account import GuestAccountQuery
 from queries.krbtgt_password import KrbtgtPasswordQuery
 from queries.laps import LAPSQuery
 from queries.missing_laps import MissingLAPSQuery
+from queries.ou_control import OUControlQuery
 from queries.privilege_escalation import HighPrivilegeChainQuery
 from queries.protected_users import ProtectedUsersQuery
 from queries.rbcd import RBCDQuery
@@ -41,13 +44,16 @@ __all__ = [
     "BaseQuery",
     "ConstrainedDelegationQuery",
     "DCSyncQuery",
+    "DNSAdminsMembersQuery",
     "DomainAdminsQuery",
     "DumpSMSAPasswordQuery",
+    "GPOControlQuery",
     "GuestAccountQuery",
     "HighPrivilegeChainQuery",
     "KrbtgtPasswordQuery",
     "LAPSQuery",
     "MissingLAPSQuery",
+    "OUControlQuery",
     "ProtectedUsersQuery",
     "RBCDQuery",
     "ReadGMSAPasswordQuery",

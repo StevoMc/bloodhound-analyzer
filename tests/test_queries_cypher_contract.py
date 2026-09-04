@@ -30,11 +30,15 @@ from queries import all_queries
 from queries.acl_analysis import ACLAnalysisQuery
 from queries.adcs import ADCSControlQuery, ADCSEscalationQuery
 from queries.base import BaseQuery
+from queries.constants import _is_tier0
 from queries.dcsync import DCSyncQuery
+from queries.dnsadmins_members import DNSAdminsMembersQuery
 from queries.domain_admins import DomainAdminsQuery
+from queries.gpo_control import GPOControlQuery
 from queries.krbtgt_password import KrbtgtPasswordQuery
 from queries.laps import LAPSQuery
 from queries.missing_laps import MissingLAPSQuery
+from queries.ou_control import OUControlQuery
 from queries.privilege_escalation import HighPrivilegeChainQuery
 from queries.rbcd import RBCDQuery
 from queries.read_secret import (
@@ -70,6 +74,17 @@ ALL_PATH_SHAPE = [
     ReadGMSAPasswordQuery,
     SyncLAPSPasswordQuery,
     DumpSMSAPasswordQuery,
+]
+
+#: Wave E2's three container/GPO/DnsAdmins detections. Their projections are
+#: brand new, so nothing had ever paired a ``min_columns`` with the arity of the
+#: statement it guards — and two of the three legitimately return ZERO rows on
+#: the reference forest, where a wrong column count would look exactly like a
+#: clean domain (``findings=0, failures=[], complete=true, exit 0``).
+ALL_WAVE_E2 = [
+    GPOControlQuery,
+    OUControlQuery,
+    DNSAdminsMembersQuery,
 ]
 
 
@@ -519,10 +534,15 @@ EXPECTED_MIN_COLUMNS: dict[str, list[int]] = {
     "ReadGMSAPasswordQuery": [12],  # the twelfth column is ``labels(g)``
     "SyncLAPSPasswordQuery": [11],
     "DumpSMSAPasswordQuery": [11],
+    "GPOControlQuery": [8],
+    "OUControlQuery": [10],
+    "DNSAdminsMembersQuery": [8],
 }
 
 
-@pytest.mark.parametrize("query_cls", ALL_BATCH_D + ALL_PATH_SHAPE, ids=lambda c: c.__name__)
+@pytest.mark.parametrize(
+    "query_cls", ALL_BATCH_D + ALL_PATH_SHAPE + ALL_WAVE_E2, ids=lambda c: c.__name__
+)
 def test_min_columns_matches_the_arity_of_its_own_statement(query_cls: type[BaseQuery]) -> None:
     """``min_columns`` is the one number that decides *how* a short row is lost.
 
@@ -602,7 +622,7 @@ _OBJECTID_RE = re.compile(r"(\w+)\.objectid")
 
 @pytest.mark.parametrize(
     "query_cls",
-    [ACLAnalysisQuery, RBCDQuery, DCSyncQuery],
+    [ACLAnalysisQuery, RBCDQuery, DCSyncQuery, DNSAdminsMembersQuery],
     ids=lambda c: c.__name__,
 )
 def test_every_name_regex_filter_has_an_objectid_backstop_on_the_same_alias(
@@ -778,6 +798,74 @@ def test_both_acl_sections_keep_the_memberof_exclusion_in_the_one_hop_spelling()
         assert "allShortestPaths" not in stmt, stmt
 
 
+@pytest.mark.parametrize(
+    ("query_cls", "pattern", "widened"),
+    [
+        (OUControlQuery, "[:Contains*1..5]", "[:Contains*1..]"),
+        (DNSAdminsMembersQuery, "[:MemberOf*1..3]", "[:MemberOf*1..]"),
+    ],
+    ids=["ou_control-contains", "dnsadmins-memberof"],
+)
+def test_the_wave_e2_walks_keep_their_typed_closed_bound(
+    query_cls: type[BaseQuery], pattern: str, widened: str
+) -> None:
+    """Both new walks are TYPED and CLOSED, and the type is load-bearing.
+
+    ``Contains`` is the containment forest (1,416 edges) — unbounded it is the
+    allShortestPaths cost class the census above exists to keep out, and
+    UNTYPED it would walk every ACL edge in the graph and report a container
+    that merely has an edge to Tier-0. ``MemberOf*1..3`` is the one bound this
+    wave accepts a false negative for (a >3-deep nest inside DnsAdmins); the
+    alternative widens the unbounded-walk census, which is a reviewed change
+    rather than a free one.
+    """
+    (stmt,) = statements(query_cls)
+    assert pattern in stmt, stmt
+    assert widened not in stmt, stmt
+    assert "allShortestPaths" not in stmt, stmt
+
+
+def test_the_gpo_scope_test_is_one_untyped_free_hop_over_gplink() -> None:
+    """``gpo_control`` reaches the GPO's SCOPE through ``GPLink`` and nothing
+    else: a var-length walk there would let any chain of links launder an
+    unrelated GPO into Tier-0 scope. The hop is deliberately undirected —
+    ``GPLink`` joins one GPO to one scope container, so an arrow buys no
+    selectivity and only adds a direction to get silently backwards, which on
+    a graph with zero expected rows reads exactly like dead code."""
+    (stmt,) = statements(GPOControlQuery)
+    assert "[(g)-[:GPLink]-(x) | x]" in stmt, stmt
+    assert "GPLink*" not in stmt, stmt
+
+
+def test_the_container_scope_is_the_tier0_set_and_not_the_container_label() -> None:
+    """The over-fire class, pinned: the live forest carries 6,200 write ACEs
+    onto bare ``:Container`` nodes, and scoping on the container's own Tier-0
+    LABEL rather than on what it CONTAINS is what turns one finding into
+    thousands. The Tier-0 predicate must sit on the contained object ``t``,
+    reached over ``Contains``, and the ACL target itself must carry no Tier-0
+    test at all."""
+    (stmt,) = statements(OUControlQuery)
+    assert "[:Contains*1..5]->(t" in stmt, stmt
+    assert "t:Tag_Tier_Zero" in stmt, stmt
+    assert "holder:Tag_Tier_Zero" not in stmt, stmt
+    assert "(holder:OU OR holder:Container)" in stmt, stmt
+
+
+def test_every_wave_e2_statement_excludes_tier0_sources() -> None:
+    """A finding that reports an already-Tier-0 principal as the attacker is
+    tautological noise, and the exclusion is the recorded baseline defence. All
+    three negate the SHARED ``constants._is_tier0`` predicate on the principal
+    they name — not a hand-rolled copy, so a change to the Tier-0 definition
+    reaches them too."""
+    for query_cls, alias in (
+        (GPOControlQuery, "s"),
+        (OUControlQuery, "s"),
+        (DNSAdminsMembersQuery, "m"),
+    ):
+        (stmt,) = statements(query_cls)
+        assert f"NOT ({_is_tier0(alias)})" in stmt, query_cls.__name__
+
+
 def test_the_laps_computer_anchor_survives_the_var_length_rewrite() -> None:
     """``(u:Computer...)`` is load-bearing semantics, not an optimisation:
     LAPS passwords live on computer accounts, so the target anchor must not be
@@ -907,3 +995,10 @@ def test_the_unbounded_walk_harvest_still_sees_the_known_sites() -> None:
         (name, types) for name, types, _pattern in walks
     }
     assert "laps" not in by_query  # its walk is the bounded *1..3 rewrite
+    # Wave E2 added three statements carrying var-length walks. All three are
+    # bounded (``Contains*1..5``, ``MemberOf*1..3``), so none may appear here:
+    # an unbounded ``Contains`` walk is the allShortestPaths cost class over a
+    # 1,416-edge containment forest, and the census is the sweep that notices.
+    assert "gpo_control" not in by_query
+    assert "ou_control" not in by_query
+    assert "dnsadmins_members" not in by_query

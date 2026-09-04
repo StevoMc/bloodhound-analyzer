@@ -46,6 +46,11 @@ SEVERITY_BASIS_VOCABULARY: dict[str, str] = {
     "unprivileged_target": "control edge onto an ordinary object",
     "broad_control_tier0_target": "breadth roll-up, at least one target is Tier-0",
     "broad_control": "breadth roll-up, no Tier-0 target",
+    # --- queries/dnsadmins_members.py --------------------------------------
+    "dnsadmins_group_member": "nested inside a Tier-0 DnsAdmins group",
+    # --- queries/gpo_control.py --------------------------------------------
+    "gpo_target_tier0": "write control over a GPO that is itself Tier-0 marked",
+    "gpo_links_tier0": "write control over a GPO linked to a Tier-0 OU or domain",
     # --- queries/guest_account.py ------------------------------------------
     "guest_enabled": "the built-in Guest account is enabled",
     "guest_disabled": "the built-in Guest account is disabled",
@@ -54,6 +59,8 @@ SEVERITY_BASIS_VOCABULARY: dict[str, str] = {
     "krbtgt_never_rotated": "no usable pwdlastset on the krbtgt account",
     "krbtgt_rotation_overdue": "krbtgt password older than the warn threshold",
     "krbtgt_rotation_current": "krbtgt password rotated within the threshold",
+    # --- queries/ou_control.py ---------------------------------------------
+    "container_holds_tier0": "write control over an OU/Container that holds a Tier-0 object",
     # --- queries/privilege_escalation.py -----------------------------------
     "path_length_le_2": "escalation path of 2 hops or fewer",
     "path_length_gt_2": "escalation path longer than 2 hops (or length uncollected)",
