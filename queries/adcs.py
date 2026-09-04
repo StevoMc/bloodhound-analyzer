@@ -62,6 +62,7 @@ from utils.formatting import (
     flag_is_set,
     format_flags,
     print_relationship_row,
+    tier_prefix,
 )
 
 # Precomputed at import so the escalation body interpolates only module-level
@@ -117,7 +118,9 @@ class _ADCSQuery(BaseQuery):
     fix guidance carried on every finding this query records.
     """
 
-    #: On-screen row label; its chrome-stripped form is the structured title.
+    #: On-screen row phrase, WITHOUT the tier chrome: the line is built as
+    #: ``tier_prefix(SEVERITY) + LABEL`` so the word on screen is always the
+    #: tier recorded, and it is also the structured title verbatim.
     LABEL: str = ""
     #: Per-query remediation guidance, carried into every finding's ``extra``.
     REMEDIATION: str = ""
@@ -152,7 +155,7 @@ class _ADCSQuery(BaseQuery):
         # critical edges: the finding's tier is fixed at the call site rather
         # than inherited from the query, so it cannot be silently demoted.
         print_relationship_row(
-            self.LABEL,
+            f"{tier_prefix(self.SEVERITY)} {self.LABEL}",
             g_name,
             rel_type,
             u_name,
@@ -267,7 +270,7 @@ class _EscalationAccumulator:
 @register_query("adcs_escalation", critical=True)
 class ADCSEscalationQuery(_ADCSQuery):
     title = "Critical: ADCS Domain Escalation (ESCx)"
-    LABEL = "[!] CRITICAL ADCS escalation"
+    LABEL = "ADCS escalation"
     REMEDIATION = (
         "Review the abused certificate template / CA: remove enrollee-supplies-subject, "
         "restrict enrollment and enrollment-agent rights to admins, require manager "
@@ -400,16 +403,22 @@ class ADCSEscalationQuery(_ADCSQuery):
         # would otherwise badge "OWNED" twice on the one finding.
         flags = list(dict.fromkeys((source_flags or []) + target_flags))
         self.record(
-            "ADCS escalation",  # chrome-stripped form of self.LABEL, as _capture would produce
+            # ``LABEL`` is the bare phrase, which is exactly what ``_capture``
+            # would have produced from the decorated on-screen form.
+            self.LABEL,
             source=g_name,
             target=targets,
             flags=flags,
-            severity="critical",
+            severity=self.SEVERITY,
             detail=techniques,
             extra=extra,
         )
+        # Same tier word as the record above, from the same attribute: this line
+        # is hand-built rather than routed through ``print_relationship_row``
+        # (see the note above), so it has to reach for ``tier_prefix`` itself.
         print(
-            f"{C.RED}{self.LABEL}{C.RESET} : {C.GREEN}{g_name}{C.RESET}{format_flags(source_flags)}"
+            f"{C.RED}{tier_prefix(self.SEVERITY)} {self.LABEL}{C.RESET}"
+            f" : {C.GREEN}{g_name}{C.RESET}{format_flags(source_flags)}"
             f" --> {C.PURPLE}{techniques}{C.RESET} -->"
             f" {C.GREEN}{targets}{C.RESET}{format_flags(target_flags or None)}"
         )
@@ -420,12 +429,12 @@ class ADCSControlQuery(_ADCSQuery):
     # Not "Critical:" — every finding this query emits is HIGH (a control
     # primitive chained *into* an escalation, not the confirmed escalation).
     title = "ADCS Control Primitives"
-    LABEL = "[!] CRITICAL ADCS control"
+    LABEL = "ADCS control"
     #: HIGH, not CRITICAL: a single control primitive (ManageCA etc.) is a
     #: step toward an ESC path, not the confirmed, already-abusable escalation
-    #: ``adcs_escalation`` reports; the visual ``[!] CRITICAL ADCS control``
-    #: chrome stays (utils.formatting.print_critical's documented top-severity
-    #: marker), only the recorded tier changes.
+    #: ``adcs_escalation`` reports. The screen says HIGH too — it used to say
+    #: ``[!] CRITICAL ADCS control`` over a finding every report filed ``high``,
+    #: which is the contradiction ``utils.formatting.tier_prefix`` removes.
     SEVERITY = "high"
     REMEDIATION = (
         "Audit the ACL on the target EnterpriseCA / CertTemplate: strip ManageCA, "
@@ -485,7 +494,12 @@ class ADCSGoldenCertQuery(BaseQuery):
     """
 
     title = "ADCS Golden Certificate (CA can forge any principal)"
-    LABEL = "[!] CRITICAL ADCS golden certificate"
+    LABEL = "ADCS golden certificate"
+    #: HIGH for the reason the class docstring gives: domain compromise
+    #: CONDITIONAL on first owning the CA host. Declared here rather than
+    #: repeated at the ``_render`` call site so the tier the screen prints and
+    #: the tier the report records cannot drift apart.
+    SEVERITY = "high"
     REMEDIATION = (
         "Treat the CA host as a Tier-0 asset: whoever reaches it owns every domain "
         "the CA is trusted for. Store the CA key in an HSM so it cannot be exported, "
@@ -534,13 +548,13 @@ class ADCSGoldenCertQuery(BaseQuery):
             # driver that yields one anyway lands a ``failures`` entry.
             raise ValueError("GoldenCert edge with a null CA or domain name")
         print_relationship_row(
-            self.LABEL,
+            f"{tier_prefix(self.SEVERITY)} {self.LABEL}",
             str(ca_name),
             "GoldenCert",
             str(domain_name),
             source_flags=["OWNED"] if flag_is_set(owned) else None,
             label_color=C.RED,
-            severity="high",
+            severity=self.SEVERITY,
             detail="CA is trusted for NT auth and can mint a certificate for any principal",
             domain=str(dom) if dom else "",
             extra={

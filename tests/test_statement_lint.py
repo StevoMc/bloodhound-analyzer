@@ -263,7 +263,7 @@ def test_debug_still_echoes_the_statement_that_was_refused(capsys) -> None:
     a refusal is to read the statement and rewrite it."""
     query, _ = _query(debug=True)
     query.run_query("MATCH (a)-[*]->(b) RETURN a")
-    assert "-[*]->" in capsys.readouterr().out
+    assert "-[*]->" in capsys.readouterr().err
 
 
 def _linted_report() -> ReportSummary:

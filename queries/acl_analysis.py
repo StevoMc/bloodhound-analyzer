@@ -49,6 +49,7 @@ from utils.formatting import (
     admincount_owned_flags,
     flag_is_set,
     format_flags,
+    tier_prefix,
 )
 
 _PRIV_GROUP_CLAUSE = f"({_is_tier0('g1')}) OR " + " OR ".join(
@@ -559,13 +560,15 @@ class ACLAnalysisQuery(BaseQuery):
             detail=relation,
             extra=extra,
         )
-        # On-screen prefix keeps the historic ``[+] ACL`` / ``[!] CRITICAL ACL``
-        # chrome for readability (utils.formatting.print_critical's documented
-        # top-severity marker survives a tier below "critical"); the structured
-        # capture uses a clean low-cardinality title and moves the relation
-        # types into ``detail`` / ``extra``.
+        # The screen names the tier this row was just recorded at — the same
+        # ``"high" if high else "info"`` expression, one line up. It used to say
+        # ``[!] CRITICAL ACL`` over a finding every report files ``high``, on
+        # the grounds that CRITICAL was the top-severity marker; it is the tier
+        # word now (utils.formatting.tier_prefix). The structured capture is
+        # unchanged: a clean low-cardinality title, relation types in
+        # ``detail`` / ``extra``.
         _print_edge(
-            "[!] CRITICAL ACL" if high else "[+] ACL",
+            f"{tier_prefix('high')} ACL" if high else "[+] ACL",
             C.RED if high else "",
             accumulator.source,
             source_flags,
@@ -635,8 +638,11 @@ class ACLAnalysisQuery(BaseQuery):
         summary = f"{target_count} objects"
         if tier0_targets:
             summary = f"{summary} ({len(tier0_targets)} tier-0)"
+        # Same rule as the per-edge label above: the word is the tier recorded
+        # one call up, which is ``critical`` only when a Tier-0 object is among
+        # the targets.
         _print_edge(
-            "[!] CRITICAL broad object control",
+            f"{tier_prefix('critical' if tier0_targets else 'high')} broad object control",
             C.RED,
             accumulator.source,
             source_flags,

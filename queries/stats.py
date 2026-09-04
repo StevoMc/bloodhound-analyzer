@@ -12,8 +12,9 @@ instead of N separate transactions.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 from prettytable import PrettyTable
@@ -128,8 +129,22 @@ def _format_pct(part: int, total: int) -> float | str:
 class StatsQuery(BaseQuery):
     title = "Statistics"
 
+    #: The counts this query last gathered, keyed by ``_STAT_SPECS`` count key
+    #: in the printed table's row order. Read by ``core.summary_data`` into
+    #: ``RunMeta.population``: the numbers were computed, printed and thrown
+    #: away on every run, so no report could say "5 of 34" instead of "5".
+    #: Assigned in ``execute`` rather than ``__init__`` so an instance that
+    #: never ran reports nothing at all — an absent population and an all-zero
+    #: one are different statements about the graph. The class-level default is
+    #: a read-only proxy, so a never-run instance cannot be mutated into
+    #: reporting a population every other instance then shares.
+    population: Mapping[str, int] = MappingProxyType({})
+
     def execute(self) -> None:
         counts = self._gather_counts()
+        # Exactly the "Total" column of the table below, in row order, so the
+        # two cannot disagree cell for cell.
+        self.population = {spec.count_key: counts.get(spec.count_key, 0) for spec in _STAT_SPECS}
         print(self._build_table(counts, self._scope()))
         # A table of zeroes and a clean run is the failure mode this reports:
         # every cell that could not be read is named here and in self.failures.

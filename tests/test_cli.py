@@ -705,6 +705,9 @@ _EXIT_CODE_PHRASES = {
         "--domain matched no domain in this database",
         "the scope could not be verified",
     ],
+    # Wave F, F1a. This code did not exist: a Ctrl-C exited 0, which a CI
+    # runner cannot tell from a clean scan.
+    "130": ["the run was interrupted by the operator", "ctrl-c"],
 }
 
 
@@ -745,6 +748,9 @@ def test_help_documents_every_exit_code_main_can_return(monkeypatch, capsys):
     # Code 3 must keep saying that it outranks the one flag an operator would
     # reach for to silence it.
     assert "overrides --fail-on never" in _normalise(documented["3"])
+    # And 130 must keep saying what it costs the totals: the whole reason it is
+    # not 0 is that an interrupted sweep did not look at the graph.
+    assert "incomplete" in _normalise(documented["130"])
 
 
 # Every claim the epilog makes about behaviour, byte for byte. The exit-code
@@ -792,6 +798,9 @@ Exit codes:
      Overrides --fail-on never - "never fail on findings" is not "never fail
      on blindness". The reports name every failed query and any unmatched
      --domain filter.
+  130  the run was interrupted by the operator (Ctrl-C; 128 + SIGINT). The
+     reports still hold every finding collected before the abort, and record
+     the run incomplete - a scan that stopped is not a clean scan.
 
 A password embedded in --bolt must be percent-encoded (%2F for '/', %40 for
 '@'); an unencoded '@' after the host cannot be told from a path and is

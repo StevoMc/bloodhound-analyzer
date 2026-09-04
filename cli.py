@@ -234,6 +234,9 @@ Exit codes:
      Overrides --fail-on never - "never fail on findings" is not "never fail
      on blindness". The reports name every failed query and any unmatched
      --domain filter.
+  130  the run was interrupted by the operator (Ctrl-C; 128 + SIGINT). The
+     reports still hold every finding collected before the abort, and record
+     the run incomplete - a scan that stopped is not a clean scan.
 
 A password embedded in --bolt must be percent-encoded (%2F for '/', %40 for
 '@'); an unencoded '@' after the host cannot be told from a path and is

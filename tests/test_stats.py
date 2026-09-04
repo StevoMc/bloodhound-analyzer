@@ -1004,3 +1004,79 @@ def test_an_unreadable_statistic_is_logged_as_well_as_printed(caplog: Any) -> No
         run(fake_connection(user_row=("banana",) * 11))
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert any("users_all" in message and "unreadable str" in message for message in warnings)
+
+
+# ---------------------------------------------------------------------------
+# The population reaches the report (wave F, F3)
+# ---------------------------------------------------------------------------
+
+
+def test_the_population_block_equals_the_printed_table_cell_for_cell() -> None:
+    """~14 counts were computed, printed and thrown away on every run.
+
+    Nothing consumed them, so a report could say "5 computers without LAPS" but
+    never "5 of 34", and the baseline/delta wave had no cheap way to tell *the
+    graph changed* from *the posture changed*. Compared against the rendered
+    table rather than against ``_gather_counts``: the table is what an operator
+    read, and a block that agreed with the gatherer but not with the screen
+    would be a second, quieter set of numbers.
+    """
+    query, out = run(fake_connection())
+
+    rows = [r for r in table_rows(out) if r != HEADER_ROW]
+    assert [spec.label for spec in _STAT_SPECS] == [r[0] for r in rows]
+    assert list(query.population) == [spec.count_key for spec in _STAT_SPECS]
+    assert [str(v) for v in query.population.values()] == [r[2] for r in rows]
+    # Every key the table needs is present — including the three that are only
+    # ever denominators, so a percentage can be recomputed from the block.
+    denominators = {s.denom_key for s in _STAT_SPECS if s.denom_key}
+    assert denominators <= set(query.population)
+
+
+def test_a_query_that_never_ran_reports_no_population_rather_than_zeroes() -> None:
+    """An absent measurement and an all-zero one are different statements about
+    a graph, and only one of them is true of a run that skipped ``stats``."""
+    assert StatsQuery(connection=fake_connection()).population == {}
+
+
+def test_the_population_is_a_fresh_mapping_per_instance() -> None:
+    """The class-level default is a read-only proxy, so a never-run instance
+    cannot be mutated into a population every other instance then shares."""
+    first, _ = run(fake_connection(user_row=(1,) * len(USER_KEYS)))
+    second = StatsQuery(connection=fake_connection())
+    assert first.population["users_all"] == 1
+    assert second.population == {}
+    with pytest.raises(TypeError):
+        second.population["users_all"] = 99  # type: ignore[index]
+
+
+def test_the_population_travels_into_the_report_meta(monkeypatch: Any) -> None:
+    """``core.summary_data`` is the seam: the numbers are useless on the query
+    object and have to reach every reporter through ``RunMeta``."""
+    from utils.findings import RunMeta
+
+    connection = fake_connection()
+    monkeypatch.setattr(core, "Neo4jConnection", lambda **kwargs: connection)
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    with contextlib.redirect_stdout(io.StringIO()):
+        analyzer.print_stats()
+
+    meta = analyzer.summary_data(meta=RunMeta()).meta
+    assert meta is not None
+    assert meta.population["users_all"] == 99
+    assert meta.population["computers_all"] == 34
+    assert meta.population["users_da"] == 25
+    # And it serialises, or no reporter can render it.
+    assert meta.as_dict()["population"] == dict(meta.population)
+
+
+def test_a_run_that_never_reached_stats_carries_an_empty_population(monkeypatch: Any) -> None:
+    from utils.findings import RunMeta
+
+    connection = fake_connection()
+    monkeypatch.setattr(core, "Neo4jConnection", lambda **kwargs: connection)
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+
+    meta = analyzer.summary_data(meta=RunMeta()).meta
+    assert meta is not None
+    assert meta.population == {}

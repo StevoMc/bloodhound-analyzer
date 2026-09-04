@@ -292,6 +292,7 @@ sanitiser the reports use.
 | 1 | Could not start (connection refused, bad credentials, the server did not enforce read-only, unusable `--output-dir`) |
 | 2 | Complete run, in scope; findings met the `--fail-on` threshold |
 | 3 | **The totals are not an answer** — a query could not execute, or `--domain` matched no domain in this database (or named one this database holds no collected objects for, or one present only as cross-domain reference stubs with no collected users or computers) so the run looked at an empty slice, or the scope could not be verified at all |
+| 130 | **The run was interrupted by the operator** (Ctrl-C; 128 + SIGINT). The reports still hold every finding collected before the abort, and record the run incomplete (`meta.complete: false`, an `errors` entry named `run_interrupted`, SARIF `executionSuccessful: false`), so a consumer reading the file reaches the same conclusion as one reading the code. This used to be `0` |
 
 bhqc opens every Bolt session in `READ` access mode, and at startup it proves
 the server honours that: one probe transaction tries a write and is always
@@ -877,6 +878,8 @@ utils/            Shared helpers: neo4j client, formatting, findings, reporters,
                   tui/ (the offline --tui triage screen)
 Dockerfile        Digest-pinned, non-root container image
 docs/plugins.md   How to write, load and distribute an out-of-tree query
+docs/worst-case-bounds.md
+                  What hostile AD data can make this tool (and your Neo4j) do
 tests/            pytest suite (no live Neo4j required — uses mocks)
 pyproject.toml    Single source of truth for deps, build, lint, test, type config
 uv.lock           Fully-resolved lockfile (commit this!)
@@ -899,8 +902,11 @@ The repo is configured for **ruff** (lint + format, replacing black/isort/flake8
 ## Security notes
 
 - Prefer `BLOODHOUND_PASSWORD` over `-p`; the latter is visible in `ps` output.
-- `-d/--domain` is regex-validated (`^[A-Za-z0-9._-]+$`) before being
-  interpolated into Cypher to prevent injection.
+- `-d/--domain` never reaches Cypher **as text**: it travels as the `$domain`
+  Bolt parameter, so every operator and every domain send the byte-identical
+  statement and there is no interpolation for a value to escape from. The
+  `^[A-Za-z0-9._-]+$` allow-list still runs (`cli.py` at parse time,
+  `queries/base.py` again for library callers) as defence in depth.
 - `--output-dir` refuses non-empty targets unless `--force` is passed and
   rejects symlinked targets.
 - **`--plugins` runs code you supply, with your privileges.** The statement lint
@@ -911,6 +917,16 @@ The repo is configured for **ruff** (lint + format, replacing black/isort/flake8
 - A `report.json` handed to `--tui` or `--baseline` is untrusted input: it is
   read through a bounded, `fstat`-on-the-descriptor reader, and every field is
   ANSI-stripped and line-break-flattened before it reaches a terminal.
+- **Cost, not just content, is part of the threat model.** Every server-side
+  regex, variable-length walk and O(rows) accumulation is enumerated in
+  **[docs/worst-case-bounds.md](docs/worst-case-bounds.md)** with its worst-case
+  bound under hostile input, labelled *graph-bounded* (the graph limits it) or
+  *tool-bounded* (`bhqc` limits it). Read it before running against a graph you
+  do not control: it records the one finding the analysis turned up — `redact()`
+  was quadratic in the longest scheme-character run, fixed in the same wave with
+  a language-equivalence proof and three rejected candidates kept as the record
+  — and it says which of its bounds could not be verified without a live
+  database.
 
 ## License
 

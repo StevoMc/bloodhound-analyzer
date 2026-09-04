@@ -67,14 +67,41 @@ logging.getLogger().setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+# 128 + SIGINT(2), the shell's own convention for "killed by signal N". Returned
+# instead of 0, which is what a Ctrl-C used to exit with: a CI runner that
+# cancels a sweep on a timeout could not tell an aborted scan from a clean one,
+# which is the false clean this tool exists to refuse — and exit 3 alone would
+# lose *why* the run was incomplete. The report is still written, and it is
+# still recorded incomplete, so a consumer reading the file rather than the
+# code reaches the same conclusion.
+_EXIT_INTERRUPTED = 130
+
+
+class _InterruptedRunError(Exception):
+    """A Ctrl-C that reached a sweep with findings worth reporting.
+
+    Carries the analyzer out of the capture context so ``main`` can write the
+    partial report. A dedicated type, not a re-raised ``KeyboardInterrupt``,
+    because the two outcomes differ: an interrupt that lands before the
+    analyzer exists has nothing to report and must not pretend otherwise.
+    """
+
+    def __init__(self, analyzer: BloodHoundAnalyzer) -> None:
+        super().__init__("interrupted by user")
+        self.analyzer = analyzer
+
+
 def _exit_code_for(args: argparse.Namespace, report: ReportSummary) -> int:
     """Map the run to a process exit code.
 
-    | 0 | complete, in scope, nothing met the threshold               |
-    | 1 | could not start (raised, not returned here)                 |
-    | 2 | complete, in scope, findings met the ``--fail-on`` threshold |
-    | 3 | a query failed, or ``--domain`` matched nothing or was       |
-    |   | never verified — the totals are not an answer                |
+    | 0   | complete, in scope, nothing met the threshold               |
+    | 1   | could not start (raised, not returned here)                 |
+    | 2   | complete, in scope, findings met the ``--fail-on`` threshold |
+    | 3   | a query failed, or ``--domain`` matched nothing or was       |
+    |     | never verified — the totals are not an answer               |
+    | 130 | the operator interrupted the sweep. Returned by ``main``,    |
+    |     | not here: an aborted run IS incomplete, so this would answer |
+    |     | 3, and 3 cannot say that a human stopped the scan           |
     """
     # First, and above every --fail-on value: "never fail on findings" is not
     # "never fail on blindness". A run that could not look everywhere has no
@@ -194,6 +221,19 @@ _GENERATED_META_FIELDS = frozenset(
         # from an argument, so they belong here rather than in the by-value pass.
         "tier0_count",
         "owned_count",
+        # Cypher aggregates this process ran. No flag sets a population count
+        # and none ever may: they are the denominators a finding count is read
+        # against, and a run that could take them from an argument could
+        # report "5 of 5000" over a five-object graph.
+        "population",
+        # Registry query names plus the three identities the run invents for its
+        # own incompleteness. Every string is authored in this repository (or in
+        # a plugin's source), never echoed from an argument — ``--only``/
+        # ``--skip`` select from this set, they do not supply it — so the
+        # by-value pass must not rewrite a name that happens to equal a
+        # password. Filled by ``core.summary_data`` after the scrub, exactly
+        # like the other execution-record fields above.
+        "attempted",
     }
 )
 
@@ -598,14 +638,24 @@ def _run_analysis_within(
             # connection reported an empty database as a fact.
             return 0 if analyzer.list_domains() else 1
 
-        analyzer.run_analysis(
-            heavy=args.heavy,
-            only=args.only,
-            skip=args.skip,
-            gated=args.fail_on != "never",
-        )
-        analyzer.print_stats()
-        analyzer.print_summary(min_severity=getattr(args, "min_severity", "info"))
+        try:
+            analyzer.run_analysis(
+                heavy=args.heavy,
+                only=args.only,
+                skip=args.skip,
+                gated=args.fail_on != "never",
+            )
+            analyzer.print_stats()
+            analyzer.print_summary(min_severity=getattr(args, "min_severity", "info"))
+        except KeyboardInterrupt as exc:
+            # Caught HERE and not in ``core``: ``_run_one`` deliberately does
+            # not catch ``BaseException``, so the SIGINT still unwinds the query
+            # loop exactly as it always did. All this adds is that the analyzer
+            # — holding every finding collected before the abort — travels out
+            # with it instead of being lost to the unwind, so ``main`` can write
+            # a report and mark it incomplete.
+            analyzer.record_interrupt()
+            raise _InterruptedRunError(analyzer) from exc
 
     return analyzer
 
@@ -651,6 +701,19 @@ def _finalize_run(
         _write_reports(args.report, report, transcript, out_dir, args)
 
     return _exit_code_for(args, report)
+
+
+def _warn_interrupted() -> None:
+    """Say on stderr that the run stopped, and what that costs its totals.
+
+    stderr, so it survives ``--quiet`` and ``--format json``: a pipeline runs
+    in exactly the modes where a silent abort reads as a clean scan.
+    """
+    print(
+        "\n\n[!] Interrupted by user - this run did not see the whole graph, "
+        "so its totals are not an answer.",
+        file=sys.stderr,
+    )
 
 
 def main() -> int:
@@ -734,7 +797,19 @@ def main() -> int:
 
         ctx, stdout_sink = _make_stdout_redirect(quiet=cfg.quiet, capture=cfg.capture_for_txt)
 
-        result = _run_analysis_within(ctx, args, quiet=cfg.quiet, gate=gate)
+        try:
+            result = _run_analysis_within(ctx, args, quiet=cfg.quiet, gate=gate)
+        except _InterruptedRunError as e:
+            # Handled at the call site rather than beside the outer
+            # ``KeyboardInterrupt`` clause because ``cfg``, ``out_dir`` and
+            # ``stdout_sink`` — everything writing a report needs — are
+            # definitely bound only here.
+            _warn_interrupted()
+            # ``_finalize_run``'s code is discarded on purpose: an aborted run IS
+            # incomplete, so it answers 3, and 3 cannot say a human stopped the
+            # scan. The report it writes says both.
+            _finalize_run(args, e.analyzer, cfg, out_dir, stdout_sink, started_at, gate)
+            return _EXIT_INTERRUPTED
         if isinstance(result, int):
             # --list-domains short-circuited with its own exit code.
             return result
@@ -749,8 +824,11 @@ def main() -> int:
         )
         return 1
     except KeyboardInterrupt:
-        print("\n\n[!] Interrupted by user", file=sys.stderr)
-        return 0
+        # Nothing to report: the interrupt landed before the sweep began, or
+        # inside the report write, where a second Ctrl-C means the operator
+        # wants out now. Still 130 — a run that stopped is not a clean run.
+        _warn_interrupted()
+        return _EXIT_INTERRUPTED
     except SystemExit:
         raise
     except Exception:

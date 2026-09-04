@@ -198,7 +198,7 @@ def test_the_debug_echo_shows_the_statement_that_was_actually_sent(capsys):
     query = _Query(connection=connection, row_cap=4, debug=True)
     query.run_query("MATCH (n) RETURN n")
 
-    assert "LIMIT $row_cap" in capsys.readouterr().out
+    assert "LIMIT $row_cap" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------

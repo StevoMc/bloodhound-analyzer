@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from queries._registry import all_queries
 from utils.findings import (
     BASELINE_ESCALATED,
     BASELINE_NEW,
@@ -94,15 +95,15 @@ def _message_text(f: Finding) -> str:
 class SarifReporter(Reporter):
     """Serialise the findings as a single SARIF 2.1.0 log (``report.sarif``).
 
-    One ``run`` with ``tool.driver.name = 'bhqc'``; ``rules`` derived from the
-    distinct query names in first-seen order; one ``result`` per finding
-    carrying its severity level, message, ``bhqcFingerprint/v1`` partial
+    One ``run`` with ``tool.driver.name = 'bhqc'``; one ``rules`` entry per
+    REGISTERED query (see :meth:`_rules`); one ``result`` per finding
+    carrying its severity level, message, ``bhqcFingerprint/v2`` partial
     fingerprint and a synthetic location; and one ``invocation`` carrying the
     run's own status, so a partial scan cannot be read as a clean one.
     """
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
-        rules, rule_index = self._rules(report.findings)
+        rules, rule_index = self._rules(report)
         results = [self._result(f, rule_index, report) for f in report.findings]
 
         driver: dict[str, object] = {"name": _TOOL_NAME}
@@ -190,14 +191,76 @@ class SarifReporter(Reporter):
         return properties
 
     @staticmethod
-    def _rules(findings: tuple[Finding, ...]) -> tuple[list[dict[str, object]], dict[str, int]]:
-        """Distinct query names as SARIF reportingDescriptors, first-seen order."""
+    def _rules(report: ReportSummary) -> tuple[list[dict[str, object]], dict[str, int]]:
+        """One reportingDescriptor per REGISTERED query, in registration order.
+
+        Not per query that produced a finding, which is what this emitted
+        before: the rules array then shrank as the estate got cleaner, and on a
+        clean run it was empty. A code-scanning dashboard reads ``rules`` as
+        "the checks this tool has", so it could not tell *this check ran and
+        found nothing* from *this check does not exist* — the false-clean shape
+        the exit-3 contract exists to refuse, wearing a different costume.
+
+        Read from the registry rather than a literal list or count: the
+        registry moves every wave, and ``--plugins`` adds to it at runtime, so
+        a hard-coded set would describe a different tool than the one that ran.
+
+        ``properties.attempted`` is the other half of the honesty. A rule with
+        no results means "clean" only if the query actually ran; one excluded
+        by ``--only``/``--skip``, or a heavy query without ``--heavy``, was
+        never looked at, and a bare empty rule would read as a clean check.
+
+        It is read from ``meta.attempted`` — the run's own record of what it
+        reached — and not from ``report.queries`` alone, which is a *counts*
+        table that ``core._iter_query_counts`` deliberately omits ``stats``
+        from. On every real run ``stats`` therefore reported ``attempted:
+        False`` while having just run, which is the same false-clean shape one
+        row up.
+
+        ``properties.failed`` is the third: a query that ran and *failed* also
+        has no results, and ``attempted: True`` alone reads identically to
+        "ran and found nothing". Only ``executionSuccessful`` and the
+        notifications carried that, both run-level, so a dashboard filtering per
+        rule could not see it.
+
+        A finding whose query is in no registry — a library caller's hand-built
+        summary — still gets a rule appended, because ``ruleIndex`` has to
+        resolve for every result.
+        """
         rules: list[dict[str, object]] = []
         index: dict[str, int] = {}
-        for f in findings:
-            if f.query not in index:
-                index[f.query] = len(rules)
-                rules.append({"id": f.query, "shortDescription": {"text": f.query}})
+        failed = {error.query for error in report.errors}
+        # Three records of one fact, unioned rather than ranked: ``meta`` is the
+        # run's own attempt list, the counts table covers a library caller that
+        # has no ``meta``, and a recorded failure IS an attempt — ``core``
+        # appends to ``attempted`` for exactly that reason, and a summary built
+        # by hand can carry the error without the row.
+        attempted = {row.query for row in report.queries} | failed
+        if report.meta is not None:
+            attempted |= set(report.meta.attempted)
+
+        def add(name: str, *, title: str, registered: bool) -> None:
+            if name in index:
+                return
+            index[name] = len(rules)
+            rules.append(
+                {
+                    "id": name,
+                    "shortDescription": {"text": title},
+                    "properties": {
+                        "attempted": name in attempted,
+                        "failed": name in failed,
+                        "registered": registered,
+                    },
+                }
+            )
+
+        for name, cls in all_queries().items():
+            # ``title`` is a class attribute of this repository's own code (or a
+            # plugin's), never an AD-derived value.
+            add(name, title=str(getattr(cls, "title", "") or name), registered=True)
+        for f in report.findings:
+            add(f.query, title=f.query, registered=False)
         return rules, index
 
     @staticmethod

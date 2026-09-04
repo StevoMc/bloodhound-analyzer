@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -1767,10 +1768,19 @@ def test_two_runs_detach_the_log_handler_instead_of_stacking_them(
     assert log_file.read_text(encoding="utf-8").count("Debug mode enabled") == 2
 
 
-def test_main_keyboard_interrupt_is_clean(monkeypatch, capsys):
+def test_an_interrupt_before_the_analyzer_exists_exits_130(monkeypatch, capsys):
+    """Wave F, F1a. This returned **0** — indistinguishable from a clean scan.
+
+    A CI runner that cancels a sweep on a timeout got the same code as a run
+    that checked the whole graph and found nothing, which is the false clean
+    this tool's exit-3 contract exists to refuse. 130 is 128 + SIGINT, the
+    shell's own convention. Here the interrupt lands while the analyzer is
+    being constructed, so there is nothing to report — and the code still says
+    what happened.
+    """
     monkeypatch.setattr(main, "BloodHoundAnalyzer", MagicMock(side_effect=KeyboardInterrupt))
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
-    assert main.main() == 0
+    assert main.main() == 130
     assert "Interrupted by user" in capsys.readouterr().err
 
 
@@ -2663,3 +2673,177 @@ def test_a_mojibake_path_never_reaches_a_reporter_as_an_unencodable_string(monke
                 item.encode("utf-8")  # would raise UnicodeEncodeError unscrubbed
     assert "�" in meta.baseline
     assert any("�" in token for token in meta.argv)
+
+
+def test_the_debug_cypher_echo_stays_out_of_the_run_transcript(
+    monkeypatch, tmp_path, capsys, stub_analyzer
+):
+    """Wave F, F8b. ``--debug`` is documented as "verbose diagnostics on
+    stderr", but ``utils.formatting.print_debug`` used a bare ``print()``.
+
+    stdout is owned by the run (wave A) and becomes ``report.transcript.txt``,
+    so every generated statement was filed as an artefact of the scan — and
+    under ``--quiet`` the capture is discarded, so the operator saw nothing at
+    all. Asserted through ``main()`` rather than on the helper alone, because
+    the tee is the thing that made stdout the wrong channel.
+    """
+    from utils.formatting import print_debug
+
+    stub_analyzer.run_analysis.side_effect = lambda *a, **k: print_debug(
+        "MATCH (u:User {domain: $domain}) RETURN u.name"
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bhqc", "-p", _SECRET, "--debug", "--report", "txt", "-o", str(tmp_path / "out")],
+    )
+
+    assert main.main() == 0
+
+    transcript = (tmp_path / "out" / "report.transcript.txt").read_text(encoding="utf-8")
+    assert "MATCH (u:User" not in transcript
+    assert "query: " not in transcript
+    assert "MATCH (u:User" in capsys.readouterr().err
+
+
+def _interruptible_analyzer(monkeypatch):
+    """A REAL analyzer over a fake connection whose sweep records one finding
+    and is then interrupted. Real, because the whole point of F1a is what
+    ``core.record_interrupt`` + ``summary_data`` put in the report."""
+    import core as core_module
+    from utils.neo4j import Neo4jConnection
+
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query = MagicMock(return_value=[])
+    monkeypatch.setattr(core_module, "Neo4jConnection", lambda **kwargs: connection)
+    analyzer = core_module.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+
+    def _sweep(*_args, **_kwargs):
+        analyzer.attempted.append("dcsync")
+        analyzer.sink.record(
+            findings.Finding(
+                query="dcsync",
+                severity="critical",
+                title="DCSYNC",
+                source="SVC@CORP.LOCAL",
+            )
+        )
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(analyzer, "run_analysis", _sweep)
+    monkeypatch.setattr(main, "BloodHoundAnalyzer", MagicMock(return_value=analyzer))
+    return analyzer
+
+
+def test_an_interrupt_mid_sweep_reports_what_it_saw_and_exits_130(monkeypatch, tmp_path, capsys):
+    """Wave F, F1a — the whole contract in one run.
+
+    ``--fail-on never`` is deliberate: it is the loudest form of the old bug.
+    "Never fail on findings" is not "never fail on blindness", and a Ctrl-C
+    used to hand that invocation a 0 with a report that claimed
+    ``complete: true``.
+    """
+    _interruptible_analyzer(monkeypatch)
+    out = tmp_path / "out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bhqc",
+            "-p",
+            _SECRET,
+            "--fail-on",
+            "never",
+            "--report",
+            "json",
+            "--report",
+            "sarif",
+            "-o",
+            str(out),
+        ],
+    )
+
+    assert main.main() == 130
+    assert "Interrupted by user" in capsys.readouterr().err
+
+    payload = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    # 1. The findings collected before the abort are reported, not discarded.
+    assert [f["title"] for f in payload["findings"]] == ["DCSYNC"]
+    # 2. ...and the run is recorded incomplete, with the cause named.
+    assert payload["meta"]["complete"] is False
+    assert [e["query"] for e in payload["errors"]] == ["run_interrupted"]
+    assert payload["errors"][0]["kind"] == "interrupted"
+
+    # 3. The dashboard boundary says the same thing the exit code does.
+    sarif = json.loads((out / "report.sarif").read_text(encoding="utf-8"))
+    invocation = sarif["runs"][0]["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    assert [n["properties"]["query"] for n in invocation["toolExecutionNotifications"]] == [
+        "run_interrupted"
+    ]
+
+
+def test_an_interrupt_with_no_reports_requested_still_exits_130(monkeypatch, capsys):
+    """The report write is a bonus; the code is the contract. A run with no
+    ``--report`` must not fall back to 0 because there was no file to write."""
+    _interruptible_analyzer(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--fail-on", "never"])
+
+    assert main.main() == 130
+    assert "did not see the whole graph" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# The population block is generated, never supplied (wave F, F3)
+# ---------------------------------------------------------------------------
+
+
+def test_no_population_count_can_be_set_from_an_argument(monkeypatch):
+    """These are denominators a finding count is read against.
+
+    A run that could take them from a flag could report "5 of 5000" over a
+    five-object graph, which is worse than reporting nothing — so ``population``
+    is classified GENERATED, and ``_build_run_meta`` (the only place args reach
+    ``RunMeta``) leaves it empty however the namespace is stuffed. The
+    classification itself is pinned by the three-set cover test above; this
+    pins the behaviour that classification is supposed to buy.
+    """
+    assert "population" in main._GENERATED_META_FIELDS
+    assert "population" not in main._USER_INPUT_META_FIELDS
+    assert "population" not in main._SANITIZED_META_FIELDS
+
+    monkeypatch.setattr(sys, "argv", ["bhqc"])
+    stuffed = _args(password=None, population={"users_all": 5000}, users_all=5000)
+    assert main._build_run_meta(stuffed, 0.0).population == {}
+
+
+def test_two_runs_over_the_same_graph_differ_only_in_timing_and_host(monkeypatch):
+    """The point of promoting the population: a delta between two reports is
+    only readable if everything that is not a measurement stays put.
+
+    The graph half is the orchestrator's live gate; what is checkable offline is
+    that nothing in ``RunMeta`` moves run-to-run except the fields that describe
+    *when* and *where*, ``population`` included.
+    """
+    import core as core_module
+    from utils.neo4j import Neo4jConnection
+
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query = MagicMock(return_value=[(7,) * 11])
+    monkeypatch.setattr(core_module, "Neo4jConnection", lambda **kwargs: connection)
+    monkeypatch.setattr(sys, "argv", ["bhqc"])
+    analyzer = core_module.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    with contextlib.redirect_stdout(io.StringIO()):
+        analyzer.print_stats()
+
+    def snapshot() -> dict:
+        meta = main._build_run_meta(_args(password=None), time.time())
+        summary = analyzer.summary_data(meta=meta)
+        assert summary.meta is not None
+        return summary.meta.as_dict()
+
+    first, second = snapshot(), snapshot()
+    moved = {k for k in first if first[k] != second[k]}
+
+    assert first["population"]["users_all"] == 7
+    assert moved <= {"started_at", "finished_at", "duration_seconds"}

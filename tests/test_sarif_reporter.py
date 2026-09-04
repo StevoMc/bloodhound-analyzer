@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from queries import all_queries
 from utils.findings import (
     FINGERPRINT_SCHEME,
     Finding,
@@ -76,8 +77,9 @@ def test_output_parses_and_has_version_and_schema(tmp_path):
     assert len(doc["runs"]) == 1
     driver = doc["runs"][0]["tool"]["driver"]
     assert driver["name"] == "bhqc"
-    # No findings -> no rules, no results, but the run is still well-formed.
-    assert driver["rules"] == []
+    # No findings -> no results. The RULES stay: they describe the tool, not
+    # the run (see test_every_registered_query_gets_a_rule below).
+    assert [r["id"] for r in driver["rules"]] == list(all_queries())
     assert doc["runs"][0]["results"] == []
 
 
@@ -98,18 +100,99 @@ def test_driver_version_absent_without_meta(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_rules_derived_from_distinct_query_names(tmp_path):
+def test_every_registered_query_gets_a_rule_even_when_it_found_nothing(tmp_path):
+    """Wave F, F1b. ``rules`` used to list only the queries that PRODUCED a
+    finding, so it shrank as the estate got cleaner and was empty on a clean
+    run.
+
+    A code-scanning dashboard reads ``rules`` as "the checks this tool has", so
+    it could not tell *this check ran and found nothing* from *this check does
+    not exist* — the same false-clean shape the exit-3 contract refuses, in a
+    different costume. Asserted against the registry itself and never a literal
+    count: the registry moves every wave (and ``--plugins`` adds to it at
+    runtime), so a number here would be a doc-drift bug waiting to happen.
+    """
     a1 = Finding(query="missing_laps", severity="critical", title="A", source="H1")
     a2 = Finding(query="missing_laps", severity="critical", title="B", source="H2")
     b1 = Finding(query="protected_users", severity="info", title="C", source="U1")
     doc = _write(tmp_path, _summary(a1, a2, b1))
     rules = doc["runs"][0]["tool"]["driver"]["rules"]
-    assert [r["id"] for r in rules] == ["missing_laps", "protected_users"]
-    assert rules[0]["shortDescription"]["text"] == "missing_laps"
-    # ruleIndex on each result points at the matching rule.
-    results = doc["runs"][0]["results"]
-    for res in results:
+    registry = all_queries()
+
+    assert [r["id"] for r in rules] == list(registry)
+    assert len(rules) == len(registry)
+    # The description is the query class's own title, not the bare name.
+    by_id = {r["id"]: r for r in rules}
+    assert by_id["missing_laps"]["shortDescription"]["text"] == registry["missing_laps"].title
+    # ruleIndex on each result still points at the matching rule.
+    for res in doc["runs"][0]["results"]:
         assert rules[res["ruleIndex"]]["id"] == res["ruleId"]
+
+
+def test_a_rule_says_whether_its_query_actually_ran(tmp_path):
+    """The other half of the honesty. An empty rule means "clean" only if the
+    query ran; one dropped by ``--only``/``--skip``, or a heavy query without
+    ``--heavy``, was never looked at — and a bare empty rule would read as a
+    clean check, which is the defect this item is about."""
+    doc = _write(
+        tmp_path,
+        _summary(Finding(query="missing_laps", severity="critical", title="A", source="H1")),
+    )
+    by_id = {r["id"]: r for r in doc["runs"][0]["tool"]["driver"]["rules"]}
+
+    assert by_id["missing_laps"]["properties"]["attempted"] is True
+    assert by_id["protected_users"]["properties"]["attempted"] is False
+    assert all(r["properties"]["registered"] for r in by_id.values())
+
+
+def test_a_rule_the_run_reached_but_produced_no_row_for_still_says_it_ran(tmp_path):
+    """``attempted`` is read from the run's own attempt record, not from the
+    counts table, because the two disagree.
+
+    ``core._iter_query_counts`` deliberately omits ``stats`` — it is printed
+    separately — so a rule derived from ``report.queries`` said ``stats`` was
+    never attempted on every run in which it had just run. The end-to-end proof
+    is in ``tests/test_core.py``; this pins the reporter's own precedence, that
+    a query named only by ``meta.attempted`` still reports ``True``.
+    """
+    summary = _summary(
+        Finding(query="missing_laps", severity="critical", title="A", source="H1"),
+        meta=RunMeta(attempted=("missing_laps", "stats")),
+    )
+    by_id = {r["id"]: r for r in _write(tmp_path, summary)["runs"][0]["tool"]["driver"]["rules"]}
+
+    assert by_id["stats"]["properties"]["attempted"] is True
+    assert by_id["missing_laps"]["properties"]["attempted"] is True
+    assert by_id["protected_users"]["properties"]["attempted"] is False
+
+
+def test_a_rule_says_whether_its_query_failed(tmp_path):
+    """A query that ran and FAILED also has no results, so ``attempted: True``
+    alone reads identically to "ran and found nothing".
+
+    ``executionSuccessful`` and the notifications carry it, but both are
+    run-level: a dashboard filtering per rule could not tell the two apart, and
+    "this check is clean" is exactly the claim a failed check may not make.
+    """
+    doc = _write(tmp_path, _partial(QueryError("dcsync", "timeout", "server aborted")))
+    by_id = {r["id"]: r for r in doc["runs"][0]["tool"]["driver"]["rules"]}
+
+    assert by_id["dcsync"]["properties"]["failed"] is True
+    assert by_id["dcsync"]["properties"]["attempted"] is True
+    assert by_id["acl_analysis"]["properties"]["failed"] is False
+    assert [r["id"] for r in by_id.values() if r["properties"]["failed"]] == ["dcsync"]
+
+
+def test_a_finding_from_outside_the_registry_still_resolves_its_rule_index(tmp_path):
+    """A library caller can hand the writer a summary naming a query no
+    registry holds. ``ruleIndex`` must still resolve, or the log is invalid."""
+    doc = _write(tmp_path, _summary(Finding(query="not_registered", severity="info", title="X")))
+    rules = doc["runs"][0]["tool"]["driver"]["rules"]
+    (result,) = doc["runs"][0]["results"]
+
+    assert rules[result["ruleIndex"]]["id"] == "not_registered"
+    assert rules[-1]["properties"]["registered"] is False
+    assert len(rules) == len(all_queries()) + 1
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +243,23 @@ def test_ruleid_is_query_and_fingerprint_carried(tmp_path):
     # empty on 14 detections, and a hardcoded literal here would have let the
     # SARIF key and the baseline loader's demand drift apart.
     assert FINGERPRINT_SCHEME == "bhqcFingerprint/v2"
+
+
+def test_the_reporter_docstring_names_the_key_it_actually_emits():
+    """The scheme moved to v2 and the class docstring kept saying v1.
+
+    It was edited three lines above the stale sentence in the same wave, which
+    is how the miss happened: prose beside code is the one place a constant
+    cannot keep itself honest. Pinned to ``FINGERPRINT_SCHEME`` so the next bump
+    fails here rather than shipping a docstring that names a key no report
+    carries.
+    """
+    from utils.reporters.sarif_reporter import SarifReporter
+
+    doc = SarifReporter.__doc__ or ""
+    assert FINGERPRINT_SCHEME in doc, doc
+    stale = {"bhqcFingerprint/v1"} - {FINGERPRINT_SCHEME}
+    assert not [name for name in stale if name in doc]
 
 
 def test_message_text_joins_title_and_detail(tmp_path):

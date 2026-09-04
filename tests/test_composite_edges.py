@@ -117,6 +117,20 @@ def test_a_golden_cert_edge_becomes_a_high_finding() -> None:
     assert "CORP-CA01" in stdout
 
 
+def test_the_golden_cert_screen_line_says_high_not_critical() -> None:
+    """Wave F, F8a. The label constant was ``"[!] CRITICAL ADCS golden
+    certificate"`` while every report filed the finding ``high`` — the screen
+    told an operator to act on something ``--fail-on critical`` exits 0 over.
+    Tier word and recorded tier now come from the one ``SEVERITY`` attribute."""
+    _, findings, stdout = run(ADCSGoldenCertQuery, [GOLDEN_ROW])
+
+    (finding,) = findings
+    assert f"[!] {finding.severity.upper()} ADCS golden certificate" in stdout
+    assert "CRITICAL" not in stdout
+    # The structured title is unmoved by the new chrome, so the fingerprint is.
+    assert finding.title == "ADCS golden certificate"
+
+
 def test_the_finding_identity_is_keyed_on_both_objectids() -> None:
     """One CA trusted by two domains is two findings, and a renamed CA is still
     the same finding. The single ``objectid`` key would have MERGED the two

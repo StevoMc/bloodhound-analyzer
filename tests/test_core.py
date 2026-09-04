@@ -1,6 +1,7 @@
 """Tests for core.BloodHoundAnalyzer (orchestration via the registry)."""
 
 import contextlib
+import io
 import logging
 from unittest.mock import MagicMock
 
@@ -2067,3 +2068,109 @@ def test_zero_finding_rows_stay_off_the_terminal_tier_table(fake_connection, mon
     out = capsys.readouterr().out
     assert "[+] No findings recorded." in out
     assert "finding(s)" not in out
+
+
+# ---------------------------------------------------------------------------
+# An interrupted sweep is an incomplete sweep (wave F, F1a)
+# ---------------------------------------------------------------------------
+
+
+def test_an_interrupt_unwinds_the_query_loop_rather_than_being_contained(
+    fake_connection, monkeypatch
+):
+    """``_run_one``'s ``except Exception`` must not swallow a Ctrl-C.
+
+    Containing it would run every remaining query against an operator who has
+    asked to stop. The unwind is the behaviour; ``record_interrupt`` is how the
+    caller writes it down afterwards.
+    """
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    plan = analyzer._plan(False, only=None, skip=None)
+    stop_at = plan[1]
+
+    def factory(name):
+        return KeyboardInterrupt if name == stop_at else None
+
+    _stub_executes(analyzer, monkeypatch, factory)
+    with contextlib.redirect_stdout(io.StringIO()), pytest.raises(KeyboardInterrupt):
+        analyzer.run_analysis()
+
+    # It stopped AT the interrupt, and the queries after it never ran.
+    assert analyzer.attempted == plan[:2]
+
+
+def test_record_interrupt_makes_the_run_incomplete_and_names_the_cause(fake_connection):
+    """The findings collected so far are real; the sweep is not an answer.
+
+    Both facts have to reach the report, so the abort travels through the same
+    ``_run_errors`` -> ``errors()`` -> ``complete`` channel every other
+    incompleteness uses — which is what ``main._exit_code_for`` and the SARIF
+    ``executionSuccessful`` field already read.
+    """
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    analyzer.attempted.extend(["dcsync", "laps"])
+    analyzer.sink.record(findings.Finding(query="dcsync", severity="critical", title="DCSYNC"))
+
+    analyzer.record_interrupt()
+
+    report = analyzer.summary_data(meta=findings.RunMeta())
+    assert analyzer.aborted is True
+    (error,) = [e for e in report.errors if e.query == "run_interrupted"]
+    assert error.kind == "interrupted"
+    assert "interrupted by the operator after 2 queries" in error.message
+    assert report.complete is False
+    # The partial evidence survives: an aborted run still reports what it saw.
+    assert [f.title for f in report.findings] == ["DCSYNC"]
+    # ``run_interrupted`` is counted as an attempt as well as a failure, so
+    # "N of M attempted" cannot overcount failures against attempts.
+    assert report.meta is not None
+    assert report.meta.queries_attempted == 3
+    assert report.meta.queries_failed == 1
+
+
+def test_the_interrupt_message_is_singular_for_one_query(fake_connection):
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    analyzer.attempted.append("dcsync")
+    analyzer.record_interrupt()
+    (error,) = analyzer._run_errors
+    assert "after 1 query;" in error.message
+
+
+def test_the_run_meta_names_every_query_the_run_reached_including_stats(
+    fake_connection, monkeypatch, tmp_path
+):
+    """``queries_attempted`` was a COUNT, and a count answers no per-query
+    question.
+
+    ``stats`` is the case that made it visible: ``_iter_query_counts`` skips it
+    (it is printed separately), so it carries no ``summary.queries`` row, so
+    every consumer deriving "did this check run" from that table said ``stats``
+    never ran — on every run, while it had just run. SARIF's
+    ``properties.attempted`` is that consumer, and it is asserted here through
+    the real reporter rather than on the meta alone, because a rule that reads
+    "never looked at" over a check that ran is the false-clean shape the exit-3
+    contract exists to refuse.
+    """
+    import json
+
+    from utils.findings import ReportContext, RunMeta
+    from utils.reporters import SarifReporter
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis(heavy=False)
+    analyzer.print_stats()
+
+    summary = analyzer.summary_data(meta=RunMeta())
+    assert summary.meta is not None
+    assert summary.meta.attempted == tuple(analyzer.attempted)
+    assert "stats" in summary.meta.attempted
+    assert summary.meta.queries_attempted == len(summary.meta.attempted)
+    # ...and it is NOT in the counts table, which is why the count alone lost it.
+    assert "stats" not in {row.query for row in summary.queries}
+
+    SarifReporter().write(summary, ReportContext(out_dir=tmp_path, basename="report"))
+    doc = json.loads((tmp_path / "report.sarif").read_text(encoding="utf-8"))
+    by_id = {r["id"]: r for r in doc["runs"][0]["tool"]["driver"]["rules"]}
+    assert by_id["stats"]["properties"]["attempted"] is True
+    assert by_id["stats"]["properties"]["failed"] is False

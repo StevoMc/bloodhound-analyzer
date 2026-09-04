@@ -509,7 +509,9 @@ def test_d9_no_ad_derived_value_is_ever_interpolated_into_cypher():
 
 def test_db1_debug_echoes_the_query_exactly_once_before_execution(capsys):
     """DB1: covers the ``if self.debug`` true branch, and pins the ordering —
-    an echo *after* execution would not help diagnose a hang."""
+    an echo *after* execution would not help diagnose a hang. On STDERR, not
+    stdout: ``--debug`` is documented as diagnostics on stderr, and stdout is
+    the run's own transcript."""
     order: list[str] = []
     conn = MagicMock(spec=Neo4jConnection)
 
@@ -523,7 +525,9 @@ def test_db1_debug_echoes_the_query_exactly_once_before_execution(capsys):
     body = "MATCH (u:User) RETURN u.name"
     query.run_query(body)
 
-    out = capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    out = captured.err
     assert out.count(body) == 1
     assert order == ["run"]
     assert out.index(body) >= 0 and conn.run_query.call_count == 1
@@ -552,7 +556,7 @@ def test_db3_the_echoed_query_carries_no_control_bytes(mock_neo4j_connection, ca
     query = ConcreteQuery(connection=mock_neo4j_connection, domain_filter="CORP.LOCAL", debug=True)
     body = f"MATCH (u:User{query.domain_filter}) RETURN u.name"
     query.run_query(body)
-    out = capsys.readouterr().out
+    out = capsys.readouterr().err
     assert body in out
     # Strip the colour chrome print_debug wraps around the query itself.
     echoed = re.sub(r"\x1b\[[0-9;]*m", "", out).split("query: ", 1)[1]
