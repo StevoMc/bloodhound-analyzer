@@ -20,6 +20,10 @@ further rules bound what a file can reach:
   while its author believed the opposite.
 * **credentials are refused outright.** A ``password`` key, and a ``bolt`` URL
   with a password in its userinfo, are rejected rather than honoured.
+* **no code execution.** ``plugins`` / ``plugin_dir`` import out-of-tree Python
+  with this process's privileges, so a committed file that could switch them on
+  would be arbitrary code execution authored by anyone who can edit the
+  repository. Both are config-refused and stay command-line only.
 * **nothing that can shrink a detection.** ``tier0`` / ``owned_from_file``
   reclassify principals and would let a repo file move a real attacker off the
   source side of a query; ``domain`` narrows the graph every query sees, and a
@@ -158,10 +162,17 @@ _REFUSED: Mapping[str, str] = {
     "baseline": "the gate-narrowing flags stay command-line only",
     "suppress": "the gate-narrowing flags stay command-line only",
     "fail_on_new": "the gate-narrowing flags stay command-line only",
+    "plugins": "loading out-of-tree code stays command-line only: a committed "
+    "file that could turn plugin loading on would be arbitrary code execution "
+    "authored by anyone who can edit the repository",
+    "plugin_dir": "loading out-of-tree code stays command-line only: a committed "
+    "file that could name a plugin directory would be arbitrary code execution "
+    "authored by anyone who can edit the repository",
     "diff": "an action is not a default",
     "list_domains": "an action is not a default",
     "list_queries": "an action is not a default",
     "show_config": "an action is not a default",
+    "tui": "an action is not a default",
     "output_all": "-oA rewrites --report and --output-dir; set those instead",
     "config": "a config file cannot choose the config file",
     "format": "the legacy --format flag is deprecated",

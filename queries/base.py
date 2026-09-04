@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence, Sized
 from time import perf_counter
@@ -71,6 +72,91 @@ _ROW_CAP_SUFFIX = "\nLIMIT $" + ROW_CAP_PARAM
 # false — the rows never left the server, and no flag can print what was never
 # fetched. Its own kind keeps the two apart in every reporter.
 ROW_CAP_FAILURE_KIND = "capped"
+
+# ---------------------------------------------------------------------------
+# Runtime statement lint
+#
+# Every other cost and injection guard in this tree is a file-glob sweep over
+# ``queries/*.py`` (D9's interpolation sweep, the bare-flag detector, the
+# ``UNION``/row-cap pins). None of them can see a ``--plugins`` module's source,
+# because that source is not in the tree. This one runs on the string that is
+# about to be sent, so it covers a plugin and a built-in identically — and the
+# built-ins are the reason it can be trusted at all: the sweep in
+# ``tests/test_statement_lint.py`` runs it over every statement all 25
+# registered queries send (harvested by ``every_registered_statement`` in
+# ``tests/test_queries_cypher_contract.py``), so a rule that would break a
+# shipped detection cannot ship.
+#
+# It is a COST guard, not a sandbox. A plugin can still send any Cypher it
+# likes; what the server enforces (wave A's read-only session) is a separate
+# and much stronger control.
+#
+# Two constructs are refused:
+#   allShortestPaths — measured on the reference forest, five sites cost 25.9 s
+#     of a 26.06 s run because the call enumerates the full node-pair cartesian
+#     (1,855,920 pairs, ~5.55M db_hits per statement) before it searches. The
+#     rewrite to a bounded var-length path returned byte-identical findings in
+#     0.158 s. Singular ``shortestPath`` is NOT refused: it searches one path
+#     per pair rather than all of them, and it was never the measured cost.
+#   an UNTYPED variable-length walk (``-[*1..3]->``, ``-[r*]->``) — expands over
+#     every relationship type in the graph. A TYPED walk is not this cost class
+#     and is deliberately allowed whether or not it is bounded: all 27
+#     var-length patterns this tree ships are typed, ``[:MemberOf*1..]``
+#     included, and a lint that refused them would be the regression.
+_ALL_SHORTEST_PATHS_RE = re.compile(r"\ballShortestPaths\s*\(", re.IGNORECASE)
+# A relationship detail is the only bracket a Cypher pattern arrow introduces,
+# so anchoring on the arrow keeps an ordinary list literal that happens to hold
+# a ``*`` (``WHERE n.name IN ['*']``) out of the sweep. The check is textual —
+# it reads a statement, not a parse tree — so a ``*`` inside a string literal in
+# a relationship-shaped position would be refused; that direction is safe, loud
+# and rewritable, which is the direction a lint should err in.
+# ``[^\[\]]*`` and not ``[^\]]*``: every ``-`` starts a match attempt, and a
+# body that may cross a ``[`` rescans to the next ``]`` from each one. Measured
+# on ``"-[" * (n/2)``: 0.069 s at n=10k, 1.09 s at 40k, 6.93 s at 100k, against
+# 0.0001/0.0005/0.0013 s here — quadratic against linear. Not reachable from a
+# built-in (their statements are module constants), so it bites exactly the
+# plugin building Cypher out of AD text that this lint exists for. Verified
+# identical ``findall`` output over every ``queries/*.py`` and ``utils/*.py``
+# source and over the pattern shapes this tree ships.
+_RELATIONSHIP_DETAIL_RE = re.compile(r"(?:<-|-)\s*\[([^\[\]]*)\]")
+
+#: Failure kind for a statement this lint refused to send. Its own kind, not
+#: ``statement`` (a server-side rejection) and not ``capped``: nothing was sent
+#: at all, so the run is blind for a reason no server can report.
+STATEMENT_LINT_FAILURE_KIND = "lint"
+
+
+def _lint_statement(query: str) -> str | None:
+    """Why ``query`` may not be sent, or ``None`` when it may.
+
+    The message never quotes the statement. A plugin's Cypher may be built from
+    AD data — the D9 sweep that forbids that for built-ins cannot reach a
+    plugin — and this message travels to a terminal, where an object name is
+    hostile input. ``--debug`` echoes the statement itself for whoever needs it.
+    """
+    if _ALL_SHORTEST_PATHS_RE.search(query):
+        return (
+            "refused before sending: allShortestPaths() enumerates the full "
+            "node-pair cartesian before it searches (measured: 25.9 s of a "
+            "26.06 s run across five sites). Use a bounded typed var-length "
+            "path instead, e.g. -[:MemberOf|AdminTo*1..3]->"
+        )
+    for detail in _RELATIONSHIP_DETAIL_RE.findall(query):
+        # Only up to the first ``{``. Cypher fixes the order inside a
+        # relationship detail — variable, type, range, property map — so nothing
+        # past that brace can be a type, and testing the whole detail let
+        # ``-[r*1..3 {x:1}]->`` borrow the map's colon and pass as "typed": a
+        # valid untyped walk, exactly the cost class this rule names. Splitting
+        # rather than stripping the map, because a strip has to guess at nesting
+        # and ``-[r*1..3 {a:{b:1}}]->`` walks around a single-level one.
+        walk = detail.split("{", 1)[0]
+        if "*" in walk and ":" not in walk:
+            return (
+                "refused before sending: an untyped variable-length walk "
+                "(-[*..]-) expands over every relationship type in the graph. "
+                "Name the edge types, e.g. -[:MemberOf*1..3]->"
+            )
+    return None
 
 
 def _row_cap_message(cap: int) -> str:
@@ -356,7 +442,9 @@ class BaseQuery(ABC):
             nothing, or rejected this one statement (``utils.neo4j`` contains
             that case so one bad query cannot abort a 17-query run). A contained
             rejection still lands in :attr:`failures` under the ``"statement"``
-            kind, so an empty list never has to stand for both outcomes. Under
+            kind, so an empty list never has to stand for both outcomes. A
+            statement :func:`_lint_statement` refused is never sent at all and
+            lands there under ``"lint"``, for the same reason. Under
             ``--row-cap N`` the list is at most ``N`` long, and a list that was
             cut short always carries a ``capped`` entry in :attr:`failures` —
             the run is then incomplete, never quietly short.
@@ -385,6 +473,19 @@ class BaseQuery(ABC):
         if self.debug:
             print_debug(query)
         logger.debug("Executing query: %s...", query[:100])
+
+        # Linted on the FINAL text, after the row-cap suffix and after the debug
+        # echo, so ``--debug`` still shows the operator the statement that was
+        # refused. Recorded and returned rather than raised: one bad statement
+        # must not abort a 25-query run any more than a server-side rejection
+        # does. The failure reaches ``core.errors()`` -> ``complete=False`` ->
+        # exit 3, which is the blindness contract — the statement did not run,
+        # so this run did not look, and that outranks every --fail-on value.
+        refusal = _lint_statement(query)
+        if refusal is not None:
+            self.failures.append((STATEMENT_LINT_FAILURE_KIND, refusal))
+            logger.error("Statement refused by the query lint: %s", refusal)
+            return []
 
         # Timed in the ``finally`` so a raising statement still books its DB
         # time — the statement worth attributing is usually the one that timed

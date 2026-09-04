@@ -44,10 +44,10 @@ typecheck: ## Static type-check with mypy
 	$(UV) run mypy .
 
 typecheck-strict: ## Re-check the prod surface at --strict, independent of pyproject strict=true
-	$(UV) run mypy --strict cli.py core.py main.py queries utils
+	$(UV) run mypy --strict api.py cli.py core.py main.py queries utils
 
 complexity: ## Enforce cyclomatic-complexity ranks on the prod surface
-	$(UV) run xenon --max-absolute C --max-modules B --max-average A cli.py core.py main.py queries utils
+	$(UV) run xenon --max-absolute C --max-modules B --max-average A api.py cli.py core.py main.py queries utils
 
 check: lint fmt-check typecheck typecheck-strict complexity cov ## Run every quality gate
 

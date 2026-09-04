@@ -15,6 +15,18 @@ if TYPE_CHECKING:
     from queries.base import BaseQuery
 
 
+class DuplicateQueryNameError(ValueError):
+    """A second registration under a name the registry already holds.
+
+    A ``ValueError`` subclass, so every existing caller and test that expects
+    the plain refusal is unaffected. It exists so ``queries.plugins`` can turn
+    *this one* refusal into an actionable message naming the plugin file,
+    without matching on message text: a plugin shadowing a built-in would
+    silently disable a real detection, which is the one registry failure whose
+    cause an operator cannot guess from a traceback.
+    """
+
+
 _REGISTRY: dict[str, type[BaseQuery]] = {}
 # Names in the order they should be presented when running the full
 # analysis. Critical-severity queries are listed first so they always
@@ -42,8 +54,9 @@ def register_query(
         TypeError: If the decorated object is not a ``BaseQuery`` subclass.
             ``core`` instantiates every registered class in a dict
             comprehension, so one bad entry loses all nineteen queries.
-        ValueError: On a duplicate ``name``, a missing class-level ``title``,
-            or ``critical`` and ``heavy`` together.
+        ValueError: On a missing class-level ``title``, or ``critical`` and
+            ``heavy`` together. A duplicate ``name`` raises the
+            :class:`DuplicateQueryNameError` subclass of it.
     """
 
     def decorator(cls: type[BaseQuery]) -> type[BaseQuery]:
@@ -61,7 +74,7 @@ def register_query(
             # consulted, so a query flagged both would ignore --heavy entirely.
             raise ValueError(f"Query {name!r} cannot be both critical and heavy")
         if name in _REGISTRY:
-            raise ValueError(f"Duplicate query registration: {name!r}")
+            raise DuplicateQueryNameError(f"Duplicate query registration: {name!r}")
         _REGISTRY[name] = cls
         if critical:
             _CRITICAL.append(name)

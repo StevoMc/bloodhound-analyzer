@@ -147,21 +147,32 @@ class BloodHoundAnalyzer:
         self.excluded_critical: tuple[str, ...] = ()
         self._run_errors: list[QueryError] = []
         critical_set = set(critical_queries())
-        self.queries: dict[str, BaseQuery] = {
-            name: cls(
-                self.connection,
-                self.domain_filter,
-                self.debug,
-                limit=self.limit,
-                sink=self.sink,
-                query_name=name,
-                severity="critical" if name in critical_set else "info",
-                tier0_sids=tier0_sids,
-                owned_sids=owned_sids,
-                row_cap=row_cap,
-            )
-            for name, cls in all_queries().items()
-        }
+        try:
+            self.queries: dict[str, BaseQuery] = {
+                name: cls(
+                    self.connection,
+                    self.domain_filter,
+                    self.debug,
+                    limit=self.limit,
+                    sink=self.sink,
+                    query_name=name,
+                    severity="critical" if name in critical_set else "info",
+                    tier0_sids=tier0_sids,
+                    owned_sids=owned_sids,
+                    row_cap=row_cap,
+                )
+                for name, cls in all_queries().items()
+            }
+        except BaseException:
+            # The one step after the driver opens that can raise: a query's own
+            # __init__, which is where the domain-filter allow-list runs. A
+            # constructor that raises hands its caller no object, so nothing
+            # downstream can close the driver — ``api.analyze``'s finally only
+            # ever sees an analyzer it actually received. Measured: one rejected
+            # ``domain`` leaked exactly one driver per call, which is the
+            # accumulation that finally exists to prevent.
+            self.connection.close()
+            raise
 
     # ------------------------------------------------------------------
     _DOMAIN_NAME_QUERY = "MATCH (d:Domain) RETURN d.name ORDER BY d.name ASC"

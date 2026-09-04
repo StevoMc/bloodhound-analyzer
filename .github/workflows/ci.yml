@@ -50,7 +50,7 @@ jobs:
       # that drops either from the Makefile's `check` target cannot silently
       # drop it from CI too; test_project_gates.py pins both of these directly.
       - name: Complexity gate (xenon)
-        run: uv run xenon --max-absolute C --max-modules B --max-average A cli.py core.py main.py queries utils
+        run: uv run xenon --max-absolute C --max-modules B --max-average A api.py cli.py core.py main.py queries utils
 
       - name: Strict-prod type gate (mypy --strict)
-        run: uv run mypy --strict cli.py core.py main.py queries utils
+        run: uv run mypy --strict api.py cli.py core.py main.py queries utils

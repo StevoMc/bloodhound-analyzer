@@ -1,0 +1,41 @@
+# Keep the build context to the shipped surface. Everything below either bloats
+# the image, defeats the layer cache, or is something that must never be baked
+# into an artefact that gets pushed to a registry.
+
+# Local environments and caches — a .venv copied in would shadow the one the
+# build creates, with a different interpreter and different absolute paths.
+.venv/
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# History and tooling.
+.git/
+.github/
+.gauntlet/
+Makefile
+Dockerfile
+.dockerignore
+
+# Not needed at runtime: the image runs the tool, it does not develop it.
+tests/
+docs/
+
+# Credentials and collection output. A BloodHound zip or a .env in the build
+# context ends up in an image layer, and a layer survives every later `rm`.
+.env
+*.env
+*.log
+*.zip
+*_computers.json
+*_users.json
+*_groups.json
+bh-report-*/
+report*.json

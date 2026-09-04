@@ -20,6 +20,7 @@ from typing import Any
 from cli import __version__ as _CLI_VERSION  # noqa: N812 - a module constant
 from cli import parse_args
 from core import BloodHoundAnalyzer, list_queries
+from queries.plugins import LoadedPlugin, PluginError, load_plugins
 from queries.remediation import remediation_for_queries
 from utils.baseline import (
     Baseline,
@@ -54,6 +55,8 @@ from utils.redaction import RedactingFormatter, redact, register_secret, unregis
 from utils.redaction import sanitize_url as _sanitize_bolt_url
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 from utils.risk import score as risk_score
+from utils.tui.model import TuiError, load_model
+from utils.tui.view import run as run_tui
 
 # Redaction lives in the formatter rather than the call sites so that exception
 # tracebacks — which no call site can pre-sanitise — are scrubbed as well.
@@ -162,7 +165,14 @@ _USER_INPUT_META_FIELDS = frozenset(
 # nothing (the credential is already gone) and would blank whichever of those the
 # password happened to equal. ``_redact_argv`` still applies the by-value pass to
 # every token it did *not* rebuild, so no spelling loses that layer.
-_SANITIZED_META_FIELDS = frozenset({"bolt_url", "argv"})
+# ``plugins`` belongs here rather than with the by-value user-input fields for
+# the reason the tuple sets above do not: the by-value pass rewrites strings
+# only, and each entry pairs a registry name with a --plugin-dir path, which is
+# free-form operator input that can embed the credential exactly as
+# --output-dir can. ``_build_run_meta`` therefore applies ``_strip_secrets`` to
+# every entry as it constructs the field, which is what "sanitized at
+# construction" means for a tuple.
+_SANITIZED_META_FIELDS = frozenset({"bolt_url", "argv", "plugins"})
 # Produced by this process, never by an argument. Nothing here can carry a
 # credential, so nothing here may be rewritten because one looks like it.
 _GENERATED_META_FIELDS = frozenset(
@@ -233,6 +243,7 @@ def _build_run_meta(
         host = ""
     secrets = _resolved_secrets(args)
     overrides = gate.overrides if gate is not None else _Overrides()
+    plugins = gate.plugins if gate is not None else ()
     meta = RunMeta(
         tool_version=_CLI_VERSION,
         started_at=started.isoformat(timespec="seconds"),
@@ -257,6 +268,7 @@ def _build_run_meta(
         owned_sids=overrides.owned.sids[:MAX_META_SIDS],
         row_cap=getattr(args, "row_cap", None),
         config=_config_record(args),
+        plugins=tuple(_strip_secrets(str(p), secrets) for p in plugins),
     )
     return _encodable_meta(_redact_meta(meta, secrets))
 
@@ -339,9 +351,55 @@ class _GateInputs:
     baseline: Baseline | None = None
     suppressed: frozenset[str] = frozenset()
     overrides: _Overrides = dataclasses.field(default_factory=_Overrides)
+    # ``--plugins``' loaded queries. Not loaded here — plugin loading has to
+    # happen above every action, ``--list-queries`` included, so that a listing
+    # answers for the registry this run would actually use. Carried here so the
+    # one thing that *is* the same as the files above (it travels into
+    # ``RunMeta``) needs no second parameter through ``_finalize_run``.
+    plugins: tuple[LoadedPlugin, ...] = ()
 
 
-def _load_gate_inputs(args: argparse.Namespace) -> _GateInputs:
+def _load_plugins(args: argparse.Namespace) -> tuple[LoadedPlugin, ...]:
+    """``--plugins``: import the operator's out-of-tree queries, or abort.
+
+    Runs above every action, ``--list-queries`` included, so that a listing
+    reports the registry the run would actually use rather than the shipped
+    one. Without ``--plugins`` it does nothing at all — not even enumerate the
+    entry-point group, so an installed-but-unwanted distribution cannot join a
+    run by merely being on the machine.
+
+    Scrubbed by value rather than through ``redact()``: this runs above
+    ``main``'s ``register_secret`` calls, which ``--list-queries`` deliberately
+    never reaches, and the refusal quotes a ``--plugin-dir`` path — operator
+    input that can embed the credential exactly as ``--output-dir`` can.
+    """
+    if not getattr(args, "plugins", False):
+        return ()
+    try:
+        return load_plugins(getattr(args, "plugin_dir", None) or ())
+    except PluginError as e:
+        raise SystemExit(_strip_secrets(str(e), _resolved_secrets(args))) from e
+
+
+def _announce_plugins(plugins: Sequence[LoadedPlugin]) -> None:
+    """Name, on the terminal, every query that came from outside this repository.
+
+    Loud for the same reason ``_announce_overrides`` is, only more so: these
+    findings were produced by code this repository never reviewed, and a report
+    that cannot say which code produced it cannot be audited at all. The same
+    list travels into ``RunMeta.plugins`` for the reader who only ever sees
+    ``report.json``.
+    """
+    if not plugins:
+        return
+    print(f"{C.YELLOW}[!] {len(plugins)} out-of-tree queries loaded:{C.RESET}")
+    for plugin in plugins:
+        print(f"{C.YELLOW}    {plugin}{C.RESET}")
+
+
+def _load_gate_inputs(
+    args: argparse.Namespace, plugins: tuple[LoadedPlugin, ...] = ()
+) -> _GateInputs:
     """Read and validate every operator-supplied file, or abort the run.
 
     Never degrades to an empty baseline: "the file could not be read" and
@@ -364,7 +422,9 @@ def _load_gate_inputs(args: argparse.Namespace) -> _GateInputs:
         # unformatted, so no handler's formatter scrubs it later, and the path
         # it quotes is user input that may itself embed the credential.
         raise SystemExit(redact(str(e))) from e
-    return _GateInputs(baseline=baseline, suppressed=suppressed, overrides=overrides)
+    return _GateInputs(
+        baseline=baseline, suppressed=suppressed, overrides=overrides, plugins=plugins
+    )
 
 
 def _load_override(args: argparse.Namespace, dest: str, label: str) -> SidList:
@@ -404,6 +464,23 @@ def _run_diff(args: argparse.Namespace) -> int:
     for line in lines:
         print(line)
     return 0
+
+
+def _run_tui(args: argparse.Namespace) -> int:
+    """``--tui REPORT``: triage a finished report offline and exit.
+
+    Follows ``_run_diff`` exactly: before the password is resolved, before any
+    connection, and before the stdout tee is installed — so ``utils.tui.model``
+    ANSI-strips and width-caps every field it draws itself rather than relying
+    on a redirect that is not there.
+    """
+    try:
+        model = load_model(args.tui)
+    except TuiError as e:
+        # Same seam as _run_diff: SystemExit's message goes to stderr
+        # unformatted, and the path it quotes is user input.
+        raise SystemExit(redact(str(e))) from e
+    return run_tui(model)
 
 
 def _apply_gate_inputs(report: ReportSummary, gate: _GateInputs) -> ReportSummary:
@@ -477,7 +554,7 @@ def _run_analysis_within(
     args: argparse.Namespace,
     *,
     quiet: bool,
-    overrides: _Overrides,
+    gate: _GateInputs,
 ) -> int | BloodHoundAnalyzer:
     """Run banner → connect → analysis → summary inside the capture ``ctx``.
 
@@ -488,12 +565,18 @@ def _run_analysis_within(
     exactly like the rest of the run, and ``quiet`` only documents that the ctx
     already governs suppression here.
     """
+    overrides = gate.overrides
     with ctx:
         print_banner()
 
         if args.debug:
             logging.getLogger().setLevel(logging.DEBUG)
             logger.debug("Debug mode enabled")
+
+        # Inside the capture, beside the override announcement and before the
+        # analyzer prints anything, so the txt transcript records which code
+        # produced the findings that follow it.
+        _announce_plugins(gate.plugins)
 
         analyzer = BloodHoundAnalyzer(
             bolt_url=args.bolt,
@@ -589,6 +672,13 @@ def main() -> int:
         # reflects what the process is actually attached to.
         _configure_colors(args.color, stream=sys.stdout)
 
+        # Above every action on purpose: a plugin that has not been imported is
+        # not in the registry, so --list-queries would otherwise answer for a
+        # different registry than the run it is being used to preview. Offline
+        # and credential-free like the actions below it — but it is the one step
+        # here that executes code the operator supplied, so it is opt-in.
+        plugins = _load_plugins(args)
+
         if args.list_queries:
             # Registry-only and offline: cli.parse_args() never resolved a
             # password for this flag (args.password may still be unset), and
@@ -610,6 +700,13 @@ def main() -> int:
             # connection. cli.parse_args skipped password resolution for it.
             return _run_diff(args)
 
+        if args.tui is not None:
+            # Offline for the same reasons, and reading one file the operator
+            # already has. It draws a full-screen terminal, so it must run
+            # before the stdout tee is installed: the tee would be writing into
+            # a screen curses owns.
+            return _run_tui(args)
+
         # Teach every log handler both resolved credentials — the one the CLI
         # resolved and the one embedded in the bolt URL — before anything can
         # log.
@@ -620,7 +717,7 @@ def main() -> int:
         # After the secrets are registered so redact() can scrub the paths out
         # of a load failure, and before anything connects so a bad baseline
         # costs a start-up error rather than a discarded full run.
-        gate = _load_gate_inputs(args)
+        gate = _load_gate_inputs(args, plugins)
 
         cfg = _RunConfig.from_args(args)
         # Before the log file is opened (its path may sit inside this very
@@ -637,7 +734,7 @@ def main() -> int:
 
         ctx, stdout_sink = _make_stdout_redirect(quiet=cfg.quiet, capture=cfg.capture_for_txt)
 
-        result = _run_analysis_within(ctx, args, quiet=cfg.quiet, overrides=gate.overrides)
+        result = _run_analysis_within(ctx, args, quiet=cfg.quiet, gate=gate)
         if isinstance(result, int):
             # --list-domains short-circuited with its own exit code.
             return result
