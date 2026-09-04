@@ -18,10 +18,26 @@ Queries do not import this module directly. They call
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from threading import Lock
+
+# Names the algorithm behind :attr:`Finding.fingerprint`. It is stamped into v5
+# ``meta`` and into SARIF's ``partialFingerprints`` (where it has been the key
+# since the reporter was written), and ``utils.baseline`` refuses a baseline
+# that names a different one: two runs can only be compared by fingerprint if
+# both computed it the same way, and a silent scheme change would make every
+# finding look new.
+FINGERPRINT_SCHEME = "bhqcFingerprint/v1"
+
+# What a fingerprint is allowed to look like when it arrives from a file rather
+# than from :attr:`Finding.fingerprint`. Anchored with ``fullmatch`` at every
+# call site: a baseline is attacker-influenced input, and "../../etc/passwd" or
+# a 4 MB string must never be carried around as an identity.
+FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -151,8 +167,12 @@ class FindingSink:
 # and ``db_rows``, and ``summary.queries`` now enumerates EVERY attempted
 # query (zero-finding rows included, count 0) instead of only queries with
 # findings — a consumer counting rows to mean "queries with hits" would be
-# misled without the version saying the meaning changed.
-SCHEMA_VERSION = 4
+# misled without the version saying the meaning changed. v4 -> v5: ``meta``
+# gained ``fingerprint_scheme``/``baseline``/``suppress``/``fail_on_new``, and
+# the report gained the OPTIONAL analysis blocks ``delta`` and ``suppressed``,
+# emitted only by a run that was given a baseline or a suppression file — a v5
+# consumer must tolerate their absence rather than read it as an error.
+SCHEMA_VERSION = 5
 
 
 # What ``--domain`` selected, as ``core.check_domain_scope`` measured it. Three
@@ -249,6 +269,34 @@ _SEVERITY_RANK: dict[str, int] = {tier: i for i, tier in enumerate(SEVERITY_ORDE
 _SEVERITY_RANK_UNKNOWN = len(SEVERITY_ORDER)
 
 
+def severity_rank(tier: str) -> int:
+    """Rank of ``tier`` in :data:`SEVERITY_ORDER`; an unknown tier ranks last."""
+    return _SEVERITY_RANK.get(tier, _SEVERITY_RANK_UNKNOWN)
+
+
+def severity_tier(value: str) -> str:
+    """``value`` when it names a real tier, else ``info`` — never a worse one.
+
+    The same demotion :meth:`ReportSummary.from_counts` applies to a garbled
+    severity, exposed so the baseline comparison and the gate totals cannot
+    disagree with the report about which bucket a finding is in.
+    """
+    return value if value in _SEVERITY_RANK else "info"
+
+
+def count_at_or_above(totals: Mapping[str, int], tier: str) -> int:
+    """How many of ``totals`` sit at ``tier`` or a more-severe one.
+
+    A free function over a plain mapping so the ``--fail-on`` ladder can be
+    evaluated over the run's own severity totals *or* over the narrowed
+    ``--fail-on-new`` / ``--suppress`` totals with one implementation. The
+    :meth:`ReportSummary.count_at_or_above` method keeps its signature and
+    delegates here.
+    """
+    threshold = severity_rank(tier)
+    return sum(n for name, n in totals.items() if severity_rank(name) <= threshold)
+
+
 def _finding_sort_key(f: Finding) -> tuple[int, str, str, str, str]:
     """Stable ordering: severity → query → title → source → target."""
     return (
@@ -258,6 +306,168 @@ def _finding_sort_key(f: Finding) -> tuple[int, str, str, str, str]:
         f.source or "",
         f.target or "",
     )
+
+
+# ---------------------------------------------------------------------------
+# Baseline comparison model
+# ---------------------------------------------------------------------------
+
+# The three states a baseline comparison can put a *current* finding in. There
+# is deliberately no "fixed" state here: a fixed finding is not in this run at
+# all, so it is carried as a :class:`BaselineEntry`, never as a Finding.
+BASELINE_NEW = "new"
+BASELINE_ESCALATED = "escalated"
+BASELINE_UNCHANGED = "unchanged"
+
+# Why a delta is not fully trustworthy. Slugs, not prose, so a consumer groups
+# on them; the wording lives in ``_DELTA_WARNING_PROSE`` below and is a constant
+# of this process, never interpolated AD data.
+DELTA_BASELINE_INCOMPLETE = "baseline_incomplete"
+DELTA_SCOPE_MISMATCH = "baseline_scope_mismatch"
+DELTA_HOST_MISMATCH = "baseline_host_mismatch"
+
+_DELTA_WARNING_PROSE: dict[str, str] = {
+    DELTA_BASELINE_INCOMPLETE: (
+        "the baseline was recorded by an incomplete run, so its findings are a "
+        "floor rather than a full picture of that scan."
+    ),
+    DELTA_SCOPE_MISMATCH: (
+        "this run looked at a narrower slice than the baseline did (its --domain, "
+        "--only/--skip selection or --heavy setting differ), so the two are not "
+        "measuring the same thing."
+    ),
+    DELTA_HOST_MISMATCH: (
+        "the baseline was produced on a different host, so it may describe a "
+        "different database entirely."
+    ),
+}
+
+# Why ``fixed`` is empty even though findings disappeared. A narrower run that
+# claimed a remediation it never checked for is the worst output this feature
+# could produce, so the list is withheld and the reason is stated instead.
+FIXED_WITHHELD_NOTE = (
+    "fixed is withheld: this run did not look at everything the baseline did, so a "
+    "finding that is absent here may simply never have been checked."
+)
+
+# Warnings that make ``fixed`` unsafe to report at all (as opposed to merely
+# worth flagging). A host mismatch is not one: the same scope run from a second
+# workstation against the same database still checked everything.
+_WITHHOLDING_WARNINGS = frozenset({DELTA_BASELINE_INCOMPLETE, DELTA_SCOPE_MISMATCH})
+
+# How many remediated findings the human formats name before summarising the
+# tail. A first run against a cleaned-up domain can fix thousands; the count is
+# always exact, the list is a preview.
+DELTA_FIXED_PREVIEW = 25
+
+
+def delta_withholds_fixed(warnings: Iterable[str]) -> bool:
+    """True when ``warnings`` make the ``fixed`` list unsafe to report at all."""
+    return bool(_WITHHOLDING_WARNINGS.intersection(warnings))
+
+
+def delta_warning_prose(slug: str) -> str:
+    """The one sentence every format states for a delta warning ``slug``.
+
+    An unrecognised slug renders as itself rather than raising: one
+    unexplainable warning must not cost the whole report.
+    """
+    return _DELTA_WARNING_PROSE.get(slug, slug)
+
+
+@dataclass(frozen=True)
+class BaselineEntry:
+    """One finding as a *baseline file* recorded it.
+
+    Deliberately not a :class:`Finding`. Rebuilding one would recompute
+    :attr:`Finding.fingerprint` from fields the baseline may have dropped
+    (``extra`` is omitted when empty, and is attacker-shaped when it is not),
+    so the recomputed identity would disagree with the stored one — and the
+    stored one is the only thing the comparison is allowed to trust. Every text
+    field is length-capped by the loader before it gets here.
+    """
+
+    fingerprint: str
+    severity: str
+    query: str = ""
+    title: str = ""
+    source: str = ""
+    target: str = ""
+    domain: str = ""
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "fingerprint": self.fingerprint,
+            "severity": self.severity,
+            "query": self.query,
+            "title": self.title,
+            "source": self.source,
+            "target": self.target,
+            "domain": self.domain,
+        }
+
+
+@dataclass(frozen=True)
+class Delta:
+    """What changed between a baseline and this run, keyed on fingerprint.
+
+    ``escalated`` exists because **severity is not in the fingerprint basis**: a
+    finding that was ``info`` in the baseline and is ``critical`` now has the
+    same fingerprint, so "new means absent from the baseline" alone would gate
+    that escalation as clean. :attr:`gated` is therefore ``new | escalated``,
+    and that is what ``--fail-on-new`` evaluates.
+    """
+
+    new: tuple[str, ...] = ()
+    escalated: tuple[str, ...] = ()
+    persisting: tuple[str, ...] = ()
+    fixed: tuple[BaselineEntry, ...] = ()
+    fixed_withheld: bool = False
+    warnings: tuple[str, ...] = ()
+    baseline_path: str = ""
+    baseline_total: int = 0
+
+    @property
+    def gated(self) -> frozenset[str]:
+        """The fingerprints ``--fail-on-new`` treats as new."""
+        return frozenset(self.new) | frozenset(self.escalated)
+
+    @cached_property
+    def _state_index(self) -> dict[str, str]:
+        # Built once: every reporter asks this per finding, and a linear scan
+        # per question is quadratic on a 100k-finding run.
+        index = dict.fromkeys(self.persisting, BASELINE_UNCHANGED)
+        index.update(dict.fromkeys(self.escalated, BASELINE_ESCALATED))
+        index.update(dict.fromkeys(self.new, BASELINE_NEW))
+        return index
+
+    def state_of(self, fingerprint: str) -> str:
+        """``new``/``escalated``/``unchanged`` for ``fingerprint``, else ``""``."""
+        return self._state_index.get(fingerprint, "")
+
+    def counts(self) -> dict[str, int]:
+        """The four numbers every format renders, most-actionable first."""
+        return {
+            "new": len(self.new),
+            "escalated": len(self.escalated),
+            "persisting": len(self.persisting),
+            "fixed": len(self.fixed),
+        }
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "baseline": self.baseline_path,
+            "baseline_total": self.baseline_total,
+            "counts": self.counts(),
+            "new": list(self.new),
+            "escalated": list(self.escalated),
+            "persisting": list(self.persisting),
+            "fixed": [e.as_dict() for e in self.fixed],
+            "fixed_withheld": self.fixed_withheld,
+            "warnings": [
+                {"kind": slug, "message": delta_warning_prose(slug)} for slug in self.warnings
+            ],
+        }
 
 
 @dataclass(frozen=True)
@@ -372,6 +582,16 @@ class RunMeta:
     # succeeded" is true and "zero findings" is not a clean-domain result, so
     # the two facts travel as two fields rather than as one overloaded one.
     domain_filter_state: str = SCOPE_UNFILTERED
+    # Baseline comparison record (v5). The two paths are free-form user input
+    # and are scrubbed by ``main._redact_meta`` like ``domain_filter`` is;
+    # ``fingerprint_scheme`` is generated here so a consumer — and the baseline
+    # loader of a later run — can tell whether two reports computed identity
+    # the same way. Appended after ``domain_filter_state`` so every existing
+    # positional caller keeps meaning what it meant.
+    baseline: str = ""
+    suppress: str = ""
+    fail_on_new: bool = False
+    fingerprint_scheme: str = FINGERPRINT_SCHEME
 
     @property
     def domain_filter_matched(self) -> bool:
@@ -405,6 +625,10 @@ class RunMeta:
             "truncated": self.truncated,
             "domain_filter_matched": self.domain_filter_matched,
             "domain_filter_state": self.domain_filter_state,
+            "baseline": self.baseline,
+            "suppress": self.suppress,
+            "fail_on_new": self.fail_on_new,
+            "fingerprint_scheme": self.fingerprint_scheme,
         }
 
 
@@ -427,6 +651,13 @@ class ReportSummary:
     high_total: int = 0
     medium_total: int = 0
     low_total: int = 0
+    # v5, both optional and both narrowing the GATE only — every report still
+    # lists every finding. ``delta`` is the baseline comparison; ``suppressed``
+    # is every fingerprint the ``--suppress`` file listed, not only the ones
+    # that matched, so a report can state that suppression was in effect even
+    # when nothing it suppresses is present any more.
+    delta: Delta | None = None
+    suppressed: frozenset[str] = frozenset()
 
     def severity_totals(self) -> dict[str, int]:
         """The five per-tier finding counts, keyed by tier, most-severe first."""
@@ -451,10 +682,73 @@ class ReportSummary:
         aggregate counts — as ``main._exit_code_for``'s tests do — is answered
         the same way a full run is.
         """
-        threshold = _SEVERITY_RANK.get(tier, _SEVERITY_RANK_UNKNOWN)
+        return count_at_or_above(self.severity_totals(), tier)
+
+    def gate_totals(self, *, new_only: bool) -> dict[str, int]:
+        """The per-tier counts ``--fail-on`` is evaluated over.
+
+        Identical to :meth:`severity_totals` unless this run narrowed the gate.
+        ``--suppress`` removes a fingerprint from it; ``--fail-on-new``
+        restricts it to what the baseline did not already carry, where "new"
+        means :attr:`Delta.gated` — absent from the baseline *or* escalated
+        since it, because severity is not part of the fingerprint basis.
+
+        Neither narrows the report: suppressed and unchanged findings are still
+        listed in all six formats, flagged. This is a gate, not a filter.
+        """
+        if not new_only and not self.suppressed:
+            return self.severity_totals()
+        # ``--fail-on-new`` with no delta cannot happen through the CLI (the
+        # parser refuses it without --baseline, and a baseline that fails to
+        # load exits 1), and if it ever did, a gate that silently passed
+        # everything would be the exact false green this feature exists to
+        # prevent. So: no delta means nothing is known to be old.
+        gated = self.delta.gated if (new_only and self.delta is not None) else None
+        totals = dict.fromkeys(SEVERITY_ORDER, 0)
+        for f in self.findings:
+            fingerprint = f.fingerprint
+            if fingerprint in self.suppressed:
+                continue
+            if gated is not None and fingerprint not in gated:
+                continue
+            totals[severity_tier(f.severity)] += 1
+        return totals
+
+    def is_suppressed(self, finding: Finding) -> bool:
+        """True when ``--suppress`` listed this finding's fingerprint."""
+        return finding.fingerprint in self.suppressed
+
+    def baseline_state(self, finding: Finding) -> str:
+        """``new``/``escalated``/``unchanged``, or ``""`` without a baseline."""
+        return self.delta.state_of(finding.fingerprint) if self.delta is not None else ""
+
+    @property
+    def suppressed_total(self) -> int:
+        """Findings in *this* run whose fingerprint the suppress file listed."""
+        return sum(1 for f in self.findings if f.fingerprint in self.suppressed)
+
+    @property
+    def new_suppressed_total(self) -> int:
+        """Suppressed findings that would otherwise have tripped ``--fail-on-new``."""
+        if self.delta is None:
+            return 0
+        gated = self.delta.gated
         return sum(
-            n for name, n in self.severity_totals().items() if _SEVERITY_RANK[name] <= threshold
+            1 for f in self.findings if f.fingerprint in self.suppressed and f.fingerprint in gated
         )
+
+    def suppression_counts(self) -> dict[str, int]:
+        """The three numbers every format renders for ``--suppress``.
+
+        ``listed`` is the size of the file, ``suppressed`` how many of this
+        run's findings it silenced: a file whose fingerprints no longer match
+        anything is stale, and only stating the second number would hide that.
+        """
+        return {
+            "suppressed": self.suppressed_total,
+            "new_suppressed": self.new_suppressed_total,
+            "listed": len(self.suppressed),
+        }
 
     @property
     def complete(self) -> bool:
@@ -604,6 +898,25 @@ class ReportSummary:
             errors=tuple(errors),
         )
 
+    def finding_dicts(self, *, drop_empty: bool = True) -> list[dict[str, object]]:
+        """Every finding as a dict, plus its baseline/suppression flags.
+
+        The two flags are added here rather than in :meth:`Finding.as_dict`
+        because a Finding has no view of the run that compared it. They are
+        added *only* when the run has something to say, so a run without
+        ``--baseline``/``--suppress`` emits byte-identical JSON to v4.
+        """
+        out: list[dict[str, object]] = []
+        for f in self.findings:
+            item = f.as_dict(drop_empty=drop_empty)
+            state = self.baseline_state(f)
+            if state:
+                item["baseline_state"] = state
+            if self.is_suppressed(f):
+                item["suppressed"] = True
+            out.append(item)
+        return out
+
     def as_dict(self, *, drop_empty: bool = True) -> dict[str, object]:
         """Return the on-disk JSON shape (v3)."""
         out: dict[str, object] = {
@@ -618,12 +931,21 @@ class ReportSummary:
                 "total": self.total_findings,
                 "queries": [r.as_dict() for r in self.queries],
             },
-            "findings": [f.as_dict(drop_empty=drop_empty) for f in self.findings],
+            "findings": self.finding_dicts(drop_empty=drop_empty),
             # Never dropped when empty: an absent run_status would read exactly
             # like a complete run to any consumer written against this schema.
             "run_status": self.run_status(),
             "errors": [e.as_dict() for e in self.errors],
         }
+        # v5's two optional analysis blocks, appended after ``errors`` so the
+        # keys a v4 consumer reads keep their position. Omitted entirely when
+        # the run was given no baseline / no suppress file: an empty block
+        # would claim a comparison that never happened. ``run_status()`` gains
+        # no key for the same reason its exact shape is pinned.
+        if self.delta is not None:
+            out["delta"] = self.delta.as_dict()
+        if self.suppressed:
+            out["suppressed"] = self.suppression_counts()
         # Backward-compat top-level keys (older tests/consumers may still
         # read ``critical_total`` / ``info_total`` / ``queries`` directly).
         # ``total`` joins them so a v2 consumer reading only the top level is not
@@ -634,6 +956,23 @@ class ReportSummary:
         out["total"] = self.total_findings
         out["queries"] = [r.as_dict() for r in self.queries]
         return out
+
+
+def finding_marks(report: ReportSummary, finding: Finding) -> tuple[str, ...]:
+    """The baseline/suppression labels one finding carries, in one wording.
+
+    Six formats render this; one function decides it, the same way
+    :func:`scope_prose` owns the scope wording. Suppression wins over novelty:
+    an operator who suppressed a fingerprint has already ruled on it, so the row
+    reads ``suppressed (new)`` rather than announcing a novelty that — by their
+    own instruction — will not trip the gate.
+    """
+    state = report.baseline_state(finding)
+    if report.is_suppressed(finding):
+        if state in (BASELINE_NEW, BASELINE_ESCALATED):
+            return (f"suppressed ({state})",)
+        return ("suppressed",)
+    return (state,) if state else ()
 
 
 @dataclass(frozen=True)

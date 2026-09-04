@@ -24,7 +24,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from utils.findings import Finding, ReportContext, ReportSummary
+from utils.findings import (
+    BASELINE_ESCALATED,
+    BASELINE_NEW,
+    FINGERPRINT_SCHEME,
+    Finding,
+    ReportContext,
+    ReportSummary,
+)
 from utils.reporters.base import Reporter, atomic_write_text
 
 _SARIF_VERSION = "2.1.0"
@@ -33,7 +40,19 @@ _TOOL_NAME = "bhqc"
 # AD findings are not anchored to a file:line; one synthetic artifact stands in
 # for the whole graph so every result still carries a valid physicalLocation.
 _ARTIFACT_URI = "bhqc://active-directory"
-_FINGERPRINT_KEY = "bhqcFingerprint/v1"
+# The partialFingerprints key has always been the scheme name; the constant now
+# lives beside the algorithm it names so the baseline loader, ``meta`` and this
+# key cannot drift apart.
+_FINGERPRINT_KEY = FINGERPRINT_SCHEME
+
+# bhqc's three baseline states onto SARIF's own vocabulary. ``escalated`` maps
+# to ``updated``: the result is the same one SARIF saw last run — the
+# fingerprint is unchanged — but something about it is not.
+_BASELINE_STATES: dict[str, str] = {
+    BASELINE_NEW: "new",
+    BASELINE_ESCALATED: "updated",
+    "unchanged": "unchanged",
+}
 
 
 _SARIF_LEVELS: dict[str, str] = {
@@ -82,7 +101,7 @@ class SarifReporter(Reporter):
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
         rules, rule_index = self._rules(report.findings)
-        results = [self._result(f, rule_index) for f in report.findings]
+        results = [self._result(f, rule_index, report) for f in report.findings]
 
         driver: dict[str, object] = {"name": _TOOL_NAME}
         version = report.meta.tool_version if report.meta else ""
@@ -90,15 +109,43 @@ class SarifReporter(Reporter):
             driver["version"] = version
         driver["rules"] = rules
 
+        run: dict[str, object] = {"tool": {"driver": driver}, "results": results}
+        properties = self._run_properties(report)
+        if properties:
+            run["properties"] = properties
+
         log = {
             "$schema": _SARIF_SCHEMA,
             "version": _SARIF_VERSION,
-            "runs": [{"tool": {"driver": driver}, "results": results}],
+            "runs": [run],
         }
 
         target = ctx.out_dir / f"{ctx.basename or 'report'}.sarif"
         atomic_write_text(target, json.dumps(log, indent=2) + "\n")
         return [target]
+
+    @staticmethod
+    def _run_properties(report: ReportSummary) -> dict[str, object]:
+        """Run-level delta and suppression record, in SARIF's own property bag.
+
+        The per-result ``baselineState``/``suppressions`` fields say what
+        happened to each finding; neither can state that a suppression file
+        matched *nothing*, or that ``fixed`` was withheld, or that the baseline
+        was not comparable. Without this block a stale suppress file and no
+        suppress file at all read identically to a SARIF consumer, and the
+        other five formats already refuse that ambiguity.
+        """
+        properties: dict[str, object] = {}
+        if report.delta is not None:
+            properties["bhqcBaselineDelta"] = {
+                **report.delta.counts(),
+                "baseline_total": report.delta.baseline_total,
+                "fixed_withheld": report.delta.fixed_withheld,
+                "warnings": list(report.delta.warnings),
+            }
+        if report.suppressed:
+            properties["bhqcSuppressed"] = report.suppression_counts()
+        return properties
 
     @staticmethod
     def _rules(findings: tuple[Finding, ...]) -> tuple[list[dict[str, object]], dict[str, int]]:
@@ -112,9 +159,14 @@ class SarifReporter(Reporter):
         return rules, index
 
     @staticmethod
-    def _result(f: Finding, rule_index: dict[str, int]) -> dict[str, object]:
-        """One SARIF result for one finding."""
-        return {
+    def _result(f: Finding, rule_index: dict[str, int], report: ReportSummary) -> dict[str, object]:
+        """One SARIF result for one finding.
+
+        A ``fixed`` baseline entry gets no result at all: it is not in this run,
+        so it has no severity, no principal and no location to carry, and
+        SARIF's ``absent`` state is for a result the tool *did* produce.
+        """
+        result: dict[str, object] = {
             "ruleId": f.query,
             "ruleIndex": rule_index[f.query],
             "level": _level_for(f.severity),
@@ -127,3 +179,13 @@ class SarifReporter(Reporter):
                 }
             ],
         }
+        state = _BASELINE_STATES.get(report.baseline_state(f))
+        if state is not None:
+            result["baselineState"] = state
+        if report.is_suppressed(f):
+            # "external": the decision came from a file the operator maintains,
+            # not from anything in the graph. A SARIF consumer greys the result
+            # out instead of dropping it, which is exactly bhqc's own rule —
+            # suppression narrows the gate, never the evidence.
+            result["suppressions"] = [{"kind": "external"}]
+        return result

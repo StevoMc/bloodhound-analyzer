@@ -31,7 +31,18 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from utils.findings import SCOPE_MATCHED, Finding, ReportContext, ReportSummary, scope_prose
+from utils.findings import (
+    DELTA_FIXED_PREVIEW,
+    FIXED_WITHHELD_NOTE,
+    SCOPE_MATCHED,
+    BaselineEntry,
+    Finding,
+    ReportContext,
+    ReportSummary,
+    delta_warning_prose,
+    finding_marks,
+    scope_prose,
+)
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -343,6 +354,87 @@ def _scope_banner(report: ReportSummary) -> str:
     )
 
 
+def _fixed_section(fixed: tuple[BaselineEntry, ...]) -> str:
+    """Name the remediated findings.
+
+    Every cell is baseline-supplied — it came out of a graph an attacker
+    populates and a file a second party may have edited — so it goes through
+    ``_esc`` exactly like a live finding's does. The rows carry no
+    ``data-finding-key``/``data-sev``, so the filter and Copy-JSON machinery
+    never mistakes a fixed finding for a current one.
+    """
+    if not fixed:
+        return ""
+    rows = "".join(
+        f"<tr><td data-label='Severity'>"
+        f"<span class='sev {_sev_class(e.severity)}'>{_esc(e.severity)}</span></td>"
+        f"<td data-label='Query'><code>{_esc(e.query)}</code></td>"
+        f"<td data-label='Title'>{_esc(e.title)}</td>"
+        f"<td data-label='Source'><code>{_esc(e.source)}</code></td>"
+        f"<td data-label='Target'>{_esc(e.target)}</td></tr>"
+        for e in fixed[:DELTA_FIXED_PREVIEW]
+    )
+    more = (
+        f"<p class='muted-small'>… and {len(fixed) - DELTA_FIXED_PREVIEW} more.</p>"
+        if len(fixed) > DELTA_FIXED_PREVIEW
+        else ""
+    )
+    return (
+        "<section class='panel' aria-labelledby='fixed-h'>"
+        f"<header><h2 id='fixed-h'>Fixed since the baseline</h2>"
+        f"<span class='spacer'></span><small class='muted-small'>{len(fixed)}</small></header>"
+        "<div class='table-wrap body'><table class='findings'>"
+        "<thead><tr><th scope='col'>Severity</th><th scope='col'>Query</th>"
+        "<th scope='col'>Title</th><th scope='col'>Source</th>"
+        "<th scope='col'>Target</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>{more}</div></section>"
+    )
+
+
+def _delta_banner(report: ReportSummary) -> str:
+    """Third banner: what changed since ``--baseline``, and what was suppressed.
+
+    Reuses the run-status classes, and the ``bad`` variant for anything the
+    tool does not trust, so a withheld ``fixed`` list or a suppressed critical
+    is as loud on screen as an outage. Carries no ``data-finding-key``/``<tr>``,
+    so the filter and Copy-JSON machinery never mistakes it for a finding.
+    """
+    delta = report.delta
+    if delta is None and not report.suppressed:
+        return ""
+    out: list[str] = []
+    if delta is not None:
+        counts = delta.counts()
+        out.append(
+            "<section class='run-status run-delta' role='status' aria-label='Baseline delta'>"
+            "<strong>Baseline delta</strong> <span>"
+            f"{counts['new']} new, {counts['escalated']} escalated, "
+            f"{counts['persisting']} persisting, {counts['fixed']} fixed "
+            f"(vs {_esc(delta.baseline_path)}, {delta.baseline_total} finding(s)).</span>"
+            "</section>"
+        )
+        notes = [FIXED_WITHHELD_NOTE] if delta.fixed_withheld else []
+        notes.extend(f"{slug} — {delta_warning_prose(slug)}" for slug in delta.warnings)
+        out.extend(
+            "<section class='run-status run-delta bad' role='status' "
+            f"aria-label='Baseline warning'><strong>Baseline warning</strong> "
+            f"<span>{_esc(note)}</span></section>"
+            for note in notes
+        )
+    if report.suppressed:
+        counts = report.suppression_counts()
+        out.append(
+            "<section class='run-status run-delta bad' role='status' "
+            "aria-label='Suppressed findings'><strong>"
+            f"{counts['suppressed']} finding(s) suppressed</strong> <span>"
+            f"{counts['new_suppressed']} of them new; {counts['listed']} fingerprint(s) listed. "
+            "They are still listed below and excluded from --fail-on only.</span></section>"
+        )
+    if delta is not None:
+        out.append(_fixed_section(delta.fixed))
+    return "".join(out)
+
+
 def _fmt_duration(seconds: float) -> str:
     """Friendly duration: "850 ms", "6.34 s", "1 m 12 s", "1 h 04 m 12 s"."""
     # round(nan) raises ValueError and round(inf) OverflowError, either of
@@ -518,9 +610,14 @@ def _summary_section(report: ReportSummary) -> str:
     )
 
 
-def _findings_section(findings: tuple[Finding, ...]) -> str:
+def _findings_section(report: ReportSummary) -> str:
+    findings = report.findings
     if not findings:
         return ""
+    # The Baseline column exists only for a run that has something to put in
+    # it, so a report without --baseline/--suppress renders exactly as in v4.
+    show_state = report.delta is not None or bool(report.suppressed)
+    state_header = "<th scope='col' class='sortable'>Baseline</th>" if show_state else ""
     parts: list[str] = []
     # Same first-seen grouping as group_by_query, carrying each finding's
     # position in ``findings`` — the index the "Copy JSON" button needs to map
@@ -543,12 +640,20 @@ def _findings_section(findings: tuple[Finding, ...]) -> str:
             fkey = _esc(
                 join_stripped((f.query, f.severity, f.title, f.source, f.target), sep="\x1f")
             )
+            marks = finding_marks(report, f) if show_state else ()
+            state_cell = (
+                f"<td data-label='Baseline' data-sort='{_esc(join_stripped(marks))}'>"
+                f"{_flag_badges(marks)}</td>"
+                if show_state
+                else ""
+            )
             rows.append(
                 f"<tr data-sev='{_esc(f.severity)}' data-search='{blob}' "
                 f"data-finding-key='{fkey}' data-finding-index='{position}'>"
                 f"<td data-label='Severity' data-sort='{_esc(f.severity)}'>"
                 f"<span class='sev {_sev_class(f.severity)}'>"
                 f"{_esc(f.severity)}</span></td>"
+                f"{state_cell}"
                 f"<td data-label='Title' data-sort='{_esc(f.title)}'>"
                 f"{_esc(f.title)}</td>"
                 f"<td data-label='Source' data-sort='{_esc(f.source)}'>"
@@ -579,6 +684,7 @@ def _findings_section(findings: tuple[Finding, ...]) -> str:
             "<table class='sortable findings'>"
             "<thead><tr>"
             "<th scope='col' class='sortable'>Severity</th>"
+            f"{state_header}"
             "<th scope='col' class='sortable'>Title</th>"
             "<th scope='col' class='sortable'>Source</th>"
             "<th scope='col' class='sortable'>Target</th>"
@@ -612,8 +718,12 @@ def _data_payload(report: ReportSummary) -> str:
             "total": report.total_findings,
             "queries": [asdict(r) for r in report.queries],
         },
-        "findings": [f.as_dict(drop_empty=False) for f in report.findings],
+        "findings": report.finding_dicts(drop_empty=False),
     }
+    if report.delta is not None:
+        payload["delta"] = report.delta.as_dict()
+    if report.suppressed:
+        payload["suppressed"] = report.suppression_counts()
     if report.meta is not None:
         payload["meta"] = report.meta.as_dict()
     return _safe_json(payload)
@@ -638,9 +748,10 @@ def _render(report: ReportSummary) -> str:
         "rendered below.</div></noscript>"
         f"{_hero(report)}"
         f"{_status_banner(report)}"
+        f"{_delta_banner(report)}"
         f"{_meta_section(report)}"
         f"{_summary_section(report)}"
-        f"{_findings_section(report.findings)}"
+        f"{_findings_section(report)}"
         "</main>"
         "<div id='toast' class='toast' role='status' aria-live='polite'></div>"
         "<script type='application/json' id='bha-data'>"

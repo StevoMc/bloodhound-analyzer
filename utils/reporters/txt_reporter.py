@@ -4,7 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from utils.findings import Finding, ReportContext, ReportSummary, scope_prose
+from utils.findings import (
+    DELTA_FIXED_PREVIEW,
+    FIXED_WITHHELD_NOTE,
+    BaselineEntry,
+    Finding,
+    ReportContext,
+    ReportSummary,
+    delta_warning_prose,
+    finding_marks,
+    scope_prose,
+)
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -27,9 +37,12 @@ def _one_line(text: str) -> str:
     return flatten_line_breaks(strip_ansi(text))
 
 
-def _format_finding_line(f: Finding) -> str:
+def _format_finding_line(f: Finding, marks: tuple[str, ...] = ()) -> str:
     """Render one finding. Every field here is attacker-controlled AD data."""
     parts = [_one_line(f.title)]
+    # Leading, not trailing: "suppressed" and "new" are the first thing an
+    # operator scanning a diff of two report.txt files needs to see.
+    parts[:0] = [f"[{_one_line(m)}]" for m in marks]
     if f.source:
         parts.append(f"source={_one_line(f.source)}")
     if f.target:
@@ -86,6 +99,61 @@ def _errors_block(report: ReportSummary) -> list[str]:
         f"  ! {_one_line(e.query)} [{_one_line(e.kind)}]: {_one_line(e.message)}"
         for e in report.errors
     )
+    out.append("")
+    return out
+
+
+def _fixed_lines(fixed: tuple[BaselineEntry, ...]) -> list[str]:
+    """Name the remediated findings, not just how many there were.
+
+    Every field is baseline-supplied, i.e. it came out of a graph an attacker
+    populates and a file a second party may have edited, so it goes through
+    ``_one_line`` exactly like a live finding's does. "  ~ " and not "  - ":
+    these rows are not in this run, and a parser reading this file must not
+    mistake a fixed finding for a current one.
+    """
+    if not fixed:
+        return []
+    out = [f"  Fixed since the baseline ({len(fixed)}):"]
+    out.extend(
+        f"  ~ [{_one_line(e.severity)}] {_one_line(e.query)} | {_one_line(e.title)} "
+        f"| source={_one_line(e.source)} | target={_one_line(e.target)}"
+        for e in fixed[:DELTA_FIXED_PREVIEW]
+    )
+    if len(fixed) > DELTA_FIXED_PREVIEW:
+        out.append(f"  ~ ... and {len(fixed) - DELTA_FIXED_PREVIEW} more")
+    return out
+
+
+def _delta_block(report: ReportSummary) -> list[str]:
+    """The baseline delta and the suppression count, when either applies.
+
+    ``_one_line`` on the baseline path for the same reason the scope line uses
+    it: the path is user input this file renders verbatim, and one record here
+    is one line.
+    """
+    delta = report.delta
+    if delta is None and not report.suppressed:
+        return []
+    # Titled for what the block actually holds: --suppress without --baseline
+    # produces no delta at all, and a "Baseline delta" heading over a lone
+    # suppression count claims a comparison that never happened.
+    out = ["Baseline delta" if delta is not None else "Suppressions", "-" * 60]
+    if delta is not None:
+        out.append(f"  {'Baseline':<14} {_one_line(delta.baseline_path)}")
+        out.append(f"  {'Baseline size':<14} {delta.baseline_total} finding(s)")
+        out.extend(f"  {label.capitalize():<14} {n}" for label, n in delta.counts().items())
+        if delta.fixed_withheld:
+            out.append(f"  ! {FIXED_WITHHELD_NOTE}")
+        out.extend(f"  ! {_one_line(s)}: {delta_warning_prose(s)}" for s in delta.warnings)
+        out.extend(_fixed_lines(delta.fixed))
+    if report.suppressed:
+        counts = report.suppression_counts()
+        out.append(
+            f"  {'Suppressed':<14} {counts['suppressed']} finding(s), "
+            f"{counts['new_suppressed']} of them new "
+            f"({counts['listed']} fingerprint(s) listed; excluded from --fail-on only)"
+        )
     out.append("")
     return out
 
@@ -162,6 +230,7 @@ class TxtReporter(Reporter):
             "",
         ]
         lines.extend(_errors_block(report))
+        lines.extend(_delta_block(report))
         lines.extend(_meta_block(report))
         lines.append("Summary")
         lines.append("-" * 60)
@@ -189,5 +258,5 @@ class TxtReporter(Reporter):
                     f"\n[{_one_line(items[0].severity)}] {_one_line(query)} "
                     f"({len(items)} finding(s))"
                 )
-                lines.extend(_format_finding_line(f) for f in items)
+                lines.extend(_format_finding_line(f, finding_marks(report, f)) for f in items)
         return "\n".join(lines) + "\n"

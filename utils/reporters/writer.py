@@ -86,6 +86,13 @@ def _write_meta_sidecar(report: ReportSummary, ctx: ReportContext) -> Path | Non
             "queries_with_findings": sum(1 for r in report.queries if r.count),
         },
     }
+    # v5, and optional for the same reason report.json's are: an empty delta
+    # block would claim a comparison that never happened. A consumer reading
+    # this sidecar instead of the full report must tolerate their absence.
+    if report.delta is not None:
+        payload["delta"] = report.delta.as_dict()
+    if report.suppressed:
+        payload["suppressed"] = report.suppression_counts()
     atomic_write_text(target, json.dumps(json_safe(payload), indent=2, default=str) + "\n")
     return target
 

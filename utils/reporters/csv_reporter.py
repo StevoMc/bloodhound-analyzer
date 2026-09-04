@@ -36,6 +36,12 @@ _FINDING_HEADER = [
     "detail",
     "extra_json",
     "fingerprint",
+    # v5, appended so every existing column keeps its index: what the baseline
+    # said about this fingerprint ("" without --baseline) and whether
+    # --suppress listed it. A suppressed row is still written — the gate is
+    # narrowed, the evidence is not.
+    "baseline_state",
+    "suppressed",
 ]
 
 _SUMMARY_HEADER = [
@@ -85,6 +91,14 @@ _SELECTION_SKIP_SEVERITY = "run_selection_skip"
 # — which omit a dropped zero-count query's row — has an explicit figure to
 # cross-check against and cannot silently undercount.
 _TOTALS_SEVERITY = "run_totals"
+# Same reserved-token idiom for the v5 baseline delta and suppression record,
+# so ``grep '^run_delta,new,0'`` answers "did this run introduce anything?"
+# without parsing JSON. Written only when the run was given the corresponding
+# flag: unlike the scope rows, whose absence would be ambiguous, these two are
+# unambiguously tied to a flag the operator either passed or did not.
+_DELTA_SEVERITY = "run_delta"
+_DELTA_WARNING_SEVERITY = "run_delta_warning"
+_SUPPRESSED_SEVERITY = "run_suppressed"
 _STATUS_KEYS = (
     "complete",
     "truncated",
@@ -118,7 +132,7 @@ def _extra_cell(extra: object) -> str:
         return str(extra)
 
 
-def _finding_row(f: Finding) -> list[str]:
+def _finding_row(f: Finding, report: ReportSummary) -> list[str]:
     return [
         _safe(f.severity),
         _safe(f.query),
@@ -141,6 +155,8 @@ def _finding_row(f: Finding) -> list[str]:
         # but it is derived data flowing through the same escape as every
         # other cell rather than a documented exception to it.
         _safe(f.fingerprint),
+        _safe(report.baseline_state(f)),
+        _safe(int(report.is_suppressed(f))),
     ]
 
 
@@ -151,6 +167,38 @@ def _render_csv(header: list[str], rows: list[list[str]]) -> str:
     writer.writerow(header)
     writer.writerows(rows)
     return buf.getvalue()
+
+
+def _build_delta_rows(report: ReportSummary) -> list[list[str]]:
+    """The v5 ``run_delta`` / ``run_suppressed`` reserved rows, when they apply."""
+    rows: list[list[str]] = []
+    delta = report.delta
+    if delta is not None:
+        rows += [
+            [_DELTA_SEVERITY, key, _safe(count), *_EMPTY_TIER_CELLS]
+            for key, count in delta.counts().items()
+        ]
+        rows.append(
+            [
+                _DELTA_SEVERITY,
+                "fixed_withheld",
+                _safe(int(delta.fixed_withheld)),
+                *_EMPTY_TIER_CELLS,
+            ]
+        )
+        rows.append(
+            [_DELTA_SEVERITY, "baseline_total", _safe(delta.baseline_total), *_EMPTY_TIER_CELLS]
+        )
+        rows += [
+            [_DELTA_WARNING_SEVERITY, _safe(slug), "1", *_EMPTY_TIER_CELLS]
+            for slug in delta.warnings
+        ]
+    if report.suppressed:
+        rows += [
+            [_SUPPRESSED_SEVERITY, key, _safe(count), *_EMPTY_TIER_CELLS]
+            for key, count in report.suppression_counts().items()
+        ]
+    return rows
 
 
 def _build_summary_rows(report: ReportSummary) -> list[list[str]]:
@@ -212,6 +260,7 @@ def _build_summary_rows(report: ReportSummary) -> list[list[str]]:
         for tier, count in report.severity_totals().items()
     ]
     rows.append([_TOTALS_SEVERITY, "total", _safe(report.total_findings), *_EMPTY_TIER_CELLS])
+    rows += _build_delta_rows(report)
     rows += [
         [
             _safe(r.severity),
@@ -267,7 +316,7 @@ def _write_rollup_findings(report: ReportSummary, ctx: ReportContext) -> Path | 
     """Rolled-up ``findings.csv`` — one row per finding across all queries."""
     if not report.findings:
         return None
-    all_rows = [_finding_row(f) for f in report.findings]
+    all_rows = [_finding_row(f, report) for f in report.findings]
     if ctx.basename:
         rollup_path = ctx.out_dir / f"{ctx.basename}-findings.csv"
     else:
@@ -286,7 +335,7 @@ def _write_per_query_findings(report: ReportSummary, ctx: ReportContext) -> list
             target = ctx.out_dir / "findings" / f"{safe_filename(query)}.csv"
         atomic_write_text(
             target,
-            _render_csv(_FINDING_HEADER, [_finding_row(f) for f in items]),
+            _render_csv(_FINDING_HEADER, [_finding_row(f, report) for f in items]),
         )
         written.append(target)
     return written

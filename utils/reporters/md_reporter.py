@@ -5,7 +5,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from utils.findings import SCOPE_MATCHED, Finding, ReportContext, ReportSummary, scope_prose
+from utils.findings import (
+    DELTA_FIXED_PREVIEW,
+    FIXED_WITHHELD_NOTE,
+    SCOPE_MATCHED,
+    BaselineEntry,
+    Finding,
+    ReportContext,
+    ReportSummary,
+    delta_warning_prose,
+    finding_marks,
+    scope_prose,
+)
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -109,6 +120,70 @@ def _scope_block(report: ReportSummary) -> list[str]:
     return ["> [!WARNING]", banner, ""]
 
 
+def _fixed_table(fixed: tuple[BaselineEntry, ...]) -> list[str]:
+    """Name the remediated findings. Every cell is baseline-supplied, so ``_esc``."""
+    if not fixed:
+        return []
+    out = [
+        f"## Fixed since the baseline ({len(fixed)})",
+        "",
+        "| Severity | Query | Title | Source | Target |",
+        "|---|---|---|---|---|",
+    ]
+    out.extend(
+        f"| {_esc(e.severity)} | {_esc(e.query)} | {_esc(e.title)} "
+        f"| {_esc(e.source)} | {_esc(e.target)} |"
+        for e in fixed[:DELTA_FIXED_PREVIEW]
+    )
+    if len(fixed) > DELTA_FIXED_PREVIEW:
+        out.append(f"| | | … and {len(fixed) - DELTA_FIXED_PREVIEW} more | | |")
+    out.append("")
+    return out
+
+
+def _delta_section(report: ReportSummary) -> list[str]:
+    """Baseline delta + suppression banner, above the metadata table.
+
+    A warning is rendered as GitHub's ``[!WARNING]`` callout for the same
+    reason an unmatched scope is: a delta the tool itself does not trust must
+    not read like an ordinary count.
+    """
+    delta = report.delta
+    if delta is None and not report.suppressed:
+        return []
+    out: list[str] = []
+    if delta is not None:
+        counts = delta.counts()
+        out.extend(
+            [
+                f"> **Baseline delta:** {counts['new']} new, {counts['escalated']} escalated, "
+                f"{counts['persisting']} persisting, {counts['fixed']} fixed "
+                f"(vs `{_esc(delta.baseline_path)}`, {delta.baseline_total} finding(s)).",
+                "",
+            ]
+        )
+        if delta.fixed_withheld:
+            out.extend(["> [!WARNING]", f"> {_esc(FIXED_WITHHELD_NOTE)}", ""])
+        for slug in delta.warnings:
+            out.extend(
+                ["> [!WARNING]", f"> **{_esc(slug)}** — {_esc(delta_warning_prose(slug))}", ""]
+            )
+    if report.suppressed:
+        counts = report.suppression_counts()
+        out.extend(
+            [
+                "> [!WARNING]",
+                f"> **{counts['suppressed']} finding(s) suppressed** "
+                f"({counts['new_suppressed']} of them new; {counts['listed']} fingerprint(s) "
+                "listed). They are still listed below; they are excluded from `--fail-on` only.",
+                "",
+            ]
+        )
+    if delta is not None:
+        out.extend(_fixed_table(delta.fixed))
+    return out
+
+
 def _meta_section(report: ReportSummary) -> list[str]:
     if report.meta is None:
         return []
@@ -151,6 +226,7 @@ def _summary_section(report: ReportSummary) -> list[str]:
         "",
     ]
     lines.extend(_status_section(report))
+    lines.extend(_delta_section(report))
     lines.extend(_meta_section(report))
     lines.extend(
         [
@@ -193,24 +269,31 @@ def _extra_cell(extra: object) -> str:
         return str(extra)
 
 
-def _findings_section(findings: tuple[Finding, ...]) -> list[str]:
+def _findings_section(report: ReportSummary) -> list[str]:
+    findings = report.findings
     if not findings:
         return []
+    # The Baseline column exists only for a run that has something to put in
+    # it, so a report without --baseline/--suppress is byte-identical to v4.
+    show_state = report.delta is not None or bool(report.suppressed)
+    head = "| Severity |" + (" Baseline |" if show_state else "")
+    rule = "|---|" + ("---|" if show_state else "")
     lines = ["## Findings", ""]
     for query, items in group_by_query(findings).items():
         severity = items[0].severity
         lines.append(f"### `{_esc(query)}` ({_esc(severity)}) — {len(items)} finding(s)")
         lines.append("")
-        lines.append("| Severity | Title | Source | Target | Domain | Flags | Detail | Extra |")
-        lines.append("|---|---|---|---|---|---|---|---|")
+        lines.append(f"{head} Title | Source | Target | Domain | Flags | Detail | Extra |")
+        lines.append(f"{rule}---|---|---|---|---|---|---|")
         for f in items:
             # Strip each flag *before* joining, as txt and html do. Stripping the
             # joined string let a trailing CSI introducer in one flag consume the
             # ", " separator plus the head of the next one, deleting the OWNED
             # evidence marker from the table while report.json still carried it.
             flags = join_stripped(f.flags)
+            state = f" {_esc(join_stripped(finding_marks(report, f)))} |" if show_state else ""
             lines.append(
-                f"| {_esc(f.severity)} | {_esc(f.title)} | {_esc(f.source)} "
+                f"| {_esc(f.severity)} |{state} {_esc(f.title)} | {_esc(f.source)} "
                 f"| {_esc(f.target)} | {_esc(f.domain)} "
                 f"| {_esc(flags)} | {_esc(f.detail)} "
                 f"| {_esc(_extra_cell(f.extra))} |"
@@ -223,9 +306,7 @@ class MarkdownReporter(Reporter):
     """Render the report as a single Markdown document with tables."""
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
-        lines = (
-            _summary_section(report) + _toc(report.findings) + _findings_section(report.findings)
-        )
+        lines = _summary_section(report) + _toc(report.findings) + _findings_section(report)
         target = ctx.out_dir / f"{ctx.basename or 'report'}.md"
         atomic_write_text(target, "\n".join(lines) + "\n")
         return [target]

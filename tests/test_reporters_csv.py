@@ -105,6 +105,8 @@ def test_csv_injection_prefix_survives_csv_reader_roundtrip(tmp_path: Path):
         "detail",
         "extra_json",
         "fingerprint",
+        "baseline_state",
+        "suppressed",
     ]
     assert len(rows) == 2, "the embedded quote and newline must stay inside one record"
     row = rows[1]
