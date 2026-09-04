@@ -451,3 +451,39 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
 - The proxy stays installed for the life of the process, so it delegates unknown attributes (`.buffer`,
   `.reconfigure`, `.name`) to the real stream and answers `writable()` True; `fallback` is refused by name to
   stop a half-built proxy recursing.
+
+## Baseline files are untrusted input (do not regress) — wave B, `08c8ac0`
+
+- A `--baseline` / `--suppress` file is **as hostile as the AD data**: it is generated from a graph an
+  attacker populates and is typically committed to a shared repo a second party can edit. `utils/baseline.py`
+  therefore: opens then `fstat`s **that descriptor** (never stat-then-open — the window is a symlink swap);
+  opens **`O_NONBLOCK`**, because the `S_ISREG` guard never runs otherwise (a FIFO blocks *inside* `open`);
+  caps bytes and entries; requires a fingerprint to `fullmatch` 64 hex; **drops** a non-`str` field rather
+  than `str()`-ing it; and **never reconstitutes an entry as a `Finding`** — its fingerprint would be
+  recomputed and disagree with the stored one. Every failure raises `BaselineError`, `RecursionError`
+  included (deeply nested JSON is a `RuntimeError`, which escaped the handler and printed a raw traceback).
+- Raw `os.open`/`os.read`/`os.close`, never `os.fdopen`: handing an already-open descriptor to `io` and
+  having *that* raise — which a directory does — leaks it, because `io` only closes what it opened.
+  Measured: 2,000 refused loads leaked 2,000 descriptors.
+- **Lone surrogates must be scrubbed at the trust boundary.** `"\ud800"` is a legal JSON escape inside a
+  valid UTF-8 file, and `surrogateescape` produces the same thing from an argv path with a non-UTF-8 byte.
+  Either one raises `UnicodeEncodeError` part-way through writing the report set. Scrubbed in
+  `utils.baseline.encodable`, applied to loaded fields **and** — via `main._encodable_meta` — to the whole
+  of `RunMeta`. Whole-dataclass is load-bearing: the path lands in `baseline` (a str in
+  `_USER_INPUT_META_FIELDS`) **and** in `argv` (a tuple in `_SANITIZED_META_FIELDS`), so scrubbing either
+  field set alone still crashes. `Finding.fingerprint`'s deliberate `surrogatepass` hashing is a different
+  path and must stay.
+
+## The delta gate cannot manufacture a clean run (do not regress) — wave B, `08c8ac0`
+
+- **Severity is not in the fingerprint basis.** A finding that was `info` in the baseline and is `critical`
+  now carries the **same fingerprint**, so "new = absent from the baseline" would gate a real escalation as
+  clean. It is classified `escalated` and **gates as new**. Verified live: exit 2.
+- `not complete or not scope_matched -> 3` stays **above** every `--fail-on` value including
+  `--fail-on-new`. "Nothing new" is not an answer a run that could not see the graph may give.
+- `--fail-on-new` requires **both** `--baseline` and a `--fail-on` tier — a `parser.error`, never a quiet
+  exit 0. `--suppress` removes findings from the **gate totals only**; they stay in every report flagged
+  `suppressed`, and a file that matches nothing reports `listed` > `suppressed` so risk cannot die quietly.
+- `fixed` is **withheld** when this run looked at less than the baseline did (narrower `--only`/`--skip`,
+  a different domain, an incomplete baseline). A host mismatch alone warns but does **not** withhold — the
+  same scope from another workstation still checked everything.
