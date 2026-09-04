@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from utils.chains import CHAIN_PREVIEW, Chain, chain_prose
 from utils.findings import (
     DELTA_FIXED_PREVIEW,
     FIXED_WITHHELD_NOTE,
@@ -17,6 +18,7 @@ from utils.findings import (
     finding_marks,
     scope_prose,
 )
+from utils.principals import PRINCIPAL_PREVIEW, PrincipalRollup
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -184,6 +186,91 @@ def _delta_section(report: ReportSummary) -> list[str]:
     return out
 
 
+def _chain_ladder(index: int, chain: Chain) -> list[str]:
+    """One numbered chain, then its hops as a nested ordered list.
+
+    Every cell is AD data — a name, an objectid, a relationship type — so every
+    cell goes through ``_esc``. The objectid is shown beside the name because
+    the name is the forgeable half and the stitch was done on the SID.
+    """
+    head = f"{index}. **{_esc(chain.hops[0].source_name or chain.source)}** "
+    head += f"(`{_esc(chain.source)}`) \u2192 Tier-0 in {chain.length} hop(s)"
+    lines = [head]
+    for position, hop in enumerate(chain.hops, start=1):
+        # ``--rel-->`` and not ``-[rel]->``: the bracket-paren run is exactly
+        # what ``_esc`` neutralises in AD data, so spelling the arrow without
+        # brackets keeps the chrome unambiguous next to escaped content.
+        lines.append(
+            f"    {position}. `{_esc(hop.source)}` --{_esc(hop.relation)}--\u2192 "
+            f"`{_esc(hop.target)}` "
+            f"\u2014 {_esc(hop.target_name)} (`{_esc(hop.query)}`)"
+        )
+    return lines
+
+
+def _chains_section(report: ReportSummary) -> list[str]:
+    """The attack paths an operator cannot read off the flat findings table."""
+    chains = report.chains
+    if chains is None or not chains.chains:
+        return []
+    out = [f"## Attack paths ({len(chains.chains)})", ""]
+    if chains.partial:
+        out.extend(["> [!WARNING]", f"> {_esc(chain_prose(chains))}", ""])
+    else:
+        out.extend([f"> {_esc(chain_prose(chains))}", ""])
+    for index, chain in enumerate(chains.chains[:CHAIN_PREVIEW], start=1):
+        out.extend(_chain_ladder(index, chain))
+    if len(chains.chains) > CHAIN_PREVIEW:
+        out.append(
+            f"{CHAIN_PREVIEW + 1}. \u2026 and {len(chains.chains) - CHAIN_PREVIEW} more "
+            "(every chain is in `report.json`)"
+        )
+    out.append("")
+    return out
+
+
+def _principal_rows(principals: tuple[PrincipalRollup, ...]) -> list[str]:
+    return [
+        f"| {_esc(p.max_severity)} | {_esc(p.name)} | `{_esc(p.objectid)}` "
+        f"| {p.findings} | {p.chains} | {'yes' if p.reaches_tier0 else 'no'} "
+        f"| {_esc(join_stripped(p.queries))} |"
+        for p in principals[:PRINCIPAL_PREVIEW]
+    ]
+
+
+def _principals_section(report: ReportSummary) -> list[str]:
+    """ "Fix first": the objects, not the rows, ordered by what they cost."""
+    principals = report.principals
+    if not principals:
+        return []
+    out = [
+        f"## Fix first ({len(principals)} principal(s))",
+        "",
+        "| Severity | Principal | objectid | Findings | Chains | Reaches Tier-0 | Queries |",
+        "|---|---|---|---:|---:|---|---|",
+    ]
+    out.extend(_principal_rows(principals))
+    if len(principals) > PRINCIPAL_PREVIEW:
+        out.append(f"| | \u2026 and {len(principals) - PRINCIPAL_PREVIEW} more | | | | | |")
+    out.append("")
+    return out
+
+
+def _remediation_section(report: ReportSummary) -> list[str]:
+    """Per-query fix guidance. Static text, never templated with AD data."""
+    if not report.remediation:
+        return []
+    out = ["## Remediation", ""]
+    for query, entry in sorted(report.remediation.items()):
+        out.extend([f"### `{_esc(query)}`", "", _esc(entry.summary), ""])
+        out.extend(f"{position}. {_esc(step)}" for position, step in enumerate(entry.steps, 1))
+        if entry.steps:
+            out.append("")
+        if entry.references:
+            out.extend([f"- {_esc(ref)}" for ref in entry.references] + [""])
+    return out
+
+
 def _meta_section(report: ReportSummary) -> list[str]:
     if report.meta is None:
         return []
@@ -306,7 +393,14 @@ class MarkdownReporter(Reporter):
     """Render the report as a single Markdown document with tables."""
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
-        lines = _summary_section(report) + _toc(report.findings) + _findings_section(report)
+        lines = (
+            _summary_section(report)
+            + _chains_section(report)
+            + _principals_section(report)
+            + _toc(report.findings)
+            + _findings_section(report)
+            + _remediation_section(report)
+        )
         target = ctx.out_dir / f"{ctx.basename or 'report'}.md"
         atomic_write_text(target, "\n".join(lines) + "\n")
         return [target]

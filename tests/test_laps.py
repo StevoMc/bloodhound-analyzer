@@ -21,7 +21,18 @@ from utils.findings import Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
 
-COLUMNS = ["g.name", "u.name", "type(rr)", "u.admincount", "g.owned", "u.owned"]
+COLUMNS = [
+    "g.name",
+    "u.name",
+    "type(rr)",
+    "u.admincount",
+    "g.owned",
+    "u.owned",
+    "hop_index",
+    "path_length",
+    "startNode(rr).objectid",
+    "endNode(rr).objectid",
+]
 
 
 def return_columns(statement: str) -> list[str]:
@@ -80,7 +91,7 @@ def test_the_statement_asks_for_every_delegation_chain_not_one_per_pair() -> Non
 
 
 def test_the_fixture_column_list_mirrors_the_return_clause() -> None:
-    """`_render` reads `row[0]`..`row[5]`, so the column order is the contract.
+    """`_render` reads `row[0]`..`row[9]`, so the column order is the contract.
 
     `COLUMNS` is a hardcoded literal that nothing cross-checked: swapping
     `g.owned` and `u.owned` in the RETURN silently moved the OWNED flag from the
@@ -98,8 +109,29 @@ def tuple_row(
     admincount: object = False,
     g_owned: object = False,
     u_owned: object = False,
+    hop_index: object = 0,
+    path_length: object = 1,
+    hop_source: object = "S-1-5-21-1-2-3-1200",
+    hop_target: object = "S-1-5-21-1-2-3-1201",
 ) -> tuple[object, ...]:
-    return (g_name, u_name, rel, admincount, g_owned, u_owned)
+    """A row shaped exactly as the statement's ten-column RETURN yields it.
+
+    The last four are Wave C's per-hop path shape; the defaults describe the
+    one-hop path the reference forest actually holds (``1hop: 1``), so a case
+    that is not about path shape reads exactly as it did before the rewrite.
+    """
+    return (
+        g_name,
+        u_name,
+        rel,
+        admincount,
+        g_owned,
+        u_owned,
+        hop_index,
+        path_length,
+        hop_source,
+        hop_target,
+    )
 
 
 def record_row(*values: object) -> tuple:
@@ -131,8 +163,16 @@ def test_real_record_rows_produce_findings() -> None:
     """B-2: with the slice in place all of these were silently discarded."""
     query, findings, stdout = run(
         [
-            record_row("IT-ADMINS@CORP.LOCAL", "PC1.CORP.LOCAL", "ReadLAPSPassword", True, 0, 0),
-            record_row("HELPDESK@CORP.LOCAL", "PC2.CORP.LOCAL", "ReadLAPSPassword", 0, 1, 1),
+            record_row(*tuple_row(admincount=True)),
+            record_row(
+                *tuple_row(
+                    g_name="HELPDESK@CORP.LOCAL",
+                    u_name="PC2.CORP.LOCAL",
+                    admincount=0,
+                    g_owned=1,
+                    u_owned=1,
+                )
+            ),
         ]
     )
 

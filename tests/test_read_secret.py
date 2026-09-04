@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -25,6 +26,7 @@ from queries.read_secret import (
     DumpSMSAPasswordQuery,
     ReadGMSAPasswordQuery,
     SyncLAPSPasswordQuery,
+    _ReadSecretQuery,
 )
 from utils.findings import Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
@@ -49,16 +51,33 @@ def tuple_row(
     u_owned: object = False,
     u_objectid: object = "S-1-5-21-1-2-3-1104",
     labels: object = ("Base", "User"),
+    hop_index: object = 0,
+    path_length: object = 1,
+    hop_source: object = "S-1-5-21-1-2-3-1103",
+    hop_target: object = "S-1-5-21-1-2-3-1104",
 ) -> tuple[object, ...]:
     """A row shaped exactly as the RETURN of ``edge``'s own query yields it.
 
-    Seven columns, plus the eighth ``labels(g)`` that only the gMSA statement
-    projects (its tier keys on the reader's type). The default reader is a
-    ``:User`` — the tier every reader of every edge here carried before that
-    distinction existed — so a case that is not about the gMSA reader type reads
-    exactly as it did.
+    Eleven columns — the original seven plus Wave C's four per-hop path-shape
+    columns — plus a twelfth ``labels(g)`` that only the gMSA statement projects
+    (its tier keys on the reader's type). The default reader is a ``:User`` —
+    the tier every reader of every edge here carried before that distinction
+    existed — and the default path shape is the one-hop path the reference
+    forest actually holds, so a case about neither reads exactly as it did.
     """
-    row: tuple[object, ...] = (g_name, u_name, edge, admincount, g_owned, u_owned, u_objectid)
+    row: tuple[object, ...] = (
+        g_name,
+        u_name,
+        edge,
+        admincount,
+        g_owned,
+        u_owned,
+        u_objectid,
+        hop_index,
+        path_length,
+        hop_source,
+        hop_target,
+    )
     return (*row, labels) if edge == "ReadGMSAPassword" else row
 
 
@@ -219,6 +238,60 @@ def test_the_query_carries_no_hardcoded_row_cap(
     cls: type[BaseQuery], name: str, edge: str, title: str
 ) -> None:
     assert "LIMIT" not in statement(cls).upper()
+
+
+# ---------------------------------------------------------------------------
+# The projection every handler indexes positionally
+# ---------------------------------------------------------------------------
+
+#: The eleven columns every one of the three statements projects, in the order
+#: the server emits them. ``_render`` indexes them positionally
+#: (``row[0]``..``row[10]``), so the ORDER is as much of the contract as the
+#: width, and the width is what ``MIN_COLUMNS`` has to equal.
+BASE_COLUMNS = (
+    "g.name",
+    "u.name",
+    "type(rr)",
+    "u.admincount",
+    "g.owned",
+    "u.owned",
+    "u.objectid",
+    "hop_index",
+    "path_length",
+    "startNode(rr).objectid",
+    "endNode(rr).objectid",
+)
+#: Only the gMSA statement adds ``labels(g)`` — its tier keys on the reader.
+PROJECTIONS: list[tuple[type[_ReadSecretQuery], tuple[str, ...]]] = [
+    (ReadGMSAPasswordQuery, (*BASE_COLUMNS, "labels(g)")),
+    (SyncLAPSPasswordQuery, BASE_COLUMNS),
+    (DumpSMSAPasswordQuery, BASE_COLUMNS),
+]
+
+
+@pytest.mark.parametrize(("cls", "columns"), PROJECTIONS, ids=CASE_IDS)
+def test_each_projection_matches_its_column_list_and_its_fixture_width(
+    cls: type[_ReadSecretQuery], columns: tuple[str, ...]
+) -> None:
+    """The pin ``tests/test_queries_rbcd.py`` already makes, once per subclass.
+
+    Measured before it existed: the only test reading any of these RETURN
+    clauses was an ``endswith`` over the *last two* columns of *one* of the
+    three statements, so dropping ``startNode(rr).objectid`` — or swapping
+    ``hop_index`` and ``path_length`` — from any of them shipped completely
+    green. In production a 10-column row against ``min_columns=11`` is not an
+    error: ``process_rows`` SKIPS it, so the run reports ``findings=0``,
+    ``rows_failed=0``, ``complete`` and exit 0 — a silent false clean across
+    three critical detections. Order matters as much as width: ``hop_index``
+    and ``path_length`` are both small ints, so a swap type-checks all the way
+    into every report and mislabels which hop of the chain a row is.
+    """
+    (clause,) = re.findall(r"RETURN (.+)", statement(cls), re.S)
+    assert tuple(c.strip() for c in " ".join(clause.split()).split(",")) == columns
+    assert cls.MIN_COLUMNS == len(columns)
+    # The fixture every other test in this file drives ``_render`` with is only
+    # evidence while it is the shape the server actually sends.
+    assert len(tuple_row(cls.EDGE)) == len(columns)
 
 
 # ---------------------------------------------------------------------------
@@ -412,15 +485,19 @@ def test_the_gmsa_reader_type_travels_into_the_finding_for_every_tier() -> None:
 
 
 def test_the_gmsa_statement_returns_the_reader_labels_the_tier_needs() -> None:
-    """The tier reads column 8; nothing else in the suite reads the RETURN, and
-    a dropped ``labels(g)`` would silently file every reader as unclassified —
-    i.e. quietly restore the all-critical behaviour this replaced. ``min_columns``
-    moves with it, or every healthy eight-column row is skipped in silence.
+    """The tier reads the LAST column; nothing else in the suite reads the
+    RETURN, and a dropped ``labels(g)`` would silently file every reader as
+    unclassified — i.e. quietly restore the all-critical behaviour this
+    replaced. ``min_columns`` moves with it, or every healthy row is skipped in
+    silence. Wave C put four path-shape columns between ``u.objectid`` and
+    ``labels(g)``, so the index is now a declared class attribute rather than a
+    ``len(row) > 7`` guess that ``hop_index`` would have satisfied.
     """
-    assert statement(ReadGMSAPasswordQuery).rstrip().endswith("u.objectid,labels(g)")
-    assert ReadGMSAPasswordQuery.MIN_COLUMNS == 8
+    assert statement(ReadGMSAPasswordQuery).rstrip().endswith("endNode(rr).objectid,labels(g)")
+    assert ReadGMSAPasswordQuery.MIN_COLUMNS == 12
+    assert ReadGMSAPasswordQuery.LABELS_COLUMN == 11
     # ...and a row short of it is skipped, not indexed off the end.
-    query, found, _ = run(ReadGMSAPasswordQuery, [tuple_row()[:7]])
+    query, found, _ = run(ReadGMSAPasswordQuery, [tuple_row()[:11]])
     assert found == []
     assert query.rows_failed == 0
 

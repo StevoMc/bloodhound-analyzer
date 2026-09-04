@@ -282,8 +282,32 @@ class TestQueryResultValidation:
         mock_neo4j_connection.run_query.side_effect = [
             [],  # No abuse results
             [
-                ["ADMIN_USER", "TARGET_COMP", False, True, "GenericAll", "S-1-1", "S-1-2"],
-                ["SERVICE_ACCT", "CRITICAL_SYS", True, False, "WriteDacl", "S-1-3", "S-1-4"],
+                [
+                    "ADMIN_USER",
+                    "TARGET_COMP",
+                    False,
+                    True,
+                    "GenericAll",
+                    "S-1-1",
+                    "S-1-2",
+                    0,
+                    1,
+                    "S-1-1",
+                    "S-1-2",
+                ],
+                [
+                    "SERVICE_ACCT",
+                    "CRITICAL_SYS",
+                    True,
+                    False,
+                    "WriteDacl",
+                    "S-1-3",
+                    "S-1-4",
+                    0,
+                    1,
+                    "S-1-3",
+                    "S-1-4",
+                ],
             ],
         ]
 

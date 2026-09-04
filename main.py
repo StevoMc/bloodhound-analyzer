@@ -20,6 +20,7 @@ from typing import Any
 from cli import __version__ as _CLI_VERSION  # noqa: N812 - a module constant
 from cli import parse_args
 from core import BloodHoundAnalyzer, list_queries
+from queries.remediation import remediation_for_queries
 from utils.baseline import (
     Baseline,
     BaselineError,
@@ -29,6 +30,7 @@ from utils.baseline import (
     load_suppressions,
     render_diff_lines,
 )
+from utils.chains import stitch
 from utils.colors import C
 from utils.colors import configure as _configure_colors
 from utils.findings import ReportSummary, RunMeta, count_at_or_above
@@ -44,6 +46,7 @@ from utils.hardening import _strip_secrets
 from utils.hardening import _TeeStdout as _TeeStdout
 from utils.hardening import _write_degrading as _write_degrading
 from utils.neo4j import Neo4jConnectionError
+from utils.principals import roll_up
 from utils.redaction import MASK as MASK
 from utils.redaction import RedactingFormatter, redact, register_secret, unregister_secret
 from utils.redaction import sanitize_url as _sanitize_bolt_url
@@ -321,6 +324,27 @@ def _apply_gate_inputs(report: ReportSummary, gate: _GateInputs) -> ReportSummar
     return dataclasses.replace(report, delta=delta, suppressed=gate.suppressed)
 
 
+def _apply_analysis_blocks(report: ReportSummary) -> ReportSummary:
+    """Attach Wave C's chains / principals / remediation views to a report.
+
+    Computed here rather than inside ``summary_data`` for the same reason the
+    baseline delta is: they are VIEWS over a finished run, not part of building
+    it. Keeping them out of ``ReportSummary.from_counts`` also means every
+    hand-built summary in the suite — and any library caller assembling one —
+    serialises exactly as it did before this wave.
+
+    Nothing here can change a gate: ``_exit_code_for`` reads totals and the
+    delta, never these.
+    """
+    chains = stitch(report.findings)
+    return dataclasses.replace(
+        report,
+        chains=chains,
+        principals=roll_up(report.findings, chains),
+        remediation=remediation_for_queries(f.query for f in report.findings),
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class _RunConfig:
     """Derived run flags, computed once from the parsed args.
@@ -424,7 +448,7 @@ def _finalize_run(
         # print_stats()/print_summary() via the redirect above, so this line
         # disappears under --quiet exactly like they do.
         print(f"  {C.GRAY}Duration: {meta.duration_seconds:.3f}s{C.RESET}")
-    report = _apply_gate_inputs(analyzer.summary_data(meta=meta), gate)
+    report = _apply_analysis_blocks(_apply_gate_inputs(analyzer.summary_data(meta=meta), gate))
 
     if cfg.legacy_json and not cfg.want_reports:
         _emit_legacy_json(report)

@@ -24,6 +24,14 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from threading import Lock
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    # Type-only: ``utils.chains`` and ``utils.principals`` both import THIS
+    # module for :class:`Finding`, so a runtime import would close the cycle.
+    # The report only ever holds already-built objects, never constructs one.
+    from utils.chains import Chains
+    from utils.principals import PrincipalRollup
 
 # Names the algorithm behind :attr:`Finding.fingerprint`. It is stamped into v5
 # ``meta`` and into SARIF's ``partialFingerprints`` (where it has been the key
@@ -471,6 +479,31 @@ class Delta:
 
 
 @dataclass(frozen=True)
+class Remediation:
+    """How to fix what one query detects.
+
+    Static per query and never per finding: the fix for "a non-admin holds
+    WriteDacl over a Tier-0 group" is the same sentence whichever principal it
+    was, and templating the principal's name into it would carry attacker
+    -controlled text into a new report field for no gain. The catalogue lives in
+    :mod:`queries.remediation`, which an AST pin holds to literals only.
+    """
+
+    summary: str
+    steps: tuple[str, ...] = ()
+    references: tuple[str, ...] = ()
+    since: str = ""
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "summary": self.summary,
+            "steps": list(self.steps),
+            "references": list(self.references),
+            "since": self.since,
+        }
+
+
+@dataclass(frozen=True)
 class QuerySummaryRow:
     """One row in the per-query roll-up table.
 
@@ -658,6 +691,12 @@ class ReportSummary:
     # when nothing it suppresses is present any more.
     delta: Delta | None = None
     suppressed: frozenset[str] = frozenset()
+    # v5, additive and all three optional. Analysis VIEWS over findings that
+    # were already recorded: no gate reads them, no fingerprint depends on them,
+    # and a summary built without them serialises exactly as it did in v4.
+    chains: Chains | None = None
+    principals: tuple[PrincipalRollup, ...] = ()
+    remediation: Mapping[str, Remediation] = field(default_factory=dict)
 
     def severity_totals(self) -> dict[str, int]:
         """The five per-tier finding counts, keyed by tier, most-severe first."""
@@ -946,6 +985,15 @@ class ReportSummary:
             out["delta"] = self.delta.as_dict()
         if self.suppressed:
             out["suppressed"] = self.suppression_counts()
+        # Wave C's three analysis blocks, on the same terms as ``delta``:
+        # appended after it, and omitted entirely when the run produced none, so
+        # a consumer never reads an empty block as "no attack paths exist".
+        if self.chains is not None:
+            out["chains"] = self.chains.as_dict()
+        if self.principals:
+            out["principals"] = [p.as_dict() for p in self.principals]
+        if self.remediation:
+            out["remediation"] = {k: v.as_dict() for k, v in sorted(self.remediation.items())}
         # Backward-compat top-level keys (older tests/consumers may still
         # read ``critical_total`` / ``info_total`` / ``queries`` directly).
         # ``total`` joins them so a v2 consumer reading only the top level is not

@@ -31,6 +31,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from utils.chains import CHAIN_PREVIEW, Chain, chain_prose
 from utils.findings import (
     DELTA_FIXED_PREVIEW,
     FIXED_WITHHELD_NOTE,
@@ -43,6 +44,7 @@ from utils.findings import (
     finding_marks,
     scope_prose,
 )
+from utils.principals import PRINCIPAL_PREVIEW
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -391,6 +393,122 @@ def _fixed_section(fixed: tuple[BaselineEntry, ...]) -> str:
     )
 
 
+def _chain_item(chain: Chain) -> str:
+    """One chain as a nested ordered list. Every AD value goes through ``_esc``.
+
+    No ``data-finding-key`` / ``data-sev`` on these rows: they are a view over
+    findings that are already listed below, and the filter and Copy-JSON
+    machinery must not count them twice.
+    """
+    hops = "".join(
+        "<li><code>"
+        + _esc(hop.source)
+        + "</code> \u2014"
+        + _esc(hop.relation)
+        + "\u2192 <code>"
+        + _esc(hop.target)
+        + "</code> <small class='muted-small'>"
+        + _esc(hop.target_name)
+        + " ("
+        + _esc(hop.query)
+        + ")</small></li>"
+        for hop in chain.hops
+    )
+    head = (
+        "<strong>"
+        + _esc(chain.hops[0].source_name or chain.source)
+        + "</strong> <code>"
+        + _esc(chain.source)
+        + "</code> \u2014 Tier-0 in "
+        + str(chain.length)
+        + " hop(s)"
+    )
+    return "<li>" + head + "<ol>" + hops + "</ol></li>"
+
+
+def _chains_section(report: ReportSummary) -> str:
+    """Attack paths: the view a flat findings table cannot give."""
+    chains = report.chains
+    if chains is None or not chains.chains:
+        return ""
+    # Not named ``items``: the strip-after-join sweep in
+    # tests/test_reporters_base.py propagates taint by NAME across the whole
+    # module, and ``_findings_section`` has its own ``items``.
+    ladders = "".join(_chain_item(c) for c in chains.chains[:CHAIN_PREVIEW])
+    more = (
+        f"<p class='muted-small'>… and {len(chains.chains) - CHAIN_PREVIEW} more; "
+        "every chain is in report.json.</p>"
+        if len(chains.chains) > CHAIN_PREVIEW
+        else ""
+    )
+    note_class = "banner bad" if chains.partial else "muted-small"
+    return (
+        "<section class='panel' aria-labelledby='chains-h'>"
+        f"<header><h2 id='chains-h'>Attack paths</h2><span class='spacer'></span>"
+        f"<small class='muted-small'>{len(chains.chains)}</small></header>"
+        f"<div class='body'><p class='{note_class}'>{_esc(chain_prose(chains))}</p>"
+        f"<ol class='chains'>{ladders}</ol>{more}</div></section>"
+    )
+
+
+def _principals_section(report: ReportSummary) -> str:
+    """ "Fix first": the objects, not the rows."""
+    principals = report.principals
+    if not principals:
+        return ""
+    rows = "".join(
+        "<tr><td data-label='Severity'>"
+        f"<span class='sev {_sev_class(p.max_severity)}'>{_esc(p.max_severity)}</span></td>"
+        f"<td data-label='Principal'>{_esc(p.name)}</td>"
+        f"<td data-label='objectid'><code>{_esc(p.objectid)}</code></td>"
+        f"<td class='num' data-label='Findings'>{p.findings}</td>"
+        f"<td class='num' data-label='Chains'>{p.chains}</td>"
+        f"<td data-label='Tier-0'>{'yes' if p.reaches_tier0 else 'no'}</td>"
+        f"<td data-label='Queries'>{_esc(join_stripped(p.queries))}</td></tr>"
+        for p in principals[:PRINCIPAL_PREVIEW]
+    )
+    more = (
+        f"<p class='muted-small'>… and {len(principals) - PRINCIPAL_PREVIEW} more.</p>"
+        if len(principals) > PRINCIPAL_PREVIEW
+        else ""
+    )
+    return (
+        "<section class='panel' aria-labelledby='principals-h'>"
+        "<header><h2 id='principals-h'>Fix first</h2><span class='spacer'></span>"
+        f"<small class='muted-small'>{len(principals)}</small></header>"
+        "<div class='table-wrap body'><table class='findings'>"
+        "<thead><tr><th scope='col'>Severity</th><th scope='col'>Principal</th>"
+        "<th scope='col'>objectid</th><th scope='col' class='num'>Findings</th>"
+        "<th scope='col' class='num'>Chains</th><th scope='col'>Reaches Tier-0</th>"
+        "<th scope='col'>Queries</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>{more}</div></section>"
+    )
+
+
+def _remediation_section(report: ReportSummary) -> str:
+    """Per-query fix guidance. Static text, never templated with AD data."""
+    if not report.remediation:
+        return ""
+    blocks = "".join(
+        "<article><h3><code>"
+        + _esc(query)
+        + "</code></h3><p>"
+        + _esc(entry.summary)
+        + "</p><ol>"
+        + "".join("<li>" + _esc(step) + "</li>" for step in entry.steps)
+        + "</ol><ul>"
+        + "".join("<li>" + _esc(ref) + "</li>" for ref in entry.references)
+        + "</ul></article>"
+        for query, entry in sorted(report.remediation.items())
+    )
+    return (
+        "<section class='panel' aria-labelledby='remediation-h'>"
+        "<header><h2 id='remediation-h'>Remediation</h2><span class='spacer'></span>"
+        f"<small class='muted-small'>{len(report.remediation)}</small></header>"
+        f"<div class='body'>{blocks}</div></section>"
+    )
+
+
 def _delta_banner(report: ReportSummary) -> str:
     """Third banner: what changed since ``--baseline``, and what was suppressed.
 
@@ -724,6 +842,14 @@ def _data_payload(report: ReportSummary) -> str:
         payload["delta"] = report.delta.as_dict()
     if report.suppressed:
         payload["suppressed"] = report.suppression_counts()
+    if report.chains is not None:
+        payload["chains"] = report.chains.as_dict()
+    if report.principals:
+        payload["principals"] = [p.as_dict() for p in report.principals]
+    if report.remediation:
+        payload["remediation"] = {
+            name: entry.as_dict() for name, entry in sorted(report.remediation.items())
+        }
     if report.meta is not None:
         payload["meta"] = report.meta.as_dict()
     return _safe_json(payload)
@@ -751,7 +877,10 @@ def _render(report: ReportSummary) -> str:
         f"{_delta_banner(report)}"
         f"{_meta_section(report)}"
         f"{_summary_section(report)}"
+        f"{_chains_section(report)}"
+        f"{_principals_section(report)}"
         f"{_findings_section(report)}"
+        f"{_remediation_section(report)}"
         "</main>"
         "<div id='toast' class='toast' role='status' aria-live='polite'></div>"
         "<script type='application/json' id='bha-data'>"

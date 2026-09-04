@@ -16,6 +16,7 @@ from queries.constants import (
     _is_tier0,
     _wellknown_noise,
 )
+from utils.chains import MAX_PATH_LENGTH
 from utils.colors import C
 from utils.formatting import capture_finding, flag_is_set, format_flags
 
@@ -82,11 +83,20 @@ class _PairControl:
     source_owned: bool = False
     target_owned: bool = False
     relations: list[str] = field(default_factory=list)
+    max_path_length: int = 0
 
-    def add(self, rel_type: object, source_owned: object, target_owned: object) -> None:
+    def add(
+        self,
+        rel_type: object,
+        source_owned: object,
+        target_owned: object,
+        path_length: object = None,
+    ) -> None:
         rel = str(rel_type)
         if rel not in self.relations:
             self.relations.append(rel)
+        if isinstance(path_length, int) and not isinstance(path_length, bool):
+            self.max_path_length = max(self.max_path_length, path_length)
         # OR-ed across the pair's rows: a row that carried the OWNED mark must
         # not be cancelled by a sibling row that did not.
         self.source_owned = self.source_owned or flag_is_set(source_owned)
@@ -113,6 +123,7 @@ class _PairRollup:
     def add(self, row: Row) -> None:
         m_name, n_name, m_owned, n_owned = row[0], row[1], row[2], row[3]
         rel_type, m_objectid, n_objectid = row[4], row[5], row[6]
+        path_length = row[8]
         if m_name is None or n_name is None:
             # Neither end is name-filtered server-side and 18 of 1520 live nodes
             # carry a null ``name``; there is no edge to report and no
@@ -131,7 +142,7 @@ class _PairRollup:
                 target_objectid=n_objectid,
             )
             self.pairs[key] = control
-        control.add(rel_type, m_owned, n_owned)
+        control.add(rel_type, m_owned, n_owned, path_length)
 
 
 @register_query("rbcd")
@@ -178,15 +189,18 @@ class RBCDQuery(BaseQuery):
         MATCH p=(m{self.domain_filter})-[r:AddAllowedToAct|GenericAll|GenericWrite|Owns|OwnsRaw|WriteAccountRestrictions|WriteDacl|WriteOwner|WriteOwnerRaw|AllExtendedRights]->(n:Computer{self.domain_filter})
         WHERE NOT m IN exclude
         AND {_NOISE_EXCLUDE_CLAUSE} AND NOT ({_NOISE_SID_M})
-        UNWIND r as rr
-        RETURN DISTINCT m.name,n.name,m.owned,n.owned,type(rr),m.objectid,n.objectid
+        WITH m, n, relationships(p) AS hops
+        UNWIND range(0, size(hops) - 1) AS i
+        WITH m, n, hops[i] AS rr, i AS hop_index, size(hops) AS path_length
+        RETURN DISTINCT m.name,n.name,m.owned,n.owned,type(rr),m.objectid,n.objectid,
+               hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid
         ORDER BY m.name,n.name
         """
         rollup = _PairRollup()
         self.process_rows(
             self.run_query(query),
             rollup.add,
-            min_columns=7,
+            min_columns=11,
             context="RBCD configure row",
             # The handler only accumulates; ``_emit_can_configure`` renders and
             # caps, so a row-counted truncation notice here would describe a
@@ -276,6 +290,11 @@ class RBCDQuery(BaseQuery):
             extra["source_objectid"] = str(control.source_objectid)
         if control.target_objectid is not None:
             extra["target_objectid"] = str(control.target_objectid)
+        # Path shape, additive. This section's pattern is a SINGLE hop, so its
+        # hop endpoints are provably ``m.objectid``/``n.objectid`` — already
+        # carried above — and only the measured depth is worth a key.
+        if control.max_path_length:
+            extra[MAX_PATH_LENGTH] = control.max_path_length
         self.record(
             "Can configure RBCD",
             source=control.source,
