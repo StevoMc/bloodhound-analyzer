@@ -85,6 +85,8 @@ Key flags:
 - `--fail-on-new`       Evaluate `--fail-on` over only what the baseline did not already carry. Requires `--baseline` **and** a `--fail-on` tier other than `never`
 - `--suppress FILE`     Fingerprints to drop from the `--fail-on` gate (one sha256 per line, `#` comments). Suppressed findings stay in every report, flagged
 - `--diff OLD NEW`      Compare two `report.json` files offline and exit; no database connection, no report files
+- `--tui REPORT`        Browse and triage a `report.json` in a full-screen terminal UI and exit; offline, needs an interactive terminal
+- `--plugins` / `--plugin-dir DIR` Load out-of-tree queries. **Opt-in, and arbitrary code execution** — see [docs/plugins.md](docs/plugins.md)
 - `--tier0 FILE`        Extra Tier-0 SIDs, one per line (`#` comments). **Added** to what BloodHound already tags — never subtracted
 - `--owned-from-file FILE` Extra owned SIDs, added to BloodHound's own `:Tag_Owned` marking
 - `--row-cap N`         Bound each Cypher statement to N rows **server-side**. A statement that hits the cap makes the run partial (exit `3`); nothing is truncated silently
@@ -608,15 +610,195 @@ BLOODHOUND_PASSWORD='***' uv run bhqc \
     --fail-on critical
 ```
 
+## Installing without a clone
+
+`bhqc` is a normal Python distribution, so the two usual one-liners work:
+
+```bash
+# Install it permanently into its own environment
+pipx install "git+https://github.com/kaluche/bloodhound-analyzer.git"
+
+# Or run it once, without installing anything
+uvx --from "git+https://github.com/kaluche/bloodhound-analyzer.git" bhqc --list-queries
+```
+
+### Container image
+
+The [`Dockerfile`](Dockerfile) builds a **digest-pinned, non-root** image whose
+`ENTRYPOINT` is `bhqc` itself, so every flag works exactly as it does locally:
+
+```bash
+docker build -t bhqc .
+
+# --user makes the report files land as YOU rather than as uid 10001: a bind
+# mount keeps the host directory's ownership, so the image's own chown does not
+# reach it.
+docker run --rm --network host \
+  --user "$(id -u):$(id -g)" \
+  -v "$(pwd)/out:/reports" \
+  -e BLOODHOUND_PASSWORD \
+  bhqc -b bolt://127.0.0.1:7687 -u neo4j -r sarif --fail-on critical
+
+# --tui needs a real terminal on both ends, so it needs -it — and the same
+# --user, because the report the scan above wrote is mode 0600 owned by you:
+# without it the container's uid 10001 gets "--tui unreadable: (Permission denied)".
+docker run --rm -it \
+  --user "$(id -u):$(id -g)" \
+  -v "$(pwd)/out:/reports" \
+  bhqc --tui /reports/report.json
+```
+
+**The base image is pinned by digest, not by tag**, because a tag is a mutable
+pointer: `python:3.12-slim` is a different image every few weeks, so a tag-only
+`FROM` means the image that produced a client's findings is not the image anyone
+reviewed. `tests/test_project_gates.py` fails if that pin is ever loosened.
+
+**That makes refreshing it your job.** The base carries the OpenSSL / zlib /
+glibc CVEs this project does not itself patch, and a pin that is never refreshed
+is a pin to a known-vulnerable image. Refresh it on a schedule:
+
+```bash
+docker pull python:3.12-slim
+docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}'
+# put the new digest in the Dockerfile, rebuild, re-run `make check`
+```
+
+### GitHub Actions: upload the SARIF to code scanning
+
+`-r sarif` writes SARIF 2.1.0 with `partialFingerprints`, so GitHub dedupes an
+alert across runs even when the row order changes:
+
+```yaml
+- name: BloodHound quick-win scan
+  env:
+    BLOODHOUND_PASSWORD: ${{ secrets.NEO4J_PASSWORD }}
+  # 0 = clean, 2 = findings met the gate, 3 = the run could not see the whole
+  # graph. `|| code=$?` is load-bearing: an Actions `run:` block is `bash -e`,
+  # so an unguarded exit 2 would abort the step before the SARIF is uploaded —
+  # the findings would be gated and then invisible.
+  run: |
+    code=0
+    bhqc -b bolt://neo4j:7687 -u neo4j -r sarif -o out --quiet --fail-on critical || code=$?
+    echo "bhqc exit code: $code"
+    if [ "$code" -eq 3 ]; then exit 3; fi   # blind run: fail the job outright
+
+- name: Upload SARIF
+  if: always()
+  uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: out/report.sarif
+```
+
+## Library use
+
+`api.analyze()` runs the same queries in the same order and hands back the
+`ReportSummary` that `report.json` is serialised from — no stdout writes, no
+`sys.exit`, no exit-code policy:
+
+```python
+from api import analyze
+
+report = analyze(
+    password=os.environ["BLOODHOUND_PASSWORD"],
+    bolt_url="bolt://127.0.0.1:7687",
+    domain="CORP.LOCAL",
+)
+
+# Check these BEFORE the totals. A run that could not look everywhere, or whose
+# domain matched nothing, has no answer to apply a threshold to — that is the
+# CLI's exit 3, and it is the one judgement the library leaves to you.
+if not report.complete or not report.meta.domain_filter_matched:
+    raise SystemExit("bhqc could not see the whole graph")
+
+for finding in report.findings:
+    if finding.severity == "critical":
+        print(finding.fingerprint, finding.query, finding.source, "->", finding.target)
+```
+
+`--only`/`--skip` are validated against the registry, so a typo raises
+`ValueError` instead of silently narrowing the plan to nothing; and a selection
+that drops a **critical** query makes `report.complete` False, because a library
+caller has no stderr warning to read.
+
+**Stability.** `analyze()`'s keyword arguments, the `Finding` field set (names
+**and** order — the dataclass has positional construction) and `SCHEMA_VERSION`
+follow semantic versioning against `[project] version` in `pyproject.toml`.
+Everything else, `main`'s underscore-prefixed seams included, is internal and
+may change in a patch release.
+
+Importing `api` imports `main`, which installs a *redacting* stderr handler on
+the root logger and sets its level to `INFO`. That is deliberate in the CLI — it
+is what keeps a credential out of a traceback — and is the one side effect a
+library caller inherits; reset `logging.getLogger().setLevel(...)` after the
+import if your host manages its own logging.
+
+## Out-of-tree queries (`--plugins`)
+
+**Loading a plugin is arbitrary code execution.** A plugin is Python that `bhqc`
+imports into its own process, with your privileges, and whose Cypher reaches
+your database under your credentials. Nothing sandboxes it. Load only plugins
+you trust — the same contract as a `pytest` plugin.
+
+```bash
+bhqc --plugins --plugin-dir ./detections -p "$PW"      # load and run
+bhqc --plugins --plugin-dir ./detections --list-queries # confirm, offline
+```
+
+Without `--plugins` nothing out of tree is imported and the `bhqc.queries`
+entry-point group is not even enumerated. `--plugin-dir` without `--plugins` is
+a parser error rather than a silent no-op, a duplicate query name is a hard
+refusal naming the file, and every run that loaded a plugin names it on the
+terminal and in `meta.plugins` of every report. A `.bhqc.toml` may **not** set
+either flag: a committed file that could turn plugin loading on would be
+arbitrary code execution authored by anyone who can edit the repository.
+
+Full trust model, the loading rules and a worked example:
+**[docs/plugins.md](docs/plugins.md)**.
+
+## Triaging a report (`--tui`)
+
+```bash
+bhqc --tui ./out/report.json
+```
+
+Offline: no database, no credential, no report files written. It reads the
+report through the same bounded, hostile-input-safe reader `--baseline` uses,
+and neutralises every AD-derived string before it reaches the screen (a curses
+window is a terminal, and an object name is attacker-controlled text).
+
+| Key | |
+| --- | --- |
+| `j` / `k`, arrows, PgUp/PgDn, `g` / `G` | move |
+| `o` `r` `a` `f` | open / reviewed / accepted / false-positive |
+| `s` | save `<REPORT>.triage.json` |
+| `e` | export `<REPORT>.suppress.txt` |
+| `q` | quit |
+
+Decisions are keyed on the finding **fingerprint**, so they survive the next
+scan even if the principal is renamed, and are saved atomically beside the
+report. `e` writes a file `--suppress` accepts directly:
+
+```bash
+bhqc ... --suppress ./out/report.json.suppress.txt --fail-on critical
+```
+
+Only `accepted` and `false-positive` are exported. `reviewed` is deliberately
+not: "I have looked at this" is not "this may stop failing the build".
+
 ## Project layout
 
 ```
 cli.py            argparse front-end (validation, env-var fallback)
 core.py           Orchestrator: discovers queries, runs them, aggregates findings
 main.py           Entry point (`bhqc` / `bloodhound-quickwin` console scripts)
+api.py            Library entry point: `analyze(...) -> ReportSummary`
 queries/          One module per detection; auto-discovered via _registry.py
+                  plugins.py loads out-of-tree detections under --plugins
 utils/            Shared helpers: neo4j client, formatting, findings, reporters,
-                  baseline/overrides (untrusted operator files), config (.bhqc.toml)
+                  baseline/overrides (untrusted operator files), config (.bhqc.toml),
+                  tui/ (the offline --tui triage screen)
+Dockerfile        Digest-pinned, non-root container image
+docs/plugins.md   How to write, load and distribute an out-of-tree query
 tests/            pytest suite (no live Neo4j required — uses mocks)
 pyproject.toml    Single source of truth for deps, build, lint, test, type config
 uv.lock           Fully-resolved lockfile (commit this!)
@@ -643,6 +825,14 @@ The repo is configured for **ruff** (lint + format, replacing black/isort/flake8
   interpolated into Cypher to prevent injection.
 - `--output-dir` refuses non-empty targets unless `--force` is passed and
   rejects symlinked targets.
+- **`--plugins` runs code you supply, with your privileges.** The statement lint
+  is a cost guard, not a sandbox. The one control that does not depend on a
+  plugin cooperating is the read-only Bolt session: every session is opened
+  `READ_ACCESS` and a start-up probe proves the *server* enforces it, so a
+  plugin's write is refused by Neo4j whatever its Cypher says.
+- A `report.json` handed to `--tui` or `--baseline` is untrusted input: it is
+  read through a bounded, `fstat`-on-the-descriptor reader, and every field is
+  ANSI-stripped and line-break-flattened before it reaches a terminal.
 
 ## License
 

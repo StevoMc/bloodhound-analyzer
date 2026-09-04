@@ -8,6 +8,7 @@ to catch while still passing it.
 """
 
 import ast
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -124,6 +125,31 @@ def test_the_lint_families_the_gate_selects_are_never_silently_dropped():
     )
 
 
+def test_the_published_library_surface_is_not_exempt_from_export_hygiene():
+    """``implicit_reexport`` is relaxed for the modules the suite monkeypatches
+    names through (``main.MASK``, ``cli.sys``, …). ``api`` was on that list and
+    does not belong there: it declares ``__all__``, which already satisfies
+    explicit re-export, so the relax bought nothing and loosened the type gate
+    on the one module that IS a published API. Measured with ``api`` removed:
+    ``mypy .`` clean over 132 files, ``mypy --strict`` clean over the 65-file
+    prod surface.
+
+    Mutation target: putting ``"api"`` back in the override list.
+    """
+    import api
+
+    relaxed = {
+        module
+        for override in _pyproject()["tool"]["mypy"]["overrides"]
+        if override.get("implicit_reexport")
+        for module in override["module"]
+    }
+    assert "api" not in relaxed
+    # The reason it needs no relax, pinned beside it: delete ``__all__`` and the
+    # exemption stops being unnecessary.
+    assert api.__all__
+
+
 def test_the_version_the_tool_reports_is_the_version_it_ships():
     """``cli.__version__`` reaches ``--version`` and ``meta.tool_version`` in
     every report, and is rewritable with the whole suite green. Pinning it to
@@ -230,3 +256,98 @@ def test_no_query_badges_a_finding_on_a_bare_ad_boolean():
         for line in _bare_flag_branches(path.read_text(encoding="utf-8"), path.name)
     ]
     assert violations == []
+
+
+# ---------------------------------------------------------------------------
+# The container image (wave E3)
+# ---------------------------------------------------------------------------
+
+# ``FROM <image>@sha256:<64 hex>`` and ``COPY --from=<image>@sha256:<64 hex>``.
+# Anchored on the digest, because that is the whole property: a tag is a mutable
+# pointer and ``python:3.12-slim`` is a different image every few weeks, so a
+# tag-only base means the image that produced a client's findings is not the
+# image anyone reviewed — supply-chain drift with no diff and no failure.
+_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}\b")
+_FROM_RE = re.compile(r"^FROM\s+(\S+)", re.MULTILINE)
+_COPY_FROM_RE = re.compile(r"^COPY\s+--from=(\S+)", re.MULTILINE)
+
+
+def _dockerfile() -> str:
+    return (_ROOT / "Dockerfile").read_text(encoding="utf-8")
+
+
+def test_the_digest_detector_actually_detects():
+    """Assert the construction before trusting its verdict: a regex that matched
+    everything would pass over a tag-only Dockerfile just as happily."""
+    assert _DIGEST_RE.search("python:3.12-slim@sha256:" + "a" * 64)
+    assert not _DIGEST_RE.search("python:3.12-slim")
+    assert not _DIGEST_RE.search("python@sha256:tooshort")
+
+
+def test_every_image_the_build_pulls_is_digest_pinned():
+    """Both directions of a pinned build: the base and every ``COPY --from``
+    stage image. uv arrives through one of those, so an unpinned uv would be an
+    unpinned dependency resolver in the middle of a ``--locked`` install.
+    """
+    images = _FROM_RE.findall(_dockerfile()) + _COPY_FROM_RE.findall(_dockerfile())
+    assert images, "the Dockerfile pulls no images at all — has it moved?"
+    unpinned = [image for image in images if not _DIGEST_RE.search(image)]
+    assert unpinned == [], f"tag-only image reference(s): {unpinned}"
+
+
+def test_the_image_runs_as_a_non_root_user():
+    """A container that runs as root turns any RCE in a dependency into
+    root-in-the-container. Nothing bhqc does needs uid 0."""
+    users = re.findall(r"^USER\s+(\S+)", _dockerfile(), re.MULTILINE)
+    assert users, "the Dockerfile never drops privileges"
+    assert users[-1] not in {"root", "0"}
+
+
+def test_every_documented_docker_run_that_touches_reports_passes_user():
+    """The image drops to uid 10001 and bhqc writes reports mode ``0600`` owned
+    by the host user, so a bind-mounted report is unreadable inside the
+    container without ``--user``. Reproduced against the built image: the
+    documented ``--tui`` line answered ``--tui unreadable: /reports/report.json
+    (Permission denied)``, and the same line with ``--user`` got past the read.
+
+    Mutation target: dropping ``--user`` from a README ``docker run`` example.
+    A copied command that cannot work is a doc that costs its reader the time
+    to find out why.
+    """
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    # Blocks are backslash-continued, so join the continuations before matching.
+    joined = readme.replace("\\\n", " ")
+    commands = [line for line in joined.splitlines() if line.startswith("docker run")]
+    assert commands, "the README documents no docker run at all"
+    mounting = [line for line in commands if "/reports" in line]
+    assert mounting, "the README documents no docker run that mounts a report directory"
+    assert [line for line in mounting if "--user" not in line] == []
+
+
+def test_the_image_installs_from_the_lock_file_without_dev_dependencies():
+    """``--locked`` fails the build on a drifted ``uv.lock`` instead of quietly
+    re-resolving it, so the image ships exactly what was reviewed; ``--no-dev``
+    keeps pytest/mypy/ruff/xenon out of an artefact that only has to run."""
+    sync = [line for line in _dockerfile().splitlines() if "uv sync" in line]
+    assert sync, "the Dockerfile does not install dependencies with uv sync"
+    for line in sync:
+        assert "--locked" in line, line
+        assert "--no-dev" in line, line
+
+
+def test_the_entrypoint_is_the_cli_itself():
+    """``docker run <image> --list-queries`` has to work: an ENTRYPOINT of
+    ``python`` or a shell would make every documented invocation wrong."""
+    assert 'ENTRYPOINT ["bhqc"]' in _dockerfile()
+
+
+def test_the_build_context_excludes_credentials_and_collection_output():
+    """A ``.env`` or a BloodHound zip in the build context ends up in an image
+    layer, and a layer survives every later ``rm``."""
+    ignored = {
+        line.strip()
+        for line in (_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    }
+    for pattern in (".env", "*.zip", ".git/", ".venv/", "tests/"):
+        assert pattern in ignored, f".dockerignore does not exclude {pattern}"

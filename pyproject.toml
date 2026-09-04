@@ -41,12 +41,13 @@ build-backend = "hatchling.build"
 # Flat layout: explicitly list shipped top-level modules/packages so the wheel
 # does not accidentally bundle tests/, reports, virtualenvs or caches.
 packages = ["queries", "utils"]
-only-include = ["queries", "utils", "cli.py", "core.py", "main.py"]
+only-include = ["queries", "utils", "api.py", "cli.py", "core.py", "main.py"]
 
 [tool.hatch.build.targets.sdist]
 include = [
     "queries",
     "utils",
+    "api.py",
     "cli.py",
     "core.py",
     "main.py",
@@ -136,7 +137,7 @@ filterwarnings = [
 # ---------------------------------------------------------------------------
 [tool.coverage.run]
 branch = true
-source = ["queries", "utils", "cli", "core", "main"]
+source = ["queries", "utils", "api", "cli", "core", "main"]
 omit = ["tests/*"]
 
 [tool.coverage.report]
@@ -186,9 +187,12 @@ warn_return_any = false
 # These production modules re-export a few imported names (``main.MASK``,
 # ``cli.sys``, ``utils.neo4j.Neo4jError`` …) purely so the test suite can
 # monkeypatch them by attribute. ``no_implicit_reexport`` is an export-hygiene
-# check, not a type-safety one, and the dedicated ``mypy --strict cli.py
+# check, not a type-safety one, and the dedicated ``mypy --strict api.py cli.py
 # core.py main.py queries utils`` gate re-imposes it on all of prod — so this
 # is bounded to the interface tests reach through, never a type-safety relax.
+# ``api`` is deliberately NOT on the list: it declares ``__all__``, which
+# already satisfies explicit re-export, so a relax there would loosen the gate
+# on the published library surface and buy nothing.
 [[tool.mypy.overrides]]
 module = ["cli", "core", "main", "utils.hardening", "utils.neo4j", "utils.timestamp", "queries.base"]
 implicit_reexport = true

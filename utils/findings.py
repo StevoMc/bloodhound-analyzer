@@ -660,6 +660,17 @@ class RunMeta:
     # ``*_sids_truncated`` says so in ``as_dict``.
     tier0_sids: tuple[str, ...] = ()
     owned_sids: tuple[str, ...] = ()
+    # Wave E3. Every out-of-tree query ``--plugins`` loaded, as
+    # ``"<registry name> <- <source>"``. A run that executed code from outside
+    # this repository produced findings this repository cannot account for, so
+    # the report has to name that code; a reader who only ever sees report.json
+    # would otherwise have no way to tell a plugin's finding from a shipped
+    # detection's. A tuple of STRINGS rather than a structured list on purpose:
+    # ``main._encodable_meta`` scrubs lone surrogates out of ``str`` fields and
+    # out of tuples of ``str``, and a tuple of dicts would slip past it — a path
+    # with an undecodable byte in it would then raise part-way through writing
+    # the report set.
+    plugins: tuple[str, ...] = ()
 
     @property
     def tier0_sids_truncated(self) -> bool:
@@ -722,6 +733,7 @@ class RunMeta:
             "tier0_sids_truncated": self.tier0_sids_truncated,
             "owned_sids": list(self.owned_sids),
             "owned_sids_truncated": self.owned_sids_truncated,
+            "plugins": list(self.plugins),
         }
 
 

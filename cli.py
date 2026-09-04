@@ -410,6 +410,17 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
             "offline, no database connection and no report files"
         ),
     )
+    actions.add_argument(
+        "--tui",
+        type=str,
+        default=None,
+        metavar="REPORT",
+        help=(
+            "browse and triage a report.json in a full-screen terminal UI, then "
+            "exit; offline, no database connection and no report files. Triage "
+            "state is written to <REPORT>.triage.json beside it"
+        ),
+    )
 
     # -- Output -----------------------------------------------------------
     out = parser.add_argument_group(
@@ -580,6 +591,34 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         help=argparse.SUPPRESS,
     )
 
+    # -- Extensions -------------------------------------------------------
+    ext = parser.add_argument_group(
+        "Extensions",
+        "Out-of-tree queries. Loading one runs its code with your privileges.",
+    )
+    ext.add_argument(
+        "--plugins",
+        action="store_true",
+        help=(
+            "load out-of-tree queries: the 'bhqc.queries' entry points of every "
+            "installed distribution, plus every --plugin-dir. A plugin is Python "
+            "this process imports and whose Cypher reaches your database, so it "
+            "is opt-in and never implied; without this flag the entry-point "
+            "group is not even enumerated"
+        ),
+    )
+    ext.add_argument(
+        "--plugin-dir",
+        action="append",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help=(
+            "also load every *.py in DIR (leading-underscore names are skipped "
+            "as helpers) as a query module. Repeatable. Requires --plugins"
+        ),
+    )
+
     # -- Configuration ----------------------------------------------------
     cfg = parser.add_argument_group(
         "Configuration",
@@ -691,6 +730,8 @@ def _reject_reports_on_terminal_actions(
         parser.error("--show-config does not produce reports; drop -r/-o/-oA")
     if args.diff is not None:
         parser.error("--diff does not produce reports; drop -r/-o/-oA")
+    if args.tui is not None:
+        parser.error("--tui reads a report; it does not write one. Drop -r/-o/-oA")
 
 
 def _validate_gate_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -706,6 +747,14 @@ def _validate_gate_flags(args: argparse.Namespace, parser: argparse.ArgumentPars
             parser.error("--diff compares the two files it is given; drop --baseline/--suppress")
         if args.fail_on_new:
             parser.error("--diff gates nothing and always exits 0; drop --fail-on-new")
+    if args.tui is not None:
+        # Same refusal, same reason: --tui returns before ``_load_gate_inputs``
+        # ever runs, so a baseline or a suppress file alongside it would be read
+        # by nothing and change nothing, silently.
+        if args.baseline is not None or args.suppress is not None:
+            parser.error("--tui reads the one report it is given; drop --baseline/--suppress")
+        if args.fail_on_new:
+            parser.error("--tui gates nothing and always exits 0; drop --fail-on-new")
     if not args.fail_on_new:
         return
     if args.baseline is None:
@@ -720,10 +769,26 @@ def _validate_gate_flags(args: argparse.Namespace, parser: argparse.ArgumentPars
         )
 
 
+def _validate_plugin_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """``--plugin-dir`` without ``--plugins`` is a refusal, not a no-op.
+
+    Without the opt-in nothing out of tree is imported at all, so the directory
+    would be read by nobody while its operator believed their detections were
+    running — the flag-that-looks-like-it-did-something shape this codebase
+    refuses everywhere else (``--fail-on-new`` without ``--baseline``).
+    """
+    if args.plugin_dir and not args.plugins:
+        parser.error(
+            "--plugin-dir requires --plugins: without the opt-in no out-of-tree "
+            "code is imported, so the directory would be silently ignored"
+        )
+
+
 def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Apply cross-argument validation and normalise the namespace."""
     _reject_reports_on_terminal_actions(args, parser)
     _validate_gate_flags(args, parser)
+    _validate_plugin_flags(args, parser)
 
     # --no-limit collapses --limit to None for downstream consumers.
     if args.no_limit:
@@ -915,11 +980,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.config_layers = config
     args.config_sources = effective_sources(config, cli_dests=_cli_supplied_dests(parser, tokens))
     _post_validate(args, parser)
-    if args.show_config or args.list_queries or args.diff is not None:
+    if args.show_config or args.list_queries or args.diff is not None or args.tui is not None:
         # Offline actions: no database, so no password to resolve — resolving
         # one anyway would demand a credential (or block on an interactive
         # prompt) for flags whose entire point is working without either.
-        # ``--diff`` reads two report files the operator already has.
+        # ``--diff`` and ``--tui`` read report files the operator already has.
         return args
     try:
         args.password = resolve_password(args)
