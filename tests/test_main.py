@@ -1129,6 +1129,13 @@ def test_a_run_assembled_by_main_carries_every_analysis_block(monkeypatch, tmp_p
     assert payload["chains"]["chains"], "no attack chain was stitched"
     assert [p["objectid"] for p in payload["principals"]], "no principal was rolled up"
     assert payload["remediation"], "no remediation entry was attached"
+    # Wave H, and the same measured gap one wave later: deleting the ``reach=``
+    # wiring here — or the ``out["reach"]`` line in ``ReportSummary.as_dict`` —
+    # left 4633/4633 green, because ``tests/test_reach.py`` drives the module
+    # directly and every reporter test hand-builds the block it renders.
+    assert payload["reach"]["ranked"], "no principal was ranked by reach"
+    assert payload["reach"]["metric"] == "depth-bounded betweenness centrality"
+    assert payload["reach"]["nodes"] >= 2
 
 
 def test_main_plumbs_the_query_timeout_into_the_analyzer(monkeypatch, stub_analyzer):

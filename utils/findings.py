@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     # The report only ever holds already-built objects, never constructs one.
     from utils.chains import Chains
     from utils.principals import PrincipalRollup
+    from utils.reach import Reach
     from utils.risk import RiskScore
 
 # Names the algorithm behind :attr:`Finding.fingerprint`. It is stamped into v5
@@ -206,7 +207,7 @@ class FindingSink:
 # Added since, additively and deliberately WITHOUT a bump — every one is a new
 # optional field whose absence a v5 consumer already tolerates: ``meta.plugins``
 # (E3), ``meta.population`` and ``meta.attempted`` (wave F), and the optional
-# ``chains``/``principals``/``remediation`` analysis views.
+# ``chains``/``principals``/``remediation``/``risk``/``reach`` analysis views.
 SCHEMA_VERSION = 5
 
 
@@ -829,6 +830,10 @@ class ReportSummary:
     # none serialises without the key rather than as grade "A" — an absent
     # measurement and a clean one are not the same statement.
     risk: RiskScore | None = None
+    # v5's fifth, and the same three promises: no gate reads it, no fingerprint
+    # depends on it, and a run that computed none omits the key rather than
+    # emitting an all-zero ranking that would read as "nothing crosses anyone".
+    reach: Reach | None = None
 
     def severity_totals(self) -> dict[str, int]:
         """The five per-tier finding counts, keyed by tier, most-severe first."""
@@ -1128,6 +1133,8 @@ class ReportSummary:
             out["remediation"] = {k: v.as_dict() for k, v in sorted(self.remediation.items())}
         if self.risk is not None:
             out["risk"] = self.risk.as_dict()
+        if self.reach is not None:
+            out["reach"] = self.reach.as_dict()
         # Backward-compat top-level keys (older tests/consumers may still
         # read ``critical_total`` / ``info_total`` / ``queries`` directly).
         # ``total`` joins them so a v2 consumer reading only the top level is not

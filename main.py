@@ -50,6 +50,7 @@ from utils.hardening import _write_degrading as _write_degrading
 from utils.neo4j import Neo4jConnectionError
 from utils.overrides import SidList, load_sid_list
 from utils.principals import roll_up
+from utils.reach import measure as reach_measure
 from utils.redaction import MASK as MASK
 from utils.redaction import RedactingFormatter, redact, register_secret, unregister_secret
 from utils.redaction import sanitize_url as _sanitize_bolt_url
@@ -536,7 +537,7 @@ def _apply_gate_inputs(report: ReportSummary, gate: _GateInputs) -> ReportSummar
 
 
 def _apply_analysis_blocks(report: ReportSummary) -> ReportSummary:
-    """Attach Wave C's chains / principals / remediation views to a report.
+    """Attach the chains / principals / remediation / risk / reach views.
 
     Computed here rather than inside ``summary_data`` for the same reason the
     baseline delta is: they are VIEWS over a finished run, not part of building
@@ -553,6 +554,11 @@ def _apply_analysis_blocks(report: ReportSummary) -> ReportSummary:
         chains=chains,
         principals=roll_up(report.findings, chains),
         remediation=remediation_for_queries(f.query for f in report.findings),
+        # Same findings, same objectid edges, one more question of them: who is
+        # standing in the middle of the routes ``chains`` enumerated. Its own
+        # bounded walk, so a graph that exhausts the budget says ``partial``
+        # here without touching the chain ladder's own verdict.
+        reach=reach_measure(report.findings),
     )
     # Scored from the fully-analysed summary, not the bare one: ``score`` takes a
     # whole ReportSummary, and handing it a half-built one would be a trap the

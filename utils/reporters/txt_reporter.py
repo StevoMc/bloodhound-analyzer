@@ -17,6 +17,7 @@ from utils.findings import (
     scope_prose,
 )
 from utils.principals import PRINCIPAL_PREVIEW
+from utils.reach import Reach, ReachNode, reach_prose
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -234,6 +235,52 @@ def _principals_block(report: ReportSummary) -> list[str]:
     return lines
 
 
+def _reach_row(node: ReachNode) -> str:
+    """One ranked principal. Both AD-derived cells go through ``_one_line``."""
+    return (
+        f"     {_one_line(node.name)} [{_one_line(node.objectid)}] "
+        f"| routes-crossing={node.bounded_betweenness:.2f} | reaches={node.reaches} "
+        f"| tier0={node.reaches_tier0} | reached-by={node.reached_by}"
+    )
+
+
+def _reach_block(report: ReportSummary) -> list[str]:
+    """Who stands in the middle of the routes, and who only launches them.
+
+    Rendered whenever a measurement EXISTS, including one that found nothing.
+    An absent section means "never measured"; a reader who cannot tell that
+    from "measured, and no route crosses anyone" has been handed an assurance
+    the tool never gave — the same discipline ``_risk_lines`` states for an
+    absent grade. On the reference forest the empty case is the one an operator
+    meets first: every node scores zero on the default run.
+    """
+    reach = report.reach
+    if reach is None:
+        return []
+    headline, detail = reach_prose(reach)
+    lines = ["Chokepoints", "-" * 60, f"  {_one_line(headline)}", f"  {_one_line(detail)}"]
+    chokepoints = reach.chokepoints()
+    lines.extend(_reach_row(node) for node in chokepoints)
+    if reach.chokepoint_count > len(chokepoints):
+        lines.append(
+            f"     ... and {reach.chokepoint_count - len(chokepoints)} more "
+            "(every ranked principal is in report.json)"
+        )
+    lines.extend(_launch_lines(reach))
+    lines.append("")
+    return lines
+
+
+def _launch_lines(reach: Reach) -> list[str]:
+    """The widest-reaching principals, which are NOT the chokepoints."""
+    launch = reach.launch_points()
+    if not launch:
+        return []
+    return ["  Widest reach (launch points, not chokepoints)"] + [
+        _reach_row(node) for node in launch
+    ]
+
+
 def _remediation_block(report: ReportSummary) -> list[str]:
     """Per-query fix guidance. Static text, never templated with AD data."""
     if not report.remediation:
@@ -315,6 +362,7 @@ class TxtReporter(Reporter):
         lines.extend(_delta_block(report))
         lines.extend(_chains_block(report))
         lines.extend(_principals_block(report))
+        lines.extend(_reach_block(report))
         lines.extend(_meta_block(report))
         lines.append("Summary")
         lines.append("-" * 60)
