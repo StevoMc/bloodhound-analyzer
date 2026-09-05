@@ -93,6 +93,19 @@ _SID_RE = re.compile(r"^(?:[A-Za-z0-9.\-]+-)?S-1-5-32-\d+$|^S-1-\d+(-\d+)+$", re
 _INVISIBLE_BREAK_RE = INVISIBLE_BREAK_RE  # one definition, shared with the baseline loaders
 
 
+def is_sid(value: str) -> bool:
+    """Is ``value`` a SID this loader would accept on a line of its own?
+
+    Extracted so the ``--export owned`` writer can be the *inverse* of
+    :func:`load_sid_list` rather than a second reading of the same grammar:
+    every SID it writes is one this predicate accepted, so the file bhqc writes
+    is by construction a file bhqc reads. The length bound is part of the
+    grammar, not a separate check the caller may forget — it is what stops a
+    multi-megabyte single line reaching the pattern at all.
+    """
+    return len(value) <= _MAX_SID_CHARS and _SID_RE.fullmatch(value) is not None
+
+
 class OverrideError(BaselineError):
     """An override list could not be trusted, and was refused.
 
@@ -162,7 +175,7 @@ def load_sid_list(
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
-        if len(line) > _MAX_SID_CHARS or not _SID_RE.fullmatch(line):
+        if not is_sid(line):
             # The offending value is NOT echoed: it is attacker-influenced text
             # from a file, and this message reaches a terminal. The line number
             # is enough to find it.

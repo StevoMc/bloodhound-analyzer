@@ -90,6 +90,7 @@ Key flags:
 - `--suppress FILE`     Fingerprints to drop from the `--fail-on` gate (one sha256 per line, `#` comments). Suppressed findings stay in every report, flagged
 - `--diff OLD NEW`      Compare two `report.json` files offline and exit; no database connection, no report files
 - `--tui REPORT`        Browse and triage a `report.json` in a full-screen terminal UI and exit; offline, needs an interactive terminal
+- `--export {owned,triage} REPORT` Write what a finished `report.json` knows to stdout and exit; offline, no database connection. `owned` emits the run's `--owned-from-file` SIDs, `triage` emits the accepted/false-positive fingerprints for `--suppress`. bhqc never writes to the database - you apply the file yourself
 - `--plugins` / `--plugin-dir DIR` Load out-of-tree queries. **Opt-in, and arbitrary code execution** — see [docs/plugins.md](docs/plugins.md)
 - `--tier0 FILE`        Extra Tier-0 SIDs, one per line (`#` comments). **Added** to what BloodHound already tags — never subtracted
 - `--owned-from-file FILE` Extra owned SIDs, added to BloodHound's own `:Tag_Owned` marking
@@ -965,6 +966,40 @@ bhqc ... --suppress ./out/report.json.suppress.txt --fail-on critical
 
 Only `accepted` and `false-positive` are exported. `reviewed` is deliberately
 not: "I have looked at this" is not "this may stop failing the build".
+
+## Exporting state back out (`--export`)
+
+`--tui` needs a real terminal on both ends and refuses a session that is not
+interactive, so a CI runner could not produce that suppression file at all.
+`--export` is the headless door to the same two pieces of state, written to
+stdout so you choose where it lands:
+
+```bash
+bhqc --export triage ./out/report.json > suppress.txt   # same body the TUI's `e` writes
+bhqc --export owned  ./out/report.json > owned.txt      # feeds --owned-from-file
+```
+
+Both are offline: no database connection, no credential resolved, no report
+files written. The backlog item behind this was "write owned/triage state back
+to BloodHound", and it is deliberately an **export**: bhqc holds one credential,
+spends it on `MATCH`/`RETURN` only, and never opens a write session against a
+graph other people's conclusions rest on. You apply the file.
+
+`--export owned` carries the SIDs the run was **given** with `--owned-from-file`
+and nothing else. It does not try to reconstruct BloodHound's own `:Tag_Owned`
+set from the findings, because a report cannot support that: a finding's `flags`
+are a badge on the *row* - every relationship renderer concatenates the source's
+badges and the target's - so a bare `OWNED` names neither end. On the reference
+forest the single `OWNED`-badged finding in a heavy run is
+`T1_TONYMONTANA -> NOPREAUTH`, where the badge belongs to the target; deriving a
+SID from it would have marked the attacking principal compromised. The exported
+file says so in its own header.
+
+If the report's owned list was truncated (`RunMeta` keeps the first 512 SIDs
+while `owned_count` stays the full total) the export is **refused** rather than
+written short: a file that marks fewer principals than the run it claims to
+describe, with nothing in it saying so, is the silent partial `--owned-from-file`
+already exists to reject.
 
 ## Project layout
 

@@ -810,6 +810,7 @@ Examples:
   bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,...csv}
   bhqc --baseline last/report.json --fail-on critical --fail-on-new
   bhqc --diff last/report.json new/report.json   # offline, no database
+  bhqc --export owned report.json > owned.txt    # then: --owned-from-file owned.txt
 
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
