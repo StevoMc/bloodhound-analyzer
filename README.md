@@ -359,6 +359,61 @@ needed routing to a domain owner. Every finding now carries one:
   never as an empty cell. A blank reads as "no domain"; the truth is "not
   attributable", and the two are different answers.
 
+### Reading `findings.csv`: use an RFC 4180 parser, not a line-oriented tool
+
+**`csv.reader` (RFC 4180) is the sanctioned reader for `findings.csv`,
+`summary.csv`, `errors.csv` and the per-query files.** Line-oriented tools —
+`grep`, `awk`, `sed`, `wc -l`, `cut`, `str.splitlines()` — are **unsupported**
+against these files and will miscount and mis-split them.
+
+The reason is not a bug. Findings carry values that come straight out of Active
+Directory — an object `name`, a `description`, an `operatingSystem` — and every
+one of those is writable by the principal it describes. When such a value
+contains a line break, the reporter **keeps it verbatim** rather than rewriting
+it, because the report is evidence and a rewritten value is a lie about what the
+directory held. Ten forms of line break can reach a field: `LF`, `CR`, `CRLF`,
+`VT` (`U+000B`), `FF` (`U+000C`), `FS`/`GS`/`RS` (`U+001C`–`U+001E`) and
+`U+2028`/`U+2029` — nine single code points plus the `CRLF` pair. (`U+0085` is
+the exception: it is a C1 control and is deleted with the rest of them before any
+reporter sees it.)
+
+Two different mechanisms then keep each of those inside its field, and only the
+first three use the one people expect. `LF`, `CR` and `CRLF` *are* record
+separators to a CSV parser, so the writer quotes the field and RFC 4180 quoting
+is what contains them. The other seven are written **unquoted** and survive for a
+different reason: a CSV parser never treated them as record separators at all, so
+there is nothing to contain. `str.splitlines()` treats all ten as boundaries —
+which is precisely the divergence that makes a line-oriented tool the wrong
+reader here, whether or not the field happens to be quoted.
+
+What is guaranteed, and pinned by
+`test_a_line_boundary_in_a_hostile_field_never_breaks_out_of_that_field` and
+`test_a_forged_record_smuggled_behind_a_line_boundary_is_still_one_field`, is
+that **none of them can break out of its field**: an RFC 4180 parser returns
+exactly one record per finding, with the full column count, whatever an attacker
+writes into a name. A payload shaped like a whole extra CSV row stays one quoted
+field of the real record and can never forge a `critical` finding nobody
+detected. So `csv.reader` is safe; `wc -l findings.csv` is simply the wrong
+question.
+
+```python
+import csv
+
+# Correct: newline="" hands embedded CRLF to the parser intact.
+with open("findings.csv", newline="", encoding="utf-8") as fh:
+    rows = list(csv.reader(fh))
+```
+
+```sh
+# Wrong: over-counts every finding whose AD-supplied text holds a line break.
+wc -l < findings.csv
+```
+
+If you need a line-oriented pipeline, read `report.json` instead: it holds the
+same findings, and JSON escapes a line break inside a string so one record is
+always one line. The same warning applies to `errors.csv`, whose message column
+carries a server-supplied exception string.
+
 ### Fingerprints and run-over-run deltas
 
 Every finding carries a `fingerprint` — a sha256 over the *identity* of the

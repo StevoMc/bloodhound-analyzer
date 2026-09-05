@@ -842,6 +842,79 @@ def test_rc12_a_row_that_records_twice_is_counted_twice():
     assert query.finding_count == len(sink.all()) == 2
 
 
+@pytest.mark.parametrize("boom", [ValueError, TypeError, IndexError])
+def test_rc14a_a_swallowed_handler_exception_after_recording_still_books_the_finding(boom):
+    """The fourth outcome, and the one the accrual used to lose.
+
+    ``process_rows`` swallows exactly ``ValueError``/``TypeError``/``IndexError``
+    from a handler (``utils.row_processor``) and books a row failure, so the run
+    continues. If the handler already called ``record()`` before it raised, that
+    finding is in the sink and therefore in every report file — but with
+    ``finding_count +=`` sitting inside the ``try`` it was never booked, and the
+    per-query ``count`` column reported one fewer finding than the reports hold,
+    with nothing anywhere saying so.
+
+    Honest reachability: none of the shipped handlers can hit this, because in
+    every one the recorder call is the last statement. This pins the guard for
+    the next handler, not a live discrepancy.
+    """
+    query, sink = _rows_query()
+
+    def _record_then_raise(row):
+        query.record("F", source=str(row[0]))
+        raise boom("after the record landed")
+
+    query.process_rows([["A", 1], ["B", 2]], _record_then_raise, min_columns=2, on_empty=None)
+
+    assert query.finding_count == len(sink.all()) == 2
+    assert query.rows_failed == 2
+    # The guard is still released, so a post-loop ``record()`` is counted.
+    assert query._recording_row is False
+    query.record("Section summary")
+    assert query.finding_count == len(sink.all()) == 3
+
+
+@pytest.mark.parametrize(
+    "boom",
+    [KeyError, RuntimeError, AttributeError, ZeroDivisionError, StopIteration, KeyboardInterrupt],
+)
+def test_rc14b_an_unswallowed_handler_exception_after_recording_still_books_the_finding(boom):
+    """The SAME property for every OTHER way out, which is the whole reason the
+    accrual sits in a ``finally`` and not in an ``except``/``else`` pair.
+
+    ``utils.row_processor`` swallows three exception types; everything else
+    leaves ``process_rows`` and is contained one level up, by the bare
+    ``except Exception`` in ``core.py`` — the run goes on, the sink keeps the
+    finding, and the query's ``count`` column still has to agree with it. A guard
+    written as::
+
+        except (ValueError, TypeError, IndexError): <accrue>; raise
+        else: <accrue>
+
+    satisfies the three cases above and loses the property for every case here,
+    leaving ``sink=1, finding_count=0, _recording_row=True`` — a leaked guard
+    that then mis-attributes the NEXT section's findings. ``KeyboardInterrupt``
+    is in the sweep on purpose: it is a ``BaseException``, so no ``except``
+    clause short of a bare one covers it and only the ``finally`` does.
+    """
+    query, sink = _rows_query()
+
+    def _record_then_raise(row):
+        query.record("F", source=str(row[0]))
+        raise boom("after the record landed")
+
+    with pytest.raises(boom):
+        query.process_rows([["A", 1], ["B", 2]], _record_then_raise, min_columns=2, on_empty=None)
+
+    assert len(sink.all()) == 1, "the record landed before the raise"
+    assert query.finding_count == 1, "and the count has to agree with the sink"
+    # The guard is released even on the way out, so nothing downstream inherits
+    # it and starts tallying its findings against a row that is long gone.
+    assert query._recording_row is False
+    query.record("Section summary")
+    assert query.finding_count == len(sink.all()) == 2
+
+
 def test_rc13_a_capture_rejected_before_the_sink_is_neither_counted_nor_silent():
     """The third outcome, and the one that had no signal anywhere.
 

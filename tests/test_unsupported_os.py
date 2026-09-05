@@ -21,6 +21,7 @@ Two properties are load-bearing and pinned below:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import re
 import unicodedata
@@ -31,12 +32,15 @@ from unittest.mock import MagicMock
 import pytest
 
 from queries.unsupported_os import (
+    _CONFUSABLE_PROTOTYPES,
+    _CONFUSABLES,
     _DEFAULT_IGNORABLE,
     _EOL_MATCH,
     _ESU_DEADLINES,
     _ESU_MATCH,
     _ONE_LINE,
     UnsupportedOSQuery,
+    _classify,
     _normalise,
 )
 from utils.findings import Finding, FindingSink
@@ -50,6 +54,11 @@ COLUMNS = ["c.name", "c.operatingsystem", "c.owned"]
 # tables fails loudly rather than silently moving a host across a tier.
 MEASURED_UNICODE_VERSION = "15.0.0"
 
+# The UTS #39 security-data release ``_CONFUSABLE_PROTOTYPES`` was derived from.
+# It versions independently of the interpreter's Unicode tables, so it is pinned
+# separately from ``MEASURED_UNICODE_VERSION`` above.
+MEASURED_CONFUSABLES_VERSION = "17.0.0"
+
 
 # ---------------------------------------------------------------------------
 # The oracle: the Python classifier the production code uses
@@ -57,8 +66,23 @@ MEASURED_UNICODE_VERSION = "15.0.0"
 
 
 def classify(value: object) -> str | None:
-    """The tier the production code assigns: ``"critical"``, ``"info"`` or None."""
-    normalised = _normalise(str(value))
+    """The tier the production code assigns: ``"critical"``, ``"info"`` or None.
+
+    Delegates to the production ``_classify`` rather than re-deriving it. It used
+    to re-implement the decision here, which quietly made every detection test in
+    this file blind to the *shape* of the decision: a build that dropped the
+    confusables pass, or matched only the folded form, would have kept passing.
+    """
+    return _classify(str(value))
+
+
+def unfolded_tier(value: str) -> str | None:
+    """The tier the UNFOLDED normalisation alone assigns — i.e. the classifier as
+    it stood before the TR39 table, and the floor ``_classify`` may never sink
+    below. Written out here on purpose: it is the independent half of the union
+    pin below, so it must not be a call into the thing under test.
+    """
+    normalised = _normalise(value)
     if _EOL_MATCH.fullmatch(normalised):
         return "critical"
     if _ESU_MATCH.fullmatch(normalised):
@@ -278,12 +302,32 @@ DETECTED_NON_ASCII_PREFIX = (
 #     intermediate-byte CSI, a token-edge SGR, and the private-mode hide-cursor
 #     CSI ``\x1b[?25l`` that hides every host under the old server regex;
 #   * a combining or enclosing mark (Mn/Me) used to *forge* — the rows master
-#     flags as OWNED / critical false positives are dropped to nothing here.
+#     flags as OWNED / critical false positives are dropped to nothing here;
+#   * a homoglyph SUBSTITUTED for one of the brand's letters (Cyrillic o, U+043E;
+#     Greek omicron U+03BF; Turkish dotless-i U+0131) — a DIFFERENT raw code point
+#     the pattern never sees, so no raw-string method reaches it; closed by the
+#     TR39 confusables skeleton ``_CONFUSABLES``, which ``_classify`` applies in a
+#     SECOND normalisation (step (b2)) and unions with the unfolded one. Only the
+#     substitution half of the homoglyph class is closed — see below.
 # STILL OPEN (documented, not hidden):
-#   * a homoglyph substitution (Cyrillic o, U+043E; Greek omicron; Turkish
-#     dotless-i U+0131) — a DIFFERENT raw code point the pattern never sees, and
-#     unclosable by any raw-string method; only a confusables mapping in front of
-#     the match reaches it;
+#   * the homoglyph class is NOT closed, only its substitution half. Step (b)
+#     DELETES 124 code points whose NFKC is a single ASCII alphanumeric — the
+#     Number Forms letterforms among them — so ``"W" + U+2170 + "ndows XP
+#     Professional"`` (ROMAN NUMERAL ONE, category ``Nl``) classifies None in both
+#     passes, and so does every other Nl/No/So/Sk lookalike. That deletion is
+#     ``_DROP``'s anti-fusion policy (``XP²`` must not fuse to ``xp2``) and is not
+#     traded away for this; closing it needs a rule that distinguishes "a
+#     letterform standing in for a letter" from "a superscript digit fusing onto a
+#     version", which no single Unicode property gives. Pinned below by
+#     ``test_a_dropped_letterform_homoglyph_is_still_open``;
+#   * a homoglyph of an ASCII character whose TR39 confusability class holds more
+#     than one ASCII member — {I, l, 1} (prototype ``l``, 30 sources), {0, O}
+#     (``O``, 22) and {m, rn} (``rn``, 2). TR39 publishes one prototype per class,
+#     so U+0406 (capital Cyrillic I) folds to ``l`` rather than ``i``, and a
+#     lookalike substituted for the ``0`` or ``1`` of a version number folds to a
+#     letter. 54 of the table's 613 sources; unchanged from before the table, and
+#     closing them needs data TR39 does not publish. Under the union this can only
+#     fail to gain, never lose;
 #   * a printable ASCII character inserted alone ("Windo.ws") — it draws a glyph;
 #   * an SGR sequence that *conceals a payload* (``\x1b[8mZ...\x1b[28m``) — the
 #     stripper removes the codes but the concealed 'Z' survives and breaks the
@@ -294,10 +338,12 @@ DETECTED_NON_ASCII_PREFIX = (
 #     stays critical, identical to master; U+00E9 is not dropped, so it satisfies
 #     the ASCII lookaround and rejoins the brand. This is not a regression.
 RESIDUE: tuple[tuple[str, str, str | None], ...] = (
-    ("a homoglyph inside the brand", "Windоws XP Professional", None),
+    ("a homoglyph inside the brand", "Windоws XP Professional", "critical"),
     ("a fullwidth brand", "Ｗｉｎｄｏｗｓ XP", "critical"),
     ("a Turkish dotted I substituted for I", "WİNDOWS XP", "critical"),
-    ("a Turkish dotless i substituted for i", "Wındows XP", None),
+    ("a Turkish dotless i substituted for i", "Wındows XP", "critical"),
+    ("a Number Forms letterform for i", "W\u2170ndows XP Professional", None),
+    ("a homoglyph INSERTED after the brand", "Windows\u0417 XP Professional", "critical"),
     ("a printable ASCII character inside the brand", "Windo.ws XP Professional", None),
     ("an SGR sequence concealing a payload", "Windo\x1b[8mZ\x1b[28mws XP Professional", None),
     ("an OSC hyperlink inside the brand", "Windo\x1b]8;;x\x07ws XP Professional", "critical"),
@@ -515,11 +561,20 @@ def test_the_residue_normalisation_leaves_is_stated_rather_than_implied(
     """Pinned so "the evasion class is closed" is never read as "completely".
 
     The ``"critical"`` rows are what this design *closes* — fullwidth, Turkish
-    dotted-I, every ANSI escape shape including ``\\x1b[?25l``, and the four
-    combining-mark forges master mis-flags. The ``None`` rows are the genuine
-    residue: a homoglyph, a dotless-i, a lone printable ASCII character, a
-    payload-concealing SGR run, each documented in :data:`RESIDUE` with what
-    would close it. ``My`` + U+00E9 + ``Windows XP`` stays critical, as on master.
+    dotted-I, every ANSI escape shape including ``\\x1b[?25l``, the four
+    combining-mark forges master mis-flags, and — since the TR39 skeleton joined
+    the union in ``_classify`` — the Cyrillic-o and dotless-i homoglyphs
+    SUBSTITUTED for a brand letter. The ``None`` rows are the genuine residue: a
+    lone printable ASCII character, a payload-concealing SGR run, and the Number
+    Forms letterform ``_DROP`` deletes before the table is consulted, each
+    documented in :data:`RESIDUE` with what would close it.
+
+    Two rows exist to pin that the union did not COST anything. ``Windows`` +
+    U+0417 + ``XP Professional`` stays critical because the unfolded pass still
+    reads the homoglyph as a token boundary — the property folding in place
+    destroyed. ``My`` + U+00E9 + ``Windows XP`` stays critical for the same
+    reason it did on master: U+00E9 is not a TR39 source at all (the table lists
+    the NFD base, and this file never NFD-decomposes).
     """
     assert classify(value) == expected
 
@@ -596,6 +651,278 @@ def test_the_default_ignorable_list_and_category_drops_divide_the_labour() -> No
     ):
         assert unicodedata.category(sample) == category, sample
         assert _normalise(f"Windo{sample}ws XP") == "windows xp", (category, sample)
+
+
+def test_the_confusables_table_can_only_ever_rewrite_non_ascii_input() -> None:
+    """The load-bearing safety property of the TR39 fold, swept rather than
+    sampled: it holds no ASCII key at all, so no ASCII value can be rewritten.
+
+    That is what keeps the fold from touching the real estate. Both
+    ``operatingsystem`` strings that exist on the live forest — ``WINDOWS 10 PRO``
+    and ``WINDOWS SERVER 2019 STANDARD`` — are pure ASCII, and 0 of 34 computers
+    carry a non-ASCII one, so the table provably cannot move a live finding.
+    Swept over the whole printable ASCII range, not over those two strings, so a
+    future entry that violated it would fail here rather than on an engagement.
+    """
+    assert not any(ordinal < 0x80 for ordinal in _CONFUSABLES)
+    ascii_printable = "".join(chr(c) for c in range(0x20, 0x7F))
+    assert ascii_printable.translate(_CONFUSABLES) == ascii_printable
+    for real in ("WINDOWS 10 PRO", "WINDOWS SERVER 2019 STANDARD"):
+        assert _normalise(real) == real.casefold()
+    assert classify("WINDOWS SERVER 2019 STANDARD") is None
+    assert classify("WINDOWS 10 PRO") == "info"
+
+
+def test_the_confusables_table_is_pinned_to_its_published_release() -> None:
+    """The counterpart of the ``_DEFAULT_IGNORABLE`` lock, for data that does NOT
+    track the interpreter: UTS #39 confusables.txt has its own version, so a
+    Python bump cannot shift it and only an edit here can.
+
+    Pins the shape the four derivation filters produce — single non-ASCII
+    sources, ASCII-alphanumeric prototypes, nothing NFKC or the ``_DROP`` sweep
+    has already consumed — plus the exact size AND the exact CONTENT.
+
+    The content checksum is the load-bearing half. Cardinality and shape alone
+    certify nothing about the mapping: swapping one entry for another non-ASCII
+    source of the same category (``\u0433`` -> ``r`` replaced by any unused
+    lookalike) keeps 613/85 and every filter satisfied, and the behavioural rows
+    below only sample letters the table happens to cover. A checksum over the
+    sorted ``(source, prototype)`` pairs makes any such swap fail here, with the
+    literal below as the record of what the published file said.
+    """
+    assert MEASURED_CONFUSABLES_VERSION == "17.0.0"
+    assert len(_CONFUSABLES) == 613
+    assert len(_CONFUSABLE_PROTOTYPES) == 85
+    seen: set[str] = set()
+    for prototype, sources in _CONFUSABLE_PROTOTYPES.items():
+        assert prototype and prototype.isascii() and prototype.isalnum(), prototype
+        for source in sources:
+            assert not source.isascii(), (prototype, hex(ord(source)))
+            assert source not in seen, hex(ord(source))
+            seen.add(source)
+            # Filter 4: nothing step (b) already consumed, and nothing NFKC
+            # resolves on its own in the step that follows the fold.
+            assert unicodedata.category(source) not in _DROP_CATEGORIES, hex(ord(source))
+            assert ord(source) not in _DEFAULT_IGNORABLE, hex(ord(source))
+            folded = unicodedata.normalize("NFKC", source)
+            assert not (folded.isascii() and folded.isalnum()), hex(ord(source))
+    assert len(seen) == 613
+
+    pairs = sorted(
+        (ord(source), prototype)
+        for prototype, sources in _CONFUSABLE_PROTOTYPES.items()
+        for source in sources
+    )
+    blob = "\n".join(f"{ordinal:06X} {prototype}" for ordinal, prototype in pairs)
+    assert hashlib.sha256(blob.encode()).hexdigest() == (
+        "d25de942835d21cc1af59e59c5becb27c0617f505c49f9fc25b888ad4a50e1d0"
+    ), (
+        "the confusables mapping changed. Re-derive it from the UTS #39 "
+        f"confusables.txt of Unicode {MEASURED_CONFUSABLES_VERSION} and update "
+        "this digest in the same commit — do not update the digest alone."
+    )
+    # A handful of the mappings the behavioural rows below actually depend on,
+    # spelled out so a reader can check the digest against something legible.
+    for source, prototype in (
+        ("\u043e", "o"),  # CYRILLIC SMALL LETTER O
+        ("\u03bf", "o"),  # GREEK SMALL LETTER OMICRON
+        ("\u0456", "i"),  # CYRILLIC SMALL LETTER BYELORUSSIAN-UKRAINIAN I
+        ("\u0131", "i"),  # LATIN SMALL LETTER DOTLESS I
+        ("\u0430", "a"),  # CYRILLIC SMALL LETTER A
+        ("\u0441", "c"),  # CYRILLIC SMALL LETTER ES
+        ("\u03f2", "c"),  # GREEK LUNATE SIGMA SYMBOL
+        ("\u13e7", "d"),  # CHEROKEE LETTER SI
+        ("\u03bd", "v"),  # GREEK SMALL LETTER NU
+        ("\u0435", "e"),  # CYRILLIC SMALL LETTER IE
+        ("\u0433", "r"),  # CYRILLIC SMALL LETTER GHE
+        ("\u0417", "3"),  # CYRILLIC CAPITAL LETTER ZE
+    ):
+        assert _CONFUSABLES[ord(source)] == prototype, hex(ord(source))
+
+
+#: The categories ``_normalise`` step (b) deletes. Restated here rather than
+#: imported so the table lock above is an independent assertion about the fold's
+#: shape, not a tautology over the module's own constant.
+_DROP_CATEGORIES = frozenset({"Cf", "Mn", "Me", "Cc", "Cn", "Nl", "No", "So", "Sk"})
+
+
+@pytest.mark.parametrize(
+    ("label", "value"),
+    [
+        ("Cyrillic o for o", "Wind\u043ews XP Professional"),
+        ("Greek omicron for o", "Wind\u03bfws XP Professional"),
+        ("Cyrillic small i for i", "W\u0456ndows XP Professional"),
+        ("Turkish dotless i for i", "W\u0131ndows XP Professional"),
+        ("Cyrillic small a for a", "Windows Vist\u0430"),
+        ("Cyrillic es for c", "Windows Thin P\u0441"),
+        ("Cherokee for d in the brand", "Win\u13e7ows XP"),
+        ("Greek nu for v", "Windows \u03bdista"),
+        ("Cyrillic ie for e in a product line", "Windows Hom\u0435 Server"),
+    ],
+)
+def test_a_homoglyph_substituted_for_a_brand_letter_no_longer_hides_the_host(
+    label: str, value: str
+) -> None:
+    """A per-character sweep of the class the TR39 fold exists to close: swap one
+    letter of a real EOL string for a code point from a different script that
+    draws the same glyph. Each of these classified ``None`` before the skeleton —
+    the host was invisible while the row read as Windows XP on screen.
+
+    The last row substitutes into ``_EOL_PRODUCT_LINES`` rather than the brand,
+    because a product line is matched by name with no digit guard — the fold has
+    to reach those literals too, not only ``windows``.
+    """
+    assert classify(value) == "critical", label
+
+
+#: Every source in the table, in code-point order — the sweep alphabet for the
+#: union pins below. 613 of them, so a pin written over this cannot be satisfied
+#: by the handful of letters the behavioural rows happen to name.
+_ALL_CONFUSABLE_SOURCES = tuple(chr(ordinal) for ordinal in sorted(_CONFUSABLES))
+
+
+@pytest.mark.parametrize(
+    ("label", "base", "expected"),
+    [
+        ("an EOL version fragment", "Windows XP Professional", "critical"),
+        ("an EOL product line", "Windows Thin PC", "critical"),
+        ("a multi-digit EOL version", "Windows Server 2003", "critical"),
+        ("an ESU-only release", "Windows 10 Pro", "info"),
+    ],
+)
+def test_a_homoglyph_inserted_after_the_brand_does_not_hide_the_host(
+    label: str, base: str, expected: str
+) -> None:
+    """REGRESSION PIN for the whole reason the TR39 fold is a union.
+
+    ``_pattern`` treats a non-ASCII letter as a TOKEN BOUNDARY, so a homoglyph
+    INSERTED after the brand never hid anything: ``"Windows" + U+0417 + " XP"``
+    reads as ``windows`` followed by a separator and still matches. Folding the
+    table into the single normalisation destroys exactly that — U+0417 becomes an
+    ASCII letter *inside* the token, ``windows`` stops being a token, and the
+    value classifies None.
+
+    Measured over 32 real EOL strings x 613 sources x every position, folding in
+    place scored 0 gained / 83,552 lost on insertion: it would have handed an
+    attacker 613 fresh single-character evasions per position in exchange for a
+    smaller substitution set. Swept here over all 613 sources at the position
+    that breaks — every one of them fails this test against a fold-in-place
+    build, and none against the union.
+    """
+    for source in _ALL_CONFUSABLE_SOURCES:
+        value = base[: len("Windows")] + source + base[len("Windows") :]
+        assert classify(value) == expected, (label, hex(ord(source)))
+
+
+@pytest.mark.parametrize("base", ["Windows XP", "Windows 10"])
+def test_the_confusables_fold_never_weakens_the_unfolded_verdict(base: str) -> None:
+    """The structural property that makes the union safe: ``_classify`` is a
+    UNION over the unfolded and folded normalisations, so it can only ever
+    strengthen the verdict the unfolded pass alone reaches — never drop one.
+
+    ``lost = 0`` is therefore a property of the shape, not a lucky corpus.
+    Asserted against :func:`unfolded_tier`, which is written out independently
+    above rather than delegated to the code under test, over all 613 sources at
+    every insertion and every substitution position of an EOL and an ESU string.
+    """
+    strength = {None: 0, "info": 1, "critical": 2}
+    for source in _ALL_CONFUSABLE_SOURCES:
+        variants = [base[:i] + source + base[i:] for i in range(len(base) + 1)]
+        variants += [base[:i] + source + base[i + 1 :] for i in range(len(base))]
+        for value in variants:
+            floor = unfolded_tier(value)
+            got = classify(value)
+            assert strength[got] >= strength[floor], (repr(value), floor, got)
+
+
+@pytest.mark.parametrize("base", ["Windows 10 Pro", "Windows 10"])
+def test_the_confusables_fold_also_strengthens_the_esu_tier(base: str) -> None:
+    """GAIN PIN for the ``info`` half of the union, which the critical half does
+    not cover.
+
+    The pin above asserts monotonicity — the union may never sink below the
+    unfolded floor — and every other fold test asserts a gain at ``critical``.
+    Neither notices if the ESU arm quietly stops unioning: reverting it to
+    ``_ESU_MATCH.fullmatch(forms[0])`` leaves both sides of the monotonicity
+    comparison at ``None`` together, so it holds, and the whole suite stays
+    green while ``'W\\u0131ndows 10 Pro'`` silently drops from ``info`` back to
+    ``None``. An ESU host hidden by one homoglyph is the same failure as an EOL
+    host hidden by one, one tier down.
+
+    Only SUBSTITUTION gains here. An INSERTED homoglyph never hid an ESU string
+    either — it reads as a token boundary and the unfolded pass still matches —
+    so an insertion corpus cannot see this property at all.
+
+    Measured over all 613 sources at every alphanumeric substitution position:
+    172 gaining positions over 156 distinct sources, identical for both bases.
+    """
+    gained = {
+        (source, index)
+        for source in _ALL_CONFUSABLE_SOURCES
+        for index in range(len(base))
+        if base[index].isalnum()
+        and unfolded_tier(base[:index] + source + base[index + 1 :]) is None
+        and classify(base[:index] + source + base[index + 1 :]) == "info"
+    }
+    assert len(gained) == 172, len(gained)
+    assert len({source for source, _ in gained}) == 156
+
+    # Named cases, so a corpus-wide count can never be the only evidence.
+    for value in ("Wındows 10", "Windοws 10", "Wɪndows 10"):
+        assert unfolded_tier(value) is None, value
+        assert classify(value) == "info", value
+
+
+def test_the_confusables_fold_runs_before_nfkc_and_not_after() -> None:
+    """ORDER PIN, measured rather than assumed.
+
+    NFKC rewrites three TR39 sources into characters the table does not key on,
+    so a fold applied AFTER NFKC silently loses them. Folding first — while
+    still after the ``_DROP`` sweep, so the drop policy keeps winning — costs
+    nothing (NFKC runs next and resolves anything the table left alone) and
+    gains exactly these three. Over the 32-string EOL corpus x 613 sources x
+    every position the difference is 8,532 gains against 8,487, and no source
+    gains only under the later order.
+    """
+    for source, nfkc_becomes in (
+        ("\u03f2", "\u03c2"),  # GREEK LUNATE SIGMA SYMBOL -> final sigma
+        ("\u03f9", "\u03a3"),  # GREEK CAPITAL LUNATE SIGMA -> capital sigma
+        ("\u037a", " \u0345"),  # GREEK YPOGEGRAMMENI -> SPACE + combining iota
+    ):
+        assert unicodedata.normalize("NFKC", source) == nfkc_becomes, hex(ord(source))
+        assert ord(source) in _CONFUSABLES, hex(ord(source))
+        assert nfkc_becomes[0] not in {chr(o) for o in _CONFUSABLES}, hex(ord(source))
+    # The behavioural half: a lunate sigma standing in for the ``c`` of "Thin PC".
+    assert classify("Windows Thin P\u03f2") == "critical"
+
+
+def test_a_dropped_letterform_homoglyph_is_still_open() -> None:
+    """STILL OPEN, pinned so the ``RESIDUE`` claim above cannot quietly rot.
+
+    The TR39 fold closes homoglyph SUBSTITUTION for the letters it keys on. It
+    does not close the homoglyph class: step (b) DELETES 124 code points whose
+    NFKC is a single ASCII alphanumeric — every Nl/No/So/Sk letterform — before
+    the table is ever consulted, so a Number Forms letter standing in for a brand
+    letter still classifies None in both passes.
+
+    That deletion is ``_DROP``'s deliberate anti-fusion policy (``XP²`` must not
+    fuse to ``xp2``) and is not traded away here. This test is the honest record
+    of the gap, not an endorsement of it.
+    """
+    dropped_but_ascii_under_nfkc = [
+        codepoint
+        for codepoint in range(0x110000)
+        if unicodedata.category(chr(codepoint)) in _DROP_CATEGORIES
+        and len(folded := unicodedata.normalize("NFKC", chr(codepoint))) == 1
+        and folded.isascii()
+        and folded.isalnum()
+    ]
+    assert len(dropped_but_ascii_under_nfkc) == 124
+    assert 0x2170 in dropped_but_ascii_under_nfkc  # ROMAN NUMERAL ONE, category Nl
+    assert unicodedata.category("\u2170") == "Nl"
+    assert classify("W\u2170ndows XP Professional") is None
+    # ...while the substitution the table DOES key on is closed.
+    assert classify("W\u0456ndows XP Professional") == "critical"
 
 
 def test_the_escape_stripper_removes_the_sequence_not_only_the_introducer() -> None:
@@ -686,29 +1013,38 @@ def test_every_precision_filter_reaches_the_server(clause: str) -> None:
     bound the row count — none reads the OS *content*, so none is part of the
     concealment class.
 
-    ``c.name CONTAINS '.'`` is deliberately absent from this list: unlike
-    stale_accounts/missing_laps (which keep it as their only stub
-    discriminator), it was redundant here and spoofable — see
+    ``c.name CONTAINS '.'`` is deliberately absent from this list: it was
+    redundant here and spoofable — see
     ``test_the_name_dot_gate_is_dropped_but_the_host_discriminator_survives``
-    below.
+    below. stale_accounts/missing_laps have since dropped it too, on the same
+    ruling, replacing it with ``c.distinguishedname IS NOT NULL`` because they
+    intentionally admit no-OS nodes and so cannot reuse the OS/lastlogon
+    discriminator this query relies on.
     """
     assert clause in statement()
 
 
 def test_the_name_dot_gate_is_dropped_but_the_host_discriminator_survives() -> None:
     """SAFETY PIN for the ruling that drops ``c.name CONTAINS '.'`` from this
-    query only (kept on stale_accounts / missing_laps, whose dot is their only
-    stub discriminator because they intentionally admit no-OS nodes).
+    query (stale_accounts / missing_laps dropped theirs later, keying on
+    ``c.distinguishedname IS NOT NULL`` instead — they intentionally admit
+    no-OS nodes, so the OS/lastlogon discriminator below is unavailable there).
 
     A homoglyph dot (U+FF0E/U+3002) or a dotless name renders as a real FQDN
     host while failing a literal ``CONTAINS '.'`` — so an attacker who owns a
     Computer object could use the dot gate to hide a real EOL host from this
     query. Here the gate was also redundant: measured live (34 computers, 32
     with a dot), the 2 dotless computers were also the only 2 with no OS and a
-    sentinel ``lastlogon = -1``, and 0 dotless real hosts existed. Dropping the
-    dot closes the spoofable evasion with zero false positives, because the
-    retained ``operatingsystem IS NOT NULL`` + lastlogon-recency predicates are
-    themselves a non-spoofable host discriminator on this query.
+    sentinel ``lastlogon = -1``, so they fail this query's own predicates.
+    Dropping the dot closes the spoofable evasion with zero false positives,
+    because the retained ``operatingsystem IS NOT NULL`` + lastlogon-recency
+    predicates are themselves a non-spoofable host discriminator on this query.
+
+    Correction of record: the original ruling called those 2 dotless computers
+    "uningested stubs". Re-measured, they are not — both carry a DN, a
+    samAccountName, a whenCreated and a SID, and are enabled; only their ``name``
+    disagrees with their DN. That is why the sibling queries' gate was a live
+    false negative rather than the accepted residual it was recorded as.
     """
     sent = statement()
     assert "CONTAINS" not in sent

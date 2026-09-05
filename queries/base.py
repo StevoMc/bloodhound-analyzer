@@ -832,13 +832,29 @@ class BaseQuery(ABC):
                 else:
                     handler(row)
                     shown += 1
+            finally:
                 # What the row actually captured, not that it was offered: a
                 # handler may legitimately decline a row (a NULL principal) or
                 # lose one to a suppressed record(), and counting the call made
                 # the per-query summary report more findings than any report
                 # file holds.
+                #
+                # In the ``finally``, and NOT in an ``except``/``else`` pair: a
+                # handler that raises AFTER a ``record()`` already landed has put
+                # a finding in every report file, so the count has to agree with
+                # it on EVERY way out, not on the three that ``utils.row_
+                # processor`` swallows. The other ways are live —
+                # ``ValueError``/``TypeError``/``IndexError`` are contained here
+                # and the run continues; anything else leaves ``process_rows``
+                # and is contained by the bare ``except Exception`` in
+                # ``core.py``; and a ``BaseException`` (the interrupt path) no
+                # ``except`` clause short of a bare one would cover. A narrower
+                # guard also leaks ``_recording_row = True``, which would then
+                # tally the NEXT section's findings against a row that is gone.
+                # Stated honestly: no shipped handler can reach this, because in
+                # all 36 the recorder call is the last statement. It is a guard
+                # for the next handler, not a fix for a live discrepancy.
                 self.finding_count += self._row_findings
-            finally:
                 self._recording_row = False
 
         stats = process_rows(

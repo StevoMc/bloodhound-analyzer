@@ -87,7 +87,10 @@ DA_KEYS = [
     "m.owned",
 ]
 STALE_KEYS = ["m.name", "m.lastlogontimestamp", "m.enabled", "m.owned"]
-LAPS_KEYS = ["c.name", "c.operatingsystem", "c.lastlogontimestamp", "c.owned"]
+#: The Computer section alone projects a fifth column, ``c.domain`` — its gate
+#: admits records whose spoofed ``name`` carries no domain to derive one from.
+STALE_COMPUTER_KEYS = ["c.name", "c.lastlogontimestamp", "c.enabled", "c.owned", "c.domain"]
+LAPS_KEYS = ["c.name", "c.operatingsystem", "c.lastlogontimestamp", "c.owned", "c.domain"]
 KRBTGT_KEYS = ["u.name", "u.domain", "u.pwdlastset"]
 UD_USER_KEYS = ["u.name", "u.enabled", "u.admincount", "u.owned"]
 UD_COMPUTER_KEYS = ["dc.name", "dc.enabled", "dc.operatingsystem", "dc.owned"]
@@ -104,7 +107,8 @@ def privesc_sections(shape: str) -> list[list[Any]]:
 
 def stale_sections(shape: str) -> list[list[Any]]:
     row = build_row(STALE_KEYS, ["DA@CORP", OLD_TS, True, False], shape)
-    return [[row], [row], [row]]
+    computer = build_row(STALE_COMPUTER_KEYS, ["WS01.CORP", OLD_TS, True, False, "CORP"], shape)
+    return [[row], [row], [computer]]
 
 
 def unconstrained_sections(shape: str) -> list[list[Any]]:
@@ -194,7 +198,7 @@ def test_stale_accounts_site_renders_a_record_row(shape: str) -> None:
 @pytest.mark.parametrize("shape", SHAPES)
 def test_missing_laps_site_renders_a_record_row(shape: str) -> None:
     """``missing_laps`` handler — site 7 of 10."""
-    rows = [build_row(LAPS_KEYS, ["PC1.CORP", "Windows 10", RECENT_TS, False], shape)]
+    rows = [build_row(LAPS_KEYS, ["PC1.CORP", "Windows 10", RECENT_TS, False, "CORP"], shape)]
     query, findings, stdout = run_sections(MissingLAPSQuery, [rows])
     assert [f.source for f in findings] == ["PC1.CORP"]
     assert "Windows 10" in findings[0].flags
@@ -281,7 +285,7 @@ ALL_QUERIES = [
     pytest.param(StaleAccountsQuery, stale_sections, 3, id="stale_accounts"),
     pytest.param(
         MissingLAPSQuery,
-        lambda s: [[build_row(LAPS_KEYS, ["PC1.CORP", "Windows 10", RECENT_TS, False], s)]],
+        lambda s: [[build_row(LAPS_KEYS, ["PC1.CORP", "Windows 10", RECENT_TS, False, "CORP"], s)]],
         1,
         id="missing_laps",
     ),

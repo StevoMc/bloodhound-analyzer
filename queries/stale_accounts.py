@@ -57,8 +57,45 @@ class StaleAccountsQuery(BaseQuery):
         self._render("Service Account", self.run_query(query))
 
         print(f"\n[*] Stale Computer Accounts (last logon > {self.STALE_DAYS} days ago)")
-        # Skip tombstone / orphan objects with no FQDN (no '.') and no '@' —
-        # they're typically uningested partial records and not actionable.
+        # Skip records too incomplete to act on, keyed on ``distinguishedname``
+        # — a DC-assigned attribute — and NOT on the shape of ``c.name``.
+        #
+        # The old gate was ``c.name CONTAINS '.'``, justified as "no FQDN means
+        # an uningested partial record". Measured on the live forest (2026-09-05)
+        # that justification is false in both directions:
+        #   * the 2 dotless Computers are fully ingested and enabled, with a DN,
+        #     a samAccountName, a whenCreated and a SID. They are spoofed-name
+        #     objects (``ADMINISTRATOR`` -> ``CN=MINER2``, ``TARGETUSERD2`` ->
+        #     ``CN=VICTIMCOMPUTERD``) — exactly the shape the attack produces,
+        #     and the gate dropped both from this section (whose findings are
+        #     severity ``low``, not critical — the *query* is registered
+        #     ``critical=True``, its rows are not);
+        #   * the stub class it was written for is not a ``:Computer`` class on
+        #     that forest at all — of the 70 nodes with no DN, 0 carry the
+        #     ``:Computer`` label (they are Group/ADLocalGroup/User/Domain shells
+        #     minted from a SID or ACE reference), and this statement matches
+        #     ``(c:Computer)``, so the gate has never once excluded one. 52 of
+        #     them carry a dot anyway (``EVERYONE@PHANTOM.CORP``), so the dot
+        #     does not even identify the class in principle.
+        # ``name`` is attacker-writable (validated write to dNSHostName), so any
+        # test of its *content* — including ``ENDS WITH ('.' + c.domain)``, which
+        # measured identically — reproduces the same false negative in a new
+        # costume. ``distinguishedname`` is assigned by the DC and cannot be
+        # written by LDAP modify at all, so a live, enabled, domain-joined
+        # computer cannot suppress it. Measured: NULL on 0 of 34 real Computers
+        # and — by definition — on all 70 DN-less nodes. ``c.enabled = TRUE`` in
+        # the same WHERE is the second, independent signal (NULL on all 70) —
+        # kept, not swapped.
+        #
+        # ``c.domain`` is returned for the same change: the records this gate
+        # admits are exactly the ones whose ``name`` carries no domain, so the
+        # name-derivation in ``BaseQuery.record`` would file them under
+        # ``(unattributed)`` — a finding an operator cannot attribute. Measured
+        # live: derived domain == authoritative ``c.domain`` on 32 of 34
+        # Computers, and the only 2 that differ are these records, so returning
+        # it moves no existing finding's identity. Only this section takes the
+        # column; the Domain Admin and Service Account sections keep their
+        # 4-column shape, whose ``NAME@DOMAIN`` already derives correctly.
         # No ``LIMIT``: the old cap of 20 dropped 11 of 31 live stale computers
         # from the report, and --no-limit could not lift a server-side cap.
         query = f"""
@@ -69,16 +106,28 @@ class StaleAccountsQuery(BaseQuery):
             OR c.lastlogontimestamp < {cutoff}
         )
         AND c.enabled = TRUE
-        AND c.name CONTAINS '.'
-        RETURN DISTINCT c.name, c.lastlogontimestamp, c.enabled, c.owned
+        AND c.distinguishedname IS NOT NULL
+        RETURN DISTINCT c.name, c.lastlogontimestamp, c.enabled, c.owned, c.domain
         ORDER BY c.lastlogontimestamp ASC
         """
-        self._render("Computer", self.run_query(query))
+        self._render("Computer", self.run_query(query), domain_column=4)
 
-    def _render(self, obj_type: str, results: list[Row]) -> None:
+    def _render(
+        self, obj_type: str, results: list[Row], *, domain_column: int | None = None
+    ) -> None:
+        """Render one section. ``domain_column`` names the index holding the
+        node's own ``domain``, for the one section whose statement returns it;
+        the other two say ``None`` and let ``BaseQuery.record`` derive it from
+        the ``NAME@DOMAIN`` their principals carry. Named explicitly rather than
+        sniffed from the row length so a future fifth column on another section
+        cannot be silently read as a domain.
+        """
+        min_columns = 4 if domain_column is None else domain_column + 1
+
         def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
             name, lastlogon, _enabled, owned = row[0], row[1], row[2], row[3]
+            domain = None if domain_column is None else row[domain_column]
             if name is None:
                 return
             # NULL, 0, -1 and pre-2000 sentinels all mean "never logged in";
@@ -107,6 +156,7 @@ class StaleAccountsQuery(BaseQuery):
             print_critical(
                 f"Stale {obj_type}",
                 source=name,
+                domain=str(domain) if domain else None,
                 flags=["OWNED"] if flag_is_set(owned) else None,
                 severity="low",
                 detail=detail,
@@ -116,7 +166,7 @@ class StaleAccountsQuery(BaseQuery):
         self.process_rows(
             results,
             handler,
-            min_columns=4,
+            min_columns=min_columns,
             on_empty=f"No stale {obj_type.lower()} accounts found",
             context=f"stale {obj_type.lower()} row",
         )

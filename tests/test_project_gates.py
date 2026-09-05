@@ -392,6 +392,35 @@ def test_the_readme_does_not_claim_the_domain_filter_is_interpolated():
     assert "`^[A-Za-z0-9._-]+$` allow-list still runs" in body
 
 
+def test_the_readme_names_the_sanctioned_csv_reader_and_disowns_line_tools() -> None:
+    """``findings.csv`` keeps a raw line break inside its field on purpose — the
+    value is evidence — so a consumer who reaches for ``grep``/``wc -l``
+    miscounts a report that is entirely correct.
+
+    That contract only protects anyone if it is written down where the consumer
+    looks, so the README must name ``csv.reader`` as the sanctioned reader AND
+    say plainly that line-oriented tools are unsupported. Pinned against the
+    reporter's own quoting setting so the page and the code cannot drift apart:
+    if a future author ever switched to ``QUOTE_NONE`` or started flattening,
+    these sentences would become a lie rather than merely stale.
+
+    The mechanism sentence is pinned too, because the first draft of this page
+    got it wrong. RFC 4180 quoting contains only ``LF``/``CR``/``CRLF``; the
+    other seven forms are written UNQUOTED and survive because a CSV parser
+    never treated them as record separators at all. A page that names the wrong
+    mechanism teaches a reader the wrong fix.
+    """
+    reporter = (_ROOT / "utils" / "reporters" / "csv_reporter.py").read_text(encoding="utf-8")
+    assert "quoting=csv.QUOTE_MINIMAL" in reporter
+    assert "flatten_line_breaks" not in reporter
+
+    body = " ".join((_ROOT / "README.md").read_text(encoding="utf-8").split())
+    assert "`csv.reader` (RFC 4180) is the sanctioned reader" in body
+    assert "are **unsupported**" in body
+    assert "nine single code points plus the `CRLF` pair" in body
+    assert "The other seven are written **unquoted**" in body
+
+
 # ---------------------------------------------------------------------------
 # The container image (wave E3)
 # ---------------------------------------------------------------------------

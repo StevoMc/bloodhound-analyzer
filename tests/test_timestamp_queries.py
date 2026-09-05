@@ -53,13 +53,19 @@ def run(query_cls: type[BaseQuery], rows: list[object]) -> tuple[list[Finding], 
 
 
 def stale_row(lastlogon: object, name: object = "DA@CORP", owned: object = False) -> tuple:
-    """A stale-accounts row: name, lastlogon, enabled, owned."""
-    return (name, lastlogon, True, owned)
+    """A stale-accounts row: name, lastlogon, enabled, owned, domain.
+
+    ``run`` feeds one batch to all three sections, so the fixture carries the
+    widest shape. Only the Computer section reads the fifth column (its statement
+    is the only one that projects ``c.domain``); the two User sections stop at
+    four and derive their domain from ``NAME@DOMAIN``.
+    """
+    return (name, lastlogon, True, owned, "CORP")
 
 
 def laps_row(lastlogon: object, name: object = "PC1.CORP", owned: object = False) -> tuple:
-    """A missing-LAPS row: name, operatingsystem, lastlogon, owned."""
-    return (name, "Windows 10", lastlogon, owned)
+    """A missing-LAPS row: name, operatingsystem, lastlogon, owned, domain."""
+    return (name, "Windows 10", lastlogon, owned, "CORP")
 
 
 def krbtgt_row(pwdlastset: object, name: object = "KRBTGT@CORP") -> tuple:
@@ -312,5 +318,5 @@ def test_krbtgt_empty_and_nameless_rows() -> None:
 
 def test_missing_laps_row_without_operating_system() -> None:
     """REG: a computer with no ``operatingsystem`` still renders (no OS badge)."""
-    findings, _ = run(MissingLAPSQuery, [["PC2.CORP", None, 0, False]])
+    findings, _ = run(MissingLAPSQuery, [["PC2.CORP", None, 0, False, "CORP"]])
     assert findings[0].flags == ()
