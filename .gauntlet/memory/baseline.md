@@ -1043,3 +1043,56 @@ The no-socket marker guard is defeatable exactly once: replacing `builtins.open`
 before `socket.socket()` inside `except BaseException: pass` makes the hook itself raise, the raise
 is swallowed, and the marker is never written. Adversarial-developer only, and still strictly
 stronger than the raise it replaced.
+
+## Wave J — ESC2/7/8/11/15 re-derivation: BLOCKED, nothing shipped
+
+Measured against the live forest by five parallel read-only agents; every decisive figure
+re-verified by the orchestrator with independent Cypher. Full numbers in
+`.gauntlet/rounds/wave-j-esc-critic.md`. **No detection was built. Do not re-run this wave without
+new data.**
+
+| ESC | verdict | the number that decided it |
+|---|---|---|
+| ESC2 | BLOCKED | 4 surviving rows = **one** principal's **one** bare `Enroll`, already reported critical |
+| ESC7 | ALREADY_COVERED | `adcs_control` already emits **26 of its 28** live rows at `high` |
+| ESC8 | NOT_MEASURABLE | web-enrollment / NTLM precondition on **no** property in the graph |
+| ESC11 | NOT_MEASURABLE | `IF_ENFORCEENCRYPTICERTREQUEST` absent from the DB's **100** property keys |
+| ESC15 | BLOCKED | **0 of 36** candidate rows have a non-Tier-0 source |
+
+### Do not regress
+
+- **`Enroll` is still not a control edge, and re-deriving ESC2/ESC15 re-adds it by the back door.**
+  Both derive to row sets a single bare `Enroll` dominates 100%. That is the signature that flagged
+  302 benign rows critical. The existing pin is
+  `tests/test_adcs.py::test_enroll_is_not_a_high_severity_control_edge` (the baseline previously
+  named it `..._critical_...`; the test's actual name is `..._high_severity_...`).
+- **A Tier-0 TARGET test has no discriminating power on certificate objects.** **106/106**
+  `CertTemplate` nodes carry `:Tag_Tier_Zero` and `admin_tier_0`; **304/304** `Enroll` edges point
+  at a Tier-0 node (229 also *from* a Tier-0 source). Scope ADCS through the **source**. More
+  generally: before scoping any detection through a Tier-0 target set, measure whether that set is
+  discriminating on the object class being filtered — here it selects everything.
+- **Never key a "no EKU" test on `certificateapplicationpolicy`.** 51 of 106 templates have it
+  empty, but **43 of those 51** have a non-empty `effectiveekus`. Keying on it inflates candidates
+  12 -> 51 and rows 24 -> 117, a **4.9x over-fire**. Use `effectiveekus`. (Any-Purpose agrees across
+  both fields — the same 4 templates; only *emptiness* diverges.)
+- **`queries/adcs.py`'s out-of-scope paragraph now carries the measured reasons.** Its original
+  reason — "re-deriving would duplicate BHCE's post-processing" — is **false for these five**, which
+  BHCE does not post-process. Do not delete the measured reasons and leave only the duplication
+  argument, or this wave gets run again.
+
+### Absence from `db.relationshipTypes()` proves nothing on its own
+
+It cannot distinguish "BHCE does not compute this edge" from "computes it, zero instances on this
+forest". Live types are ESC1/3/4/6a/6b/9a/9b/10a/10b. **`ADCSESC13` is spelled in `adcs.py`'s
+alternation and has zero live instances** — the literal is correct (BHCE does compute ESC13) and
+simply unexercised, so it is *unverified against live data*, not confirmed coverage. Settle such
+questions with positive evidence instead: this forest contains a textbook ESC2 condition and BHCE
+emitted no `ADCSESC2` edge for it.
+
+### Scope of these verdicts
+
+`NOT_MEASURABLE` (ESC8/ESC11) is a fact about this **collector version's schema**, not about estate
+size — a larger forest of the same shape would not change it. `BLOCKED` (ESC2/ESC15) rests on
+Tier-0-source saturation and `Enroll` domination, which are structural to how AD CS grants
+enrollment; but a production forest with genuinely delegated non-Tier-0 template enrollment could
+in principle move ESC15. **Re-measure before assuming these travel.**

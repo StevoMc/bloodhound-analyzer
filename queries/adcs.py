@@ -37,6 +37,33 @@ so on. That reconciliation is exactly what BHCE's post-processing already did;
 re-deriving it here would duplicate it and drift from it. We consume only the
 already-post-processed edges BHCE emits.
 
+That argument covers the ESCs BHCE *does* post-process. ESC2, ESC7, ESC8, ESC11
+and ESC15 it does not, so "we would duplicate BHCE" is not the reason those are
+absent — they were measured against a live forest and each failed on its own
+terms. Recorded here because the next author to reach for them will read this
+docstring, not the ledger (full numbers in
+``.gauntlet/rounds/wave-j-esc-critic.md``):
+
+* **ESC2 / ESC15 — the ``Enroll`` signature, again.** Both derive to a row set a
+  single raw ``Enroll`` grant dominates 100%. ESC15's 36 candidate rows have
+  **zero** non-Tier-0 sources; ESC2's four surviving rows are one principal that
+  ``adcs_escalation`` already reports at critical. Deriving them adds the whole
+  ``Authenticated Users`` membership as false-positive surface and no new
+  principal.
+* **ESC7 — already shipped.** It *is* ``ManageCA``/``ManageCertificates`` on an
+  ``EnterpriseCA``, which :class:`ADCSControlQuery` matches. 26 of its 28 live
+  rows are already emitted, at ``high``, and the two differences are artefacts
+  of this module's own filters.
+* **ESC8 / ESC11 — not representable.** Their preconditions (a web-enrollment
+  endpoint; ``IF_ENFORCEENCRYPTICERTREQUEST``) are carried by no property in the
+  graph: the whole database has 100 property keys and none names an interface
+  flag, an HTTP endpoint or NTLM. Absent, not merely unpopulated.
+
+**A Tier-0 *target* test has no discriminating power on certificate objects.**
+All 106 ``CertTemplate`` nodes carry ``:Tag_Tier_Zero`` and ``admin_tier_0``, and
+all 304 ``Enroll`` edges point at a Tier-0 node. Scope ADCS detections through
+the *source* instead.
+
 **Edge-name assumption:** the ESC* and control relationship-type spellings above
 are taken from the BloodHound CE post-processing schema and are spelled as
 *literals* in the Cypher (never interpolated — only ``self.domain_filter`` is,
