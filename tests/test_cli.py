@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import pytest
 
 import cli
+import main
 
 
 def _set_argv(monkeypatch, argv):
@@ -213,8 +214,34 @@ def test_domain_filter_accepts_valid(value):
     assert cli._domain_filter(value) == value
 
 
-def test_domain_filter_accepts_empty():
-    assert cli._domain_filter("") == ""
+def test_empty_domain_is_a_parse_error_not_a_silent_whole_forest_scan():
+    """D7. This test used to assert the opposite — ``_domain_filter("") == ""``
+    — and that is exactly the defect it pinned.
+
+    Measured on master: ``--domain ""`` exited 0 with 285 findings,
+    ``domain_filter=''``, ``scope_state=unfiltered`` and ``complete=True``,
+    while ``--domain NOSUCH.CORP`` correctly exited 3. So ``bhqc --domain
+    "$DOM"`` with ``DOM`` unset scanned the whole forest and reported itself
+    both in scope and complete: the operator asked for a filter, got none, and
+    no artifact said so. Every other invalid value is a parse error; an empty
+    one is now too. "Scan everything" is spelled by omitting the flag.
+    """
+    with pytest.raises(argparse.ArgumentTypeError) as excinfo:
+        cli._domain_filter("")
+    assert "omit -d/--domain" in str(excinfo.value)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args(["-p", "pw", "--domain", ""])
+    assert exc.value.code == cli.EXIT_USAGE
+
+
+def test_omitting_the_domain_flag_still_means_the_whole_graph():
+    """D7's counterweight: the default must not go through the validator. It is
+    ``None`` precisely because argparse runs ``type=`` over a *str* default,
+    which would otherwise refuse every unfiltered run.
+    """
+    args = cli.parse_args(["-p", "pw"])
+    assert args.domain == ""
 
 
 @pytest.mark.parametrize(
@@ -338,7 +365,7 @@ def test_invalid_bolt_netloc_via_argparse_does_not_print_credentials(monkeypatch
     monkeypatch.setattr(sys, "argv", ["bhqc", "-b", _NFKC_URL, "-p", "pw"])
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args()
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
     err = capsys.readouterr().err
     assert _NFKC_PASSWORD not in err
     assert "--bolt" in err and "port" in err
@@ -352,7 +379,7 @@ def test_invalid_bolt_port_via_argparse_exits(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["bhqc", "-b", "bolt://host:99999", "-p", "pw"])
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args()
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
     err = capsys.readouterr().err
     assert "--bolt" in err and "port" in err
 
@@ -667,14 +694,14 @@ def test_resolve_password_does_not_prompt_when_prompting_is_off(monkeypatch):
         cli.resolve_password(args, env={}, prompt=False)
 
 
-def test_parse_args_turns_a_cli_error_into_exit_two(monkeypatch, capsys):
+def test_parse_args_turns_a_cli_error_into_a_usage_exit(monkeypatch, capsys):
     """A missing password must be a usage error, not a traceback."""
     monkeypatch.delenv("BLOODHOUND_PASSWORD", raising=False)
     monkeypatch.delenv("BLOODHOUND_PASSWORD_FILE", raising=False)
     monkeypatch.setattr(cli.sys, "stdin", None)
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args([])
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
     assert "no password supplied" in capsys.readouterr().err
 
 
@@ -707,7 +734,15 @@ _EXIT_CODE_PHRASES = {
     ],
     # Wave F, F1a. This code did not exist: a Ctrl-C exited 0, which a CI
     # runner cannot tell from a clean scan.
-    "130": ["the run was interrupted by the operator", "ctrl-c"],
+    str(main._EXIT_INTERRUPTED): ["the run was interrupted by the operator", "ctrl-c"],
+    # D1. This code did not exist: every usage error answered 2, which is also
+    # "findings met the gate", so a typo'd flag read as a finding.
+    #
+    # Keyed on the CONSTANT, not on the string "64". Both codes were spelled as
+    # literals here, so changing ``cli.EXIT_USAGE`` to 65 left the whole suite
+    # green while ``--help``, the README exit table and the CI recipe all still
+    # said 64 — a number three documents agree on and the code does not.
+    str(cli.EXIT_USAGE): ["the command line could not be used", "ex_usage"],
 }
 
 
@@ -750,7 +785,9 @@ def test_help_documents_every_exit_code_main_can_return(monkeypatch, capsys):
     assert "overrides --fail-on never" in _normalise(documented["3"])
     # And 130 must keep saying what it costs the totals: the whole reason it is
     # not 0 is that an interrupted sweep did not look at the graph.
-    assert "incomplete" in _normalise(documented["130"])
+    assert "incomplete" in _normalise(documented[str(main._EXIT_INTERRUPTED)])
+    # And 64 must keep saying that nothing ran, which is what makes it not 2.
+    assert "nothing was scanned" in _normalise(documented[str(cli.EXIT_USAGE)])
 
 
 # Every claim the epilog makes about behaviour, byte for byte. The exit-code
@@ -801,6 +838,10 @@ Exit codes:
   130  the run was interrupted by the operator (Ctrl-C; 128 + SIGINT). The
      reports still hold every finding collected before the abort, and record
      the run incomplete - a scan that stopped is not a clean scan.
+  64  the command line could not be used: an unknown flag, an invalid value, a
+     refused combination (sysexits.h EX_USAGE). Outside the band above because
+     a usage error is not a run - nothing connected and nothing was scanned.
+     It used to be 2, where a typo read as "findings met the gate".
 
 A password embedded in --bolt must be percent-encoded (%2F for '/', %40 for
 '@'); an unencoded '@' after the host cannot be told from a path and is
@@ -922,7 +963,7 @@ def test_only_rejects_an_unknown_query_name(monkeypatch, capsys):
     _set_argv(monkeypatch, ["-p", "x", "--only", "not_a_real_query"])
     with pytest.raises(SystemExit) as exc:
         cli.parse_args()
-    assert exc.value.code == 2
+    assert exc.value.code == cli.EXIT_USAGE
     err = capsys.readouterr().err
     assert "unknown query" in err
     assert "not_a_real_query" in err
@@ -986,7 +1027,7 @@ def test_terminal_action_rejects_report_flags(monkeypatch, capsys, action_flag, 
     _set_argv(monkeypatch, [action_flag, *report_flags])
     with pytest.raises(SystemExit) as exc:
         cli.parse_args()
-    assert exc.value.code == 2
+    assert exc.value.code == cli.EXIT_USAGE
     err = capsys.readouterr().err
     assert "does not produce reports" in err
 
@@ -1041,3 +1082,63 @@ def test_min_severity_rejects_any(monkeypatch):
     _set_argv(monkeypatch, ["-p", "pw", "--min-severity", "any"])
     with pytest.raises(SystemExit):
         cli.parse_args()
+
+
+# ---------------------------------------------------------------------------
+# D1 — a usage error is not a finding
+# ---------------------------------------------------------------------------
+
+#: The whole documented run contract. A usage code that collided with any of
+#: these would be unreadable to the CI recipe in README.md.
+_RUN_EXIT_CODES = (0, 1, 2, 3, 130)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--fail-on", "banana"],
+        ["--row-cap", "0"],
+        ["--nonexistent-flag"],
+        ["--limit", "not-a-number"],
+        ["--bolt", "http://dc01:7687"],
+        ["--domain", "CORP LOCAL"],
+        ["--plugin-dir", "/tmp"],
+        ["--fail-on-new"],
+    ],
+    ids=[
+        "bad-choice",
+        "bad-int",
+        "unknown-flag",
+        "bad-type",
+        "bad-scheme",
+        "bad-domain",
+        "needs-plugins",
+        "needs-baseline",
+    ],
+)
+def test_a_usage_error_never_answers_a_run_exit_code(monkeypatch, argv):
+    """D1: every usage error answered 2 — the same code as "complete run, in
+    scope, findings met ``--fail-on``". Measured on master: ``--fail-on
+    banana``, ``--row-cap 0`` and a genuine threshold hit were indistinguishable
+    across eight distinct usage errors, so the CI recipe README.md publishes
+    reads a typo'd flag as "the scan found something", skips the ``exit 3``
+    branch and uploads a SARIF file that was never written.
+
+    64 is sysexits.h ``EX_USAGE``. What this pins is not the number but that it
+    is outside the run band: a usage error is not a run, so it may not borrow a
+    code that talks about a run's totals.
+    """
+    monkeypatch.setattr(cli.sys, "stdin", None)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args([*argv, "-p", "pw"])
+    assert excinfo.value.code == cli.EXIT_USAGE
+    assert excinfo.value.code not in _RUN_EXIT_CODES
+
+
+def test_help_and_version_still_exit_zero():
+    """The counterweight: only ``error()`` moved. ``-h`` and ``-V`` go through
+    ``exit()`` and must stay 0, or every ``bhqc --help`` in a script breaks."""
+    for flag in ("-h", "--help", "-V", "--version"):
+        with pytest.raises(SystemExit) as excinfo:
+            cli.parse_args([flag])
+        assert excinfo.value.code == 0, flag

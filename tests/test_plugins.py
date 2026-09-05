@@ -124,7 +124,7 @@ def test_plugin_dir_without_plugins_is_a_parser_error():
     """
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args(["--plugin-dir", "/tmp", "-p", "x"])
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
 
 
 def test_plugins_alone_is_accepted():
@@ -471,6 +471,101 @@ def test_a_plugin_that_raises_on_import_is_refused(tmp_path, clean_registry, cle
     assert "RuntimeError: kaboom" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    ("body", "shown"),
+    [
+        ("import sys\nsys.exit(0)\n", "0"),
+        ("import sys\nsys.exit()\n", "None"),
+        ("import sys\nsys.exit(3)\n", "3"),
+        ("raise SystemExit\n", "None"),
+    ],
+    ids=["exit-zero", "bare-exit", "exit-three", "bare-raise"],
+)
+def test_a_plugin_that_exits_the_process_is_refused(
+    tmp_path, clean_registry, clean_sys_modules, body, shown
+):
+    """D3: ``SystemExit`` is a BaseException, so the loader's ``except
+    Exception`` never saw it and ``main``'s ``except SystemExit: raise`` sent it
+    straight out of the interpreter.
+
+    Measured on master: a plugin whose body is ``sys.exit(0)``, run under
+    ``--plugins --plugin-dir plug --fail-on any``, gave **exit 0, 0 bytes of
+    stdout and 0 bytes of stderr**. The loader correctly refuses five other
+    hostile shapes (registers nothing, duplicate name, registry pop, raises,
+    syntax error); this was the one escape, and it needs no malice — a stray
+    ``sys.exit()`` left at import scope does it.
+    """
+    directory = tmp_path / "p"
+    directory.mkdir()
+    (directory / "quitter.py").write_text(body, encoding="utf-8")
+
+    with pytest.raises(PluginError) as excinfo:
+        load_plugins([str(directory)])
+    message = str(excinfo.value)
+    assert "called sys.exit" in message
+    assert shown in message
+    assert "quitter.py" in message
+
+
+def test_a_plugin_exit_can_never_end_the_run_at_zero(
+    monkeypatch, tmp_path, capsys, clean_registry, clean_sys_modules
+):
+    """D3 at the far end, which is where it was measured: not that the loader
+    notices, but that the *process* can no longer answer 0 with nothing said.
+    The gate is armed (``--fail-on any``) and the analyzer is never built."""
+    from unittest.mock import MagicMock
+
+    directory = tmp_path / "det"
+    directory.mkdir()
+    (directory / "quitter.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    analyzer_cls = MagicMock()
+    monkeypatch.setattr(main, "BloodHoundAnalyzer", analyzer_cls)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bhqc", "-p", "pw", "--plugins", "--plugin-dir", str(directory), "--fail-on", "any"],
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        main.main()
+
+    assert excinfo.value.code != 0
+    assert "called sys.exit" in str(excinfo.value)
+    assert analyzer_cls.call_count == 0
+
+
+def test_a_plugin_exit_message_cannot_reach_the_terminal_raw(
+    tmp_path, clean_registry, clean_sys_modules
+):
+    """``SystemExit.code`` is whatever the plugin passed, and the refusal is
+    printed. ``repr`` escapes the control bytes and ``_quote`` strips whatever
+    survives, so the same rule every other echoed plugin string follows holds
+    here: no escape sequence, no line break, no unbounded length."""
+    directory = tmp_path / "p"
+    directory.mkdir()
+    (directory / "quitter.py").write_text(
+        "import sys\nsys.exit('\\x1b[2J\\x1b]0;pwned\\x07' + 'A' * 5000)\n", encoding="utf-8"
+    )
+
+    with pytest.raises(PluginError) as excinfo:
+        load_plugins([str(directory)])
+    message = str(excinfo.value)
+    assert "\x1b" not in message and "\x07" not in message
+    assert len(message.splitlines()) == 1
+
+
+def test_a_plugin_may_not_swallow_the_operators_ctrl_c(tmp_path, clean_registry, clean_sys_modules):
+    """The counterweight to D3: only ``SystemExit`` is caught. A
+    ``KeyboardInterrupt`` raised during a plugin import is the operator's, and
+    turning it into a PluginError would cost the run its 130."""
+    directory = tmp_path / "p"
+    directory.mkdir()
+    (directory / "interrupted.py").write_text("raise KeyboardInterrupt\n", encoding="utf-8")
+
+    with pytest.raises(KeyboardInterrupt):
+        load_plugins([str(directory)])
+
+
 def test_a_half_executed_plugin_does_not_stay_in_sys_modules(
     tmp_path, clean_registry, clean_sys_modules
 ):
@@ -631,7 +726,7 @@ def test_a_config_file_can_never_load_out_of_tree_code(tmp_path, monkeypatch, ke
 
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args(["-p", "x"])
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
 
 
 # ---------------------------------------------------------------------------
@@ -914,7 +1009,7 @@ def test_only_cannot_name_a_plugin_query_and_the_document_says_so(tmp_path, caps
     """
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args(["--only", "my_plugin_query", "-p", "x"])
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
     assert "unknown query: my_plugin_query" in capsys.readouterr().err
 
     body = " ".join(_PLUGIN_DOC.read_text(encoding="utf-8").split())

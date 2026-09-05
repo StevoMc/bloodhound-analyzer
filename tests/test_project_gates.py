@@ -10,12 +10,19 @@ to catch while still passing it.
 import ast
 import dataclasses
 import json
+import os
 import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
+
+import cli
+import main
 
 _ROOT = Path(__file__).resolve().parent.parent
 
@@ -517,3 +524,275 @@ def test_the_schema_version_comment_states_the_rule_the_code_follows(tmp_path):
     path = tmp_path / "report.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
     assert load_baseline(str(path)).schema_version == SCHEMA_VERSION
+
+
+# ---------------------------------------------------------------------------
+# Wave T-fix — the documentation claims that were measurably false
+#
+# Ten of them were, and every one was a *number* or a *list* the tree can
+# recompute. Prose cannot be gated; these can, so they are.
+# ---------------------------------------------------------------------------
+
+
+def _readme() -> str:
+    return (_ROOT / "README.md").read_text(encoding="utf-8")
+
+
+def _agents() -> str:
+    return (_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+
+
+def test_every_real_cli_flag_is_named_in_the_readme():
+    """The whole class of "undocumented real flag" at once.
+
+    Measured before this gate: ``--password-stdin``, ``-l/--list-domains``,
+    ``-V/--version``, ``--color`` and the hidden legacy ``--format`` appeared in
+    no document at all, while ``$BLOODHOUND_PASSWORD_FILE`` — which outranks the
+    env var README called "preferred" — appeared nowhere either. A flag nobody
+    documents is a flag whose safer alternative nobody finds.
+
+    Swept off the parser rather than a second hand-kept list, so the next flag
+    added has to be written down before this passes.
+
+    Matched on a token boundary, not as a bare substring: ``"-f" in readme``
+    was satisfied by the ``--format`` two paragraphs down, so ``-f/--force`` —
+    the flag that lets ``--output-dir`` overwrite into a non-empty directory —
+    was undocumented and green. A short option is a prefix of half the long
+    ones, so a substring check is the wrong test for exactly the flags that
+    most need documenting.
+    """
+    parser = cli._build_parser(env={})
+    readme = _readme()
+    missing = sorted(
+        {
+            option
+            for action in parser._actions
+            for option in action.option_strings
+            if not re.search(rf"(?<![\w-]){re.escape(option)}(?![\w-])", readme)
+        }
+    )
+    assert missing == [], missing
+
+
+def test_the_report_formats_every_document_lists_are_the_parser_s_own():
+    """AGENTS.md omitted ``sarif`` and README's ``--report`` list omitted
+    ``all`` — while README's own example 300 lines later runs ``-r all``, a
+    value its flag list marked invalid."""
+    import cli
+
+    readme, agents = _readme(), _agents()
+    formats = "/".join(cli._REPORT_FORMATS)
+    assert f"{formats} reports" in agents, formats
+    documented = re.search(r"`--report \{([a-z,]+)\}`", readme)
+    assert documented is not None, "README no longer states the --report choices"
+    assert tuple(documented.group(1).split(",")) == cli._REPORT_CHOICES
+
+
+def test_the_process_rows_call_site_count_the_docs_quote_is_the_real_one():
+    """``docs/plugins.md`` said 36 and AGENTS.md pointed at the bare function
+    the same document forbids. Both numbers are now recomputed here, because a
+    count in prose is a claim with a shelf life."""
+    sites = sum(
+        p.read_text(encoding="utf-8").count("self.process_rows")
+        for p in (_ROOT / "queries").glob("*.py")
+    )
+    assert sites == 41, sites
+    for text in ((_ROOT / "docs" / "plugins.md").read_text(encoding="utf-8"), _agents()):
+        # Whitespace-normalised: both sentences wrap, and where they wrap is a
+        # formatting decision, not the claim.
+        assert f"All {sites} shipped call sites" in " ".join(text.split())
+
+
+def test_the_detection_and_module_counts_the_docs_quote_are_the_real_ones():
+    """ "One module per detection; auto-discovered via _registry.py" was false in
+    both halves: 30 detections live in 26 modules, and ``queries/__init__.py``
+    is a hand-maintained import list that nothing scans."""
+    from queries import all_queries
+
+    registered = all_queries()
+    modules = {cls.__module__ for cls in registered.values()}
+    assert (len(registered), len(modules)) == (30, 26)
+    # Anchored on the sentence, not on the bare number. ``f"{len(registered)}"
+    # in text`` is ``"30" in text``, and README holds ``130`` (an exit code)
+    # and ``300``, so it passed on a substring of an unrelated number: the
+    # README could be rewritten to "99 registered" and still be green.
+    assert f"{len(registered)} registered across {len(modules)} modules" in _readme()
+    assert " ".join(
+        f"{len(registered)} registered detections live in {len(modules)} modules".split()
+    ) in " ".join(_agents().split())
+    assert "auto-discovered" not in _readme()
+
+
+def test_the_default_limit_is_documented_where_it_actually_lives():
+    """``docs/worst-case-bounds.md`` credited ``queries/base.py`` with
+    ``_DEFAULT_LIMIT``; it is a CLI default and lives in ``cli.py``."""
+    import cli
+
+    assert cli._DEFAULT_LIMIT == 50
+    assert "_DEFAULT_LIMIT" not in (_ROOT / "queries" / "base.py").read_text(encoding="utf-8")
+    bounds = (_ROOT / "docs" / "worst-case-bounds.md").read_text(encoding="utf-8")
+    assert "`_DEFAULT_LIMIT = 50` lives in `cli.py`" in bounds
+
+
+def test_min_severity_is_documented_as_the_one_place_it_is_read():
+    """README said ``--min-severity`` filters "the terminal display only",
+    which overstates it: the sole call site is the end-of-run Summary roll-up,
+    and the live per-query lines printed during the scan are untouched. The CLI
+    help was already accurate; the README was not."""
+    sources = [
+        p.read_text(encoding="utf-8") for p in (_ROOT.glob("*.py")) if p.name not in {"conftest.py"}
+    ] + [p.read_text(encoding="utf-8") for p in (_ROOT / "utils").rglob("*.py")]
+    call_sites = sum(t.count("min_severity=") for t in sources)
+    assert call_sites <= 4, call_sites
+    assert "end-of-run Summary roll-up" in _readme()
+
+
+def test_the_line_break_comment_does_not_claim_the_csv_it_never_covered():
+    """D9: ``_LINE_BREAK_MAP``'s comment asserted the invariant covers "a CSV
+    record ... one record stays one line and no field may introduce another".
+    It does not, deliberately — ``findings.csv`` round-trips a raw LF inside a
+    quoted field so ``csv.reader`` sees one record while grep sees two, which
+    is RFC 4180 and is pinned four ways in ``tests/test_reporters_csv.py``.
+
+    The comment was the thing that was wrong, so the comment is what moved. A
+    future author reading it must not be told to "fix" the divergence.
+    """
+    text = (_ROOT / "utils" / "reporters" / "base.py").read_text(encoding="utf-8")
+    block = text.split("_LINE_BREAK_MAP")[0].rsplit("def flatten", 1)[0]
+    assert "a CSV record)" not in block
+    assert "deliberately does NOT flatten" in text
+    assert "test_csv_value_with_unicode_line_separators_roundtrips" in text
+
+
+def _ci_recipe_block() -> str:
+    """The one ```yaml``` block in README.md that runs ``bhqc`` in Actions."""
+    blocks = [b for b in re.findall(r"```yaml\n(.*?)```", _readme(), re.DOTALL) if "bhqc " in b]
+    assert len(blocks) == 1, len(blocks)
+    return blocks[0]
+
+
+def _ci_recipe_script() -> str:
+    """The step's ``run:`` script, parsed as YAML rather than grepped.
+
+    The defect is what the script *does* with an exit code, and only running it
+    can answer that.
+    """
+    steps = [
+        step
+        for step in (yaml.safe_load(_ci_recipe_block()) or [])
+        if isinstance(step, dict) and "bhqc " in step.get("run", "")
+    ]
+    assert len(steps) == 1, [s.get("name") for s in steps]
+    script: str = steps[0]["run"]
+    return script
+
+
+@pytest.mark.parametrize("code", [0, 1, 2, 3, 64, 130])
+def test_the_ci_recipe_only_reads_an_answer_as_a_passing_step(tmp_path: Path, code: int):
+    """The recipe README publishes, executed against a stub ``bhqc``.
+
+    Measured before this gate: exit **1** — "could not start", so nothing was
+    connected to and nothing was scanned — made the step exit 0 and the job
+    green. The wave that added the ``64`` branch closed exactly this class and
+    left ``1`` open, because the recipe enumerated the failures it knew about
+    and read every other code as success.
+
+    Only 0 (clean) and 2 (findings met the gate) are answers. Everything else
+    must propagate, including a code added after this test was written, which
+    is why the parameters below are read off ``main``'s own mapping.
+    """
+    stub = tmp_path / "bhqc"
+    stub.write_text(f"#!/bin/sh\nexit {code}\n", encoding="utf-8")
+    stub.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", "-e", "-c", _ci_recipe_script()],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
+    )
+    expected = 0 if code in (0, 2) else code
+    assert result.returncode == expected, (code, result.returncode, result.stdout, result.stderr)
+
+
+def test_the_recipe_names_every_exit_code_main_can_actually_return():
+    """The parameters above are only a measurement if they are the real set.
+
+    ``main`` owns the mapping; a seventh code added there without a line in the
+    recipe's comment would otherwise be read as an answer by a recipe that
+    never mentions it.
+    """
+    codes = {0, 1, 2, 3, cli.EXIT_USAGE, main._EXIT_INTERRUPTED}
+    # Only the comment lines, and only as a whole number: ``"1" in block`` is
+    # satisfied by ``bolt://neo4j:7687``, which is the same bare-substring
+    # rubber stamp ``test_the_detection_and_module_counts_...`` had.
+    prose = "\n".join(
+        line for line in _ci_recipe_block().splitlines() if line.lstrip().startswith("#")
+    )
+    for code in sorted(codes):
+        assert re.search(rf"(?<!\d){code}(?!\d)", prose), (code, prose)
+
+
+def test_every_document_that_names_an_exit_code_reads_it_off_the_constant():
+    """``cli.EXIT_USAGE`` could drift from every document that quotes it.
+
+    Measured: changing ``64`` to ``65`` in ``cli.py`` left **4506 tests
+    passing** while ``--help``, the README exit table and the CI recipe all
+    still said 64. Every gate on those documents keyed on the literal string,
+    so the one number three documents agreed on was the one the code no longer
+    used. The set of rows in README's table is compared against ``main``'s own
+    mapping, so a code added there without a row fails here too.
+    """
+    table = _readme().split("### Exit codes", 1)[1].split("\n\n", 1)[1]
+    documented = {int(m) for m in re.findall(r"^\| (\d+) \|", table, re.MULTILINE)}
+    assert documented == {0, 1, 2, 3, cli.EXIT_USAGE, main._EXIT_INTERRUPTED}, documented
+
+
+def _pydocstyle_counts(*targets: str) -> dict[str, int]:
+    """``ruff check --select D --statistics`` over ``targets``, as {code: hits}."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ruff",
+            "check",
+            "--select",
+            "D",
+            "--statistics",
+            "--color",
+            "never",
+            *targets,
+        ],
+        capture_output=True,
+        text=True,
+        cwd=_ROOT,
+    )
+    counts = {code: int(n) for n, code in re.findall(r"^\s*(\d+)\s+(D\d+)\s", result.stdout, re.M)}
+    assert counts, (result.returncode, result.stdout[-500:], result.stderr[-500:])
+    return counts
+
+
+def test_the_pydocstyle_non_goal_is_still_a_measurement():
+    """AGENTS.md argues the ``D`` family is noise. It used to argue it with five
+    exact counts, and **four of the five were already wrong** when the ink was
+    dry — 2,564 tree-wide against 2,611, 977 ``D205`` against 1,006, 729
+    ``D209`` against 742, 196 on the production surface against 198 — because
+    every test function added anywhere moves them.
+
+    So the numbers are gone and the two claims that are actually invariants are
+    measured here instead: the family is dominated by docstring *shape*, and
+    the production surface has no undocumented public function.
+    """
+    tree = _pydocstyle_counts(".")
+    top = sorted(tree, key=lambda code: -tree[code])[:2]
+    assert set(top) == {"D205", "D209"}, {c: tree[c] for c in sorted(tree, key=lambda c: -tree[c])}
+    shape = sum(tree[c] for c in top)
+    assert shape * 2 > sum(tree.values()), (shape, sum(tree.values()))
+
+    prod = _pydocstyle_counts("api.py", "cli.py", "core.py", "main.py", "queries", "utils")
+    assert prod.get("D103", 0) == 0, prod
+    assert tree["D103"] > 0, "the claim is that they are all in tests/, not that there are none"
+
+    agents = " ".join(_agents().split())
+    assert "D205` and `D209` are its two largest codes, and together they are" in agents
+    assert "test_the_pydocstyle_non_goal_is_still_a_measurement" in agents

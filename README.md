@@ -72,15 +72,19 @@ Key flags:
 
 - `-b/--bolt`           Neo4j bolt URL (env: `BLOODHOUND_BOLT`)
 - `-u/--username`       Neo4j user (env: `BLOODHOUND_USERNAME`)
-- `-p/--password`       Neo4j pass (env: `BLOODHOUND_PASSWORD`, **preferred** — avoids leaking via `ps`)
-- `-d/--domain DOMAIN`  Restrict queries to a single AD domain (UPPERCASE)
-- `--heavy`             Enable expensive queries (ACL graphs, etc.)
+- `-p/--password`       Neo4j pass. **The least private source: `-p` is visible in `ps`.** First hit wins across all five: `-p/--password` → `--password-stdin` → `$BLOODHOUND_PASSWORD` → `$BLOODHOUND_PASSWORD_FILE` → an interactive prompt (TTY only)
+- `--password-stdin`    Read the password from stdin (one line) — the recommended source, and what `--help` points at: nothing reaches `ps` and nothing reaches a child process's environment. `bhqc -u neo4j --password-stdin <<< "$PW"`
+- `$BLOODHOUND_PASSWORD_FILE` Path to a file whose **first line** is the password. Same privacy as `--password-stdin` for a run that cannot pipe
+- `-d/--domain FQDN`    Restrict queries to a single AD domain, **case-sensitive** (e.g. `CORP.LOCAL`). An empty value is a parse error, not "scan everything" — omit the flag for that, so `--domain "$DOM"` with `DOM` unset cannot silently widen the scope
+- `-H/--heavy`          Enable expensive queries (ACL graphs, etc.)
 - `--limit N` / `--no-limit`   Per-section row cap (default 50)
-- `--report {txt,csv,md,json,html,sarif}` (repeatable) Write report files
+- `--report {txt,csv,md,json,html,sarif,all}` (repeatable) Write report files; `all` expands to the six formats
 - `--output-dir DIR`    Where to write reports (default `./bh-report-<UTC>`)
+- `-f/--force`          Allow `--output-dir` to point at a non-empty directory
+- `-oA/--output-all BASENAME` Write **all six** formats under one basename (`BASENAME.txt`, `BASENAME-summary.csv`, …). Mutually exclusive with a typed `-r`/`-o`
 - `--quiet`             Suppress stdout (reports still written)
 - `--fail-on {never,critical,high,medium,low,any}` Exit-code policy for CI. A named tier trips on a finding **at that tier or above** (`critical` on critical only; `low` on anything low-or-worse); `any` trips on any finding at all including `info`; `never` never trips on findings (default)
-- `--min-severity {critical,high,medium,low,info}` Filter the **terminal display only** (default `info` = show every tier). On-disk reports and `--fail-on` always see every finding, so a display filter can never change the exit code
+- `--min-severity {critical,high,medium,low,info}` Hide rows below this tier in the **end-of-run Summary roll-up** (default `info` = show every tier). The live per-query finding lines printed during the scan are *not* filtered — this is the only call site. On-disk reports and `--fail-on` always see every finding, so it can never change the exit code
 - `--baseline FILE`     A previous `report.json` to compare this run against by finding fingerprint. Every format then reports new / escalated / persisting / fixed counts
 - `--fail-on-new`       Evaluate `--fail-on` over only what the baseline did not already carry. Requires `--baseline` **and** a `--fail-on` tier other than `never`
 - `--suppress FILE`     Fingerprints to drop from the `--fail-on` gate (one sha256 per line, `#` comments). Suppressed findings stay in every report, flagged
@@ -93,7 +97,19 @@ Key flags:
 - `--config FILE` / `--profile NAME` Read defaults from a TOML file / apply its `[profile.NAME]` table
 - `--show-config`       Print the effective configuration and the source of every setting, then exit; offline
 - `--log-file PATH`     Mirror logger output to a file
+- `-l/--list-domains`   List the domains this database holds, then exit; no reports
+- `--list-queries`      List the registry (plugins included, under `--plugins`), then exit; offline
+- `-V/--version`        Print the version and exit
+- `--color {auto,always,never}` Colour policy for the terminal (`auto` honours `NO_COLOR` and a non-TTY stdout)
+- `--debug`             Verbose logging, including the Cypher of a refused or failed statement
 - `--connect-timeout S` Neo4j connect timeout (default 10s)
+- `--query-timeout S`   Per-query timeout, enforced by the server (default: unbounded). A timed-out query is that query's failure and the run exits `3` rather than hanging
+
+One flag is deliberately hidden from `--help` and named here only so no real
+flag goes undocumented: **`--format {plain,json}` is deprecated**. `--format
+json` implies `--quiet` and prints the pre-`--report` stdout JSON payload; it
+emits a `DeprecationWarning` and its name collides confusingly with `--report`.
+Use `--report json --quiet`.
 
 ### Tier-0 and owned overrides
 
@@ -291,6 +307,7 @@ sanitiser the reports use.
 | 0 | Complete run, in scope; nothing met the `--fail-on` threshold |
 | 1 | Could not start (connection refused, bad credentials, the server did not enforce read-only, unusable `--output-dir`) |
 | 2 | Complete run, in scope; findings met the `--fail-on` threshold |
+| 64 | **The command line could not be used** — an unknown flag, an invalid value, a refused combination (sysexits.h `EX_USAGE`). Its own code, outside the run band above, because a usage error is not a run: nothing connected and nothing was scanned. It used to be `2`, so a typo'd flag was indistinguishable from "findings met the gate" in the recipe below |
 | 3 | **The totals are not an answer** — a query could not execute, or `--domain` matched no domain in this database (or named one this database holds no collected objects for, or one present only as cross-domain reference stubs with no collected users or computers) so the run looked at an empty slice, or the scope could not be verified at all |
 | 130 | **The run was interrupted by the operator** (Ctrl-C; 128 + SIGINT). The reports still hold every finding collected before the abort, and record the run incomplete (`meta.complete: false`, an `errors` entry named `run_interrupted`, SARIF `executionSuccessful: false`), so a consumer reading the file reaches the same conclusion as one reading the code. This used to be `0` |
 
@@ -742,6 +759,15 @@ docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}'
 # put the new digest in the Dockerfile, rebuild, re-run `make check`
 ```
 
+**Rebuild the image every release, not only when the base moves.** The image
+carries a *copy* of this source, so a published tag drifts from the repository
+the moment a detection lands. Measured on the published `bhqc:e3`: 28 queries
+against the tree's 30, fingerprint scheme **v1** against v2, and no
+`adcs_golden_cert` at all — so its `report.json` is not even baseline-comparable
+with a current run (`--baseline` refuses a v1 file by design). `bhqc
+--list-queries` inside the container against `--list-queries` on the tree is the
+one-line check.
+
 ### GitHub Actions: upload the SARIF to code scanning
 
 `-r sarif` writes SARIF 2.1.0 with `partialFingerprints`, so GitHub dedupes an
@@ -751,15 +777,22 @@ alert across runs even when the row order changes:
 - name: BloodHound quick-win scan
   env:
     BLOODHOUND_PASSWORD: ${{ secrets.NEO4J_PASSWORD }}
-  # 0 = clean, 2 = findings met the gate, 3 = the run could not see the whole
-  # graph. `|| code=$?` is load-bearing: an Actions `run:` block is `bash -e`,
-  # so an unguarded exit 2 would abort the step before the SARIF is uploaded —
-  # the findings would be gated and then invisible.
+  # `|| code=$?` is load-bearing: an Actions `run:` block is `bash -e`, so an
+  # unguarded exit 2 would abort the step before the SARIF is uploaded — the
+  # findings would be gated and then invisible.
+  #
+  # Only 0 (clean) and 2 (findings met the gate) are *answers*; every other
+  # code means the scan did not produce one — 1 could not start, 3 the run was
+  # blind, 64 the command line was wrong, 130 the operator interrupted it — so
+  # the step re-raises whatever it got. Written as "pass 0 and 2, re-raise the
+  # rest" rather than as a list of failures on purpose: an enumeration of
+  # failures reads the codes it forgets as green, which is how exit 1 —
+  # "could not start", nothing scanned at all — was a passing step here.
   run: |
     code=0
     bhqc -b bolt://neo4j:7687 -u neo4j -r sarif -o out --quiet --fail-on critical || code=$?
     echo "bhqc exit code: $code"
-    if [ "$code" -eq 3 ]; then exit 3; fi   # blind run: fail the job outright
+    case "$code" in 0|2) ;; *) exit "$code" ;; esac
 
 - name: Upload SARIF
   if: always()
@@ -871,7 +904,10 @@ cli.py            argparse front-end (validation, env-var fallback)
 core.py           Orchestrator: discovers queries, runs them, aggregates findings
 main.py           Entry point (`bhqc` / `bloodhound-quickwin` console scripts)
 api.py            Library entry point: `analyze(...) -> ReportSummary`
-queries/          One module per detection; auto-discovered via _registry.py
+queries/          The detections: 30 registered across 26 modules (adcs.py
+                  registers 3, read_secret.py 3). @register_query in
+                  _registry.py records each one, and queries/__init__.py is a
+                  hand-maintained import list — nothing scans the directory
                   plugins.py loads out-of-tree detections under --plugins
 utils/            Shared helpers: neo4j client, formatting, findings, reporters,
                   baseline/overrides (untrusted operator files), config (.bhqc.toml),
@@ -901,7 +937,12 @@ The repo is configured for **ruff** (lint + format, replacing black/isort/flake8
 
 ## Security notes
 
-- Prefer `BLOODHOUND_PASSWORD` over `-p`; the latter is visible in `ps` output.
+- Prefer `--password-stdin` (or `$BLOODHOUND_PASSWORD_FILE`) over `-p`, which is
+  visible in `ps` output, and over `$BLOODHOUND_PASSWORD`, which every child
+  process inherits and `/proc/<pid>/environ` publishes to the same users. The
+  full precedence is `-p` → `--password-stdin` → `$BLOODHOUND_PASSWORD` →
+  `$BLOODHOUND_PASSWORD_FILE` → an interactive prompt; that is the *order they
+  are consulted in*, not a ranking of how safe they are.
 - `-d/--domain` never reaches Cypher **as text**: it travels as the `$domain`
   Bolt parameter, so every operator and every domain send the byte-identical
   statement and there is no interpolation for a value to escape from. The

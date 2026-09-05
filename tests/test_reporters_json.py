@@ -109,14 +109,36 @@ def test_json_preserves_rtl_override_and_unicode_as_data(tmp_path: Path):
     assert len(first["source"]) == 256
 
 
-def test_json_reporter_survives_an_unpaired_surrogate(tmp_path: Path):
-    """U3, JSON half: ``ensure_ascii`` escapes the surrogate, so unlike the
-    other four formats report.json is still produced."""
+def test_json_reporter_refuses_an_unpaired_surrogate_like_every_other_format(tmp_path: Path):
+    """D5. This test used to assert that report.json is "still produced" where
+    the other four formats abort — and that acceptance was the defect.
+
+    ``ensure_ascii`` turns the surrogate into a pure-ASCII ``\\udcff``, so the
+    write succeeds and the *consumer* fails instead: ``jq . report.sarif``
+    answers "Invalid \\uXXXX\\uXXXX surrogate pair escape", and a GitHub
+    code-scanning upload rejects it the same way. An artefact no consumer can
+    read is worse than none, because it is on disk and looks like an answer.
+    csv/md/txt/html raise ``UnicodeEncodeError`` and leave nothing behind; json
+    now does too, and leaves no ``.tmp-*`` either.
+    """
     finding = Finding(query="q", severity="info", title="lone \udcff surrogate")
+    with pytest.raises(UnicodeEncodeError):
+        JsonReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    assert not (tmp_path / "report.json").exists()
+    assert _temp_leftovers(tmp_path) == []
+
+
+def test_json_still_escapes_every_ordinary_non_ascii_name(tmp_path: Path):
+    """D5's counterweight: only the *unencodable* payload is refused. Every
+    real AD name — a localized group, an emoji in a description — still
+    round-trips as an ``ensure_ascii`` escape, which is what keeps the artifact
+    ASCII-safe in the first place."""
+    finding = Finding(query="q", severity="info", title="Domänen-Admins \U0001f600")
     JsonReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
     raw = (tmp_path / "report.json").read_text(encoding="utf-8")
-    assert "\\udcff" in raw
-    assert _temp_leftovers(tmp_path) == []
+    assert "\\u00e4" in raw
+    assert "\\ud83d\\ude00" in raw, "a surrogate PAIR is valid and must survive"
+    assert json.loads(raw)["findings"][0]["title"] == "Domänen-Admins \U0001f600"
 
 
 def test_json_renders_run_status_and_every_error(tmp_path: Path):

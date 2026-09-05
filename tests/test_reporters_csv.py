@@ -547,3 +547,130 @@ def test_csv_summary_surfaces_all_five_tiers(tmp_path: Path):
         "0.000",
         "0",
     ]
+
+
+def test_csv_neutralises_controls_without_flattening_its_line_breaks(tmp_path: Path):
+    """D2 in ``findings.csv``, both halves at once.
+
+    ``test_csv_report_is_terminal_safe`` names the contract — ``cat
+    findings.csv`` must not hijack the terminal — but only ever fed it ESC, and
+    NUL/BS/DEL reached the file. Neutralising them must not be done by widening
+    the line-break flatten: a raw LF or U+2028 stays *inside* its quoted field
+    so ``csv.reader`` returns one record, which is what RFC 4180 says and what
+    the four assertions above pin. Both properties, one finding, so a fix that
+    trades one for the other cannot pass.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="CRITICAL\x08\x08\x08\x08\x08\x08\x08\x08no issues",
+        source="svc\x00acct",
+        target="host\x7f01",
+        detail="line one\nline two line three",
+    )
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+
+    text = (tmp_path / "findings.csv").read_text(encoding="utf-8")
+    assert not any(ch in text for ch in "\x00\x08\x7f"), "a control byte reached findings.csv"
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert len(rows) == 2, "the embedded line breaks must stay inside one record"
+    assert rows[1][2] == "CRITICALno issues"
+    assert rows[1][3] == "svcacct"
+    assert rows[1][4] == "host01"
+    # Unchanged: the record a CSV consumer reads still holds both breaks, and a
+    # line-oriented reader still sees three lines for this one record.
+    assert rows[1][7] == "line one\nline two line three"
+    assert len(text.splitlines()) > 2
+
+
+def test_the_csv_file_set_is_all_or_nothing(tmp_path: Path):
+    """D6: each CSV was individually atomic, the *set* was not.
+
+    Measured with a lone surrogate in a finding: ``summary.csv`` was written —
+    announcing ``run_status,complete,1`` and ``queries_succeeded,1`` — and then
+    ``findings.csv`` aborted, leaving a directory that asserts a complete run
+    and holds none of its evidence. A consumer grepping the status rows reads
+    that as a clean scan with nothing found.
+
+    Encoding every planned file before creating any of them is what closes it:
+    an unencodable field is the failure decided by the payload rather than by
+    the filesystem, so it is decidable up front.
+    """
+    findings = (
+        Finding(query="a_query", severity="critical", title="ok"),
+        Finding(query="b_query", severity="critical", title="lone \ud800 surrogate"),
+    )
+    summary = ReportSummary(
+        critical_total=2,
+        info_total=0,
+        queries=(
+            QuerySummaryRow("a_query", "critical", 1),
+            QuerySummaryRow("b_query", "critical", 1),
+        ),
+        findings=findings,
+    )
+
+    with pytest.raises(UnicodeEncodeError):
+        CsvReporter().write(summary, _ctx(tmp_path))
+
+    assert sorted(p.name for p in tmp_path.rglob("*") if p.is_file()) == []
+    assert list(tmp_path.glob(".tmp-*")) == []
+
+
+def test_a_clean_run_still_writes_every_csv_it_used_to(tmp_path: Path, sample_summary):
+    """D6's counterweight: the plan-then-write restructure must not drop a
+    file. The returned path list and what is on disk have to agree exactly."""
+    written = CsvReporter().write(sample_summary, _ctx(tmp_path))
+    on_disk = sorted(p for p in tmp_path.rglob("*.csv"))
+    assert sorted(written) == on_disk
+    assert {p.name for p in on_disk} >= {"summary.csv", "findings.csv"}
+
+
+def test_the_csv_all_or_nothing_set_costs_the_report_twice_in_memory(tmp_path: Path):
+    """D6's price, measured rather than assumed.
+
+    The all-or-nothing set above holds every planned file's *text* and then
+    every file's encoded *bytes* at the same time, so the whole report is live
+    twice. ``docs/worst-case-bounds.md`` row 11 lists the reporters that
+    materialise the report once and omitted the one that does it twice.
+
+    Pinned as a ratio to what is written rather than as an absolute, because an
+    absolute is a number with a shelf life. 2.5x is slack over the ~2x the
+    shape implies; what must fail here is a *third* copy appearing.
+    """
+    import tracemalloc
+
+    findings = tuple(
+        Finding(
+            query=f"q{i % 30}",
+            severity="critical",
+            title=f"finding {i}",
+            source=f"USER{i}@CORP.LOCAL",
+            target=f"HOST{i}.CORP.LOCAL",
+            domain="CORP.LOCAL",
+            detail="x" * 80,
+        )
+        for i in range(20_000)
+    )
+    summary = ReportSummary(
+        critical_total=len(findings),
+        info_total=0,
+        queries=tuple(QuerySummaryRow(f"q{i}", "critical", 666, critical=666) for i in range(30)),
+        findings=findings,
+    )
+
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        written = CsvReporter().write(summary, _ctx(tmp_path))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    on_disk = sum(p.stat().st_size for p in written)
+    assert on_disk > 5_000_000, on_disk
+    assert peak - before < 2.5 * on_disk, (peak - before, on_disk)
+    bounds = (Path(__file__).resolve().parents[1] / "docs" / "worst-case-bounds.md").read_text(
+        encoding="utf-8"
+    )
+    assert "materialises it **twice**" in bounds

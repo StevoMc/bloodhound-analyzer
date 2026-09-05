@@ -38,8 +38,23 @@ tool refuses everywhere (it is the same reason `--fail-on-new` requires
 
 Load order is built-ins first, then entry points (sorted by entry-point name),
 then each `--plugin-dir` in the order given, files sorted within a directory.
-The registry preserves insertion order and that order is the run order, so a
-plugin can never displace a shipped detection from the front of the plan.
+
+**That is the load order, not the run order, and the difference matters.**
+`core._plan` runs every `critical` detection first and the rest after
+(`list(critical_queries()) + [...]`), so:
+
+- a plugin registered **without** `critical=True` runs last — measured, index
+  29 of 30;
+- a plugin registered **with** `critical=True` — the shape of the example
+  below — lands at the end of the critical block instead: measured, index 16 of
+  31, **ahead of all 14 non-critical shipped detections**. Its findings also
+  default to the `critical` tier, which is what `--fail-on critical` gates on.
+
+The one ordering guarantee is the front of the plan: shipped critical
+detections are registered before any plugin and keep their relative order, so a
+plugin can never get ahead of one. Nothing here is a security control — a
+plugin is code you chose to run with your privileges, and ordering is a
+scheduling fact, not a boundary.
 
 ### What is loaded from a directory
 
@@ -149,7 +164,7 @@ Rules that are not optional, because the tool's guarantees rest on them:
   load-bearing part — turns *every row failed to render* into a recorded `rows`
   failure. That failure is what makes the run incomplete and the process exit 3.
   Call the bare function and a query whose every row blew up finishes
-  `errors=[]`, `complete=true`, **exit 0**: the silent false clean. All 36
+  `errors=[]`, `complete=true`, **exit 0**: the silent false clean. All 41
   shipped call sites use `self.process_rows`; the bare function is called from
   exactly one place in this tree, inside that wrapper.
 - **Give it the `min_columns` your `RETURN` actually projects.** It *skips*

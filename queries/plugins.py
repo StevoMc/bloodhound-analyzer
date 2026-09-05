@@ -26,7 +26,10 @@ uncooperative plugin:
 * **No silent no-op.** A source that loads and registers nothing is a refusal,
   not a shrug. An operator who dropped a file in ``--plugin-dir`` and forgot
   the decorator would otherwise be told "0 loaded" and read it as "ran fine" —
-  the false-green shape this codebase keeps refusing.
+  the false-green shape this codebase keeps refusing. A ``sys.exit()`` reached
+  during the import is the same refusal: it is a BaseException, so it used to
+  travel straight out of the interpreter and end the process at 0 with nothing
+  on either stream.
 
 The one control that does not depend on the plugin cooperating lives outside
 this process entirely: wave A's read-only Bolt session (``utils/neo4j.py``
@@ -182,6 +185,23 @@ def _register_from(source: str, load: Callable[[], object]) -> list[LoadedPlugin
             "leave one detection silently not running; rename the plugin's "
             "@register_query name."
         ) from exc
+    except SystemExit as exc:
+        # Not caught by ``except Exception``: SystemExit is a BaseException, so
+        # it travelled up through main()'s ``except SystemExit: raise`` and out
+        # of the interpreter. Measured: a plugin whose body is ``sys.exit(0)``
+        # under ``--plugins --fail-on any`` gave exit 0, 0 bytes of stdout and 0
+        # bytes of stderr — the silent false clean this module's docstring says
+        # it refuses, and it needs no malice: a stray ``sys.exit()`` at import
+        # does it. KeyboardInterrupt is deliberately NOT caught here; a Ctrl-C
+        # is the operator's, and it still ends the run as 130.
+        # ``exc.code`` is a plugin-supplied value that reaches a terminal, so it
+        # goes through ``repr`` (which escapes control characters) and then the
+        # same ``_quote`` every other echoed plugin string uses.
+        raise PluginError(
+            f"{source} called sys.exit({_quote(repr(exc.code))}) during load. A source "
+            "that exits the process instead of registering leaves a run that "
+            "printed nothing and answered 0; raise instead, or drop the exit."
+        ) from exc
     except Exception as exc:
         raise PluginError(f"{source} failed to load: {type(exc).__name__}: {exc}") from exc
     after = _registry_state()
@@ -229,9 +249,16 @@ def load_plugins(plugin_dirs: Sequence[str] = ()) -> tuple[LoadedPlugin, ...]:
 
     Entry points first (sorted by name), then each ``--plugin-dir``'s files in
     sorted order — all of it *after* the built-ins ``queries/__init__`` has
-    already registered. The registry preserves insertion order and that order
-    is the run order, so a plugin can never displace a shipped detection from
-    the front of the plan.
+    already registered.
+
+    That is the LOAD order and not the run order. ``core._plan`` builds
+    ``list(critical_queries()) + [the rest]``, so a plugin registered
+    ``critical=True`` lands at the end of the critical block — measured, index
+    16 of 31, ahead of all 14 non-critical shipped detections — while one
+    without it runs last, at index 29 of 30. Only the front of the plan is
+    guaranteed: shipped criticals are registered first and keep their order, so
+    no plugin gets ahead of one. This is a scheduling fact, not a control; the
+    trust model above is what governs a plugin, and it is not ordering.
     """
     files: list[Path] = []
     claimed: dict[str, Path] = {}

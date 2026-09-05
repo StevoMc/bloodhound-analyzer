@@ -603,3 +603,28 @@ def test_html_report_still_contains_the_css_and_js(tmp_path: Path):
     assert "section.panel {" in html
     assert "<script>\n(() => {" in html
     assert "readHash();\n  wrappedApply();\n})();\n</script>" in html
+
+
+def test_html_finding_key_separator_cannot_be_forged_by_a_field(tmp_path: Path):
+    """D2's U+001F arm. ``data-finding-key`` joins five fields on U+001F, and
+    the join used to be escaped as one string — so once U+001F became a control
+    ``strip_ansi`` removes, escaping the joined key would have deleted all four
+    separators and merged the identity into one blob.
+
+    Escaping per component instead fixes both directions: the separator is
+    added after the last sanitiser, and a field carrying its own U+001F can no
+    longer forge a sixth segment for tooling that reads the DOM.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="TITLE\x1fcritical\x1fFORGED",
+        source="SRC",
+        target="TGT",
+    )
+    HtmlReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+
+    (row,) = _finding_rows((tmp_path / "report.html").read_text(encoding="utf-8"))
+    key = row["data-finding-key"]
+    assert key.count("\x1f") == 4
+    assert key.split("\x1f") == ["q", "critical", "TITLEcriticalFORGED", "SRC", "TGT"]

@@ -42,7 +42,14 @@ from tests._reporter_helpers import (
 )
 from utils import findings
 from utils.findings import SCHEMA_VERSION, Finding, QuerySummaryRow, ReportSummary, RunMeta
-from utils.reporters import CsvReporter, HtmlReporter, JsonReporter, MarkdownReporter, TxtReporter
+from utils.reporters import (
+    REPORTERS,
+    CsvReporter,
+    HtmlReporter,
+    JsonReporter,
+    MarkdownReporter,
+    TxtReporter,
+)
 from utils.reporters.base import (
     atomic_write_bytes,
     atomic_write_text,
@@ -1347,3 +1354,274 @@ def test_zero_finding_rows_do_not_inflate_queries_with_findings(tmp_path: Path):
     assert "across 1 queries with hits" in html
     sidecar = json.loads((tmp_path / "meta.json").read_text(encoding="utf-8"))
     assert sidecar["totals"]["queries_with_findings"] == 1
+
+
+# ---------------------------------------------------------------------------
+# D2 — the non-printing C0 controls, DEL and NUL
+# ---------------------------------------------------------------------------
+
+#: Every code point ``str.splitlines()`` calls a line boundary. ``strip_ansi``
+#: must leave all ten alone: ``findings.csv`` deliberately round-trips them
+#: inside a quoted field, and flattening them here would break that contract
+#: silently (see ``test_csv_value_with_unicode_line_separators_roundtrips``).
+_LINE_BOUNDARIES = ("\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", " ", " ")
+
+
+def test_strip_ansi_removes_every_non_printing_c0_control_and_del():
+    """D2: ``_ANSI_RE`` covered ESC, BEL and C1; ``_LINE_BREAK_MAP`` the ten
+    line boundaries. Backspace, DEL and NUL were in neither, and sweeping
+    U+0000-U+0020 plus U+007F left **25 code points** alive through
+    ``strip_ansi(flatten_line_breaks(c))``.
+
+    They are not cosmetic. U+0008 erases what an operator already read, so
+    "CRITICAL DA compromise" plus enough backspaces displays as "no issues
+    found"; U+0000 makes report.txt a binary file, and grep then answers "no
+    match" on a file holding two. Both are ordinary UTF-8 and fit in an AD
+    ``description``. The whole Cc category is swept, not a hand-listed set, so
+    a future narrowing of the class is caught wherever it lands.
+    """
+    import unicodedata
+
+    from utils.reporters.base import flatten_line_breaks
+
+    survivors = [
+        cp
+        for cp in range(0x110000)
+        if unicodedata.category(chr(cp)) == "Cc"
+        and strip_ansi(flatten_line_breaks(chr(cp))) == chr(cp)
+    ]
+    # TAB alone: it prints, and a leading one is already a CSV formula lead.
+    assert survivors == [0x09], [hex(c) for c in survivors]
+
+
+def test_strip_ansi_leaves_every_line_boundary_for_the_csv_contract():
+    """D2's counterweight, and the trap it must not spring: widening the class
+    to swallow LF/VT/FF/U+2028/U+2029 would flatten the deliberate CSV
+    divergence — one ``csv.reader`` record that ``grep`` sees as two — which
+    ``tests/test_reporters_csv.py`` pins from the other side. U+0085 is the
+    exception and stays stripped: it is a C1 control, and was before D2.
+    """
+    for ch in _LINE_BOUNDARIES:
+        if ch == "\x85":
+            assert strip_ansi(f"a{ch}b") == "ab", repr(ch)
+        else:
+            assert strip_ansi(f"a{ch}b") == f"a{ch}b", repr(ch)
+
+
+def test_strip_ansi_deletes_a_control_without_eating_its_neighbours():
+    """Deleting, not spacing: none of these prints a glyph, so the bytes left
+    on disk are exactly what a terminal would have shown. The text around each
+    one survives — the OSC ruling's rule that no sanitiser may delete a run of
+    an attacker's own report text applies here too.
+    """
+    assert strip_ansi("CRITICAL\x08\x08no") == "CRITICALno"
+    assert strip_ansi("A\x00B\x7fC\x1fD") == "ABCD"
+    assert strip_ansi("\x00" * 32 + "critical") == "critical"
+
+
+@pytest.mark.parametrize("payload", ["\x00", "\x08", "\x7f", "\x1f", "\x01\x02\x03"])
+def test_no_reporter_leaks_a_non_printing_control_into_any_artifact(tmp_path: Path, payload: str):
+    """D2 end to end. ``utils/reporters/base.py`` claims every sequence it
+    strips "reaches the terminal when an operator runs ``cat report.txt``", and
+    ``test_csv_report_is_terminal_safe`` names the same contract for CSV — but
+    both only ever exercised ESC. Measured before the fix: csv/html/md/txt all
+    carried 0x00-0x06, 0x08, 0x0e-0x1a, 0x1c-0x1f and 0x7f through to the file.
+
+    The visible text must survive: a control that deleted its neighbours would
+    be evidence loss, which is the failure the OSC body-bounding round fixed.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title=f"KEEPA{payload}KEEPB",
+        source=f"{payload}KEEPC",
+        target=f"KEEPD{payload}",
+        domain="CORP.LOCAL",
+        flags=(f"KEEPE{payload}",),
+        detail=f"KEEPF{payload}KEEPG",
+    )
+    _write_every_format(_one_finding_summary(finding), tmp_path)
+
+    for path in sorted(p for p in tmp_path.rglob("*") if p.is_file()):
+        text = path.read_text(encoding="utf-8")
+        if path.name == "report.html":
+            # The reporter writes four U+001F itself, as the data-finding-key
+            # separator; only those four may remain, and the field that carried
+            # one may not have forged a fifth.
+            assert text.count("\x1f") == 4, path.name
+            text = text.replace("\x1f", "")
+        leaked = sorted({ch for ch in text if ch in payload})
+        assert leaked == [], (path.name, [hex(ord(c)) for c in leaked])
+    for word in ("KEEPA", "KEEPB", "KEEPC", "KEEPD", "KEEPE", "KEEPF", "KEEPG"):
+        for name in ("report.txt", "findings.csv", "report.md", "report.html"):
+            assert word in (tmp_path / name).read_text(encoding="utf-8"), (name, word)
+
+
+#: Printing characters an AD name may hold, none of them ``Cc``. Every one must
+#: reach every artifact unchanged.
+#:
+#: The narrowing direction of ``_ANSI_RE`` is pinned from both sides already
+#: (dropping a code point fails the ``Cc`` sweep above). The WIDENING direction
+#: had nothing: appending ``äöü`` to the class — or U+00C0-U+024F plus the
+#: emoji block — passed the whole suite while report.txt, findings.csv and
+#: report.md all said ``Domnen-Admins`` and only report.json still held the
+#: true code points. That is the evidence alteration ``utils/reporters/base.py``
+#: refuses to do for an OSC body, arriving through the character class instead,
+#: and neither test that claimed to cover it could see it: one filters its sweep
+#: to ``category == "Cc"``, the other's alphabet is ten characters of ASCII and
+#: control bytes.
+#:
+#: U+00A0 is first on purpose: it is the code point immediately above the
+#: class's ``\x9f`` bound, so it is what a one-character widening deletes.
+_PRINTING_CORPUS = [
+    ("nbsp-just-past-the-class", " "),
+    ("latin1-supplement", "Domänen-Admins"),
+    ("latin1-eszett", "Geschäftsführung-Büro-Größe"),
+    ("latin1-romance", "Réplication-Señor-Ø"),
+    ("latin-extended-a", "Głośność-Irmak-őz"),
+    ("greek", "Ωμέγα"),
+    ("cyrillic", "Администраторы домена"),
+    ("cjk", "域管理员"),
+    ("hangul", "도메인 관리자"),
+    ("rtl-arabic", "مدراء النطاق"),
+    ("combining-mark", "éclair"),
+    ("emoji-astral", "svc\U0001f600acct"),
+    ("astral-cjk-ext-b", "\U00020bb7"),
+]
+
+
+@pytest.mark.parametrize(
+    "sample", [s for _, s in _PRINTING_CORPUS], ids=[i for i, _ in _PRINTING_CORPUS]
+)
+def test_no_reporter_deletes_a_printing_character_from_any_artifact(tmp_path: Path, sample: str):
+    """D2's other counterweight: the sanitiser may not widen into real text.
+
+    Driven off ``REPORTERS`` rather than a hand-kept list, so a seventh format
+    inherits the pin instead of having to rediscover it. The JSON-shaped
+    artifacts are re-serialised with ``ensure_ascii=False`` before the check
+    because ``dumps_strict`` writes ``\\u00e4``: the code point is there, it is
+    just spelled in ASCII, and comparing the raw bytes would pass a report that
+    had lost it.
+
+    The whole sample must survive **contiguously**, and in EVERY place the
+    field appears. ``report.html`` writes the title four times (cell, sort key,
+    finding key, chart payload) and a widened class stripped one of them while
+    leaving the others intact, so "the string is in the file somewhere" would
+    have passed a report whose visible table said ``Domnen-Admins``.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title=f"KEEPA{sample}KEEPB",
+        source=f"KEEPC{sample}",
+        target=f"{sample}KEEPD",
+        domain="CORP.LOCAL",
+        flags=(f"KEEPE{sample}",),
+        detail=f"KEEPF{sample}KEEPG",
+    )
+    assert strip_ansi(sample) == sample, [hex(ord(c)) for c in sample]
+
+    summary = _one_finding_summary(finding)
+    for reporter in REPORTERS.values():
+        reporter().write(summary, _ctx(tmp_path))
+
+    checked = []
+    for path in sorted(p for p in tmp_path.rglob("*") if p.is_file()):
+        text = path.read_text(encoding="utf-8")
+        if path.suffix in (".json", ".sarif"):
+            text = json.dumps(json.loads(text), ensure_ascii=False)
+        # summary.csv carries per-query counts, not finding text.
+        if "KEEPA" not in text:
+            continue
+        checked.append(path.name)
+        intact = text.count(f"KEEPA{sample}KEEPB")
+        assert intact == text.count("KEEPA"), (
+            path.name,
+            f"{intact} of {text.count('KEEPA')} copies survived",
+            [hex(ord(c)) for c in sample],
+        )
+    assert len(checked) >= 5, checked
+
+
+def test_dumps_strict_refuses_only_what_utf8_cannot_hold():
+    """D5's unit: the guard must fire on a lone surrogate and on nothing else.
+
+    The cheap ``"\\ud" in text`` pre-check is what keeps a normal report from
+    paying for a second serialisation, so the pairs and the plain payloads below
+    also pin that the pre-check does not turn into a false refusal.
+    """
+    from utils.reporters.base import dumps_strict
+
+    for payload in (
+        {"a": "plain"},
+        {"a": "Domänen-Admins"},
+        {"a": "\U0001f600"},
+        {"\U0001f600": 1},
+    ):
+        assert json.loads(dumps_strict(payload)) == payload
+
+    unencodable: tuple[dict[str, Any], ...] = (
+        {"a": "\ud800"},
+        {"\ud800": 1},
+        {"a": ["ok", "\udfff"]},
+    )
+    for bad in unencodable:
+        with pytest.raises(UnicodeEncodeError):
+            dumps_strict(bad)
+
+
+def test_dumps_strict_pays_for_the_second_dump_on_any_astral_code_point(monkeypatch):
+    """The docstring used to claim the ``\\ud`` pre-check was "exact" and that
+    "the normal report never pays for it".
+
+    It is not exact. ``ensure_ascii=True`` spells every astral code point as a
+    surrogate *pair*, so one emoji in one AD ``description`` trips it — the
+    report is perfectly encodable and is serialised twice anyway. Correctness
+    is unaffected (the second dump succeeds); the claim was.
+
+    Pinned by counting the dumps, because the property is a cost, and a cost is
+    invisible to an assertion about the output.
+    """
+    from utils.reporters.base import dumps_strict
+
+    calls: list[str] = []
+    real = json.dumps
+
+    def counting(*args: Any, **kwargs: Any) -> str:
+        text = real(*args, **kwargs)
+        calls.append(text)
+        return text
+
+    def dumps_for(payload: Any) -> int:
+        calls.clear()
+        monkeypatch.setattr(json, "dumps", counting)
+        try:
+            dumps_strict(payload)
+        finally:
+            monkeypatch.undo()
+        return len(calls)
+
+    assert dumps_for({"a": "plain"}) == 1
+    assert dumps_for({"a": "Domänen-Admins"}) == 1, "a BMP character must not trip the pre-check"
+    assert dumps_for({"a": "svc\U0001f600acct"}) == 2, "one emoji costs a second serialisation"
+    assert dumps_for({"a": "\U00020bb7"}) == 2, "so does any other astral code point"
+    assert "**not an exact one**" in " ".join((dumps_strict.__doc__ or "").split())
+
+
+def test_the_meta_sidecar_is_held_to_the_same_refusal(tmp_path: Path):
+    """``meta.json`` is a report artifact like any other and is what a consumer
+    reads *instead of* report.json, so it may not be the one file left holding
+    an escape sequence that no JSON parser accepts."""
+    from utils.reporters.writer import _write_meta_sidecar
+
+    report = ReportSummary(
+        critical_total=0,
+        info_total=0,
+        queries=(),
+        findings=(),
+        meta=RunMeta(bolt_url="bolt://x", domain_filter="\ud800"),
+    )
+    with pytest.raises(UnicodeEncodeError):
+        _write_meta_sidecar(report, _ctx(tmp_path))
+    assert not (tmp_path / "meta.json").exists()
+    assert _temp_leftovers(tmp_path) == []

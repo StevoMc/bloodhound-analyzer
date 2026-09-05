@@ -21,7 +21,6 @@ as inert data and cannot break out of its field.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from queries._registry import all_queries
@@ -34,7 +33,7 @@ from utils.findings import (
     ReportContext,
     ReportSummary,
 )
-from utils.reporters.base import Reporter, atomic_write_text
+from utils.reporters.base import Reporter, atomic_write_text, dumps_strict
 
 _SARIF_VERSION = "2.1.0"
 _SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -128,7 +127,7 @@ class SarifReporter(Reporter):
         }
 
         target = ctx.out_dir / f"{ctx.basename or 'report'}.sarif"
-        atomic_write_text(target, json.dumps(log, indent=2) + "\n")
+        atomic_write_text(target, dumps_strict(log, indent=2) + "\n")
         return [target]
 
     @staticmethod

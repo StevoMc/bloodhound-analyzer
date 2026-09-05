@@ -159,19 +159,65 @@ ROW_CAP_FAILURE_KIND = "capped"
 # likes; what the server enforces (wave A's read-only session) is a separate
 # and much stronger control.
 #
-# Two constructs are refused:
-#   allShortestPaths — measured on the reference forest, five sites cost 25.9 s
-#     of a 26.06 s run because the call enumerates the full node-pair cartesian
-#     (1,855,920 pairs, ~5.55M db_hits per statement) before it searches. The
-#     rewrite to a bounded var-length path returned byte-identical findings in
-#     0.158 s. Singular ``shortestPath`` is NOT refused: it searches one path
-#     per pair rather than all of them, and it was never the measured cost.
+# Three constructs are refused:
+#   allShortestPaths, in either spelling — measured on the reference forest,
+#     five sites cost 25.9 s of a 26.06 s run because the call enumerates the
+#     full node-pair cartesian (1,855,920 pairs, ~5.55M db_hits per statement)
+#     before it searches. The rewrite to a bounded var-length path returned
+#     byte-identical findings in 0.158 s. Cypher 5 spells the same thing
+#     ``ALL SHORTEST``; it is the same enumeration and is refused with it.
+#     Singular ``shortestPath`` is NOT refused: it searches one path per pair
+#     rather than all of them, and it was never the measured cost. Nor are
+#     ``ANY SHORTEST`` (one path) or ``SHORTEST k`` (bounded), for the same
+#     reason.
 #   an UNTYPED variable-length walk (``-[*1..3]->``, ``-[r*]->``) — expands over
 #     every relationship type in the graph. A TYPED walk is not this cost class
 #     and is deliberately allowed whether or not it is bounded: all 27
 #     var-length patterns this tree ships are typed, ``[:MemberOf*1..]``
 #     included, and a lint that refused them would be the regression.
-_ALL_SHORTEST_PATHS_RE = re.compile(r"\ballShortestPaths\s*\(", re.IGNORECASE)
+#   a QUANTIFIED PATH PATTERN (``((a)-[]->(b)){1,3}``, ``(...)+``) — Cypher 5's
+#     other spelling of a variable-length walk, and the one that walked around
+#     both rules above: the relationship detail inside it is ``[]``, which
+#     carries no ``*`` for the untyped-walk rule to see.
+#
+# Those last two are FORWARD-LOOKING, not a live hole. The reference server is
+# Neo4j 4.4.42 and rejects both with a SyntaxError before they cost anything;
+# they are here so the guard survives a server upgrade rather than being
+# rediscovered by a 26-second query. That is a rule with no *cost* measurement
+# of its own, which this repo's baseline forbids — so what stands behind it is
+# the other measurement: a quantified path IS the enumeration allShortestPaths
+# was measured at (25.9 s of a 26.06 s run), spelled so that neither rule above
+# can see it, and the price of the guard — its false positives — is measured
+# instead, by the unspaced-Cypher corpus in
+# ``test_the_quantifier_rule_refuses_no_unspaced_arithmetic`` and by the sweep
+# over every shipped statement. A guard is worth a false-positive risk only
+# when that risk is a number; before round 2 it was not one, and the rule
+# refused ``coalesce(a.x,0)+1``.
+# ``\bALL\s+SHORTEST\b`` also matches the phrase inside a string literal. Left
+# that way on purpose: this lint reads text, not a parse tree, and the same
+# note below the relationship-detail rule applies — safe, loud and rewritable.
+_ALL_SHORTEST_RE = re.compile(r"\ballShortestPaths\s*\(|\bALL\s+SHORTEST\b", re.IGNORECASE)
+# A path quantifier: ``){1,3}``, ``)*``, ``)+``, and the relationship spelling
+# ``-[:R]->{1,3}``. Digits are required inside the braces so an ordinary map
+# literal (whose keys are identifiers) cannot match.
+#
+# The ``)`` forms are the trap. ``coalesce(a.x,0)+1`` and ``toInteger(a.x)*100``
+# are also a ``)`` followed by ``*``/``+``, and refusing them is not cosmetic:
+# a refusal records a ``lint`` failure, so ``complete=False`` and the run exits
+# 3 having looked at nothing. Round 1 tried to separate the two by demanding
+# the ``*``/``+`` be adjacent, which only made the SPACED arithmetic safe. What
+# actually separates them is what the ``)`` closes: a quantifier follows a
+# parenthesised PATH — a group that itself opens with a node pattern and holds
+# a relationship — while arithmetic follows a value expression. So the ``)``
+# forms are checked against the group, and only the arrow forms (``->``/``<-``
+# are not operators in Cypher, so they cannot be arithmetic) refuse on sight.
+_PATH_QUANTIFIER = r"(?:\{\s*\d*\s*,\s*\d*\s*\}|\{\s*\d+\s*\}|[*+])"
+_ARROW_QUANTIFIER_RE = re.compile(r"(?:->|<-)\s*" + _PATH_QUANTIFIER)
+_CLOSE_QUANTIFIER_RE = re.compile(r"\)\s*" + _PATH_QUANTIFIER)
+# ``-[``/``->``/``<-``: the three ways a relationship is spelled. A quantified
+# path pattern must contain one — Neo4j rejects a node-only ``((a)){1,3}`` — so
+# its absence is what tells arithmetic apart from a path.
+_RELATIONSHIP_MARKER_RE = re.compile(r"-\[|->|<-")
 # A relationship detail is the only bracket a Cypher pattern arrow introduces,
 # so anchoring on the arrow keeps an ordinary list literal that happens to hold
 # a ``*`` (``WHERE n.name IN ['*']``) out of the sweep. The check is textual —
@@ -194,6 +240,50 @@ _RELATIONSHIP_DETAIL_RE = re.compile(r"(?:<-|-)\s*\[([^\[\]]*)\]")
 STATEMENT_LINT_FAILURE_KIND = "lint"
 
 
+def _matching_open_paren(query: str) -> dict[int, int]:
+    """Index of the ``(`` each ``)`` closes, in one forward pass.
+
+    Walking backwards from each candidate would be quadratic on a pathological
+    statement (``")+" * n``: every ``)`` scans to the start and finds nothing),
+    and this lint already pays attention to that class — see the ``[^\\[\\]]*``
+    note under the relationship-detail rule. Measured on ``")+" * 50_000``:
+    0.0070 s for the whole lint here, against 55.4 s for the backward walk
+    alone (0.0014 s vs 2.07 s at 10_000 — linear against quadratic).
+    """
+    stack: list[int] = []
+    pairs: dict[int, int] = {}
+    for index, char in enumerate(query):
+        if char == "(":
+            stack.append(index)
+        elif char == ")" and stack:
+            pairs[index] = stack.pop()
+    return pairs
+
+
+def _is_quantified_path(query: str) -> bool:
+    """Whether ``query`` quantifies a path pattern rather than a value.
+
+    The group a path quantifier closes opens with a node pattern and holds a
+    relationship. ``coalesce(a.x,0)`` opens with a name, ``size([(a)-[:R]->(b)
+    | b])`` with a list comprehension's bracket: neither is a path, and neither
+    may be refused just because a ``+`` or ``*`` follows it.
+    """
+    if _ARROW_QUANTIFIER_RE.search(query):
+        return True
+    closers = [m.start() for m in _CLOSE_QUANTIFIER_RE.finditer(query)]
+    if not closers:
+        return False
+    pairs = _matching_open_paren(query)
+    for close in closers:
+        opened = pairs.get(close)
+        if opened is None:
+            continue
+        group = query[opened + 1 : close]
+        if group.lstrip().startswith("(") and _RELATIONSHIP_MARKER_RE.search(group):
+            return True
+    return False
+
+
 def _lint_statement(query: str) -> str | None:
     """Why ``query`` may not be sent, or ``None`` when it may.
 
@@ -202,12 +292,19 @@ def _lint_statement(query: str) -> str | None:
     plugin — and this message travels to a terminal, where an object name is
     hostile input. ``--debug`` echoes the statement itself for whoever needs it.
     """
-    if _ALL_SHORTEST_PATHS_RE.search(query):
+    if _ALL_SHORTEST_RE.search(query):
         return (
-            "refused before sending: allShortestPaths() enumerates the full "
-            "node-pair cartesian before it searches (measured: 25.9 s of a "
-            "26.06 s run across five sites). Use a bounded typed var-length "
+            "refused before sending: allShortestPaths()/ALL SHORTEST enumerates "
+            "the full node-pair cartesian before it searches (measured: 25.9 s "
+            "of a 26.06 s run across five sites). Use a bounded typed var-length "
             "path instead, e.g. -[:MemberOf|AdminTo*1..3]->"
+        )
+    if _is_quantified_path(query):
+        return (
+            "refused before sending: a quantified path pattern is a "
+            "variable-length walk whose edge types this lint cannot read, so it "
+            "is the one shape that escapes the untyped-walk rule below. Write "
+            "the walk out instead, e.g. -[:MemberOf*1..3]->"
         )
     for detail in _RELATIONSHIP_DETAIL_RE.findall(query):
         # Only up to the first ``{``. Cypher fixes the order inside a

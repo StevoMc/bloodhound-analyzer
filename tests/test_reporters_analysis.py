@@ -451,9 +451,13 @@ def test_a_lone_surrogate_in_a_chain_keeps_the_documented_abort(tmp_path: Path) 
     with pytest.raises(UnicodeEncodeError):
         MarkdownReporter().write(report, ReportContext(out_dir=tmp_path))
     assert list(tmp_path.glob(".tmp-*")) == []
-    # JSON survives it: ``json.dumps`` defaults to ``ensure_ascii=True``, so the
-    # surrogate leaves as an escape rather than as a byte the encoder refuses.
-    assert "\\ud800" in _write(JsonReporter, report, tmp_path)
+    # D5: JSON no longer diverges. ``ensure_ascii`` escaped the surrogate into
+    # valid ASCII, so the file wrote and jq then rejected the whole document —
+    # an artefact no consumer can read, which is worse than the abort.
+    with pytest.raises(UnicodeEncodeError):
+        JsonReporter().write(report, ReportContext(out_dir=tmp_path))
+    assert not (tmp_path / "report.json").exists()
+    assert list(tmp_path.glob(".tmp-*")) == []
 
 
 def test_the_html_sections_introduce_no_external_reference(

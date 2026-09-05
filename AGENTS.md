@@ -7,7 +7,7 @@ Conventions every agent (and human) must follow in this repository.
 `bloodhound-analyzer` (`bhqc`) — a modular BloodHound QuickWin analyzer. It
 connects to a Neo4j database populated by BloodHound/SharpHound, runs curated
 Active Directory attack-path and hygiene queries, and emits findings to stdout
-and to txt/csv/md/json/html reports.
+and to txt/csv/md/json/html/sarif reports.
 
 ## Toolchain
 
@@ -37,8 +37,12 @@ locked environment is used.
   critical-first, collects into a `FindingSink`.
 - `main.py` — entry point; connection validation, stdout tee, password
   redaction, exit-code mapping.
-- `queries/` — one module per check. `base.BaseQuery` is the abstract base;
-  `_registry.register_query` registers subclasses in declaration order.
+- `queries/` — the detections. Usually one module per check, but not a rule:
+  30 registered detections live in 26 modules (`adcs.py` registers 3,
+  `read_secret.py` 3). `base.BaseQuery` is the abstract base;
+  `_registry.register_query` registers subclasses in declaration order, and
+  `queries/__init__.py` is a hand-maintained import list — nothing scans the
+  directory, so a module nobody imports registers nothing (see step 6 below).
 - `utils/` — `findings` (`Finding`, `FindingSink`, `ReportSummary`,
   `ReportContext`), `neo4j` (connection wrapper), `row_processor`
   (`process_rows`, safe row iteration), `formatting`, `colors`, `timestamp`;
@@ -54,8 +58,12 @@ locked environment is used.
 1. Subclass `BaseQuery` in a new `queries/<name>.py`.
 2. Set the class `title`.
 3. Implement `execute()`; run Cypher via `self.run_query(...)`.
-4. Iterate rows with `utils.row_processor.process_rows` — never a bare `for`
-   loop over driver results; malformed rows must not abort a run.
+4. Iterate rows with **`self.process_rows`** — never a bare `for` loop over
+   driver results, and never the bare `utils.row_processor.process_rows`
+   function it wraps. Malformed rows must not abort a run, and only the wrapper
+   turns "every row failed to render" into a recorded failure: call the bare
+   function and a query whose every row blew up finishes `errors=[]`,
+   `complete=true`, exit 0. All 41 shipped call sites use the wrapper.
 5. Decorate with `@register_query("snake_case_name", critical=..., heavy=...)`.
 6. Import it in `queries/__init__.py`, since registration is a side effect.
 
@@ -105,5 +113,19 @@ Two rule families are deliberate non-goals, not oversights:
   already gates complexity in `make check`, over two axes ruff has no equivalent
   for (per-module and whole-tree averages); `C90` would only add a second,
   differently calibrated per-function threshold on the same property.
-- **`D` (pydocstyle)** — this project has no docstring convention to enforce, and
-  the family reports 1,605 hits (356 `D103` alone): noise, not defects.
+- **`D` (pydocstyle)** — this project has no docstring convention to enforce,
+  and what the family reports is overwhelmingly how a docstring is *shaped*,
+  not whether one exists: `D205` and `D209` are its two largest codes, and
+  together they are more than half of every hit in the family tree-wide. Every
+  `D103` (undocumented public function) hit is in `tests/`, whose 1,200+ test
+  functions carry their reasoning in prose docstrings the rule cannot see — the
+  production surface (`api cli core main queries utils`) has **zero**. Noise,
+  not defects.
+
+  Both claims are re-measured with ruff by
+  `test_the_pydocstyle_non_goal_is_still_a_measurement` rather than quoted. The
+  exact counts that used to stand here (2,564 tree-wide, 977 `D205`, 729
+  `D209`, 511 `D103`, 196 on the production surface) were **all five wrong
+  within one work session of being written** — every test function added
+  anywhere moves them — which is the same "a count in prose is a claim with a
+  shelf life" this repo's own gate file says.

@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from queries import all_queries
 from utils.findings import (
     FINGERPRINT_SCHEME,
@@ -373,3 +375,36 @@ def test_a_hostile_error_message_stays_inside_its_json_field(tmp_path):
     invocation = doc["runs"][0]["invocations"][0]
     assert invocation["executionSuccessful"] is False
     assert hostile in invocation["toolExecutionNotifications"][0]["message"]["text"]
+
+
+def test_sarif_refuses_a_payload_no_consumer_could_parse(tmp_path: Path):
+    """D5, the arm that matters most: a SARIF log is uploaded, not read.
+
+    ``ensure_ascii`` escaped a lone surrogate into valid ASCII, so
+    ``report.sarif`` wrote cleanly and then ``jq .`` answered "Invalid
+    \\uXXXX\\uXXXX surrogate pair escape"; a GitHub code-scanning upload rejects
+    it for the same reason. The CI recipe in README.md uploads this file with
+    ``if: always()``, so the run would have gated on findings and published
+    nothing readable. Refusing at write time is the honest failure: the other
+    four formats already do it, and it leaves no artifact to be trusted.
+    """
+    with pytest.raises(UnicodeEncodeError):
+        SarifReporter().write(
+            _summary(Finding(query="q", severity="critical", title="lone \ud800 surrogate")),
+            ReportContext(out_dir=tmp_path),
+        )
+    assert not (tmp_path / "report.sarif").exists()
+    assert list(tmp_path.glob(".tmp-*")) == []
+
+
+def test_sarif_still_writes_an_ordinary_non_ascii_name(tmp_path: Path):
+    """The counterweight: only an *unencodable* payload is refused. A localized
+    group name and an astral code point are ordinary AD data and must still
+    reach the log as ``ensure_ascii`` escapes."""
+    SarifReporter().write(
+        _summary(Finding(query="q", severity="critical", title="Domänen-Admins \U0001f600")),
+        ReportContext(out_dir=tmp_path),
+    )
+    raw = (tmp_path / "report.sarif").read_text(encoding="utf-8")
+    assert "\\u00e4" in raw and "\\ud83d\\ude00" in raw
+    assert json.loads(raw)["runs"][0]["results"][0]["message"]["text"].startswith("Domänen")

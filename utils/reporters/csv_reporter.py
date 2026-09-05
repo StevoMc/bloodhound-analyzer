@@ -15,7 +15,7 @@ from pathlib import Path
 from utils.findings import Finding, ReportContext, ReportSummary
 from utils.reporters.base import (
     Reporter,
-    atomic_write_text,
+    atomic_write_bytes,
     group_by_query,
     join_stripped,
     json_safe,
@@ -24,6 +24,9 @@ from utils.reporters.base import (
 )
 
 _INJECTION_LEAD = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+#: One planned output file: where it goes and the exact text it will hold.
+_CsvFile = tuple[Path, str]
 
 _FINDING_HEADER = [
     "severity",
@@ -281,20 +284,19 @@ def _build_summary_rows(report: ReportSummary) -> list[list[str]]:
     return rows
 
 
-def _write_summary(report: ReportSummary, ctx: ReportContext) -> Path:
+def _plan_summary(report: ReportSummary, ctx: ReportContext) -> _CsvFile:
     """Always-produced ``summary.csv``: reserved run-level rows + per-query rows."""
     if ctx.basename:
         summary_path = ctx.out_dir / f"{ctx.basename}-summary.csv"
     else:
         summary_path = ctx.out_dir / "summary.csv"
-    atomic_write_text(summary_path, _render_csv(_SUMMARY_HEADER, _build_summary_rows(report)))
-    return summary_path
+    return summary_path, _render_csv(_SUMMARY_HEADER, _build_summary_rows(report))
 
 
-def _write_errors(report: ReportSummary, ctx: ReportContext) -> Path | None:
-    """``errors.csv``, written only for a partial run. ``None`` on a clean one."""
+def _plan_errors(report: ReportSummary, ctx: ReportContext) -> list[_CsvFile]:
+    """``errors.csv``, produced only for a partial run. Empty on a clean one."""
     if not report.errors:
-        return None
+        return []
     # The status rows in summary.csv say *that* the run was partial; the kind
     # and message that json/md/html/txt all carry need their own five-column
     # -free file to stay machine-readable.
@@ -302,43 +304,40 @@ def _write_errors(report: ReportSummary, ctx: ReportContext) -> Path | None:
         errors_path = ctx.out_dir / f"{ctx.basename}-errors.csv"
     else:
         errors_path = ctx.out_dir / "errors.csv"
-    atomic_write_text(
-        errors_path,
-        _render_csv(
-            _ERROR_HEADER,
-            [[_safe(e.query), _safe(e.kind), _safe(e.message)] for e in report.errors],
-        ),
-    )
-    return errors_path
+    return [
+        (
+            errors_path,
+            _render_csv(
+                _ERROR_HEADER,
+                [[_safe(e.query), _safe(e.kind), _safe(e.message)] for e in report.errors],
+            ),
+        )
+    ]
 
 
-def _write_rollup_findings(report: ReportSummary, ctx: ReportContext) -> Path | None:
-    """Rolled-up ``findings.csv`` — one row per finding across all queries."""
+def _plan_findings(report: ReportSummary, ctx: ReportContext) -> list[_CsvFile]:
+    """The rolled-up ``findings.csv`` plus one file per query, or nothing."""
     if not report.findings:
-        return None
-    all_rows = [_finding_row(f, report) for f in report.findings]
+        return []
     if ctx.basename:
         rollup_path = ctx.out_dir / f"{ctx.basename}-findings.csv"
     else:
         rollup_path = ctx.out_dir / "findings.csv"
-    atomic_write_text(rollup_path, _render_csv(_FINDING_HEADER, all_rows))
-    return rollup_path
-
-
-def _write_per_query_findings(report: ReportSummary, ctx: ReportContext) -> list[Path]:
-    """One ``findings/<query>.csv`` (or ``<basename>-<query>.csv``) per query."""
-    written: list[Path] = []
+    planned: list[_CsvFile] = [
+        (
+            rollup_path,
+            _render_csv(_FINDING_HEADER, [_finding_row(f, report) for f in report.findings]),
+        )
+    ]
     for query, items in group_by_query(report.findings).items():
         if ctx.basename:
             target = ctx.out_dir / f"{ctx.basename}-{safe_filename(query)}.csv"
         else:
             target = ctx.out_dir / "findings" / f"{safe_filename(query)}.csv"
-        atomic_write_text(
-            target,
-            _render_csv(_FINDING_HEADER, [_finding_row(f, report) for f in items]),
+        planned.append(
+            (target, _render_csv(_FINDING_HEADER, [_finding_row(f, report) for f in items]))
         )
-        written.append(target)
-    return written
+    return planned
 
 
 class CsvReporter(Reporter):
@@ -351,15 +350,22 @@ class CsvReporter(Reporter):
     """
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
-        written: list[Path] = [_write_summary(report, ctx)]
-
-        errors_path = _write_errors(report, ctx)
-        if errors_path is not None:
-            written.append(errors_path)
-
-        rollup_path = _write_rollup_findings(report, ctx)
-        if rollup_path is not None:
-            written.append(rollup_path)
-            written.extend(_write_per_query_findings(report, ctx))
-
-        return written
+        planned = [
+            _plan_summary(report, ctx),
+            *_plan_errors(report, ctx),
+            *_plan_findings(report, ctx),
+        ]
+        # Encode every file BEFORE the first one is created. Each write is
+        # atomic on its own; the *set* was not. Measured with a lone surrogate
+        # in a finding: summary.csv landed announcing ``run_status,complete,1``
+        # and ``queries_succeeded,1``, then findings.csv aborted — a directory
+        # asserting a complete run and holding none of its evidence, which is
+        # the one shape worse than no directory at all. An unencodable field is
+        # the failure decided by content rather than by the filesystem, so
+        # encoding up front is what makes the set all-or-nothing for it.
+        # A mid-write ENOSPC is still not undone: only a staging directory plus
+        # a rename sweep would cover that, and nothing measured asks for one.
+        payloads = [(path, text.encode("utf-8")) for path, text in planned]
+        for path, data in payloads:
+            atomic_write_bytes(path, data)
+        return [path for path, _ in payloads]
