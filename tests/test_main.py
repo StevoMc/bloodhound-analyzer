@@ -2507,7 +2507,7 @@ def test_list_domains_rejects_a_report_flag(monkeypatch, tmp_path, stub_analyzer
     with pytest.raises(SystemExit) as excinfo:
         main.main()
 
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
     stub_analyzer.ctor.assert_not_called()
     stub_analyzer.list_domains.assert_not_called()
     # The directory is untouched: nothing written, nothing overwritten.
@@ -2525,7 +2525,7 @@ def test_list_domains_with_report_flag_creates_no_report_directory(
     with pytest.raises(SystemExit) as excinfo:
         main.main()
 
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
     assert list(tmp_path.iterdir()) == []
 
 

@@ -241,15 +241,15 @@ def _str_tuple(value: object) -> tuple[str, ...]:
     return tuple(_text(item) for item in value if isinstance(item, str))
 
 
-def _entry(raw: object, index: int, shown: str) -> BaselineEntry:
+def _entry(raw: object, index: int, shown: str, label: str) -> BaselineEntry:
     if not isinstance(raw, Mapping):
-        raise BaselineError(f"baseline findings[{index}] is not an object: {shown}")
+        raise BaselineError(f"{label} findings[{index}] is not an object: {shown}")
     fingerprint = raw.get("fingerprint")
     if not isinstance(fingerprint, str) or not FINGERPRINT_RE.fullmatch(fingerprint):
-        raise BaselineError(f"baseline findings[{index}] has no valid sha256 fingerprint: {shown}")
+        raise BaselineError(f"{label} findings[{index}] has no valid sha256 fingerprint: {shown}")
     severity = raw.get("severity")
     if not isinstance(severity, str) or severity not in SEVERITY_ORDER:
-        raise BaselineError(f"baseline findings[{index}] has an unknown severity: {shown}")
+        raise BaselineError(f"{label} findings[{index}] has an unknown severity: {shown}")
     return BaselineEntry(
         fingerprint=fingerprint,
         severity=severity,
@@ -261,23 +261,23 @@ def _entry(raw: object, index: int, shown: str) -> BaselineEntry:
     )
 
 
-def _baseline_meta(payload: Mapping[str, Any], shown: str) -> Mapping[str, Any]:
+def _baseline_meta(payload: Mapping[str, Any], shown: str, label: str) -> Mapping[str, Any]:
     meta = payload.get("meta", {})
     if not isinstance(meta, Mapping):
-        raise BaselineError(f"baseline meta is not an object: {shown}")
+        raise BaselineError(f"{label} meta is not an object: {shown}")
     scheme = meta.get("fingerprint_scheme")
     if not isinstance(scheme, str):
         # Absent is v1, not "no opinion" — see ``_LEGACY_FINGERPRINT_SCHEME``.
         # Ours is the only scheme name ever put in a message: a value read out
         # of the file is the attacker's string, and is never echoed.
         raise BaselineError(
-            f"baseline names no fingerprint scheme, so it was written under "
+            f"{label} names no fingerprint scheme, so it was written under "
             f"{_LEGACY_FINGERPRINT_SCHEME} rather than {FINGERPRINT_SCHEME}, and its "
             f"identities are not comparable — re-baseline against a current run: {shown}"
         )
     if scheme != FINGERPRINT_SCHEME:
         raise BaselineError(
-            f"baseline names a different fingerprint scheme than {FINGERPRINT_SCHEME}, "
+            f"{label} names a different fingerprint scheme than {FINGERPRINT_SCHEME}, "
             f"so its identities are not comparable — re-baseline against a current "
             f"run: {shown}"
         )
@@ -299,41 +299,48 @@ def load_baseline(
     *,
     max_bytes: int = MAX_BASELINE_BYTES,
     max_entries: int = MAX_BASELINE_ENTRIES,
+    label: str = "--baseline",
 ) -> Baseline:
     """Load and validate a previous ``report.json`` as a baseline.
 
     Every failure raises :class:`BaselineError`. None of them degrades to an
     empty baseline: "the file was unreadable" and "nothing was in it" would
     then be one answer, and that answer reports the whole run as new.
+
+    ``label`` names the flag the file arrived on, because this loader has two
+    callers. ``--diff OLD NEW`` reads both of its files through here, and with
+    the flag name hard-coded ``bhqc --diff /nonexistent/a.json b.json`` answered
+    "``--baseline`` unreadable" — a flag the operator did not type, on a run
+    that has no baseline at all.
     """
     shown = _quote_path(path)
-    text = read_capped(path, max_bytes=max_bytes, label="--baseline")
+    text = read_capped(path, max_bytes=max_bytes, label=label)
     try:
         payload = json.loads(text)
     except ValueError as e:
-        raise BaselineError(f"--baseline is not valid JSON: {shown}") from e
+        raise BaselineError(f"{label} is not valid JSON: {shown}") from e
     except RecursionError as e:
         # Not a ValueError, so it escaped every ``except BaselineError`` in main
         # and printed a traceback naming absolute paths.
-        raise BaselineError(f"--baseline nests too deeply to parse: {shown}") from e
+        raise BaselineError(f"{label} nests too deeply to parse: {shown}") from e
     if not isinstance(payload, dict):
-        raise BaselineError(f"--baseline is not a JSON object: {shown}")
+        raise BaselineError(f"{label} is not a JSON object: {shown}")
 
     version = payload.get("schema_version")
     if version not in _SUPPORTED_SCHEMA_VERSIONS:
         supported = ", ".join(str(v) for v in sorted(_SUPPORTED_SCHEMA_VERSIONS))
-        raise BaselineError(f"--baseline schema_version must be one of {supported}: {shown}")
+        raise BaselineError(f"{label} schema_version must be one of {supported}: {shown}")
 
     findings = payload.get("findings")
     if not isinstance(findings, list):
-        raise BaselineError(f"--baseline has no findings list: {shown}")
+        raise BaselineError(f"{label} has no findings list: {shown}")
     if len(findings) > max_entries:
-        raise BaselineError(f"--baseline holds more than {max_entries} findings: {shown}")
+        raise BaselineError(f"{label} holds more than {max_entries} findings: {shown}")
 
-    meta = _baseline_meta(payload, shown)
+    meta = _baseline_meta(payload, shown, label)
     return Baseline(
         path=shown,
-        entries=_reduce(_entry(raw, i, shown) for i, raw in enumerate(findings)),
+        entries=_reduce(_entry(raw, i, shown, label) for i, raw in enumerate(findings)),
         schema_version=version,
         scope=RunScope(
             domain_filter=_text(meta.get("domain_filter")),
@@ -526,8 +533,8 @@ def render_diff_lines(old_path: str, new_path: str) -> list[str]:
     line-flattened and width-capped here, because this path deliberately runs
     before the stdout tee that would otherwise do it.
     """
-    old = load_baseline(old_path)
-    new = load_baseline(new_path)
+    old = load_baseline(old_path, label="--diff OLD")
+    new = load_baseline(new_path, label="--diff NEW")
 
     added = [e for fingerprint, e in new.entries.items() if fingerprint not in old.entries]
     removed = [e for fingerprint, e in old.entries.items() if fingerprint not in new.entries]

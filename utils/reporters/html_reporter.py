@@ -14,10 +14,10 @@ Security
   ``<script>`` element.
 * No external assets, scripts or fonts are loaded; the report runs
   fully offline behind the strictest CSP.
-* ANSI/C1 escape sequences are stripped from every field, and the embedded
-  JSON payload keeps its C1 bytes ``\\u``-escaped: ``cat report.html`` is as
-  normal an operator workflow as ``cat report.md`` and must not hijack the
-  terminal.
+* ANSI escapes and every other non-printing control (C0, DEL, C1) are
+  stripped from every field, and the embedded JSON payload keeps its DEL and
+  C1 bytes ``\\u``-escaped: ``cat report.html`` is as normal an operator
+  workflow as ``cat report.md`` and must not hijack the terminal.
 """
 
 from __future__ import annotations
@@ -81,9 +81,12 @@ def _esc(value: object) -> str:
     return _html.escape("" if value is None else strip_ansi(str(value)), quote=True)
 
 
-# ensure_ascii=False lets the C1 block through raw; a JSON \u escape is
-# semantically identical, so the payload survives and the file does not.
-_C1_RE = re.compile(r"[\x80-\x9f]")
+# ensure_ascii=False lets DEL and the C1 block through raw; a JSON \u escape is
+# semantically identical, so the payload survives and the file does not. U+007F
+# is in the class for the same reason the C1 bytes are and was the one gap left
+# by "json.dumps escapes everything below U+0020": it sits above that line, is
+# not a C1 byte, and reached the embedded payload verbatim.
+_RAW_CONTROL_RE = re.compile(r"[\x7f-\x9f]")
 
 
 def _safe_json(payload: Any) -> str:
@@ -105,9 +108,9 @@ def _safe_json(payload: Any) -> str:
             json_safe(payload), default=repr, ensure_ascii=False, separators=(",", ":")
         )
     # json.dumps already escapes everything below U+0020 (ESC and BEL
-    # included); ensure_ascii=False lets the C1 block through raw, and those
-    # are live control bytes when the file is cat-ed.
-    return _C1_RE.sub(
+    # included); ensure_ascii=False lets DEL and the C1 block through raw, and
+    # those are live control bytes when the file is cat-ed.
+    return _RAW_CONTROL_RE.sub(
         lambda m: f"\\u{ord(m.group()):04x}",
         raw.replace("<", "\\u003c")
         .replace(">", "\\u003e")
@@ -947,9 +950,14 @@ def _findings_section(report: ReportSummary) -> str:
             # be matched against the payload, which keeps the raw bytes.
             # Stripped per component for the same reason: a field ending in a
             # lone ESC otherwise swallowed the "\x1f" that separates it from the
-            # next, merging two fields into one ambiguous key.
-            fkey = _esc(
-                join_stripped((f.query, f.severity, f.title, f.source, f.target), sep="\x1f")
+            # next, merging two fields into one ambiguous key. The escape now
+            # runs per component too, so the separator is added *after* the last
+            # sanitiser rather than passing through one: U+001F is itself a
+            # non-printing control, so a strip of the joined string would delete
+            # all four separators — and a field carrying its own U+001F can no
+            # longer forge a fifth.
+            fkey = join_stripped(
+                (f.query, f.severity, f.title, f.source, f.target), sep="\x1f", transform=_esc
             )
             marks = finding_marks(report, f) if show_state else ()
             state_cell = (

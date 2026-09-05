@@ -835,7 +835,7 @@ def test_tui_refuses_the_flags_it_would_silently_ignore(tmp_path, extra):
 
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args(["--tui", _report(tmp_path, []), *extra])
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
 
 
 def test_an_open_state_in_the_sidecar_is_dropped_rather_than_stored(model):

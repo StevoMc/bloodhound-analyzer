@@ -29,6 +29,7 @@ import pytest
 from queries import all_queries
 from queries.acl_analysis import ACLAnalysisQuery
 from queries.adcs import ADCSControlQuery, ADCSEscalationQuery, ADCSGoldenCertQuery
+from queries.asrep_roast import ASRepRoastQuery
 from queries.base import BaseQuery
 from queries.constants import _is_tier0
 from queries.constrained_delegation import ConstrainedDelegationQuery
@@ -36,6 +37,7 @@ from queries.dcsync import DCSyncQuery
 from queries.dnsadmins_members import DNSAdminsMembersQuery
 from queries.domain_admins import DomainAdminsQuery
 from queries.gpo_control import GPOControlQuery
+from queries.guest_account import GuestAccountQuery
 from queries.krbtgt_password import KrbtgtPasswordQuery
 from queries.laps import LAPSQuery
 from queries.missing_laps import MissingLAPSQuery
@@ -49,8 +51,12 @@ from queries.read_secret import (
     SyncLAPSPasswordQuery,
 )
 from queries.sid_history import SIDHistoryQuery
+from queries.spn_privileges import SPNPrivilegesQuery
 from queries.stale_accounts import StaleAccountsQuery
+from queries.tier_zero_reach import TierZeroReachQuery
+from queries.tier_zero_sessions import TierZeroSessionsQuery
 from queries.unconstrained_delegation import UnconstrainedDelegationQuery
+from queries.unsupported_os import UnsupportedOSQuery
 from queries.weak_password_policy import WeakPasswordPolicyQuery
 from tests.test_queries_record_rows import run_sections
 from utils.neo4j import Neo4jConnection
@@ -108,6 +114,36 @@ ALL_WAVE_F = [
     WeakPasswordPolicyQuery,
     SIDHistoryQuery,
 ]
+
+#: The rest of the registry. Every list above was hand-written for the wave that
+#: added it, and nothing ever compared the union against ``all_queries()`` — so
+#: these six sat outside the sweep with nobody able to say so. The pin at the
+#: bottom of this section is what stops a thirty-first query joining them.
+ALL_REGISTRY_REMAINDER = [
+    ASRepRoastQuery,
+    GuestAccountQuery,
+    SPNPrivilegesQuery,
+    TierZeroReachQuery,
+    TierZeroSessionsQuery,
+    UnsupportedOSQuery,
+]
+
+#: Registered queries the arity sweep deliberately does NOT cover, each with the
+#: reason it cannot. Being in this map is a decision, not an oversight: the pin
+#: below fails for any registered class that is in neither the sweep nor here.
+ARITY_SWEEP_EXCLUSIONS: dict[str, str] = {
+    "StatsQuery": (
+        "reads scalar counters rather than rows and calls process_rows nowhere, "
+        "so it has no min_columns to pair with an arity"
+    ),
+    "ACLAnalysisQuery": (
+        "min_columns=8 is a deliberate FLOOR under a 10-column RETURN: the "
+        "handler reads row[8]/row[9] behind explicit len() guards so a "
+        "collection predating the tier-0 and objectid columns still lands its "
+        "rows instead of failing them. Equality with the arity is the rule for "
+        "every other section and would be wrong here"
+    ),
+}
 
 
 def statements(query_cls: type[BaseQuery], domain_filter: str = "") -> list[str]:
@@ -572,12 +608,18 @@ EXPECTED_MIN_COLUMNS: dict[str, list[int]] = {
     "WeakPasswordPolicyQuery": [4, 4, 4, 4],  # + passwordnotreqd section, wave F
     "SIDHistoryQuery": [6, 6],  # new, wave F
     "ADCSGoldenCertQuery": [6],  # new, wave F
+    "ASRepRoastQuery": [3, 4],  # registry remainder
+    "GuestAccountQuery": [4],
+    "SPNPrivilegesQuery": [3, 4],
+    "TierZeroReachQuery": [7],
+    "TierZeroSessionsQuery": [5],
+    "UnsupportedOSQuery": [3],
 }
 
 
 @pytest.mark.parametrize(
     "query_cls",
-    ALL_BATCH_D + ALL_PATH_SHAPE + ALL_WAVE_E2 + ALL_WAVE_F,
+    ALL_BATCH_D + ALL_PATH_SHAPE + ALL_WAVE_E2 + ALL_WAVE_F + ALL_REGISTRY_REMAINDER,
     ids=lambda c: c.__name__,
 )
 def test_min_columns_matches_the_arity_of_its_own_statement(query_cls: type[BaseQuery]) -> None:
@@ -595,6 +637,49 @@ def test_min_columns_matches_the_arity_of_its_own_statement(query_cls: type[Base
     assert [n for _, n in pairs] == EXPECTED_MIN_COLUMNS[query_cls.__name__]
     for statement, min_columns in pairs:
         assert min_columns == return_arity(statement), statement
+
+
+def test_every_registered_query_is_swept_or_named_as_an_exception() -> None:
+    """The gap this sweep could not see: it was parametrized over a
+    hand-maintained union of four wave lists, and NOTHING compared that union
+    against ``all_queries()``.
+
+    Measured before this pin: 22 of 30 registered queries were covered, and the
+    other eight — acl_analysis, asrep_roast, guest_account, spn_privileges,
+    stats, tier_zero_reach, tier_zero_sessions, unsupported_os — were outside
+    it with no test able to report that they were. A thirty-first query joined
+    the blind set by being written, not by any decision. ``min_columns`` is the
+    number that turns a healthy row into a silent skip, so a query nobody pairs
+    is a query whose ``findings=0`` nobody can trust.
+
+    The union plus the named exceptions must now equal the registry exactly, in
+    both directions: a removed query may not leave a stale entry behind either.
+    """
+    swept = {
+        cls.__name__
+        for cls in ALL_BATCH_D + ALL_PATH_SHAPE + ALL_WAVE_E2 + ALL_WAVE_F + ALL_REGISTRY_REMAINDER
+    }
+    registered = {cls.__name__ for cls in all_queries().values()}
+
+    assert swept & ARITY_SWEEP_EXCLUSIONS.keys() == set(), "a class cannot be both"
+    assert swept | ARITY_SWEEP_EXCLUSIONS.keys() == registered, (
+        "every registered query must be in the arity sweep or named in "
+        "ARITY_SWEEP_EXCLUSIONS with the reason it cannot be"
+    )
+    assert swept <= set(EXPECTED_MIN_COLUMNS), "a swept class needs its pinned min_columns row"
+    assert set(EXPECTED_MIN_COLUMNS) == swept, "EXPECTED_MIN_COLUMNS holds a class nobody sweeps"
+
+
+def test_the_acl_analysis_exception_is_the_floor_it_claims_to_be() -> None:
+    """An exception in ``ARITY_SWEEP_EXCLUSIONS`` is a claim, and a claim needs
+    a measurement. ACLAnalysisQuery is excused because its ``min_columns`` is a
+    deliberate floor UNDER its arity — the safe direction, where a short row is
+    failed loudly rather than skipped in silence. Pin exactly that: below the
+    arity, never above it, or the excuse has quietly become a licence.
+    """
+    for statement, min_columns in sections(ACLAnalysisQuery):
+        arity = return_arity(statement)
+        assert min_columns < arity, (min_columns, arity, statement[:120])
 
 
 # ---------------------------------------------------------------------------

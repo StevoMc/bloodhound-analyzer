@@ -789,7 +789,7 @@ def test_fail_on_new_without_its_partners_is_a_parser_error(
     """Not a silent exit 0. Reverting either pairing lets the flag pass everything."""
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args(argv)
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
     assert message in capsys.readouterr().err
 
 
@@ -815,7 +815,7 @@ def test_fail_on_new_with_both_partners_parses():
 def test_diff_rejects_every_flag_that_would_silently_do_nothing(argv: list[str]):
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args(argv)
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
 
 
 def test_diff_resolves_no_password(monkeypatch: pytest.MonkeyPatch):
@@ -854,6 +854,36 @@ def _diff_pair(tmp_path: Path) -> tuple[str, str]:
         ),
     )
     return old, new
+
+
+@pytest.mark.parametrize(
+    ("broken", "expected"),
+    [(0, "--diff OLD"), (1, "--diff NEW")],
+    ids=["old-side", "new-side"],
+)
+def test_diff_names_the_flag_the_operator_actually_typed(tmp_path: Path, broken, expected):
+    """D8: every failure inside ``load_baseline`` hard-coded ``--baseline``, so
+    ``bhqc --diff /nonexistent/a.json b.json`` answered "``--baseline``
+    unreadable" — a flag the operator did not type, on a run that has no
+    baseline at all. Worse on the two-file side: with both messages identical
+    there was nothing to say WHICH of the two files was the bad one.
+    """
+    paths = list(_diff_pair(tmp_path))
+    paths[broken] = str(tmp_path / "nonexistent.json")
+
+    with pytest.raises(BaselineError) as excinfo:
+        render_diff_lines(*paths)
+    message = str(excinfo.value)
+    assert message.startswith(expected), message
+    assert "--baseline" not in message
+
+
+def test_a_real_baseline_still_says_baseline(tmp_path: Path):
+    """D8's counterweight: the default label is unchanged, so ``--baseline`` on
+    a real run still reports itself under the flag that carried the file."""
+    with pytest.raises(BaselineError) as excinfo:
+        load_baseline(str(tmp_path / "nonexistent.json"))
+    assert str(excinfo.value).startswith("--baseline unreadable")
 
 
 def test_diff_reports_every_bucket(tmp_path: Path):

@@ -195,8 +195,8 @@ future offender has to argue its case there by name.
 | 7 | `utils/baseline.py` `load_baseline` / `load_suppressions` | `MAX_BASELINE_BYTES = MAX_SUPPRESS_BYTES = 64 MiB`, `MAX_BASELINE_ENTRIES = MAX_SUPPRESS_ENTRIES = 500 000`, `_MAX_FIELD_CHARS = 256`, `_MAX_PATH_CHARS = 256` | **tool-bounded** |
 | 8 | `utils/tui/model.py` | `MAX_TRIAGE_BYTES = 8 MiB` for the sidecar, `MAX_BASELINE_BYTES`/`MAX_BASELINE_ENTRIES` for the report | **tool-bounded** |
 | 9 | `RunMeta.tier0_sids` / `owned_sids` | `MAX_META_SIDS = 512` recorded; `*_count` stays the full count and `*_sids_truncated` says so | **tool-bounded** |
-| 10 | `queries/base.py` display cap (`--limit`, default `_DEFAULT_LIMIT = 50`) | bounds what is **printed**, not what is fetched or recorded: the handler still runs under `muted_stdout()` and the finding still reaches the sink | **tool-bounded, and does not bound memory** |
-| 11 | Reporters — `json.dumps`, the HTML page and its embedded graph data all materialise the whole report | none | **graph-bounded** |
+| 10 | `queries/base.py` display cap (`--limit`, whose default `_DEFAULT_LIMIT = 50` lives in `cli.py`) | bounds what is **printed**, not what is fetched or recorded: the handler still runs under `muted_stdout()` and the finding still reaches the sink | **tool-bounded, and does not bound memory** |
+| 11 | Reporters — `json.dumps`, the HTML page and its embedded graph data all materialise the whole report. `CsvReporter.write` materialises it **twice**: it plans every file's text before creating any of them, then encodes all of them to `bytes` before the first write, so text and bytes are live together. Measured on 20 000 findings across 30 queries writing 9.16 MB over 32 files — 16.6 MB peak after planning, 18.3 MB once every file is also encoded. That is the price of the all-or-nothing set (see the comment in `csv_reporter.py`): an unencodable field must abort before a single file lands, and only encoding up front can decide that | none | **graph-bounded** |
 
 The load-bearing point is #1 and #10 together: **`--limit` is not a fetch
 bound.** The only thing that limits how many rows leave the server is

@@ -7,13 +7,12 @@ filesystem-validation logic that used to live inline in the CLI.
 from __future__ import annotations
 
 import datetime as _dt
-import json
 from collections.abc import Iterable
 from pathlib import Path
 
 from utils.findings import ReportContext, ReportSummary
 from utils.reporters import REPORTERS
-from utils.reporters.base import atomic_write_text, json_safe
+from utils.reporters.base import atomic_write_text, dumps_strict, json_safe
 
 
 class OutputDirError(Exception):
@@ -93,7 +92,7 @@ def _write_meta_sidecar(report: ReportSummary, ctx: ReportContext) -> Path | Non
         payload["delta"] = report.delta.as_dict()
     if report.suppressed:
         payload["suppressed"] = report.suppression_counts()
-    atomic_write_text(target, json.dumps(json_safe(payload), indent=2, default=str) + "\n")
+    atomic_write_text(target, dumps_strict(json_safe(payload), indent=2, default=str) + "\n")
     return target
 
 

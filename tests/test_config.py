@@ -159,7 +159,7 @@ def test_a_config_cannot_narrow_the_scope_and_still_exit_zero(monkeypatch, tmp_p
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args(["-p", "pw"])
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
     # ...and the flag itself still works, because this is a channel refusal.
     assert cli._build_parser(env={}).parse_args(["-d", "CORP.LOCAL"]).domain == "CORP.LOCAL"
 
@@ -486,7 +486,7 @@ def test_a_broken_config_stops_the_run_at_parse_time(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args(["-p", "pw"])
-    assert excinfo.value.code == 2
+    assert excinfo.value.code == cli.EXIT_USAGE
 
 
 def test_show_config_says_so_when_no_file_was_read(monkeypatch, tmp_path):

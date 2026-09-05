@@ -19,7 +19,7 @@ import sys
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TextIO, cast
+from typing import NoReturn, TextIO, cast
 from urllib.parse import urlsplit
 
 from queries import all_queries
@@ -35,7 +35,7 @@ from utils.config import (
 )
 from utils.redaction import has_ambiguous_userinfo
 
-__all__ = ["CliError", "parse_args", "resolve_password"]
+__all__ = ["EXIT_USAGE", "CliError", "parse_args", "resolve_password"]
 
 __version__ = "1.0.0"
 
@@ -75,13 +75,51 @@ _BOLT_SCHEME_RE = re.compile(
 _HELP_FLAGS = frozenset({"-h", "--help", "-V", "--version"})
 
 
+#: Exit code for a command line this tool could not use: an unknown flag, an
+#: invalid value, a refused combination. sysexits.h's ``EX_USAGE``.
+#
+# NOT argparse's default 2. That code already means "complete run, in scope,
+# findings met --fail-on", and the two were indistinguishable: measured on
+# master, ``--fail-on banana``, ``--row-cap 0`` and a real threshold hit all
+# answered 2, across eight distinct usage errors. The CI recipe in README.md
+# reads 2 as "findings found" and carries on, so a typo'd flag produced a green
+# step with no report to upload — a false clean bought with a keystroke.
+# The run contract (0/1/2/3/130) does not move: 64 sits outside it by
+# construction, and a usage error is not a run — nothing connected, nothing was
+# scanned, and the totals a run code talks about do not exist.
+EXIT_USAGE = 64
+
+
+class _UsageErrorParser(argparse.ArgumentParser):
+    """``ArgumentParser`` whose usage errors exit :data:`EXIT_USAGE`, not 2.
+
+    Output is argparse's own (usage on stderr, then the message); only the
+    status changes. ``-h``/``--version`` still exit 0 — they go through
+    ``exit()``, not ``error()``.
+    """
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_USAGE, f"{self.prog}: error: {message}\n")
+
+
 class CliError(Exception):
-    """User-facing CLI error. ``parse_args`` converts to ``SystemExit(2)``."""
+    """User-facing CLI error. ``parse_args`` converts to ``SystemExit(EXIT_USAGE)``."""
 
 
 def _domain_filter(value: str) -> str:
+    # An EMPTY value is a refusal, not "no filter". ``bhqc --domain "$DOM"`` with
+    # DOM unset used to scan the whole forest and then report itself in scope
+    # and complete (measured: exit 0, 285 findings, domain_filter='',
+    # state=unfiltered) — the operator asked for a filter, silently got none,
+    # and every artifact agreed with them. The no-filter case is the flag's
+    # ABSENCE, whose default is None and therefore never reaches this
+    # validator; a config file cannot reach it either, since ``domain`` is a
+    # refused config key.
     if not value:
-        return ""
+        raise argparse.ArgumentTypeError(
+            "must name a domain; omit -d/--domain entirely to scan the whole graph",
+        )
     # fullmatch, not match: "$" also matches *before* a trailing newline, so
     # re.match accepted "CORP.LOCAL\n" and Neo4j takes a raw LF inside a string
     # literal. queries/base.py re-validates, but an allow-list that does not
@@ -237,6 +275,10 @@ Exit codes:
   130  the run was interrupted by the operator (Ctrl-C; 128 + SIGINT). The
      reports still hold every finding collected before the abort, and record
      the run incomplete - a scan that stopped is not a clean scan.
+  64  the command line could not be used: an unknown flag, an invalid value, a
+     refused combination (sysexits.h EX_USAGE). Outside the band above because
+     a usage error is not a run - nothing connected and nothing was scanned.
+     It used to be 2, where a typo read as "findings met the gate".
 
 A password embedded in --bolt must be percent-encoded (%2F for '/', %40 for
 '@'); an unencoded '@' after the host cannot be told from a path and is
@@ -250,7 +292,7 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
     bolt_default = env.get("BLOODHOUND_BOLT", _DEFAULT_BOLT)
     user_default = env.get("BLOODHOUND_USERNAME", _DEFAULT_USERNAME)
 
-    parser = argparse.ArgumentParser(
+    parser = _UsageErrorParser(
         prog="bhqc",
         description=_DESCRIPTION,
         epilog=_EPILOG,
@@ -329,7 +371,10 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         "-d",
         "--domain",
         type=_domain_filter,
-        default="",
+        # None, not "": argparse runs ``type`` over a *str* default, so a ""
+        # default would call the validator above and refuse every unfiltered
+        # run. ``_post_validate`` normalises it back to "" for downstream code.
+        default=None,
         metavar="FQDN",
         help="restrict analysis to one AD domain, case-sensitive (e.g. CORP.LOCAL)",
     )
@@ -797,6 +842,11 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     if args.no_limit:
         args.limit = None
 
+    # The absent flag, normalised to the "" every consumer of args.domain
+    # expects. A typed empty value never gets here: _domain_filter refuses it.
+    if args.domain is None:
+        args.domain = ""
+
     args.output_basename = None
     if args.output_all is not None:
         _apply_output_all(args, parser)
@@ -826,7 +876,9 @@ def _config_selection(argv: list[str]) -> tuple[str | None, str]:
     from its own result. A throwaway parser over the same tokens is the
     standard idiom and keeps one spelling of each flag.
     """
-    pre = argparse.ArgumentParser(add_help=False)
+    # Same subclass as the real parser: a broken ``--config`` token must not
+    # exit 2 just because it was caught by the throwaway pre-parse.
+    pre = _UsageErrorParser(add_help=False)
     pre.add_argument("--config", type=str, default=None)
     pre.add_argument("--profile", type=str, default="")
     known, _ = pre.parse_known_args(argv)

@@ -210,6 +210,10 @@ def test_the_lint_s_own_comment_points_at_this_sweep() -> None:
         encoding="utf-8"
     )
     assert "tests/test_statement_lint.py" in source
+    # Same argument for the quantifier rule: its comment defends a rule with no
+    # cost measurement of its own by pointing at the false-positive corpus that
+    # prices it, so the corpus has to still be called that.
+    assert "test_the_quantifier_rule_refuses_no_unspaced_arithmetic" in " ".join(source.split())
 
 
 # ---------------------------------------------------------------------------
@@ -291,3 +295,192 @@ def test_a_linted_run_exits_three_under_every_fail_on_policy(policy: str) -> Non
     """
     assert _linted_report().complete is False
     assert main._exit_code_for(argparse.Namespace(fail_on=policy), _linted_report()) == 3
+
+
+# ---------------------------------------------------------------------------
+# D4 — the Cypher 5 spellings that walked around both rules
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "MATCH p=((a)-[]->(b)){1,3} RETURN p",
+        "MATCH p=((a)-[]->(b)){1,} RETURN p",
+        "MATCH p=((a)-[:MemberOf]->(b)){2} RETURN p",
+        "MATCH p=((a)-[]->(b))* RETURN p",
+        "MATCH p=((a)-[]->(b))+ RETURN p",
+        "MATCH p=(a)-[:MemberOf]->{1,3}(b) RETURN p",
+        "MATCH ALL SHORTEST ((a)-[]->(b))+ RETURN 1",
+        "MATCH p = all shortest paths((a)-[:MemberOf]->(b)) RETURN p",
+        "MATCH p = (\n  (a:User)-[:MemberOf]->(g:Group)\n){1,5}\nRETURN p",
+        "MATCH p=((a)-[:MemberOf]-(b)){1,3} RETURN p",
+    ],
+    ids=[
+        "qpp-range",
+        "qpp-open",
+        "qpp-exact",
+        "qpp-star",
+        "qpp-plus",
+        "rel-quantifier",
+        "all-shortest-kw",
+        "all-shortest-words",
+        "qpp-multiline",
+        "qpp-undirected",
+    ],
+)
+def test_a_cypher_5_walk_is_refused_before_it_can_be_sent(statement: str) -> None:
+    """D4. Both rules above are textual, and both missed these.
+
+    ``MATCH p=((a)-[]->(b)){1,3}`` is a variable-length walk whose relationship
+    detail is ``[]``: no ``*`` for the untyped-walk rule to find, no
+    ``allShortestPaths(`` for the other. ``ALL SHORTEST`` is the GQL spelling of
+    the call that cost 25.9 s of a 26.06 s run.
+
+    FORWARD-LOOKING, and deliberately so: the reference server is Neo4j 4.4.42
+    and rejects the quantified syntax with a SyntaxError of its own, so nothing
+    here is live-exploitable today. It is here so the cost guard survives a
+    server upgrade instead of being rediscovered by a 26-second query.
+    """
+    assert _lint_statement(statement) is not None
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "MATCH (a)-[:MemberOf*1..3]->(b) RETURN a",
+        "MATCH p=shortestPath((a)-[:MemberOf*1..3]->(b)) RETURN p",
+        "MATCH (a) RETURN (a.count + 1) * 2",
+        "MATCH (a) RETURN (a.count) + 2",
+        "MATCH (a) WHERE a.name IN ['*'] RETURN a",
+        "MATCH (a:User) WHERE a.props = {name: 'x'} RETURN a",
+        "MATCH p=ANY SHORTEST ((a)-[:MemberOf]->(b)) RETURN p",
+    ],
+    ids=[
+        "typed-walk",
+        "singular-shortest",
+        "arith-star",
+        "arith-plus",
+        "list-star",
+        "map-literal",
+        "any-shortest",
+    ],
+)
+def test_d4_refuses_nothing_a_legitimate_statement_may_write(statement: str) -> None:
+    """The counterweight for the shapes that are not arithmetic at all: a list
+    literal holding a ``*``, a map literal's ``{`` after a value, a typed walk,
+    ``ANY SHORTEST`` (one path per pair, like singular ``shortestPath``, which
+    was never the measured cost).
+
+    It is NOT the counterweight for arithmetic, though it once claimed to be:
+    both arithmetic entries here are SPACED, so the corpus was shaped to the
+    rule rather than to Cypher and passed while unspaced arithmetic was
+    refused. ``test_the_quantifier_rule_refuses_no_unspaced_arithmetic`` below
+    is that measurement.
+    """
+    assert _lint_statement(statement) is None
+
+
+#: Unspaced, idiomatic Cypher — the corpus the quantifier rule must not bite.
+#:
+#: Written the way people actually write Cypher rather than the way the regex
+#: reads it: ``coalesce(a.x,0)+1`` is a ``)`` followed by ``+``, and so is every
+#: other closing call in an arithmetic expression. Round 1's rule refused all of
+#: these. That is not cosmetic — a refusal is a ``lint`` failure, so the run
+#: exits 3 having looked at nothing (``test_a_linted_run_exits_three_under_
+#: every_fail_on_policy``), and one plugin writing ordinary arithmetic turns the
+#: whole scan blind.
+#:
+#: The five ``allowed``/``REFUSED`` arithmetic lines from the round-1 review are
+#: the first five entries, verbatim.
+_UNSPACED_LEGITIMATE_CYPHER = [
+    # The reviewer's reproduction, verbatim. Four were refused; the fifth
+    # survived only because it is spaced.
+    ("coalesce-plus", "MATCH (a) RETURN coalesce(a.x,0)+1"),
+    ("tointeger-star", "MATCH (a) RETURN toInteger(a.x)*100"),
+    ("size-plus-predicate", "MATCH (a) WHERE size(a.members)+1 > 5 RETURN a"),
+    ("paren-plus-paren", "MATCH (a) RETURN (a.first)+(a.last) AS n"),
+    ("spaced-star", "MATCH (a) RETURN (a.count + 1) * 2 AS n"),
+    # Idiomatic unspaced Cypher a detection or a plugin may legitimately send.
+    (
+        "stale-account-epoch",
+        "MATCH (u:User) WHERE toInteger(u.pwdlastset)+7776000<timestamp()/1000 RETURN u.name",
+    ),
+    ("percentage", "MATCH (c:Computer) RETURN count(c)*100/size(collect(c.name)) AS pct"),
+    ("count-star-arith", "MATCH (a)-[:MemberOf]->(g) RETURN g.name,count(*)*100 AS scaled"),
+    ("list-concat", "MATCH (g:Group) WITH collect(g.name)+collect(g.objectid) AS n RETURN n"),
+    ("string-concat", "MATCH (d:Domain) RETURN coalesce(d.name,'')+'/'+coalesce(d.sid,'') AS l"),
+    ("nested-call", "MATCH (n) RETURN (size(n.members))*2 AS doubled"),
+    # Doubly parenthesised: the group DOES open with ``(``, and only the
+    # absence of a relationship inside it keeps this arithmetic.
+    ("nested-parens", "MATCH (n) RETURN ((n.a))+((n.b)) AS s"),
+    # A pattern comprehension holds a relationship and is multiplied. The
+    # group opens with ``[``, not a node pattern, so it is not a path.
+    (
+        "pattern-comprehension",
+        "MATCH (a)-[:MemberOf]->(b) RETURN size([(a)-[:AdminTo]->(c) | c])*3 AS n",
+    ),
+    # ``<-`` is also unspaced less-than-minus, and it is also how a reversed
+    # relationship is spelled. Neither may be read as a quantifier.
+    ("less-than-negative", "MATCH (n) WHERE n.count<-1 RETURN n"),
+    ("reverse-relationship", "MATCH (g)<-[:MemberOf]-(u:User) RETURN u.name"),
+    # Cypher 5's variable-scope CALL subquery: a ``)`` then a ``{``. The digit
+    # requirement inside the braces is the only thing keeping it out.
+    ("call-subquery", "MATCH (n:User) CALL (n) { RETURN n.name AS m } RETURN m"),
+    ("exists-subquery", "MATCH (a) WHERE EXISTS{(a)-[:MemberOf]->(b)} RETURN a"),
+    # A ``)`` inside a string literal desynchronises a naive paren scan.
+    ("paren-in-string", "MATCH (a) WHERE a.name=')' RETURN size(a.members)+1 AS n"),
+]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [s for _, s in _UNSPACED_LEGITIMATE_CYPHER],
+    ids=[i for i, _ in _UNSPACED_LEGITIMATE_CYPHER],
+)
+def test_the_quantifier_rule_refuses_no_unspaced_arithmetic(statement: str) -> None:
+    """The measurement that makes the forward-looking quantifier rule payable.
+
+    A guard with no live exploit behind it is only worth keeping if its cost is
+    known, and its cost is false positives. Round 1's rule anchored on ``)``
+    followed by ``*``/``+`` and so refused every closing call in an arithmetic
+    expression; its own counterweight could not see that, because every
+    arithmetic statement in it was spaced.
+
+    What separates the two is what the ``)`` closes: a path quantifier follows
+    a parenthesised path — a group that opens with a node pattern and holds a
+    relationship — and arithmetic follows a value expression.
+    """
+    assert _lint_statement(statement) is None
+
+
+def test_a_paren_storm_cannot_wedge_the_quantifier_rule() -> None:
+    """DoS PIN for the ``)``-anchored half. Deciding what a ``)`` closes means
+    finding its ``(``, and doing that per candidate is quadratic: ``")+" * n``
+    is n candidates that each walk to the start and find nothing. Measured at
+    n=50,000: 55.4 s for the backward walk against 0.007 s for the single
+    forward pass this file builds instead. Same reachability as the sibling
+    pin above — only a plugin's statement is assembled at runtime.
+    """
+    import time
+
+    hostile = ")+" * 50_000
+    start = time.perf_counter()
+    result = _lint_statement(hostile)
+    elapsed = time.perf_counter() - start
+    assert result is None
+    assert elapsed < 1.0, (
+        f"the lint took {elapsed:.3f}s — the matching ``(`` is being searched per candidate"
+    )
+
+
+def test_no_shipped_statement_trips_the_new_rules() -> None:
+    """The rule that must not ship if it would break a real detection: every
+    statement all 30 registered queries send, swept through the lint. This is
+    the same sweep the file already runs; naming it here is what makes the D4
+    additions' zero-false-positive claim a measurement rather than a note.
+    """
+    harvested = every_registered_statement()
+    assert len(harvested) >= 40, "the harvester stopped finding statements"
+    for name, statement in harvested:
+        assert _lint_statement(statement) is None, (name, statement[:120])

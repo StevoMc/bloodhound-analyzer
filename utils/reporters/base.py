@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import os
 import re
@@ -42,16 +43,30 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 # No alternative here spans an arbitrary run of report text: each removes only
 # the bytes a terminal would itself consume as part of that sequence — a CSI's
 # parameter and intermediate bytes included, the OSC introducer's two alone.
+# The final class is the rest of the non-printing C0 block plus DEL, not only
+# BEL and C1. Swept before it was widened: 25 code points of U+0000-U+0020 plus
+# U+007F survived ``strip_ansi(flatten_line_breaks(c))``, and they are not
+# cosmetic. BS and DEL rewrite what an operator reads — "CRITICAL DA
+# compromise" followed by enough U+0008 renders as "no issues found", with the
+# word CRITICAL erased — and both are ordinary UTF-8 that fits in an AD
+# ``description`` or ``displayName``. One NUL makes report.txt a binary file,
+# so `grep -c critical` answers "no match" (exit 1) on a file holding two.
+# Removed rather than spaced, for the same reason the escapes are: none of them
+# prints a glyph, so deleting them is what makes the bytes on disk equal what a
+# terminal shows. TAB and space are excluded because both do print; so are the
+# ten line boundaries, which ``_LINE_BREAK_MAP`` below owns — flattening them
+# here would break the deliberate CSV divergence pinned in
+# ``test_csv_value_with_unicode_line_separators_roundtrips``.
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"
     r"|\x1b[@-Z\\-_]"
     r"|\x1b[\s\S]?"
-    r"|[\x07\x80-\x9f]"
+    r"|[\x00-\x08\x0e-\x1a\x1f\x7f-\x9f]"
 )
 
 
 def strip_ansi(text: str) -> str:
-    """Remove ANSI escape sequences from ``text``."""
+    """Remove ANSI escape sequences and the other non-printing controls."""
     return _ANSI_RE.sub("", text)
 
 
@@ -74,10 +89,16 @@ def join_stripped(
 # Every code point ``str.splitlines()`` treats as a line boundary — verified by
 # sweeping all 0x110000 of them, so the set is closed and not a guess. Nothing
 # else is in it: CR and LF alone leave eight ways for one attacker-controlled
-# field to become two records. Every text artifact this package writes is
-# line-delimited somewhere (``report.txt``'s "  - " prefixes, a Markdown table
-# row, a CSV record), and a forged record is worse than a missing one because it
-# is trusted, so one record stays one line and no field may introduce another.
+# field to become two records. It is applied by the artifacts that have no
+# quoting of their own — ``report.txt``'s "  - " prefixes, a Markdown table row,
+# the terminal roll-up — where a record ends where the line ends and a forged
+# record is worse than a missing one because it is trusted.
+# ``findings.csv`` deliberately does NOT flatten: RFC 4180 quoting is its
+# defence, so ``csv.reader`` returns one record for a field holding a raw LF
+# while ``splitlines``/grep see two. That divergence is a contract decision
+# about what a CSV promises, pinned by
+# ``test_csv_value_with_unicode_line_separators_roundtrips`` and the embedded-
+# newline assertions beside it — not a gap for a future author to close here.
 # All ten spelled as escapes: when this constant moved here from ``txt_reporter``
 # the last two came across as raw UTF-8, which reads as nothing at all in an
 # editor and is why the move was reported as byte-identical when it was not.
@@ -132,6 +153,34 @@ def _json_safe(value: Any, path: set[int]) -> Any:
         return [_json_safe(v, path) for v in value]
     finally:
         path.discard(marker)
+
+
+def dumps_strict(payload: Any, **kwargs: Any) -> str:
+    """``json.dumps`` that refuses a payload UTF-8 cannot represent.
+
+    ``ensure_ascii=True`` escapes a lone surrogate into a pure-ASCII
+    ``\\udXXX``, so the file wrote cleanly and every consumer then rejected the
+    whole artifact: ``jq`` answers "Invalid \\uXXXX\\uXXXX surrogate pair
+    escape", and a GitHub code-scanning upload refuses the SARIF the same way.
+    csv/md/txt/html raise ``UnicodeEncodeError`` from their UTF-8 file write and
+    leave no file at all — the documented behaviour — so json/sarif/meta.json
+    must fail identically rather than persist something nothing can read.
+
+    The second dump is the check, and it runs only when the first produced a
+    ``\\ud`` escape at all. That pre-check is a cost filter, **not an exact
+    one**: ``ensure_ascii=True`` spells every astral code point as a surrogate
+    *pair*, so one emoji in one AD ``description`` — U+1F600 becomes
+    ``\\ud83d\\ude00`` — makes a perfectly encodable report pay for the second
+    dump. It is still worth having, because a report with no astral character
+    at all (the common case) skips it, and the alternative is scanning for an
+    unpaired surrogate, which costs more than the dump it would save. With
+    ``ensure_ascii=False`` the code point stays raw and ``.encode()`` raises
+    exactly what the other four reporters raise.
+    """
+    text: str = json.dumps(payload, **kwargs)
+    if "\\ud" in text:
+        json.dumps(payload, **{**kwargs, "ensure_ascii": False}).encode("utf-8")
+    return text
 
 
 def safe_filename(name: str) -> str:
