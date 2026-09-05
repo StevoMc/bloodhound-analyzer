@@ -636,6 +636,19 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         ),
     )
     behav.add_argument(
+        "--exploit-commands",
+        action="store_true",
+        help=(
+            "attach the catalogued tool invocation to each finding that has one "
+            "(impacket / bloodyAD, POSIX sh only). Off by default: without it "
+            "every report is byte-identical, and a deliverable carrying "
+            "ready-to-run attacks against the client's own directory is a "
+            "different artifact from an audit report. An object name that fails "
+            "the operand allow-list means no command for that finding, never a "
+            "partial one; bhqc never runs any of them"
+        ),
+    )
+    behav.add_argument(
         "--min-severity",
         choices=("critical", "high", "medium", "low", "info"),
         default="info",

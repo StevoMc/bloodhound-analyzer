@@ -92,6 +92,7 @@ class BloodHoundAnalyzer:
         tier0_sids: Sequence[str] = (),
         owned_sids: Sequence[str] = (),
         row_cap: int | None = None,
+        exploit_commands: bool = False,
     ) -> None:
         """Connect to Neo4j and instantiate every registered query.
 
@@ -113,6 +114,9 @@ class BloodHoundAnalyzer:
                 probes below stay uncapped on purpose — they are the run's
                 own bookkeeping, not a detection, and a capped probe would
                 answer "this domain holds nothing" from a truncated read.
+            exploit_commands: ``--exploit-commands``, handed to every query
+                unchanged. Off by default; see
+                :meth:`queries.base.BaseQuery.record`.
 
         Raises:
             utils.neo4j.Neo4jConnectionError: If the Neo4j connection fails.
@@ -165,6 +169,7 @@ class BloodHoundAnalyzer:
                     tier0_sids=tier0_sids,
                     owned_sids=owned_sids,
                     row_cap=row_cap,
+                    exploit_commands=exploit_commands,
                 )
                 for name, cls in all_queries().items()
             }

@@ -342,6 +342,12 @@ def _meta_section(report: ReportSummary) -> list[str]:
         ("Only", ", ".join(m.only)),
         ("Skip", ", ".join(m.skip)),
         ("Host", m.host),
+        # Wave K. An empty value is dropped by the loop below, which is how an
+        # unarmed run keeps a byte-identical metadata block — "off" is the
+        # absence of the row, never a row saying "off". A report that carries
+        # ready-to-run attacks against the audited directory must say so
+        # somewhere other than in the findings themselves.
+        ("Exploit commands", "yes" if m.exploit_commands else ""),
     ]
     out = ["## Run metadata", "", "| Field | Value |", "|---|---|"]
     for label, value in rows:

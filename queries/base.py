@@ -16,6 +16,7 @@ from queries.constants import (
     ROW_CAP_PARAM,
     TIER0_SIDS_PARAM,
 )
+from queries.exploit_commands import EXPLOIT_COMMANDS_KEY, commands_for
 from utils.findings import SEVERITY_ORDER as _SEVERITY_ORDER
 from utils.findings import UNATTRIBUTED_DOMAIN, Finding, FindingSink
 from utils.formatting import print_debug
@@ -362,6 +363,7 @@ class BaseQuery(ABC):
         tier0_sids: Sequence[str] = (),
         owned_sids: Sequence[str] = (),
         row_cap: int | None = None,
+        exploit_commands: bool = False,
     ) -> None:
         """Initialize the base query.
 
@@ -391,12 +393,22 @@ class BaseQuery(ABC):
                 extra one is the proof the server had more: it is dropped, the
                 statement is recorded as a ``capped`` failure, and the run is
                 incomplete (exit 3). Nothing is ever silently truncated.
+            exploit_commands: When ``True``, :meth:`record` attaches the
+                catalogued tool invocation for this detection to the finding's
+                ``extra`` under
+                :data:`~queries.exploit_commands.EXPLOIT_COMMANDS_KEY`. Off by
+                default, and off means the report is byte-identical to one
+                produced before the flag existed: the key is absent, not empty.
+                Must be a real ``bool``: :meth:`_validate_flag` rejects every
+                other type — ``None`` and ``0``/``1`` included — rather than
+                coercing, because every string spelling of "no" is truthy and
+                a coercion here fails toward arming the feature.
 
         Raises:
             ValueError: If ``domain_filter`` contains characters outside the
                 ``[A-Za-z0-9._-]`` allow-list (defense in depth against
-                Cypher injection), or if ``limit`` / ``row_cap`` is not a
-                positive int.
+                Cypher injection), if ``limit`` / ``row_cap`` is not a
+                positive int, or if ``exploit_commands`` is not a ``bool``.
         """
         self.connection = connection
         # The raw, validated value — what ``run_query`` binds to ``$domain``.
@@ -415,6 +427,15 @@ class BaseQuery(ABC):
         self.tier0_sids: tuple[str, ...] = tuple(tier0_sids)
         self.owned_sids: tuple[str, ...] = tuple(owned_sids)
         self.row_cap = self._validate_limit(row_cap, name="row_cap")
+        # Validated, not coerced, and validated HERE because this is where
+        # ``limit``/``row_cap``/``domain_filter`` are: ``_validate_flag``
+        # below is what enforces the bool, for every caller — argparse, the
+        # library, ``core``, a test. This line used to read
+        # ``bool(exploit_commands)`` under a comment asserting that the two
+        # known callers both hand a real bool; nothing checked that, and the
+        # assumption was false on the library surface. It is read once per
+        # recorded finding, in ``record`` below.
+        self.exploit_commands = self._validate_flag(exploit_commands)
         self.finding_count = 0
         self.sink = sink
         # Execution telemetry. ``core`` (Wave 3) reads these to tell an
@@ -479,6 +500,25 @@ class BaseQuery(ABC):
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise ValueError(f"{name} must be a positive int or None, got {limit!r}")
         return limit
+
+    @staticmethod
+    def _validate_flag(value: object, *, name: str = "exploit_commands") -> bool:
+        # The sibling of ``_validate_limit`` for the one keyword that is a
+        # plain switch. ``bool(value)`` armed the feature on ``"false"``,
+        # ``"0"``, ``"no"``, ``"off"``, ``["x"]`` and ``object()`` — the
+        # failure direction was toward ATTACHING attacks to a deliverable.
+        #
+        # ``None`` is REFUSED rather than read as "unset", unlike
+        # ``limit``/``row_cap``: those are declared ``int | None`` because
+        # None is a real third state (no bound). A switch has two states and
+        # is declared ``bool``, so None here is a caller who has not decided —
+        # and "has not decided" is not an answer this particular question
+        # takes. ``0``/``1`` are refused for the reason ``_validate_limit``
+        # refuses a bool where it wants an int: the types do not cross in
+        # either direction, and ``mypy --strict`` already rejects both.
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} must be a bool, got {value!r}")
+        return value
 
     @abstractmethod
     def execute(self) -> None:
@@ -570,7 +610,7 @@ class BaseQuery(ABC):
                 domain=attributed,
                 flags=flag_tuple,
                 detail=detail or "",
-                extra=dict(extra) if extra else {},
+                extra=self._finding_extra(extra, source or "", attributed),
             )
             try:
                 self.sink.record(finding)
@@ -590,6 +630,47 @@ class BaseQuery(ABC):
             self._row_findings += 1
         elif increment:
             self.finding_count += 1
+
+    def _finding_extra(
+        self, extra: dict[str, object] | None, source: str, domain: str
+    ) -> dict[str, object]:
+        """The finding's ``extra``, plus its exploit commands when asked for.
+
+        Attached here and not in each detection module for the reason
+        :func:`_domain_from_principal` is applied here: ``record`` is the one
+        seam every detection, every out-of-tree plugin and every detection
+        written after this one already passes through, so a per-module fix
+        would leave the same hole open for the next module.
+
+        The key is only ever ADDED, never one of the four
+        :attr:`~utils.findings.Finding.fingerprint` reads, so turning the flag
+        on cannot move an identity and cannot make a ``--baseline`` comparison
+        report an unchanged report as new. A finding whose operands the
+        allow-list refuses carries no key at all rather than an empty one: a
+        blank field reads as "there is a command and it is blank".
+
+        The caller's own value under that key is dropped before the branch, and
+        that is **paste-contract truth rather than a security control** — the
+        distinction matters because framing it as the latter would be false. A
+        plugin is arbitrary in-process code that could ``os.system()`` directly;
+        it can also put the identical string into ``detail`` or any other
+        ``extra`` key, and all three routes were measured to reach a report. So
+        this stops nothing an attacker wants. What it does stop is real and
+        narrower: a forged value never passes ``commands_for``'s allow-list, so
+        ``report.txt`` — which ``utils/reporters/txt_reporter.py`` names as a
+        paste source on the strength of that allow-list — and ``report.json``
+        would disagree about what the command is. Popping first makes the key
+        mean one thing: *this* module rendered it, from operands that cleared
+        the rule.
+        """
+        fields = dict(extra) if extra else {}
+        fields.pop(EXPLOIT_COMMANDS_KEY, None)
+        if not self.exploit_commands:
+            return fields
+        rendered = commands_for(self.query_name, source=source, domain=domain, extra=fields)
+        if rendered:
+            fields[EXPLOIT_COMMANDS_KEY] = list(rendered)
+        return fields
 
     @staticmethod
     def _resolve_domain(domain: str | None, source: str, target: str) -> str:
