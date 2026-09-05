@@ -16,6 +16,8 @@ by inspection:
 
 from __future__ import annotations
 
+import pytest
+
 from utils.chains import (
     EXPOSED_PREVIEW,
     MAX_CHAIN_DEPTH,
@@ -24,10 +26,24 @@ from utils.chains import (
     Chain,
     Chains,
     chain_prose,
+    reaches_tier0,
     stitch,
     tier0_targets,
 )
-from utils.findings import Finding
+from utils.findings import Finding, QuerySummaryRow, ReportSummary
+from utils.principals import roll_up
+from utils.reach import measure as reach_measure
+from utils.risk import score as risk_score
+
+
+def _one(finding: Finding) -> ReportSummary:
+    """``utils.risk.score`` takes a whole report, not a finding list."""
+    return ReportSummary(
+        critical_total=0,
+        info_total=0,
+        queries=(QuerySummaryRow(finding.query, finding.severity, 1),),
+        findings=(finding,),
+    )
 
 
 def edge(
@@ -301,6 +317,140 @@ def test_the_breadth_rollup_basis_also_marks_a_terminal() -> None:
         },
     )
     assert tier0_targets([broad]) == frozenset({"S-1-T0"})
+
+
+# ---------------------------------------------------------------------------
+# The one reading of ``severity_basis``, shared by all four consumers
+# ---------------------------------------------------------------------------
+
+
+class _StrIsASlug:
+    """Not a string, and its ``str()`` IS a Tier-0 slug.
+
+    The only shape that separates ``isinstance(basis, str) and basis in
+    TIER0_BASIS`` from ``str(basis) in TIER0_BASIS``: no other value here comes
+    close, because ``str(["privileged_target"])`` is ``"['privileged_target']"``
+    and no slug looks like that. Without this row the ``str()``-coercion
+    mutation passed all 4786 tests while the test below named it by hand.
+    """
+
+    def __str__(self) -> str:
+        return "privileged_target"
+
+
+#: Every ``severity_basis`` shape that is not a slug.
+#:
+#: Only ``list`` and ``dict`` RAISE — those are the unhashable ones, and they
+#: are what turned this from a wrong answer into a crash, because
+#: ``x in frozenset`` hashes ``x``. A ``set`` does NOT raise: CPython's
+#: ``set_contains`` catches the ``TypeError`` and retries the lookup with a
+#: frozenset copy, so ``{"privileged_target"} in TIER0_BASIS`` is a plain
+#: ``False``. Measured. So a faithful inline mutation fails TWO rows per call
+#: site, never three, and the set row is here to pin the wrong ANSWER rather
+#: than the crash.
+_MALFORMED_BASIS: tuple[object, ...] = (
+    ["privileged_target"],
+    {"privileged_target"},
+    {"basis": "privileged_target"},
+    _StrIsASlug(),
+    7,
+    True,
+    None,
+)
+_MALFORMED_IDS = ("list", "set", "dict", "str-is-a-slug", "int", "bool", "none")
+
+
+def _malformed(basis: object) -> Finding:
+    return Finding(
+        query="acl_analysis",
+        severity="high",
+        title="t",
+        extra={
+            "source_objectid": "S-1-A",
+            "target_objectid": "S-1-T0",
+            "relation": "GenericAll",
+            "severity_basis": basis,
+        },
+    )
+
+
+@pytest.mark.parametrize("basis", _MALFORMED_BASIS, ids=_MALFORMED_IDS)
+@pytest.mark.parametrize(
+    "consume",
+    [
+        lambda f: tier0_targets([f]),
+        lambda f: risk_score(_one(f)),
+        lambda f: roll_up([f]),
+        lambda f: reach_measure([f]),
+    ],
+    ids=["chains.tier0_targets", "risk.score", "principals.roll_up", "reach.measure"],
+)
+def test_a_severity_basis_of_the_wrong_type_never_takes_the_run_down(consume, basis) -> None:
+    """``extra.get("severity_basis") in TIER0_BASIS`` hashes its left operand,
+    so a list raised ``TypeError: unhashable type: 'list'`` — reproduced at
+    HEAD — and one malformed finding out of 408 killed the whole run. A plugin
+    can write one; so can a hand-edited report.
+
+    All four consumers are driven, because the expression was written out three
+    times and ``reach.measure`` reaches a fourth through ``tier0_targets``.
+
+    Mutation target: inline ``extra.get("severity_basis") in TIER0_BASIS`` back
+    into any one of the three call sites and its ``list`` and ``dict`` rows
+    raise. Not its ``set`` row — see ``_MALFORMED_BASIS``.
+    """
+    consume(_malformed(basis))
+
+
+@pytest.mark.parametrize("basis", _MALFORMED_BASIS, ids=_MALFORMED_IDS)
+def test_a_malformed_severity_basis_is_ignored_and_never_read_as_any_of(basis) -> None:
+    """The decision, pinned: a value that is not a slug is IGNORED. Not
+    rejected — losing the run over one field is the defect being removed — and
+    NOT read as any-of, which would let ``["privileged_target"]`` confer Tier-0
+    and so lift a risk weight, mark a principal and terminate a chain. An
+    escalation bought by breaking the field's own contract is the worse error.
+
+    Mutation targets, and which row kills each:
+
+    * ``any(b in TIER0_BASIS for b in basis)`` (any-of) -> ``list``, ``set``.
+    * ``str(basis) in TIER0_BASIS`` (coercion) -> ``str-is-a-slug``, and ONLY
+      that row: every other malformed value's ``str()`` is nothing like a slug,
+      which is why the coercion mutation survived round 1 with this exact
+      mutation named in this exact docstring.
+    """
+    assert tier0_targets([_malformed(basis)]) == frozenset()
+    assert reaches_tier0({"severity_basis": basis}) is False
+
+
+def test_the_slug_itself_still_marks_a_terminal() -> None:
+    """The other half: ignoring a malformed value must not ignore a valid one.
+    Without this, ``return False`` passes every assertion above."""
+    assert reaches_tier0({"severity_basis": "privileged_target"}) is True
+    assert reaches_tier0({"severity_basis": "broad_control_tier0_target"}) is True
+    assert reaches_tier0({"reaches_tier0": True}) is True
+    assert reaches_tier0({"severity_basis": "unprivileged_target"}) is False
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["false", "no", 1, ["x"], {"a": 1}, 0.0, "", []],
+    ids=["str-false", "str-no", "int-one", "list", "dict", "float-zero", "empty-str", "empty-list"],
+)
+def test_a_reaches_tier0_that_is_not_the_boolean_true_confers_nothing(value) -> None:
+    """The same rule as ``severity_basis``, one operand to the left. Raw
+    truthiness made ``{"reaches_tier0": "false"}`` — the most ordinary JSON
+    round-trip bug there is — mark a finding Tier-0, which lifts a risk weight,
+    marks a principal and terminates a chain. A malformed value must not
+    escalate, on either operand.
+
+    Behaviour-preserving, measured not assumed: every producer in the tree
+    writes the literal ``True``, and a heavy run over the reference forest
+    carries 20 ``True`` and 388 absent — no other value of any type.
+
+    Mutation target: ``extra.get("reaches_tier0") is True`` -> raw truthiness,
+    and the ``str-false``, ``str-no``, ``int-one``, ``list`` and ``dict`` rows
+    fail. The falsy rows are here so ``is True`` cannot be read as "any bool".
+    """
+    assert reaches_tier0({"reaches_tier0": value}) is False
 
 
 def test_a_tier0_asset_is_a_terminal_not_a_launch_point() -> None:

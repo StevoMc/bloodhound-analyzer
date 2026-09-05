@@ -21,6 +21,7 @@ pinned here:
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.resources
 import json
 import re
@@ -30,7 +31,7 @@ import pytest
 
 from queries.remediation import remediation_for_queries
 from utils.chains import stitch
-from utils.findings import Finding, QuerySummaryRow, ReportContext, ReportSummary
+from utils.findings import Finding, QuerySummaryRow, ReportContext, ReportSummary, RunMeta
 from utils.graph import project
 from utils.principals import roll_up
 from utils.reporters import HtmlReporter, JsonReporter, MarkdownReporter, TxtReporter
@@ -229,6 +230,75 @@ def test_the_graph_announces_its_filter_and_the_counters_listen() -> None:
     assert dispatched, "graph.js announces no filter change at all"
     for name in dispatched:
         assert f"addEventListener('{name}'" in report_js
+
+
+def _graph_nodes(text: str) -> list[dict]:
+    """The attack graph's node objects, parsed out of the rendered report.
+
+    Parsed rather than substring-matched: an assertion over a literal
+    ``"objectid":"…","name":"…","owned":true`` slice breaks on any unrelated
+    field the projection grows, and passes vacuously if the slice moves.
+    """
+    payload = re.search(r'"nodes":(\[.*?\]),"edges":', text, re.S)
+    assert payload is not None, "the rendered report carries no graph payload"
+    return json.loads(payload.group(1))
+
+
+def test_the_owned_marker_comes_from_the_run_s_own_owned_set_not_from_a_badge(
+    analysed: ReportSummary, tmp_path: Path
+) -> None:
+    """End to end, through the rendered report. ``analysed``'s Tier-0 finding
+    carries an ``OWNED`` badge and the run was given no ``--owned-from-file``
+    list, so **every node must render** ``"owned":false`` — the projection used
+    to hand that badge to the finding's source and, on the reference forest,
+    drew the ATTACKING principal of ``T1_TONYMONTANA -> NOPREAUTH`` as
+    compromised. Told the owned set instead, the named node and only the named
+    node renders ``true``.
+
+    The legend and ``graph.js`` are scanned against the SHIPPED text, because
+    this repository has no JavaScript test runner: a marker the payload carries
+    and the drawing never strokes, or a chip promising a square nothing draws,
+    would both be invisible to every other test here.
+
+    Mutation target: OR the ``OWNED`` badge into the owned decision (the
+    badge-only half fails), drop ``_owned_objectids`` (the told half fails),
+    delete the ``n.owned`` branch in ``graph.js`` or the legend chip in
+    ``html_reporter`` (the asset halves fail).
+    """
+    source = ASSETS.joinpath("graph.js").read_text(encoding="utf-8")
+    badge_only = _write(HtmlReporter, analysed, tmp_path)
+    told = _write(
+        HtmlReporter,
+        dataclasses.replace(analysed, meta=RunMeta(owned_sids=("S-1-T0",))),
+        tmp_path,
+    )
+
+    # A badge alone marks nothing, whichever end it sat on — and every node is
+    # checked, not just "no true anywhere": an empty payload satisfies that.
+    drawn = _graph_nodes(badge_only)
+    assert {n["objectid"] for n in drawn} == {n.objectid for n in project(analysed).nodes}
+    assert [n["objectid"] for n in drawn if n["owned"]] == []
+    # The run's own owned set marks exactly the objectid it names, and the badge
+    # is on a DIFFERENT node (``_tier0("S-1-B", "S-1-T0", owned=True)`` renders
+    # its badge from the source end), so this cannot pass by coincidence.
+    assert [n["objectid"] for n in _graph_nodes(told) if n["owned"]] == ["S-1-T0"]
+
+    # The OPENING TAG, not the class name: ``report.css`` declares
+    # ``.graph-legend {`` and is inlined into <style> in <head>, so partitioning
+    # on the bare name landed in the stylesheet and inspected 1414 characters of
+    # CSS — which contains neither chip, so an assertion over that slice held
+    # whatever the legend in the body said. Round 1 shipped exactly that.
+    legend = told.partition("<div class='graph-legend'>")[2].partition("</div>")[0]
+    assert "ring = Tier-0 target" in legend
+    # Named for the flag, not "owned" bare: BloodHound's own :Tag_Owned set
+    # cannot be attributed from a report, so no square is not "principal clean".
+    assert "square = owned (--owned-from-file)" in legend
+    # BOTH halves of the drawing, named separately. Deleting the model line
+    # alone leaves ``if (n.owned)`` in place reading ``undefined`` — always
+    # falsy, so no square is ever stroked — and a scan for the bare substring
+    # ``n.owned`` still passed. Measured: that mutation survived all 4808 tests.
+    assert "owned: !!n.owned," in source, "graph.js's node model drops the marker"
+    assert "if (n.owned) {" in source, "graph.js never branches on the marker"
 
 
 def test_the_graph_builds_its_elements_through_the_namespaced_dom_api() -> None:

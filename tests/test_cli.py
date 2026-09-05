@@ -145,6 +145,144 @@ def test_a_password_file_keeps_the_first_line_byte_for_byte(tmp_path, written, e
     assert out == expected
 
 
+# ---------------------------------------------------------------------------
+# ambient_password: what the environment already holds, for redaction only
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("  Sp@ce Both  \n", "  Sp@ce Both  "),
+        ("first\nsecond\n", "first"),
+        ("only-line", "only-line"),
+        ("crlf-pw\r\n", "crlf-pw"),
+        ("cr-pw\rnext", "cr-pw"),
+        ("PwSecret\x8542!\n", "PwSecret\x8542!"),
+    ],
+    ids=["surrounding-spaces", "two-lines", "no-trailing-newline", "crlf", "bare-cr", "nel"],
+)
+def test_ambient_password_reads_exactly_what_resolve_password_would(tmp_path, written, expected):
+    """The two readings must agree BYTE FOR BYTE. ``ambient_password`` exists so
+    ``redact`` can mask the credential out of an offline action's refusal
+    message; a value that differs from the one the driver authenticates with
+    masks nothing, and masking a PREFIX publishes the tail — which is the exact
+    defect ``splitlines()`` caused on the resolution side.
+
+    Same corpus as ``test_a_password_file_keeps_the_first_line_byte_for_byte``,
+    plus the NEL row, so the two implementations are compared and not merely
+    each asserted against its own expectations.
+
+    Mutation target: ``readline().rstrip("\n")`` -> ``read().strip()``,
+    ``readline().strip()`` or ``splitlines()[0]`` and a row here fails.
+    """
+    pw_file = tmp_path / "pw"
+    pw_file.write_text(written, encoding="utf-8")
+    env = {"BLOODHOUND_PASSWORD_FILE": str(pw_file)}
+
+    ambient = cli.ambient_password(env)
+
+    assert ambient == expected
+    assert ambient == cli.resolve_password(_ns(), env=env, stdin=io.StringIO(""))
+
+
+def test_ambient_password_prefers_the_variable_over_the_file(tmp_path):
+    """Same precedence as ``resolve_password``: the variable wins, and the file
+    is not even opened. Registering the file's value instead would mask a
+    credential this run is not using and leave the one it is."""
+    pw_file = tmp_path / "pw"
+    pw_file.write_text("from-file\n", encoding="utf-8")
+
+    assert (
+        cli.ambient_password(
+            {"BLOODHOUND_PASSWORD": "from-env", "BLOODHOUND_PASSWORD_FILE": str(pw_file)}
+        )
+        == "from-env"
+    )
+
+
+@pytest.mark.parametrize("broken", ["missing", "directory", "unreadable", "not-utf8"])
+def test_ambient_password_answers_empty_for_a_source_it_cannot_read(tmp_path, broken):
+    """Every failure is ``""`` and none is an exception. The caller does not
+    need the value — an offline action reads a file the operator already has,
+    and its whole contract is working on a machine with no credential — so a
+    broken ``$BLOODHOUND_PASSWORD_FILE`` must not cost it its exit 0.
+
+    ``directory`` covers the ``is_file()`` guard here; the FIFO that guard
+    actually exists for is driven in ``tests/test_export.py`` as a CHILD with a
+    timeout, deliberately not in this process — opening a FIFO blocks until
+    something writes, so an in-process row would hang the suite instead of
+    failing it, and a hang is the failure nobody sees.
+
+    ``not-utf8`` is the second load-bearing row: ``UnicodeDecodeError`` is a
+    ``ValueError``, not an ``OSError``, so a latin-1 password file escaped an
+    OSError-only handler and turned ``--export`` into an exit 1 with a
+    traceback — measured while writing this.
+
+    Mutation target: narrow the handler back to ``except OSError`` and the
+    latin-1 row raises; delete the ``is_file()`` guard and the export suite's
+    FIFO test times out.
+    """
+    path = tmp_path / broken
+    if broken == "directory":
+        path.mkdir()
+    elif broken == "unreadable":
+        path.write_text("secret\n", encoding="utf-8")
+        path.chmod(0o000)
+    elif broken == "not-utf8":
+        path.write_bytes(b"p\xffw\n")
+
+    assert cli.ambient_password({"BLOODHOUND_PASSWORD_FILE": str(path)}) == ""
+
+
+@pytest.mark.parametrize(
+    ("first_line_chars", "expected_chars"),
+    [(1023, 1023), (1024, 1024), (1025, 0)],
+    ids=["under-the-cap", "exactly-at-the-cap", "over-the-cap"],
+)
+def test_ambient_password_refuses_an_over_long_first_line_whole(
+    tmp_path, first_line_chars, expected_chars
+):
+    """The read is bounded, and past the bound the answer is ``""`` — never a
+    prefix. Both halves are load-bearing and each fails differently:
+
+    * Unbounded, this path is a memory amplifier on a file the offline actions
+      had no reason to open at all. Measured: a 300 MB single-line
+      ``$BLOODHOUND_PASSWORD_FILE`` took ``bhqc --export``'s peak RSS from
+      59 MB (master, which never opens it) to 632 MB.
+    * Truncating, ``redact`` would register the first 1024 characters of the
+      password and mask exactly those, publishing the tail — the defect
+      ``resolve_password``'s ``splitlines()`` fix closed, from the other side.
+
+    Measured: dropping the cap check and returning the line regardless passed
+    all 4808 tests, because nothing else here can tell "" from a prefix.
+
+    Mutation target: ``return "" if not newline and len(chunk) > CAP else line``
+    -> ``return line`` and the ``over-the-cap`` row returns 1025 characters.
+    """
+    pw_file = tmp_path / "pw"
+    pw_file.write_text("A" * first_line_chars + "\n", encoding="utf-8")
+
+    assert len(cli.ambient_password({"BLOODHOUND_PASSWORD_FILE": str(pw_file)})) == expected_chars
+
+
+def test_ambient_password_reads_a_short_first_line_out_of_a_huge_file(tmp_path):
+    """The cap bounds the LINE, not the file: a short credential followed by
+    megabytes of anything is still a credential, and still masked. Without this
+    a cap on total bytes read would look identical to a cap on the line."""
+    pw_file = tmp_path / "pw"
+    pw_file.write_text("short-pw\n" + "A" * 5000, encoding="utf-8")
+
+    assert cli.ambient_password({"BLOODHOUND_PASSWORD_FILE": str(pw_file)}) == "short-pw"
+
+
+def test_ambient_password_is_empty_when_the_environment_holds_nothing():
+    """The other half: "" for everything must not be reached by returning ""
+    for everything. Pinned beside the failures it would otherwise satisfy."""
+    assert cli.ambient_password({}) == ""
+    assert cli.ambient_password({"BLOODHOUND_PASSWORD": "value"}) == "value"
+
+
 def test_resolve_password_file_missing_raises(tmp_path):
     with pytest.raises(cli.CliError, match="unreadable"):
         cli.resolve_password(

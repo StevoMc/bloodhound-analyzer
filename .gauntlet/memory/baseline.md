@@ -949,3 +949,97 @@ asserts the secret is *absent*.
 "Byte-identical to master" is safe to assert for this tool **only when both sides run
 contemporaneously**. A handful of findings carry wall-clock-derived age values. Run back-to-back,
 Wave I's four runs matched exactly with no field masking; hours apart they will not.
+
+## Wave P — housework (merged; round 1 FAILED, round 2 PASS)
+
+**Baselines after Wave P: default 289 / heavy 408, both exit 0, findings byte-identical to the
+pre-wave master** (`5756f10f9e2b5f36` / `e351cc1b8e3679c8`). No detection, gate, exit code,
+fingerprint or `SCHEMA_VERSION` change. 4812 tests, 99.77%.
+
+### Do not regress
+
+- **All four credential sources must stay registered before an offline action prints anything.**
+  `main._offline_secrets` = `_resolved_secrets(args)` (a `-p` value, a `--bolt` userinfo) ∪
+  `cli.ambient_password()` (env var, password file). Dropping the first half re-leaks `-p` and
+  `--bolt` verbatim into `--export`/`--diff`/`--tui` refusal messages and **passed 4780 tests**
+  before this wave pinned it. The pin runs all four sources × three actions.
+- **`ambient_password` never resolves, prompts, or touches stdin**, and an offline action must work
+  with **no credential at all** (`env -u BLOODHOUND_PASSWORD -u BLOODHOUND_PASSWORD_FILE -u
+  BLOODHOUND_BOLT`, stdin `/dev/null`, and under a real pty): rc=0, correct output, empty stderr.
+  Swapping in `resolve_password` breaks this with exit 64. It reads a **capped** first line (1024
+  chars, refused whole above it, never truncated — masking a prefix publishes the tail); uncapped, a
+  300 MB single-line password file took peak RSS to 632 MB against master's 59 MB.
+- **The owned marker in the HTML graph comes from `meta.owned_sids` ∩ `objectid` and NEVER from a
+  badge.** Every relationship renderer concatenates the source's badges with the target's, so a bare
+  `OWNED` names neither end; deriving from it drew `T1_TONYMONTANA`, the *attacking* principal, as
+  compromised. The pin drives both directions, so ORing a badge in fails even when the meta join is
+  right. The legend must name the flag (`square = owned (--owned-from-file)`) — `owned_sids` is
+  bounded at `MAX_META_SIDS`, so **no square is not a claim that a principal is clean**.
+- **`chains.reaches_tier0()` is the one reading**, shared by `tier0_targets`, `utils.risk` and
+  `utils.principals`. It reads `reaches_tier0` with `is True` and guards `severity_basis` with
+  `isinstance(basis, str)`. A list-valued `severity_basis` is **ignored**, matching
+  `sarif_reporter.py:294` — rejecting reintroduces the crash, any-of is a plugin-pullable
+  escalation.
+- **The export import closure follows relative imports and bans dynamic ones.** `ast.Import` /
+  `ast.ImportFrom` alone missed `importlib`, `__import__` and `from . import neo4j`, each of which
+  reached `Neo4jConnection` while the suite passed. `exec`/`eval`/`builtins` are banned as
+  mechanisms. The scan is **line-textual and fails closed**: a bare comment mentioning `importlib`
+  fails the test. That is deliberate — a comment-stripper's failure mode is a false negative.
+- **The no-socket guard writes a marker file; it must not go back to raising.** A raise is defeated
+  by `try/except Exception: pass`, which is exactly what connection code does.
+
+### How a pin fails silently — four shapes seen in this wave alone
+
+1. **A slice that lands somewhere else.** `partition("graph-legend")` hit the inlined `<style>`
+   because `report.css` declares `.graph-legend {`; the assertion then held whatever the body said.
+   **Partition on the opening tag, and assert a known-present sibling first so the extraction proves
+   itself.**
+2. **An exit code that arrives for another reason.** Refusal tests asserting only
+   `code == EXIT_USAGE` pass when an earlier clause catches the input. **Assert the message.** The
+   `--baseline` clause is checked before `--fail-on-new`, so a `[fail-on-new + baseline]` row never
+   reaches the clause it is named for — that clause has exactly one guard, the bare row.
+3. **A mutation no input can distinguish.** `str(basis)` coercion is invisible to JSON scalars —
+   no JSON value's `str()` is a valid SID or slug. It takes a purpose-built object
+   (`_StrIsASlug` / `_LooksLikeASid`) to make the assertion capable of failing.
+4. **A substring that survives its own deletion.** `assert "n.owned" in source` passed with the
+   node model gutted, because the draw branch still contained the substring. **Name both halves.**
+
+### Sweep by enumeration, not by eye
+
+`--export`'s refusal was fixed in round 1 while its `--tui` twin, byte-for-byte the same defect,
+was missed. Round 2 enumerated **all 19 `parser.error` leaf clauses in `cli.py` by AST, disabled
+each in turn, and ran the full suite against each** — exactly one survivor. Scope of that sweep:
+`cli.py` `parser.error` only; `ArgumentTypeError` validators and `utils/*` loaders are **not** swept
+and remain unaudited.
+
+### A mutation that does not apply is not a passing test
+
+My first re-verification of the legend pin failed to apply — the anchor had been rewritten between
+rounds — and the harness reported it as SURVIVED. **Assert the anchor inside the mutation script**,
+or a no-op reads as a clean result.
+
+### The read-only boundary — what it is, and the experiment that misreads it
+
+The boundary is a **client-side `READ_ACCESS` session** (`utils/neo4j.py:377`), and the tool's probe
+is **self-deleting** (`CREATE (n:BhqcReadOnlyProbe) DELETE n RETURN 0`). Verified again this wave:
+such a write is refused with `Neo.ClientError.Statement.AccessMode`, node delta 0.
+
+**A bare `CREATE` in a default session succeeds and proves nothing** — the credential has write
+rights; the default access mode is WRITE. A builder ran exactly that, concluded the database was no
+longer read-only, and asked for the Wave I line to be struck. It was wrong. Census confirmed
+unchanged at 1520 nodes / 16663 rels. Never issue a write-shaped statement outside a `READ_ACCESS`
+session.
+
+### Key collision worth knowing
+
+`reaches_tier0` is a **bool** in `findings[].extra` and an **int count** in `reach.nodes[]` of the
+same `report.json` (`utils/reach.py:136`). They never meet in code — all three consumers read
+`Finding.extra`, and `ReachNode.as_dict()` only feeds the `reach` block — but a consumer of the JSON
+must not assume one type. Pre-existing from Wave H.
+
+### Residual, non-blocking
+
+The no-socket marker guard is defeatable exactly once: replacing `builtins.open` with a raiser
+before `socket.socket()` inside `except BaseException: pass` makes the hook itself raise, the raise
+is swallowed, and the marker is never written. Adversarial-developer only, and still strictly
+stronger than the raise it replaced.

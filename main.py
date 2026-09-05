@@ -12,13 +12,13 @@ import logging
 import socket
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
 from cli import __version__ as _CLI_VERSION  # noqa: N812 - a module constant
-from cli import parse_args
+from cli import ambient_password, parse_args
 from core import BloodHoundAnalyzer, list_queries
 from queries.plugins import LoadedPlugin, PluginError, load_plugins
 from queries.remediation import remediation_for_queries
@@ -525,6 +525,47 @@ def _run_tui(args: argparse.Namespace) -> int:
     return run_tui(model)
 
 
+def _offline_runner(args: argparse.Namespace) -> Callable[[argparse.Namespace], int] | None:
+    """The runner for a file-reading offline action, or ``None`` for a real run.
+
+    One list rather than three consecutive ``if`` blocks, because all three
+    share every property that matters here: each reads a file the operator
+    already has, none resolves a credential (``cli._is_offline_action`` skipped
+    it), none opens a log file, none connects, and each must run before the
+    stdout tee is installed — ``--tui`` draws a full-screen terminal curses
+    owns, and ``--diff``/``--export`` ANSI-strip and width-cap what they print
+    themselves rather than relying on a redirect that is not there. They share
+    one more, added in Wave P: each needs the ambient credential registered
+    before it can build a refusal message.
+
+    ``--export`` is the one whose correctness DEPENDS on being offline: the
+    operator chose an export over a write-back precisely so this tool never
+    holds a session that could mark the wrong principal owned in a shared graph.
+    """
+    if args.diff is not None:
+        return _run_diff
+    if args.tui is not None:
+        return _run_tui
+    if args.export is not None:
+        return _run_export
+    return None
+
+
+def _offline_secrets(args: argparse.Namespace) -> list[str]:
+    """Every credential in reach of an offline action, longest first.
+
+    ``_resolved_secrets`` covers the two an offline action can already have on
+    ``args`` — a ``-p`` value and a ``--bolt`` userinfo — and
+    :func:`cli.ambient_password` adds the two the environment holds passively.
+    Nothing here resolves, prompts or reads stdin: the value is wanted for
+    :func:`~utils.redaction.redact` to mask, not to authenticate with, and an
+    action whose whole contract is working without a database must not acquire
+    a credential requirement on the way to a file it was handed.
+    """
+    values = {*_resolved_secrets(args), ambient_password()}
+    return sorted((v for v in values if v), key=len, reverse=True)
+
+
 def _run_export(args: argparse.Namespace) -> int:
     """``--export KIND REPORT``: write one run's state to stdout and exit 0.
 
@@ -790,25 +831,27 @@ def main() -> int:
                 print(line)
             return 0
 
-        if args.diff is not None:
-            # Offline like --list-queries: two files the operator already has,
-            # no credential resolved, nothing to register, no log file, no
-            # connection. cli.parse_args skipped password resolution for it.
-            return _run_diff(args)
-
-        if args.tui is not None:
-            # Offline for the same reasons, and reading one file the operator
-            # already has. It draws a full-screen terminal, so it must run
-            # before the stdout tee is installed: the tee would be writing into
-            # a screen curses owns.
-            return _run_tui(args)
-
-        if args.export is not None:
-            # Offline for the same reasons, and it is the one action here whose
-            # correctness DEPENDS on that: the operator chose an export over a
-            # write-back precisely so this tool never holds a session that could
-            # mark the wrong principal owned in a shared graph.
-            return _run_export(args)
+        runner = _offline_runner(args)
+        if runner is not None:
+            # Every one of them refuses an unreadable file by raising
+            # ``SystemExit(redact(...))`` quoting a path the OPERATOR typed, and
+            # a path can carry the credential exactly as --output-dir can. Until
+            # this line nothing had registered one — cli.parse_args skips
+            # resolution for precisely these actions — so redact()'s
+            # registered-secret half was empty and only its
+            # ``scheme://user:pw@`` half ever fired. Measured before it existed:
+            #   BLOODHOUND_PASSWORD=hunter2 bhqc --export owned \
+            #     /tmp/hunter2/missing.json
+            #   -> --export unreadable: /tmp/hunter2/missing.json (No such file)
+            # ``ambient_password`` reads only what the environment is already
+            # holding: it never prompts, never touches stdin, and returns "" for
+            # everything it cannot read, so an offline action on a machine with
+            # no credential still registers nothing and still exits 0. The
+            # ``finally`` below releases exactly what is registered here.
+            secrets = _offline_secrets(args)
+            for value in secrets:
+                register_secret(value)
+            return runner(args)
 
         # Teach every log handler both resolved credentials — the one the CLI
         # resolved and the one embedded in the bolt URL — before anything can

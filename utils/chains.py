@@ -83,6 +83,48 @@ EXPOSED_PREVIEW = 5
 TIER0_BASIS = frozenset({"privileged_target", "broad_control_tier0_target"})
 
 
+def reaches_tier0(extra: Mapping[str, object]) -> bool:
+    """Does this finding's ``extra`` say its row reaches a Tier-0 asset?
+
+    One reading, shared by :func:`tier0_targets`, ``utils.risk`` and
+    ``utils.principals``. Those three carried the same expression written out
+    three times, which is three chances to disagree — and they already agreed
+    on a crash: ``x in frozenset`` HASHES ``x``, so a ``severity_basis`` that
+    is a list raised ``TypeError: unhashable type: 'list'`` and took a whole
+    run down over one malformed field. A plugin can produce one, a hand-edited
+    report can produce one, and ``utils.reach.measure`` reaches it too.
+
+    A ``severity_basis`` that is not a string is **ignored** — not rejected,
+    and not read as any-of:
+
+    * *Rejected* is what it did. Losing a 408-finding run because one finding
+      carried the wrong type IS the defect, not the remedy.
+    * *Any-of* would let ``["privileged_target"]`` confer Tier-0, which lifts
+      a risk weight, marks a principal and terminates a chain. That is an
+      escalation bought by violating the field's own contract, and silently
+      treating a malformed value as Tier-0 is the worse of the two errors.
+
+    ``severity_basis`` is one slug from the closed vocabulary in
+    ``queries/severity_basis.py``; a list is not one of them, so it is not a
+    basis. ``utils.reporters.sarif_reporter`` already reads the field this way.
+
+    ``reaches_tier0`` is read with ``is True`` for the SAME reason, one operand
+    to the left. Raw truthiness made ``{"reaches_tier0": "false"}`` confer
+    Tier-0 — a malformed value escalating a finding, which is the error this
+    function refuses on the other half; the JSON round trip that produces that
+    string is the most ordinary bug there is. Behaviour-preserving on every real
+    input, measured rather than assumed: every producer in the tree writes the
+    literal ``True`` (``dnsadmins_members``, ``gpo_control``, ``ou_control``,
+    ``tier_zero_reach``, ``unconstrained_delegation``, and the three view
+    modules), and a heavy run over the reference forest carries 20 ``True`` and
+    388 absent, with no other value of any type.
+    """
+    if extra.get("reaches_tier0") is True:
+        return True
+    basis = extra.get("severity_basis")
+    return isinstance(basis, str) and basis in TIER0_BASIS
+
+
 def _text(value: object) -> str:
     """``value`` as a non-empty ``str``, or ``""`` — never ``"None"``."""
     if value is None:
@@ -396,7 +438,7 @@ def tier0_targets(findings: Iterable[Finding]) -> frozenset[str]:
     marked: set[str] = set()
     for finding in findings:
         extra = finding.extra or {}
-        if not (extra.get("reaches_tier0") or extra.get("severity_basis") in TIER0_BASIS):
+        if not reaches_tier0(extra):
             continue
         target = _text(extra.get("target_objectid"))
         if target:

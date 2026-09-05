@@ -45,7 +45,7 @@ import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
-from utils.chains import TIER0_BASIS
+from utils.chains import reaches_tier0
 from utils.findings import SEVERITY_ORDER, Finding, ReportSummary, severity_tier
 from utils.principals import source_objectid
 
@@ -127,7 +127,7 @@ class _Unit:
         if _RANK[tier] < _RANK[self.max_severity]:
             self.max_severity = tier
         extra = finding.extra or {}
-        if extra.get("reaches_tier0") or extra.get("severity_basis") in TIER0_BASIS:
+        if reaches_tier0(extra):
             self.reaches_tier0 = True
         self.queries.add(finding.query)
 

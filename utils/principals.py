@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from utils.chains import HOP_INDEX, HOP_SOURCE, TIER0_BASIS, Chains
+from utils.chains import HOP_INDEX, HOP_SOURCE, Chains, reaches_tier0
 from utils.findings import SEVERITY_ORDER, Finding, severity_tier
 
 _RANK = {tier: index for index, tier in enumerate(SEVERITY_ORDER)}
@@ -70,7 +70,7 @@ class _Accumulator:
         if _RANK[tier] < _RANK[self.max_severity]:
             self.max_severity = tier
         extra = finding.extra or {}
-        if extra.get("reaches_tier0") or extra.get("severity_basis") in TIER0_BASIS:
+        if reaches_tier0(extra):
             self.reaches_tier0 = True
         if finding.query not in self.queries:
             self.queries.append(finding.query)
