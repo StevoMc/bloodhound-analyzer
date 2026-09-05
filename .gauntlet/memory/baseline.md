@@ -821,3 +821,51 @@ useful part.
   `\x85` is deleted by `_ANSI_RE`, leaving **nine code points plus the CRLF pair**. Do not "fix" this
   by flattening — five pins assert the divergence on purpose. README names `csv.reader` as the
   sanctioned reader and disowns `grep`/`awk`/`wc -l`.
+
+## Wave H — reachability and betweenness (branch wave-h-reach → master `98305bf`)
+
+New `utils/reach.py`: depth-bounded Brandes betweenness + reach over the objectid graph
+`utils/chains.py` already stitches. Rendered as a Chokepoints section in txt/md/html. Live: findings
+and fingerprints **byte-identical** (289 / 408, 0 lost, 0 new), `schema_version` 5 → 5, only new key
+`reach`. Suite 4609 → **4654**, 99.77%.
+
+- **`partial` must be derived from EVERY bound, never set by one.** Round 1 set it only from the
+  expansion budget. Measured on a 1,000-node graph: **848 scored nodes published as 500 with
+  `partial: false`** — a truncated ranking presented as complete, the same shape as the
+  `min_columns` false clean. `bounds_hit`, `ranked_truncated` and `sources_measured` now publish what
+  was measured. **The live forest exercises none of this** (12 non-zero nodes, far under every cap),
+  so it is pinned offline — a live number cannot defend it.
+- **Echo the APPLIED bounds, not the module constants.** Round 1 published `utils.chains`' constants
+  back out, so a caller passing its own bound published someone else's. Its own test could not see
+  that, because the test used the defaults.
+- **The metric is `bounded_betweenness`, not `betweenness`.** With `MAX_CHAIN_DEPTH=4` lifted, the
+  top-20 overlaps ground truth only **5/20** — a different measure, not a noisy one. The block
+  carries `metric` so a consumer reading the old key gets a `KeyError`, never a wrong number. The
+  4-hop bound is deliberate and matches `chains`; only the naming was wrong.
+- **`depth_capped` is exact, not conservative.** A limit that is *reached* but hides nothing beyond it
+  must not set `partial` — only an undiscovered successor at the limit counts. This is why both live
+  runs honestly report `partial: false, bounds_hit: []` instead of hedging.
+- **Collapse parallel edges before any centrality run.** Brandes multiplies a route's credit by its
+  parallel-edge count. **39 of 170 heavy edges (23%) are parallel** — `adcs_escalation` emitting four
+  ADCSESC labels for a pair `acl_analysis` also emits, plus `ReadGMSAPassword` from two queries. The
+  `*Raw` variants are NOT the problem here (they reach findings only inside already-collapsed
+  relation sets; zero node pairs carry a separate `X` and `XRaw`), so a suffix test keyed on `Raw`
+  would miss all 39. The collapse is not a filter: a route only a `*Raw` edge describes survives.
+- **Bound tests must use out-degree > 1.** Charging the budget per *node popped* instead of per *edge
+  relaxed* passed all 24 tests because every bound test used a line graph, where the two coincide.
+  The mutant did **6.9x the work while reporting `partial: false`**.
+- **Pin the sigma ratio with UNEQUAL sigma.** An equal split among predecessors passed all 24 tests:
+  every tied graph in the suite had all predecessors at sigma=1.
+- **Five render states, not four.** *not computed* / *no graph at all* / *measured and empty* /
+  *measured but bounded* / *measured in full*. Guarding the renderer on `not reach.nodes` collapses
+  the first two and **passed all 4654 tests** until state 2 was pinned. "These findings name no edge
+  between principals" is a different claim from "no route crosses anyone", and the default live run
+  produces the *empty* state — so that branch is the one an operator meets first and must read as a
+  result, not a missing section.
+
+### Known pre-existing crash — NOT Wave H, scheduled separately
+
+`utils/chains.py:399` raises `TypeError: unhashable type: 'list'` when a finding carries an
+unhashable `severity_basis`. Reproduced at HEAD from a pristine checkout. Mirrored at `risk.py:130`
+and `principals.py:73`, and now reachable through `reach` as well (`measure()` calls
+`tier0_targets()`). Fix all three call sites at the source.
