@@ -179,14 +179,14 @@ def test_missing_laps_still_excludes_a_dc_only_the_group_identifies() -> None:
 
 
 def test_missing_laps_keeps_ordinary_member_servers_in_scope() -> None:
-    """The exclusion must only ever shed DCs. The haslaps / enabled / FQDN gates
+    """The exclusion must only ever shed DCs. The haslaps / enabled / DN gates
     that select the real finding are untouched, and the ``coalesce`` above is
     what keeps an ordinary computer with an uncollected ``isdc`` from being
     filtered out of this critical section by three-valued logic."""
     (statement,) = statements(MissingLAPSQuery)
     assert "c.haslaps = FALSE" in statement
     assert "c.enabled = TRUE" in statement
-    assert "c.name CONTAINS '.'" in statement
+    assert "c.distinguishedname IS NOT NULL" in statement
 
 
 @pytest.mark.parametrize(

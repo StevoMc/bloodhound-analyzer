@@ -266,9 +266,29 @@ Addresses channel **(a)** recorded earlier. The three critical computer detectio
 renders as a host but fails the gate, hiding a real EOL/stale/no-LAPS host from an attacker who owns
 the Computer object).
 
-**Measured on the live DB (34 computers):** 32 with-dot, 2 dotless — both genuine uningested stubs
-(`os=None`, `lastlogon=-1`); **0 dotless real hosts**; and **15 with-dot computers have no OS**, so
-`operatingsystem IS NOT NULL` is NOT a clean stub discriminator for the queries that need one.
+**Measured on the live DB (34 computers):** 32 with-dot, 2 dotless — ~~both genuine uningested stubs
+(`os=None`, `lastlogon=-1`); **0 dotless real hosts**~~ **[SEE CORRECTION BELOW — this measurement was
+wrong]**; and **15 with-dot computers have no OS**, so `operatingsystem IS NOT NULL` is NOT a clean
+stub discriminator for the queries that need one.
+
+> **CORRECTION OF RECORD (Wave G, 2026-09-05).** The struck claim above is false, and it is what
+> justified accepting the residual below. The two dotless computers are **not stubs**. Re-measured:
+> both carry `distinguishedname`, `samaccountname`, `whencreated`, `pwdlastset`, `objectid`, `domain`
+> and `enabled = TRUE`; only their `name` disagrees with their DN
+> (`ADMINISTRATOR` / `CN=MINER2,…`, `TARGETUSERD2` / `CN=VICTIMCOMPUTERD,…`). They are **real,
+> fully-collected computer accounts with spoofed names** — exactly the shape the attack produces —
+> and the gate was hiding them. `os=None` was never evidence of a stub: **17 of 34** computers have
+> no OS.
+>
+> The second false claim is below: that a per-node "was this actually collected" signal is one
+> "BloodHound does not cleanly expose". It does — **`distinguishedname`**, NULL on **0 of 34** real
+> Computers and on **70 of 70** genuine stub nodes elsewhere in the graph (all Group / ADLocalGroup /
+> User / Domain; **zero carry `:Computer`**, so the dot gate never evaluated one).
+>
+> Also worth recording, because it is the reason the first fix attempt failed: the anchored
+> `c.name ENDS WITH ('.' + c.domain)` is **not** a fix — measured, it excludes the same two records
+> (31/25, identical to the dot gate). Any predicate over the *content* of an attacker-writable field
+> reproduces the same false negative. Superseded by the Wave G entry below.
 
 **Decision (user, workstream C) — split by query:**
 - **`unsupported_os`: CLOSED.** The dot gate was redundant — the query already requires
@@ -277,12 +297,23 @@ the Computer object).
   active EOL host is now caught. Verified: full suite 2720 green; mutation-proofed both directions
   (re-adding the dot fails a test; deleting `operatingsystem IS NOT NULL` fails the discriminator
   tests); a live `bhqc` run stays **214 critical / 279 informational** (0 stubs re-admitted, 0 FP).
-- **`stale_accounts` + `missing_laps`: KEPT — accepted residual.** Their dot gate is load-bearing: both
-  intentionally include no-OS / old-lastlogon nodes, so `operatingsystem IS NOT NULL` would drop 15
-  real hosts and no other non-spoofable discriminator separates a stub from a real stale/no-LAPS host.
-  The dotless/homoglyph evasion there is **documented, not asserted-closed** — it is second-order
-  (attacker already owns the computer object) and theoretical on this data. A future closer would need
-  a per-node "was this actually collected" signal that BloodHound does not cleanly expose.
+- **`stale_accounts` + `missing_laps`: ~~KEPT — accepted residual~~ → CLOSED in Wave G (2026-09-05).**
+  The original reasoning, struck: *"their dot gate is load-bearing … no other non-spoofable
+  discriminator separates a stub from a real stale/no-LAPS host … a future closer would need a
+  per-node 'was this actually collected' signal that BloodHound does not cleanly expose."* The first
+  half is true (`operatingsystem IS NOT NULL` would drop 15 real hosts — that part stands); the
+  conclusion is not. `distinguishedname` is that signal, and both gates are now
+  `AND c.distinguishedname IS NOT NULL`. The evasion was never "theoretical on this data" — the two
+  records it hid were sitting in the reference forest the whole time.
+
+  **DO NOT REGRESS:** neither statement may gate on the *content* of `c.name`. The contract pin
+  parses the WHERE clause into top-level `AND` conjuncts and requires the DN predicate as a positive
+  conjunct with **no `c.name` predicate anywhere** — it bars the whole class
+  (`CONTAINS` / `ENDS WITH` / `STARTS WITH` / `=~`), not one spelling, because the first
+  replacement considered (`ENDS WITH ('.' + c.domain)`) reproduced the bug exactly. A substring
+  assertion is not enough here: two different always-true rewrites
+  (`AND NOT (c.distinguishedname IS NOT NULL)` and `AND (… OR true)`) each kept the substring,
+  neutralised the gate, deleted 60 of 83 findings live, and passed the entire suite.
 
 ## Wave 5 — detection coverage + reporting hygiene (branch wave5-coverage → master)
 
@@ -749,3 +780,44 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   `_MATCH_CAP`, the MemberOf-only contract, the redaction grammar, the census sizes). Where the bound
   is the graph's — the 36 quadratic server-side regexes — the document says so and states the live
   measurement (max property lengths 58/60/460/820) rather than inventing a tool-side promise.
+
+## Wave G — correctness residuals (branch wave-g-residuals → master)
+
+Four previously-declined items. Live: default **285 → 289**, `--heavy` **404 → 408**, **0
+fingerprints lost** on either run, `unsupported_os` unchanged at 0. Suite 4551 → **4609**, 99.76%.
+Round 1 FAILED a blind critic and was rebuilt; both rounds are recorded because the failure is the
+useful part.
+
+- **The homoglyph fold must be a UNION, never applied in place.** `_pattern` treats a non-ASCII
+  letter as a **token boundary** — a deliberate property that already caught
+  `"Windows" + U+0417 + "XP Professional"` (the homoglyph reads as a separator). Folding TR39
+  confusables into the single normalisation destroys it: the character becomes an ASCII letter
+  *inside* the token and the value classifies `None`. Measured on the round-1 build, 7 EOL strings x
+  613 sources x every position: **character INSERTED 0 gained / 15,312 LOST** (the builder's wider
+  32-string corpus: 0 / 83,552). It would have handed an attacker 613 fresh single-character
+  insertion evasions to close a smaller substitution set. `_classify()` now matches the unfolded AND
+  folded forms and takes the stronger tier: **`lost = 0` is structural**, not a lucky corpus.
+  Union measured +1,263 critical on the orchestrator's corpus, +8,532 on the builder's,
+  **0 critical false positives over 295,466 / 676,139 mutated supported strings.**
+- **Pin BOTH arms of the union, and pin gains, not just monotonicity.** The `got >= floor`
+  monotonicity pin cannot see the ESU arm being de-unioned: with
+  `_ESU_MATCH.fullmatch(forms[0])` both sides sink to `None` together, so it holds — and the whole
+  suite stayed green at 4607 while `'Wındows 10 Pro'` silently dropped `info` → `None`. Found by the
+  orchestrator after the critic passed the item. `test_the_confusables_fold_also_strengthens_the_esu_tier`
+  pins the **gain** (172 positions / 156 sources, both bases). Only *substitution* can see this
+  property: an inserted homoglyph never hid an ESU string either.
+- **A Cypher pin that asserts a substring certifies nothing.** See the corrected `f5fc50f` entry
+  above: two always-true rewrites kept the substring, killed 60 of 83 findings, and passed 4586
+  tests. Pins over Cypher must parse structure.
+- **A `finally` guard needs a pin over the universal property, not three instances.** The accrual pin
+  parametrised `ValueError`/`TypeError`/`IndexError`; narrowing the production guard to exactly those
+  three passed all 4586 tests while losing `KeyError`/`RuntimeError` — and `core.py` catches bare
+  `Exception`, so that path is live. Now covers a `BaseException` (`KeyboardInterrupt`) too, which
+  only a `finally` can hold.
+- **`findings.csv` is RFC 4180, and the mechanism is not what it looked like.** Under
+  `QUOTE_MINIMAL` **only `\n`, `\r`, `\r\n` are quoted**; `\v \f \x1c \x1d \x1e U+2028 U+2029` are
+  written **unquoted** and survive because `csv.reader` never treated them as record separators.
+  Exhaustive sweep of all 1,114,112 code points: exactly **10** `str.splitlines()` boundaries exist,
+  `\x85` is deleted by `_ANSI_RE`, leaving **nine code points plus the CRLF pair**. Do not "fix" this
+  by flattening — five pins assert the divergence on purpose. README names `csv.reader` as the
+  sanctioned reader and disowns `grep`/`awk`/`wc -l`.

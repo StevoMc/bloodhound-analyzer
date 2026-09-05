@@ -89,7 +89,7 @@ CORPUS: dict[str, list[list[tuple[Any, ...]]]] = {
     "guest_account": [[("GUEST@CORP.LOCAL", D, True, False)]],
     "krbtgt_password": [[("KRBTGT@CORP.LOCAL", D, OLD)]],
     "laps": [[(U, C, "ReadLAPSPassword", False, False, False, 0, 1, SID_U, SID_C)]],
-    "missing_laps": [[(C, "Windows 10", RECENT, False)]],
+    "missing_laps": [[(C, "Windows 10", RECENT, False, D)]],
     "ou_control": [
         [(U, "SERVERS@CORP.LOCAL", "GenericAll", SID_U, SID_G, False, D, 1, C, ["OU", "Base"])],
     ],
@@ -136,7 +136,8 @@ CORPUS: dict[str, list[list[tuple[Any, ...]]]] = {
     "stale_accounts": [
         [(U, OLD, True, False)],
         [(U2, OLD, True, False)],
-        [(C, OLD, True, False)],
+        # The computer section alone carries the fifth column, ``c.domain``.
+        [(C, OLD, True, False, D)],
     ],
     "stats": [[(1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)], [(1, 1)], [(1,)]],
     "tier_zero_reach": [
@@ -224,6 +225,79 @@ def test_every_finding_names_a_domain_the_corpus_row_actually_carried(name: str)
     _query, findings = _run(name, all_queries()[name])
     for finding in findings:
         assert finding.domain in {D, D2}, f"{name}: {finding.domain!r} on {finding.source!r}"
+
+
+@pytest.mark.parametrize(
+    ("name", "batches"),
+    [
+        ("missing_laps", [[("ADMINISTRATOR", "Windows 10", RECENT, False, "PHANTOM.CORP")]]),
+        (
+            "stale_accounts",
+            [[], [], [("ADMINISTRATOR", OLD, True, False, "PHANTOM.CORP")]],
+        ),
+    ],
+)
+def test_a_computer_whose_name_carries_no_domain_is_attributed_from_the_graph(
+    name: str, batches: list[list[tuple[Any, ...]]]
+) -> None:
+    """The records the DN gate admits are exactly the ones the NAME cannot label.
+
+    Both computer sections used to gate on ``c.name CONTAINS '.'``. Replacing
+    that with ``c.distinguishedname IS NOT NULL`` admits the fully-ingested hosts
+    whose ``name`` was spoofed to a bare label — and a bare label has neither an
+    ``@`` nor a dot, so :func:`queries.base._domain_from_principal` returns
+    nothing and the finding would land as ``(unattributed)``: a new row an
+    operator cannot route. Returning ``c.domain`` and passing it is the other
+    half of that change, and this is the pin. Delete the column, or drop the
+    ``domain=`` argument, and the assertion below reports the marker.
+    """
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.side_effect = list(batches)
+    sink = FindingSink()
+    query = all_queries()[name](connection=connection, sink=sink, query_name=name, severity="low")
+    token = set_active_query(query)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            query.execute()
+    finally:
+        reset_active_query(token)
+    findings = sink.all()
+    assert [f.source for f in findings] == ["ADMINISTRATOR"]
+    assert _domain_from_principal("ADMINISTRATOR") == "", "the premise: the name says nothing"
+    assert findings[0].domain == "PHANTOM.CORP"
+    assert findings[0].domain != UNATTRIBUTED_DOMAIN
+
+
+@pytest.mark.parametrize(
+    ("name", "batches"),
+    [
+        ("missing_laps", [[("WS01.CORP.LOCAL", "Windows 10", RECENT, False, None)]]),
+        ("stale_accounts", [[], [], [("WS01.CORP.LOCAL", OLD, True, False, None)]]),
+    ],
+)
+def test_a_null_graph_domain_falls_back_to_the_name_derivation(
+    name: str, batches: list[list[tuple[Any, ...]]]
+) -> None:
+    """``domain=None``, not ``domain=""``.
+
+    The queries whose domain belongs to somebody OTHER than the source principal
+    (``dcsync``'s replicated domain, ``gpo_control``'s GPO) pass ``""`` on a NULL,
+    so the marker is recorded rather than a cross-domain guess invented from the
+    acting principal. Here the domain IS the source principal's, so a NULL must
+    fall through to the shared name derivation instead — which is what keeps a
+    graph missing the property from churning every existing fingerprint.
+    """
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query.side_effect = list(batches)
+    sink = FindingSink()
+    query = all_queries()[name](connection=connection, sink=sink, query_name=name, severity="low")
+    token = set_active_query(query)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            query.execute()
+    finally:
+        reset_active_query(token)
+    assert [f.domain for f in sink.all()] == [D]
 
 
 def test_the_corpus_produces_no_duplicate_fingerprints() -> None:

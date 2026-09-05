@@ -467,26 +467,95 @@ def test_stale_domain_label_uses_the_last_at_separated_field() -> None:
 # ---------------------------------------------------------------------------
 
 
+def computer_where_conjuncts(statement: str) -> list[str]:
+    """The top-level ``AND``-ed conjuncts of the ``(c:Computer)`` WHERE clause.
+
+    Written as a parse rather than a substring search because a substring search
+    is what let two gate-neutralising mutations through. Splits the LAST WHERE
+    clause — the one that scopes ``c`` in both statements this is used on — on
+    ``AND`` at parenthesis depth 0, then strips one layer of redundant brackets.
+    A conjunct wrapped in ``NOT (...)``, or widened with ``OR``, therefore comes
+    back as a DIFFERENT string and no longer matches the expected predicate.
+    """
+    body = re.split(r"\bWHERE\b", statement, flags=re.IGNORECASE)[-1]
+    body = re.split(r"\bRETURN\b", body, flags=re.IGNORECASE)[0]
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        if depth == 0 and body[index : index + 5].upper() == " AND ":
+            parts.append("".join(current))
+            current = []
+            index += 5
+            continue
+        current.append(char)
+        index += 1
+    parts.append("".join(current))
+    cleaned: list[str] = []
+    for part in parts:
+        text = " ".join(part.split())
+        while text.startswith("(") and text.endswith(")") and _balanced(text[1:-1]):
+            text = " ".join(text[1:-1].split())
+        cleaned.append(text)
+    return cleaned
+
+
+def _balanced(text: str) -> bool:
+    """``True`` when every bracket in ``text`` closes inside it."""
+    depth = 0
+    for char in text:
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
 @pytest.mark.parametrize(
     ("query_cls", "index"),
     [(StaleAccountsQuery, 2), (MissingLAPSQuery, 0)],
     ids=["stale-computers", "missing-laps"],
 )
-def test_computer_sections_keep_the_fqdn_scope_filter(
+def test_computer_sections_gate_on_the_dn_not_on_the_name(
     query_cls: type[BaseQuery], index: int
 ) -> None:
-    """``CONTAINS '.'`` is a scope decision, and ``CONTAINS ''`` is always true.
+    """The completeness gate must read a DC-assigned attribute, never ``c.name``.
 
-    Both statements skip Computer nodes with no FQDN: uningested partial
-    records that are not actionable. Live, the filter drops the same 2 of 33
-    enabled computers from both queries — ``ADMINISTRATOR`` and
-    ``TARGETUSERD2``, each with ``lastlogontimestamp = -1`` and no dot in the
-    name — so dropping the ``'.'`` would add two never-logged-on orphans to a
-    critical-severity section in every report. Nothing else in the suite reads
-    this clause, and ``CONTAINS ''`` matches every string in Cypher.
+    This pin used to assert the opposite — ``c.name CONTAINS '.'`` — on the
+    theory that a dotless Computer is an uningested partial record. Measured on
+    the live forest, that was false in both directions: the 2 dotless Computers
+    are fully ingested and enabled with a DN, a samAccountName and a SID (their
+    ``name`` simply disagrees with their DN — ``ADMINISTRATOR`` for
+    ``CN=MINER2``), while 52 of the 69 genuine stub nodes carry a dot. The gate
+    dropped 2 spoofed-name hosts from two critical sections and excluded almost
+    none of the class it was written for.
+
+    ``name`` is attacker-writable, so no test of its content survives — an
+    anchored ``ENDS WITH ('.' + c.domain)`` measured identically (31/25, the same
+    two records). ``distinguishedname`` is assigned by the DC, is not writable by
+    LDAP modify, and measured NULL on 0 of 34 real Computers and 69 of 69 stubs.
     """
     statement = statements(query_cls)[index]
-    assert "c.name CONTAINS '.'" in statement
+    conjuncts = computer_where_conjuncts(statement)
+    # The gate must be a POSITIVE, TOP-LEVEL conjunct, matched as a parsed
+    # predicate and not as a substring of the statement text. Substring presence
+    # certifies nothing about behaviour: ``AND NOT (c.distinguishedname IS NOT
+    # NULL)`` and ``AND (c.distinguishedname IS NOT NULL OR true)`` both keep the
+    # substring, both neutralise or invert the gate, and both used to pass here —
+    # the first deletes 60 of 83 findings live, the second re-admits everything
+    # the gate exists to exclude. Parsing the conjunct list kills both.
+    assert conjuncts.count("c.distinguishedname IS NOT NULL") == 1, conjuncts
+    # No name-shape test in any costume: the whole predicate class is the bug.
+    for conjunct in conjuncts:
+        assert "c.name" not in conjunct, conjunct
 
 
 # ---------------------------------------------------------------------------
@@ -588,8 +657,11 @@ def test_the_return_arity_parser_reads_a_known_clause() -> None:
 EXPECTED_MIN_COLUMNS: dict[str, list[int]] = {
     "HighPrivilegeChainQuery": [3, 3, 4, 3],  # chain, AdminTo, GenericAll, nested
     "DomainAdminsQuery": [7],
-    "StaleAccountsQuery": [4, 4, 4],  # DA, SPN, computer
-    "MissingLAPSQuery": [4],
+    # The computer sections carry a fifth column, ``c.domain``: their gate now
+    # admits records whose spoofed ``name`` carries no domain, which the shared
+    # name-derivation would file under ``(unattributed)``.
+    "StaleAccountsQuery": [4, 4, 5],  # DA, SPN, computer
+    "MissingLAPSQuery": [5],
     "KrbtgtPasswordQuery": [3],
     "UnconstrainedDelegationQuery": [4, 4, 4, 6],  # users, DCs, non-DCs, CoerceToTGT
     "ADCSEscalationQuery": [12],

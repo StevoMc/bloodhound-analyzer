@@ -45,8 +45,25 @@ class MissingLAPSQuery(BaseQuery):
     def execute(self) -> None:
         cutoff = int((datetime.now() - timedelta(days=self.ACTIVE_DAYS)).timestamp())
 
-        # Skip uningested partial records (no FQDN) and tombstoned/sentinel
-        # lastlogontimestamps to keep noise out of multi-domain datasets.
+        # Skip records too incomplete to act on, keyed on ``distinguishedname``
+        # — a DC-assigned attribute — and NOT on the shape of ``c.name``. Same
+        # ruling, same measurements and same reasoning as the stale-Computer
+        # section of ``stale_accounts.py``, which documents them in full: the old
+        # ``c.name CONTAINS '.'`` gate dropped 2 fully-ingested, spoofed-name
+        # Computers on the live forest, and the stub class it named is not a
+        # ``:Computer`` class at all there (0 of the 70 DN-less nodes carry the
+        # label), so it never excluded one. ``name`` is attacker-writable and a
+        # DN is not. Measured live: NULL DN on 0 of 34 Computers, on 70 of 70
+        # DN-less nodes by definition. ``c.enabled = TRUE`` and ``c.haslaps =
+        # FALSE`` below are two further independent signals — kept, not swapped.
+        #
+        # ``c.domain`` is returned so the two records this gate admits can be
+        # attributed: both have a spoofed, dot-less ``name``, so the shared
+        # name-derivation in ``BaseQuery.record`` would file them under
+        # ``(unattributed)``. Measured on the live forest: the derived domain and
+        # the authoritative ``c.domain`` agree on 32 of 34 Computers and the only
+        # two that differ are exactly those records, so no existing finding's
+        # identity moves.
         # Domain Controllers and RODCs are collected first (membership of the
         # RID-516/521 groups) and excluded: LAPS never manages a DC's local
         # admin, so a DC without LAPS is expected, not a finding. Same
@@ -58,19 +75,20 @@ class MissingLAPSQuery(BaseQuery):
         MATCH (c:Computer{self.domain_filter})
         WHERE c.haslaps = FALSE
         AND c.enabled = TRUE
-        AND c.name CONTAINS '.'
+        AND c.distinguishedname IS NOT NULL
         AND NOT (c IN exclude OR {_IS_DC})
         RETURN c.name,
                c.operatingsystem,
                c.lastlogontimestamp,
-               c.owned
+               c.owned,
+               c.domain
         ORDER BY c.lastlogontimestamp DESC
         """
         results = self.run_query(query)
 
         def handler(row: Row) -> None:
             # Positional reads, never row[:n]: py2neo Record slicing raises TypeError.
-            name, os_name, lastlogon, owned = row[0], row[1], row[2], row[3]
+            name, os_name, lastlogon, owned, domain = (row[0], row[1], row[2], row[3], row[4])
             if name is None:
                 return
             # 0 for anything the shared normaliser rejects (NULL, sentinels,
@@ -87,6 +105,12 @@ class MissingLAPSQuery(BaseQuery):
             print_critical(
                 "Missing LAPS",
                 source=name,
+                # The node's own domain when the graph has one; ``None`` (derive
+                # from the name) when it does not — NOT the ``""`` the queries
+                # whose domain is somebody *else's* pass, because here the
+                # domain IS the source principal's and the derivation is the
+                # same fact from a weaker source.
+                domain=str(domain) if domain else None,
                 flags=flags or None,
                 severity="low",
             )
@@ -94,7 +118,7 @@ class MissingLAPSQuery(BaseQuery):
         self.process_rows(
             results,
             handler,
-            min_columns=4,
+            min_columns=5,
             on_empty="All enabled computers have LAPS deployed",
             context="missing-LAPS row",
         )

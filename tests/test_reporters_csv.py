@@ -320,6 +320,138 @@ def test_csv_value_with_unicode_line_separators_roundtrips(tmp_path: Path, sep: 
     assert len((tmp_path / "findings.csv").read_text(encoding="utf-8").splitlines()) > 2
 
 
+#: Every form ``str.splitlines()`` treats as a line boundary EXCEPT U+0085, which
+#: ``utils.reporters.base._ANSI_RE`` deletes as a C1 control before any reporter
+#: sees it (pinned separately below). ``str.splitlines()`` recognises exactly ten
+#: boundaries — swept exhaustively over all 1,114,112 code points — of which
+#: U+0085 is stripped, leaving NINE single code points plus the ``\r\n`` PAIR:
+#: ten forms, not ten code points. Swept as a set rather than sampled: the
+#: previous pins covered four of them, and CR, FS, GS and RS were never asserted.
+CSV_SURVIVING_LINE_BOUNDARIES = (
+    "\n",
+    "\r",
+    "\r\n",
+    "\x0b",
+    "\x0c",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\u2028",
+    "\u2029",
+)
+
+
+def test_the_line_boundary_corpus_is_complete_and_not_a_sample() -> None:
+    """The completeness claim above, derived rather than asserted.
+
+    A corpus that is "the ones we thought of" proves nothing about the ones we
+    did not: the pins this replaces covered four of ten. Sweeps ALL 1,114,112
+    code points for ``str.splitlines()`` boundaries — the property every
+    line-oriented consumer of these files rests on — subtracts the ones
+    ``_ANSI_RE`` deletes before a reporter can see them, and requires the result
+    to be exactly the corpus, with the ``\r\n`` pair added by hand because it is
+    a form and not a code point.
+    """
+    from utils.reporters.base import _ANSI_RE
+
+    boundaries = {
+        chr(codepoint)
+        for codepoint in range(0x110000)
+        if len(f"a{chr(codepoint)}b".splitlines()) > 1
+    }
+    assert len(boundaries) == 10, sorted(hex(ord(c)) for c in boundaries)
+    stripped = {c for c in boundaries if _ANSI_RE.sub("", c) == ""}
+    assert stripped == {"\x85"}, sorted(hex(ord(c)) for c in stripped)
+    assert (boundaries - stripped) | {"\r\n"} == set(CSV_SURVIVING_LINE_BOUNDARIES)
+    assert len(CSV_SURVIVING_LINE_BOUNDARIES) == 10  # 9 code points + the CRLF pair
+
+
+@pytest.mark.parametrize("sep", CSV_SURVIVING_LINE_BOUNDARIES, ids=lambda s: repr(s))
+def test_a_line_boundary_in_a_hostile_field_never_breaks_out_of_that_field(
+    tmp_path: Path, sep: str
+):
+    """The hostile-input pin for the divergence ``findings.csv`` deliberately
+    keeps: the field survives, and no boundary forges a record.
+
+    TWO different mechanisms do that work, and only three of the ten forms use
+    the one people assume. Measured, ``QUOTE_MINIMAL`` quotes the field for
+    ``\n``, ``\r`` and ``\r\n`` — those ARE record separators to the csv module,
+    so RFC 4180 quoting is what contains them. The other seven (VT, FF, FS, GS,
+    RS, U+2028, U+2029) are written UNQUOTED and survive for a different reason
+    entirely: the csv module does not treat them as record separators at all, so
+    there is nothing to contain. ``str.splitlines()`` does treat them as
+    boundaries, which is the whole divergence. Both halves are asserted below.
+
+    ``operatingsystem``, ``description`` and an object ``name`` are all writable
+    by the principal they describe, so every one of these forms is a value an
+    attacker chooses. Put one in four columns of the same finding and the file
+    grows physical lines — that is expected and correct — but ``csv.reader`` must
+    still return exactly one data record, with the full column count, and each
+    field byte-identical to what was written.
+
+    Flattening them here would be the wrong fix: it destroys evidence a JSON
+    consumer keeps, and five existing pins assert the RFC 4180 property on
+    purpose. The right guard is this one — prove the break cannot forge a record
+    — plus the README note naming ``csv.reader`` as the sanctioned reader.
+    """
+    from utils.reporters.csv_reporter import _FINDING_HEADER
+
+    finding = Finding(
+        query="q",
+        severity="info",
+        title=f"t1{sep}t2",
+        source=f"s1{sep}s2",
+        target=f"g1{sep}g2",
+        detail=f"d1{sep}d2",
+    )
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+
+    text = (tmp_path / "findings.csv").read_text(encoding="utf-8")
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert len(rows) == 2, "csv.reader must see exactly one data record"
+    assert [len(row) for row in rows] == [len(_FINDING_HEADER)] * 2
+    assert rows[1][2] == f"t1{sep}t2"
+    assert rows[1][3] == f"s1{sep}s2"
+    assert rows[1][4] == f"g1{sep}g2"
+    assert rows[1][7] == f"d1{sep}d2"
+    # The deliberate half of the contract: a line-oriented reader sees more lines
+    # than there are records, which is exactly why one is unsupported here.
+    assert len(text.splitlines()) > len(rows)
+    # ...and the mechanism the docstring names, asserted rather than asserted
+    # about. Only the three the csv module itself calls record separators are
+    # quoted; the other seven ride through unquoted because csv never treated
+    # them as boundaries in the first place.
+    # Read as bytes: ``read_text`` applies universal newlines and would rewrite
+    # the CR forms before they could be inspected.
+    raw = (tmp_path / "findings.csv").read_bytes().decode("utf-8")
+    assert (f'"t1{sep}t2"' in raw) is (sep in {"\n", "\r", "\r\n"}), repr(sep)
+    assert (f"t1{sep}t2" in raw) is True, repr(sep)
+
+
+@pytest.mark.parametrize("sep", CSV_SURVIVING_LINE_BOUNDARIES, ids=lambda s: repr(s))
+def test_a_forged_record_smuggled_behind_a_line_boundary_is_still_one_field(
+    tmp_path: Path, sep: str
+):
+    """The attack the pin above exists to refuse, written out in full.
+
+    A ``name`` of ``ok<break>critical,domain_admins,FORGED,...`` is an attempt to
+    append a second, invented finding to ``findings.csv`` — one that would read as
+    a critical result nobody detected. Under ``csv.reader`` the whole payload
+    stays one quoted field of the real record: still 2 records, still no critical
+    row, and the forged text is recoverable in full as evidence rather than
+    silently rewritten.
+    """
+    forged = f"ok{sep}critical,domain_admins,FORGED,EVIL@CORP,,,,,,,,"
+    finding = Finding(query="q", severity="info", title="real", source=forged)
+    CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+
+    rows = _read_csv(tmp_path / "findings.csv")
+    assert len(rows) == 2
+    assert rows[1][0] == "info"
+    assert rows[1][3] == forged
+    assert not any(row[0] == "critical" for row in rows[1:])
+
+
 def test_csv_nel_is_stripped_as_a_c1_control(tmp_path: Path):
     """U+0085 also splits under ``splitlines()`` but it is a C1 line control,
     so the ANSI guard removes it rather than round-tripping it."""
