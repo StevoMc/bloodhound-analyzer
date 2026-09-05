@@ -176,6 +176,9 @@ _REFUSED: Mapping[str, str] = {
     "output_all": "-oA rewrites --report and --output-dir; set those instead",
     "config": "a config file cannot choose the config file",
     "format": "the legacy --format flag is deprecated",
+    "exploit_commands": "whether a deliverable carries ready-to-run attacks "
+    "against the directory it audits is a per-engagement decision, not a "
+    "repository default a committed file makes on every future run's behalf",
 }
 
 # ``[profile.<name>]`` sub-tables are not settings; they are alternatives.

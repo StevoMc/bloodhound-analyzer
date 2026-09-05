@@ -1096,3 +1096,98 @@ size — a larger forest of the same shape would not change it. `BLOCKED` (ESC2/
 Tier-0-source saturation and `Enroll` domination, which are structural to how AD CS grants
 enrollment; but a production forest with genuinely delegated non-Tier-0 template enrollment could
 in principle move ESC15. **Re-measure before assuming these travel.**
+
+## Wave K — `--exploit-commands`: do not regress
+
+Five rounds; full record in `.gauntlet/rounds/wave-k-commands-critic.md`. The feature emits shell
+commands built out of **attacker-controlled AD names** into a client deliverable, so every pin below
+is load-bearing rather than stylistic.
+
+- **`repr` re-quotes, and that is why `"` and `\` are refused operands.** `utils/reporters/txt_reporter.py`
+  renders a list-valued `extra` with `str()`, i.e. `repr()`, and `repr` picks its delimiter from the
+  content: a string holding both `'` and `"` comes out in `'` quotes with every inner `'` rewritten
+  to `\'`, which POSIX `sh` reads as a **literal quote character**, not a quote opener. Every command
+  carries `'` from its own template, so an operand holding `"` escaped its quoted region entirely and
+  `$(…)` ran — reproduced with a canary. Refusing both makes `repr(command)` provably
+  `'"' + command + '"'`. Measured cost: **0 of 2,097** live `name`/`samaccountname`/`displayname`/
+  `distinguishedname`/`objectid` values over User, Group, Computer, Domain, CertTemplate,
+  EnterpriseCA, OU and GPO carry either, and AD forbids both in a sAMAccountName outright.
+  Do not "simplify" `_REQUOTING` away because the characters look harmless inside quotes — the
+  reader that objects is the **report file**, not the shell.
+- **The operand allow-list is six rules, and exactly ONE of them is about the shell.** `_SINGLE_QUOTE`
+  is that one: a POSIX single-quoted string has exactly one character that can end it, so the other
+  148,995 admitted code points are inert inside one. The other five each answer a **different
+  reader** — `_FLAG_LEAD` the tool that receives the argument, `_REQUOTING` the report file,
+  `isprintable` the screen the operator reads, `not value` and `_MAX_OPERAND` a readable command at
+  all. Both documents once had this wrong in opposite directions ("four are about the shell" in the
+  docstring, "two of the six are not" — the same four — in the README) with nothing looking at
+  either. The count and the classification are now **derived from `_acceptable`'s own AST** and held
+  against **both** the module docstring and the README. Adding a rule moves the sentence in both or
+  fails. The two slot narrowings (`_domain` by `DOMAIN_FILTER_RE`, `_account` by `_TARGET_FIELDS`)
+  are **not** a seventh rule and must not be counted as one.
+- **`isprintable()` is load-bearing and must not become a character class.** The rule it replaced
+  (`^[A-Za-z0-9][A-Za-z0-9._$@-]{0,252}$`) passed **1,084 of 1,419 (76.4%)** live values and refused
+  **168 of 243 group names — 167 of them for a SPACE**: `PRINT OPERATORS@…`, `ACCOUNT OPERATORS@…`,
+  exactly the principals a command is about. `isprintable` passes **1,419/1,419** and still refuses
+  the whole hostile corpus, because the control/bidi/line-boundary/surrogate sweep is done by the
+  Unicode database (Cc, Cf, Cs, Co, Cn, Zl, Zp, every Zs but U+0020) rather than by a list somebody
+  eyeballed.
+- **Realm provenance: the realm slot is derived from the ACCOUNT'S OWN NAME, never from
+  `Finding.domain`.** `Finding.domain` is derived from the source for most detections but is *set* by
+  `dcsync` to `u.name`, the **replicated** domain, while `source` is `n1.name`, the acting principal.
+  Pairing them emitted `source=DU@WRAITH.CORP`, `domain=PHANTOM.CORP` ->
+  `'PHANTOM.CORP/DU:ACCOUNT_PASSWORD@DC_HOST'` — an account authenticating into a realm it does not
+  belong to. A disagreement now refuses the **whole** emission. No test caught this because the
+  fixture corpus is single-realm: all twelve `domain=` literals were `CORP.LOCAL`. **A single-realm
+  fixture corpus cannot see a cross-realm defect** — that generalises past this wave.
+- **The content pin.** Nothing checked what a command *said* until round 5: five independent
+  one-token edits to live template text (`-format hashcat`->`john`, a suffixed tool name, a suffixed
+  attribute name, `krbtgt`->`KRBTGT`, a changed ntds prefix) each passed the whole 5,450-test suite,
+  each verified present in rendered output first. `_EXPECTED_COMMANDS` is the whole rendered string
+  per catalogue entry, **written out as literals** — nothing in it may be built from the module's own
+  constants, or a token nobody meant to change can change silently. Its coverage is pinned in both
+  directions plus arity.
+- **The emitted `argv[0]` assumes the Kali/Debian package layout** — `impacket-scripts` installs
+  `/usr/bin/impacket-<Example>` wrappers and the `bloodyad` deb exposes **only** the lowercase name
+  (`/usr/bin/bloodyAD` does not exist). impacket's own egg-info declares **no** `entry_points.txt`,
+  so no single spelling covers both layouts. The four spellings shipped before round 4
+  (`GetNPUsers.py`, `GetUserSPNs.py`, `secretsdump.py`, `bloodyAD`) are all `command not found` on a
+  stock Kali; every **argument** was already valid, the defect was `argv[0]` alone on 6 of 6 commands.
+  **Do not resolve the name at render time** — report content would depend on the writing machine's
+  `PATH`, two operators would get different `report.json` from one graph, and `--baseline` would
+  compare across the difference.
+- **Yield on the reference forest: 11 commands across 4 queries, 10 findings** (`asrep_roast` 1,
+  `dcsync` 2, `spn_privileges` 2, `read_gmsa_password` 6), identical under `--heavy`. A silent drop
+  to zero is the failure mode a "no crash" check cannot see. With the flag **off** the string
+  `exploit_commands` appears **0 times** in `report.json`, and the whole report tree is
+  byte-identical to `e518f2c` after blanking wall-clock fields only.
+- **The two anti-blindness controls were tautologies — do not rewrite them back.**
+  `test_the_ast_pins_would_actually_notice_the_constructs_they_forbid` re-walked its own hostile AST
+  with its own `isinstance` checks (which proves the `ast` module works) and
+  `test_the_quote_parity_check_would_notice_an_unquoted_slot` re-implemented the parity arithmetic
+  inline. Measured on the round-4 tree: neutering `_assert_no_f_string`,
+  `_assert_one_interpolation_inside_fill` or `_assert_slots_are_quoted` with `assert True` left
+  **`real=PASS ctrl=PASS`** in all three cases. Both now doctor the **input** and call the real
+  function, so neutering it breaks the control too. **A control that re-implements the check it
+  guards cannot notice that check being neutered** — that is the general lesson, and
+  `queries/remediation.py`'s self-check still has the re-implementing shape.
+- **Equivalent mutant, do not write a test for it:** deleting `not value` from `_acceptable`.
+  `_operand("")` returns `""` either way (falsy, so the `and` short-circuits identically),
+  `_domain("")` is refused independently by `DOMAIN_FILTER_RE`'s `+`, and `_renderable` refuses on
+  falsiness before a template is filled. No input can fail such a test.
+- **Placeholder prefix-freeness is a property of the SET.** `OPERATOR` beside `OPERATOR_PASSWORD`
+  broke the documented bulk substitution with certainty: `sed 's/OPERATOR/steve/g'` gives
+  `-u steve -p steve_PASSWORD`, a *syntactically valid* password, so the command runs and fails auth
+  against a client's DC — failed-auth events in their logs and plausibly a lockout of the operator's
+  own account mid-engagement. Not fixed by documenting a substitution order.
+- **`report.json`, `findings.csv` and `report.txt` are paste sources; `report.md`, `report.html` and
+  `report.sarif` are not**, and that classification is **read out of the README's own table rows**,
+  not restated in Python. Round 3 restated it, and any of the three display-only rows could then be
+  promoted back to "paste source" with the suite green — four surviving mutations, in the direction
+  that re-opens the hole rounds 2 and 3 closed.
+- **Truncating the `report.txt` `extra` cell at any cap in [230, 583] survived the whole suite** while
+  cutting real commands apart — at cap 300 the gMSA line ended `…hop_target_objec}`, malformed but
+  `}`-terminated so it reads complete; at cap 550 the cut landed inside the SID operand, leaving a
+  runnable-looking command naming a **different object**. The fixtures now outrun the forest's
+  longest command cell (584). This closes the window and **cannot close the class**: the `extra` cell
+  has no length bound at all.

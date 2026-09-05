@@ -725,6 +725,22 @@ class RunMeta:
     # ``properties.attempted`` is the one that does — had to read a rule with no
     # results as "never looked at" for a query that had in fact just run.
     attempted: tuple[str, ...] = ()
+    # Wave K. Whether ``--exploit-commands`` armed this run.
+    #
+    # A client-facing artifact could carry ten ready-to-run attacks against the
+    # client's own directory and say nothing anywhere about the run having been
+    # armed; the Run-metadata block listed eleven facts, none of them this one.
+    # It is also the machine-detectable half of the plugin question: this field
+    # is set by ``main``/``api``, never by a query, so "the flag was off and yet
+    # findings carry commands" is now a contradiction a consumer can *see*
+    # rather than a promise.
+    #
+    # Serialised and rendered ONLY when True — see ``as_dict`` and
+    # ``utils/reporters/md_reporter.py``. An unarmed run's report has to stay
+    # byte-for-byte what it was before this field existed, which is the whole
+    # premise of an opt-in flag, so "off" is spelled as the absence of the row
+    # rather than as a row saying "off".
+    exploit_commands: bool = False
 
     @property
     def tier0_sids_truncated(self) -> bool:
@@ -752,6 +768,10 @@ class RunMeta:
         return self.domain_filter_state in _SCOPE_IN_SCOPE
 
     def as_dict(self) -> dict[str, object]:
+        # ``exploit_commands`` is appended only when it is True: an unarmed run
+        # must serialise exactly as it did before the flag existed. See the
+        # field's own note.
+        armed: dict[str, object] = {"exploit_commands": True} if self.exploit_commands else {}
         return {
             "schema_version": self.schema_version,
             "tool_version": self.tool_version,
@@ -790,6 +810,7 @@ class RunMeta:
             "plugins": list(self.plugins),
             "population": dict(self.population),
             "attempted": list(self.attempted),
+            **armed,
         }
 
 

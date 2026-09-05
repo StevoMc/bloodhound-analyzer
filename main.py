@@ -186,6 +186,10 @@ _USER_INPUT_META_FIELDS = frozenset(
         # could be mistaken for.
         "tier0_sids",
         "owned_sids",
+        # A bool the operator set with a flag. Classified on provenance like
+        # ``heavy`` and ``fail_on_new``; the by-value scrub below rewrites
+        # strings only, so it is untouched either way.
+        "exploit_commands",
     }
 )
 # User input whose credential is removed *structurally* at construction —
@@ -311,6 +315,7 @@ def _build_run_meta(
         row_cap=getattr(args, "row_cap", None),
         config=_config_record(args),
         plugins=tuple(_strip_secrets(str(p), secrets) for p in plugins),
+        exploit_commands=bool(getattr(args, "exploit_commands", False)),
     )
     return _encodable_meta(_redact_meta(meta, secrets))
 
@@ -704,6 +709,7 @@ def _run_analysis_within(
             tier0_sids=overrides.tier0.sids,
             owned_sids=overrides.owned.sids,
             row_cap=getattr(args, "row_cap", None),
+            exploit_commands=bool(getattr(args, "exploit_commands", False)),
         )
         _announce_overrides(overrides)
 

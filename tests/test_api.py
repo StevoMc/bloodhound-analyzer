@@ -9,6 +9,7 @@ the version number is a promise about.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import io
 import logging
 import sys
@@ -293,3 +294,131 @@ def test_the_connection_is_closed_when_the_analyzer_constructor_raises(fake_conn
     with pytest.raises(ValueError):
         api.analyze(password="pw", bolt_url="bolt://x", domain="not a domain!")
     assert fake_connection.close.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# The one knob that decides what the deliverable contains
+# ---------------------------------------------------------------------------
+
+
+def _analyzer_from(monkeypatch, **kwargs) -> core.BloodHoundAnalyzer:
+    """Run ``analyze`` over the *real* ``BloodHoundAnalyzer`` and hand it back.
+
+    A ``MagicMock`` analyzer would swallow ``core.py`` and answer whatever was
+    asked of it; this wraps the production class instead, so what the assertions
+    read is the object ``analyze`` actually built.
+    """
+    built: list[core.BloodHoundAnalyzer] = []
+    real = core.BloodHoundAnalyzer
+
+    def _capture(**constructed_with: object) -> core.BloodHoundAnalyzer:
+        analyzer = real(**constructed_with)  # type: ignore[arg-type]
+        built.append(analyzer)
+        return analyzer
+
+    monkeypatch.setattr(api, "BloodHoundAnalyzer", _capture)
+    api.analyze(password="pw", bolt_url="bolt://x", **kwargs)
+    assert len(built) == 1
+    return built[0]
+
+
+def test_exploit_commands_reaches_every_query_only_when_the_caller_asks(
+    fake_connection, monkeypatch
+):
+    """``--exploit-commands``' library spelling, both directions.
+
+    Until this test, ``analyze`` never mentioned ``exploit_commands`` at all: it
+    was the one ``BloodHoundAnalyzer`` keyword the library did not forward, so a
+    caller could neither ask for the feature nor be sure it was off — whether
+    the returned summary carried ready-to-run attacks was decided by a
+    constructor default no test exercised. Flipping that default to ``True``
+    passed the entire suite and armed this call path with nothing to say so.
+
+    Every query, not one of them: ``core`` builds them in a comprehension, and
+    "it reached the query we probed" is not the claim.
+    """
+    off = _analyzer_from(monkeypatch)
+    assert {q.exploit_commands for q in off.queries.values()} == {False}
+
+    on = _analyzer_from(monkeypatch, exploit_commands=True)
+    assert {q.exploit_commands for q in on.queries.values()} == {True}
+
+
+#: The one ``BloodHoundAnalyzer`` keyword ``analyze`` deliberately withholds,
+#: and why. ``debug`` echoes untruncated Cypher on *stderr*; a library caller
+#: reaches the same diagnostic by setting the root logger's level, which this
+#: module's docstring already tells them. Named here so withholding it stays a
+#: decision on the record rather than an omission nobody re-checks.
+_DELIBERATELY_NOT_FORWARDED = {"debug"}
+
+
+def test_analyze_forwards_every_analyzer_keyword_it_does_not_withhold_on_purpose(
+    fake_connection, monkeypatch
+):
+    """What ``analyze`` hands the constructor, measured — not two signatures
+    compared.
+
+    ``exploit_commands`` was unforwarded for a whole wave, which left the
+    feature unreachable from a library caller and armable by a one-character
+    change to a constructor default; ``api.py`` then claimed it had been *the
+    only* such keyword, and ``debug`` had never been forwarded either. Second
+    wave running in which an unforwarded keyword mattered, so it is a pin now.
+
+    It reads the CALL and not the two signatures on purpose: ``domain_filter``
+    is forwarded under the name ``domain``, so a name-based check reports it as
+    a gap and is simply wrong. A keyword added to ``BloodHoundAnalyzer`` and
+    not to ``analyze`` fails here until someone puts it in one list or the
+    other.
+    """
+    seen: set[str] = set()
+    real = core.BloodHoundAnalyzer
+
+    def _capture(**constructed_with: object) -> core.BloodHoundAnalyzer:
+        seen.update(constructed_with)
+        return real(**constructed_with)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(api, "BloodHoundAnalyzer", _capture)
+    api.analyze(password="pw", bolt_url="bolt://x")
+
+    accepted = set(inspect.signature(core.BloodHoundAnalyzer.__init__).parameters) - {"self"}
+    assert seen, "the constructor was never called - the capture missed it"
+    assert seen <= accepted, sorted(seen - accepted)
+    assert accepted - seen == _DELIBERATELY_NOT_FORWARDED, sorted(accepted - seen)
+
+
+def test_an_armed_library_run_records_that_it_was_armed(fake_connection, monkeypatch):
+    """A CLI report keeps ``--exploit-commands`` in the recorded command line.
+    A library report recorded nothing at all, so a deliverable carrying attacks
+    had no in-band record of how it was asked for.
+
+    The marker is still a fixed string and still never ``sys.argv`` — the host's
+    command line is set here to prove it — and the UNARMED spelling is
+    byte-for-byte the one this module has always recorded, so a report produced
+    without the flag is unchanged.
+    """
+    monkeypatch.setattr(sys, "argv", ["gunicorn", "--api-key", "hunter2-not-bhqc-s"])
+
+    off = api.analyze(password="pw", bolt_url="bolt://x")
+    assert off.meta is not None
+    assert off.meta.argv == ("bhqc.api.analyze()",)
+
+    on = api.analyze(password="pw", bolt_url="bolt://x", exploit_commands=True)
+    assert on.meta is not None
+    assert on.meta.argv == ("bhqc.api.analyze(exploit_commands=True)",)
+    assert "hunter2-not-bhqc-s" not in repr(on.meta.as_dict())
+
+
+def test_analyze_refuses_a_non_bool_exploit_commands(fake_connection):
+    """The library surface this wave opened, held to the same standard as every
+    other ``analyze`` keyword.
+
+    ``domain``, ``only``, ``skip``, ``limit`` and ``row_cap`` all raise
+    ``ValueError`` on a malformed value; ``exploit_commands`` truthy-coerced,
+    so ``analyze(exploit_commands="false")`` returned a summary carrying
+    ready-to-run attacks. The enforcement lives in ``BaseQuery`` beside the
+    others, which is why it reaches this call path without ``api`` growing a
+    second copy of it.
+    """
+    for value in ("false", "off", 1, None, ["x"]):
+        with pytest.raises(ValueError, match="exploit_commands must be a bool"):
+            api.analyze(password="pw", bolt_url="bolt://x", exploit_commands=value)  # type: ignore[arg-type]

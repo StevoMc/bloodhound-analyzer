@@ -360,6 +360,259 @@ needed routing to a domain owner. Every finding now carries one:
   never as an empty cell. A blank reads as "no domain"; the truth is "not
   attributable", and the two are different answers.
 
+### Exploit commands (`--exploit-commands`)
+
+`--exploit-commands` attaches the catalogued tool invocation to each finding
+that has one, in the finding's `extra` under the key `exploit_commands` (a list
+of strings — a detection may carry more than one). It is **off by default and
+never implied**: a report handed to a client's blue team carrying ready-to-run
+attacks against their own directory is a different artifact from an audit
+report, and which of the two to produce is your call, not the tool's. Without
+the flag every report bhqc writes is byte-identical to one produced before the
+flag existed — the key is *absent*, not empty.
+
+`record()` drops any caller-supplied value under that key before deciding
+whether to render one, so `extra.exploit_commands` means "bhqc rendered this,
+from operands that cleared the allow-list below" and nothing else. Read that as
+a **paste-contract guarantee, not a security control** — the distinction is the
+honest one. An out-of-tree `--plugins` query is arbitrary code running as you;
+it could `os.system()` directly, and it can put the same string into `detail`
+or any other `extra` key, so nothing here stops an attacker who is already
+running your code. What it does stop is a real and narrower thing: a forged
+value would not have passed the allow-list, so `report.txt` — which this README
+names as a paste source *on the strength of that allow-list* — and
+`report.json` would disagree about what the command is.
+
+A run that is armed says so in its own metadata: `meta.exploit_commands` is
+`true` in `report.json` and the Markdown Run-metadata block gains an **Exploit
+commands** row. An unarmed run has neither — "off" is the absence of the row,
+never a row saying "off", because an unarmed report has to stay byte-identical.
+Since that field is set by the CLI and the library rather than by any query,
+"the flag was off and yet findings carry commands" is a contradiction a
+consumer can detect.
+
+It is refused as a config-file key for the same reason `--plugins` is: a
+committed file must not make that decision on every future run's behalf. The
+library spelling is `analyze(exploit_commands=True)` — off there too, forwarded
+explicitly rather than inherited from a constructor default (so a host program
+that never names it cannot be handed attacks by a one-character change
+somewhere else), and validated rather than coerced: `exploit_commands="false"`
+is a `ValueError`, not an armed run, because every string spelling of "no" is
+truthy and the failure direction of a coercion here is *toward* attaching
+attacks. An armed library run also records itself the way an armed CLI run
+does: a CLI report keeps `--exploit-commands` in `meta.argv`, and a library
+report's `meta.argv` marker becomes `bhqc.api.analyze(exploit_commands=True)`.
+An unarmed one is unchanged, marker included.
+
+```sh
+bhqc -b bolt://neo4j:7687 -u neo4j -p "$PW" --exploit-commands -r json,txt
+```
+
+**The commands are for POSIX `sh` / `bash` / `zsh`, and only those.** No
+PowerShell and no `cmd.exe` line is emitted, and that is a refusal rather than a
+gap: PowerShell doubles a literal `'` inside a single-quoted string and
+`cmd.exe` expands `%VAR%` inside one, so a single string cannot be
+simultaneously safe in all three and a "portable" spelling would be safe in
+none.
+
+**bhqc never runs any of them.** They are text in a report. Authorisation for
+anything you paste into a shell is yours, and the scope of an engagement is not
+something a graph can tell you.
+
+**What they do to your own machine if you do run them.** That is a separate
+question from consent, and the answer is not "nothing":
+
+* the `dcsync` NTDS line writes **three** files off its `-outputfile` prefix —
+  `<prefix>.ntds` (every account's NTLM hashes), `<prefix>.ntds.kerberos` (the
+  Kerberos keys) and `<prefix>.ntds.cleartext` (reversibly-encrypted passwords)
+  — created relative to your **current directory** and, under a default umask,
+  **world-readable** (measured: mode `0664`). They are opened `'w+'`, so a
+  second run in the same directory silently overwrites the first; with a
+  `.resume` file present the mode becomes `'a+'` and two engagements'
+  credentials interleave in one file. The prefix is therefore scoped by the
+  domain (`'<domain>-ntds'`) rather than the bare `ntds` it used to be — change
+  it to something engagement-specific and run it from a directory you control.
+* the other four print credential material to **stdout**, which means your
+  shell history, any `tmux` logging, and any `script`/asciinema capture of the
+  session. Treat the transcript as loot.
+
+Every value read off the graph — a sAMAccountName, a domain, an objectid — is
+wrapped in POSIX single quotes *in the template itself*, so there is no quoting
+code to get wrong, and it must clear an allow-list before it is emitted at all —
+six rules: non-empty, at most 253 characters, `str.isprintable()`, no `'`,
+no `"` or `\`, and no leading `-`. `isprintable()` is the load-bearing rule and
+it is trustworthy because it is not a hand-written character list: the Unicode
+database, not this project, decides that C0/C1 controls, format characters (the
+RTL override `U+202E`, the zero-width joiners), surrogates, `U+2028`/`U+2029`
+and every space character except plain `U+0020` are out.
+
+Only **one of the six is about the shell**: the refusal of `'`. A POSIX
+single-quoted string has exactly one character that can end it, so the other
+148,995 admitted code points are inert inside one. The remaining five each
+answer a different reader:
+
+* a **leading `-`** — the tool that receives the argument. `-oProxyCommand=x`
+  is a *flag* however perfectly it is quoted: argument injection, not shell
+  injection, and quoting cannot cover it.
+* **`"` and `\`** — the report file you copy out of, which reads for different
+  metacharacters than the shell does. `report.txt` renders a list-valued
+  `extra` through `repr`, and `repr` chooses its delimiter from the content;
+  the `report.txt` paragraph after the table below works through what that did
+  before the two were refused.
+* **`str.isprintable()`** — the screen the operator reads before pasting. A
+  bidi override, a C0 control or a line separator is inert inside the quotes
+  and still changes what a human sees. It is also what makes the previous
+  bullet hold end to end, and the direction of that argument matters: CPython's
+  `repr` escapes a character *exactly* when `isprintable()` refuses it, with
+  **one** exception over all 1,114,112 code points — `U+005C`, which `repr`
+  escapes and `isprintable()` admits. That single disagreement is precisely the
+  character the bullet above refuses, so over the *admitted* set the two agree
+  everywhere, which is why `report.txt` can be a paste source at all. (An
+  earlier revision claimed zero disagreements over the whole space. That was
+  the claim inverted, and it credited `isprintable()` with a guarantee the
+  `"`/`\` refusal was actually providing.)
+* **non-empty** and **at most 253 characters** — a readable command at all. An
+  empty operand renders a command about nobody, and a 5,000-character token is
+  not something you can check before running it.
+
+Everything else — a space, `$(id)`, a backtick, `|`, `&`, `>`, `;` — is
+admitted and inert, because inside single quotes POSIX preserves every
+character literally and `'` is the only one that can end the string.
+
+Six is the count of the rules *every* operand clears. Two slots are narrowed
+further, each by the grammar of the field it lands in rather than by anything
+about safety in general, and neither is a seventh rule:
+
+* the **domain** slot must look like a DNS name (the same allow-list `--domain`
+  is validated against), which is what keeps the literal `(unattributed)`
+  marker out of a command line;
+* the **account** slot may not contain `@`, `/` or `:` — impacket's own field
+  separators. `@` is the live one: AD's forbidden set for a sAMAccountName is
+  `" / \ [ ] : ; | = , + * ? < >` and does **not** include `@`, BloodHound
+  writes `name` as `SAM@DOMAIN`, and `secretsdump`'s target grammar then reads
+  `'CORP.LOCAL/SVC@EVIL.TLD:…@DC_HOST'` as username `SVC` — a *different
+  account than the finding names*, silently. `:` is wrong under both of
+  impacket's grammars but AD-illegal; `/` is neither, and is refused as defence
+  in depth. Measured cost: 0 of 1,211 live principal names on the reference
+  forest.
+
+There are **three attacks quoting cannot answer**, and they are the three
+readers that are not the shell: the **leading `-`** (the receiving tool reads a
+flag), the **account separators** above (the receiving tool reads its own
+delimiters), and **`"` or `\`** (a reporter rewrites the quotes on the way to
+the file you copy from).
+
+**Every operand of one command comes from one principal.** The realm in a
+command is derived from the account's own name, and a finding whose recorded
+`domain` disagrees with it gets **no command at all**. That is not
+hypothetical: `dcsync` records the *replicated* domain in `domain` while
+`source` is the *acting* principal, so a cross-domain replication grant
+rendered `'PHANTOM.CORP/DU:…'` for `DU@WRAITH.CORP` — an account authenticating
+into a realm it does not belong to. The template cannot express the
+cross-domain case, so refusing is the answer rather than inventing a `DC_HOST`.
+
+**A value that fails the allow-list means no command for that finding — not a
+sanitised one, not a truncated one, and not an empty field.** A half-command an
+operator pastes into a root shell is worse than no command. The same applies to
+a value that is refused for being unusable rather than unsafe: a `dcsync`
+finding whose source is a *computer* gets no command, because a computer's
+sAMAccountName is `<NetBIOS>$` and its BloodHound name is a DNS FQDN that does
+not carry it (AD truncates a NetBIOS name at 15 characters), and a command
+naming an account that may not exist is worse than none.
+
+**The catalogue is deliberately partial.** An entry exists only where a
+well-known, publicly documented invocation genuinely follows from what the
+finding records — `asrep_roast`, `spn_privileges`, `dcsync` and
+`read_gmsa_password` today. Every other registered
+detection names its reason in `NO_EXPLOIT_COMMAND` in
+`queries/exploit_commands.py`, and a test sweeps both directions off the live
+registry, so a detection added later fails the suite until someone decides
+which of the two it belongs in. "There is no entry" and "we decided there
+should be none" are different states and only one of them is a decision.
+
+An UPPERCASE word in a command (`DC_HOST`, `DC_IP`, `OPERATOR_USER`,
+`OPERATOR_PASSWORD`, `ACCOUNT_PASSWORD`) is a placeholder the graph cannot
+fill, left in plain sight so a command is obviously incomplete rather than
+subtly wrong. **No placeholder is a prefix of another**, which is a property of
+the set and the reason `OPERATOR` was renamed: the natural way to use these is
+a bulk substitution, and `sed 's/OPERATOR/steve/g'` over the old names produced
+`-u steve -p steve_PASSWORD`. That is a *syntactically valid* password, so the
+command ran and failed authentication against a client's DC — failed-auth
+events in their logs and plausibly a lockout of your own account mid-engagement.
+A test holds the property; it is not something to fix by remembering to
+substitute in the right order.
+
+**Which tool names are assumed.** The commands are spelled for the **Kali /
+Debian package layout**: `impacket-scripts` installs `/usr/bin/impacket-<Example>`
+wrappers, and the `bloodyad` package exposes only the lowercase name. On other
+layouts the arguments are unchanged and only the program name differs:
+
+| Install | impacket | bloodyAD |
+| --- | --- | --- |
+| Kali / Debian packages (**assumed**) | `impacket-GetNPUsers`, `impacket-GetUserSPNs`, `impacket-secretsdump` | `bloodyad` |
+| `pip` / `pipx` | `GetNPUsers.py`, `GetUserSPNs.py`, `secretsdump.py` | `bloodyad` or `bloodyAD` (both declared) |
+| Upstream git clone | `examples/GetNPUsers.py`, … | `bloodyAD.py` in the clone |
+
+The name is **not** resolved at render time, deliberately: that would make a
+report's content depend on the `PATH` of the machine that wrote it rather than
+on the directory it describes, so two operators would get different
+`report.json` from one graph and `--baseline` would compare across the
+difference.
+
+**Three artifacts are paste sources, and three are not.** A command copied
+out of the wrong one is not a broken command — it is a *different* command,
+naming an account that does not exist or, in one case this project shipped and
+then fixed, running something the operator never read. Which is which:
+
+| Artifact | How to read a command out of it |
+| --- | --- |
+| `report.json` | **Paste source.** Decode as JSON: `findings[].extra.exploit_commands` is a list of strings. This is the canonical form; every other artifact is a rendering of it. |
+| `findings.csv` | **Paste source.** Decode the `extra_json` cell as JSON, then read the same key. Not as text — the cell is a JSON document. An `-r all` run also writes one `findings/<query>.csv` per detection that has findings; each carries the identical cell, and the sweep below reads every one of them, not just the roll-up. |
+| `report.txt` | **Paste source.** Copy the text between the quotes of the `extra={exploit_commands=[…]}` cell. |
+| `report.md` | **Display only.** The Markdown escaper backslash-escapes `(`, `)`, `[`, `]` and `!` so a name cannot forge a link or a table row — correct as display, wrong as paste. |
+| `report.html` | **Display only.** The Extra cell is `extra` serialised as JSON with `ensure_ascii=True`, so a name holding any non-ASCII character (`Ö`, `Ü`) shows as `\u00d6` on screen. Read the page's `bha-data` JSON, or `report.json`, instead. |
+| `report.sarif` | **No commands at all.** It carries no `extra` block, so there is nothing in it to copy. |
+
+That table is a test, not a promise, and the three bold markers above are
+where the suite gets the classification from — it is **read out of these
+rows**, not restated in Python. Round 3 restated it, and any one of the three
+rows below the fold could then be re-marked and the suite stayed green. Now
+`test_every_readme_paste_source_yields_the_canonical_command` sweeps a corpus
+of hostile-but-admitted names through every reporter and asserts every row
+marked **Paste source.** is **byte-identical** to the `report.json` reading,
+and `test_the_formats_the_readme_disowns_really_do_lose_the_command` asserts
+every row marked **Display only.** is not — so editing a marker in this table
+is a test failure rather than a documentation change, in both directions.
+
+`report.txt` earns its place on that list because of the operand rule above and
+not by accident. `report.txt` renders a list-valued `extra` with `str()`, which
+is `repr()`, and `repr` re-quotes: a string holding both `'` and `"` comes out
+in `'` quotes with the inner `'` rewritten to `\'` — which POSIX `sh` reads as
+a *literal* quote character rather than as a quote opener. Since every command
+carries `'` from its own template, an object name holding a `"` used to escape
+its quoted region in `report.txt` and `$(…)` inside it ran. That is why `"` and
+`\` are refused operands. It cost nothing measurable: **0 of 2,097** real
+`name` / `samaccountname` / `displayname` / `distinguishedname` / `objectid`
+values on the reference forest carry either character, and AD forbids both in a
+sAMAccountName outright.
+
+**Accepted residual: printable is not visible.** `isprintable()` is a rule
+about the Unicode *category*, not about rendered width, so admitting a
+character is not a promise that you can see it. It admits characters that
+render as nothing — U+3164 HANGUL FILLER, U+2800 BRAILLE PATTERN BLANK, the
+U+115F/U+1160 Jamo fillers — so a name of `KRBTGT` + four U+3164 + `IMPOSTOR`
+reads as `KRBTGT    IMPOSTOR` in a command block. (Combining marks such as
+U+0301 are a *look-alike* risk rather than an invisible one — they draw an
+accent on the preceding character — and belong to the homoglyph residual this
+tool already documents.)
+This is deliberately not closed: it is inert in the shell, it is not new with
+this flag (the same name renders the same way in the `source=` field of every
+report), and refusing it would mean hand-writing exactly the character list
+that `isprintable()` exists to avoid — one that would still miss U+2800 and
+some thirty other default-ignorable code points while dropping any name stored
+in decomposed form. **Confirm a principal by the `objectid` the finding carries
+beside its name, not by the name.** A SID cannot be spoofed by rendering.
+
 ### Reading `findings.csv`: use an RFC 4180 parser, not a line-oriented tool
 
 **`csv.reader` (RFC 4180) is the sanctioned reader for `findings.csv`,

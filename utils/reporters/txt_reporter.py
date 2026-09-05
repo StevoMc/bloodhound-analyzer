@@ -58,7 +58,18 @@ def _format_finding_line(f: Finding, marks: tuple[str, ...] = ()) -> str:
     if f.detail:
         parts.append(_one_line(f.detail))
     if f.extra:
-        # Compact key=value listing — extra is a dict of scalars.
+        # Compact key=value listing. The comment here used to say "extra is a
+        # dict of scalars"; it never was — ``replication_rights``, ``hops``,
+        # ``techniques``, ``relations``, ``targets`` and ``exploit_commands``
+        # are all lists — so ``str(v)`` on one of those is ``repr()``, and
+        # ``repr`` re-quotes: it swaps its delimiter for a value holding both
+        # quote characters and doubles a backslash. That is *display*, and it
+        # stays display; what must not happen is a consumer treating a rendered
+        # cell as data. ``queries/exploit_commands.py`` is the one producer that
+        # needs the rendering to be lossless (an operator pastes the value into
+        # a shell), and it earns that by refusing ``"`` and ``\`` in its
+        # operands rather than by this line changing — changing it would rewrite
+        # every pre-existing list-valued cell in every report.txt.
         kv = ", ".join(f"{_one_line(str(k))}={_one_line(str(v))}" for k, v in f.extra.items())
         parts.append(f"extra={{{kv}}}")
     return "  - " + " | ".join(parts)

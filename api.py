@@ -79,6 +79,19 @@ def _validate_selection(names: Sequence[str], label: str) -> tuple[str, ...]:
     return tuple(names)
 
 
+#: What ``meta.argv`` records for a library run. ``argv`` is a fixed marker and
+#: never ``sys.argv`` (see :func:`_library_meta`) — but a CLI report records
+#: ``--exploit-commands`` in that same field, and a report that carries
+#: ready-to-run attacks against the directory it audits should not be the one
+#: artifact with no in-band record of the choice that put them there. Spelled
+#: as the Python call rather than as the flag, because that is how a library
+#: caller asked for it. Only the ARMED spelling is new: a run without the flag
+#: records the marker it has always recorded, so an unarmed library report is
+#: byte-for-byte what it was before this line existed.
+_ANALYZE_MARKER = "bhqc.api.analyze()"
+_ANALYZE_MARKER_ARMED = "bhqc.api.analyze(exploit_commands=True)"
+
+
 def _library_meta(
     *,
     bolt_url: str,
@@ -91,6 +104,7 @@ def _library_meta(
     row_cap: int | None,
     tier0_sids: Sequence[str],
     owned_sids: Sequence[str],
+    exploit_commands: bool,
     started_at: float,
 ) -> RunMeta:
     """Build this call's ``RunMeta`` through ``main``'s own redaction passes.
@@ -99,7 +113,8 @@ def _library_meta(
     command line is the run's provenance; in a library it is the *host* program's
     command line, which bhqc never parsed and whose own credentials it therefore
     cannot recognise or mask — copying it into a bhqc report would publish a
-    third party's arguments under bhqc's name.
+    third party's arguments under bhqc's name. The one thing it does record is
+    ``exploit_commands``, and only when it is on: see :data:`_ANALYZE_MARKER`.
     """
     args = argparse.Namespace(
         bolt=bolt_url,
@@ -117,10 +132,11 @@ def _library_meta(
         owned_from_file=None,
         row_cap=row_cap,
         config_layers=None,
+        exploit_commands=exploit_commands,
     )
     meta = dataclasses.replace(
         _build_run_meta(args, started_at),
-        argv=("bhqc.api.analyze()",),
+        argv=((_ANALYZE_MARKER_ARMED,) if exploit_commands else (_ANALYZE_MARKER,)),
         # The two SID lists come from the caller's own memory rather than from
         # an override file, so there is no path to record; the counts and the
         # SIDs themselves still travel, because a run that suppresses a
@@ -152,6 +168,7 @@ def analyze(
     tier0_sids: Sequence[str] = (),
     owned_sids: Sequence[str] = (),
     row_cap: int | None = None,
+    exploit_commands: bool = False,
 ) -> ReportSummary:
     """Run the registered queries against one BloodHound database.
 
@@ -178,6 +195,31 @@ def analyze(
         row_cap: Optional server-side row bound per statement. A statement that
             hits it records a ``capped`` failure, which makes
             ``report.complete`` False.
+        exploit_commands: The library spelling of ``--exploit-commands``. When
+            True, every finding that has a catalogued tool invocation carries it
+            in ``extra["exploit_commands"]``. **Off by default, and forwarded
+            explicitly rather than left to ``BloodHoundAnalyzer``'s own
+            default**: this is the one keyword that decides whether the returned
+            summary — and every file a caller serialises it into — carries
+            ready-to-run attacks against the directory it audits, and a default
+            no caller names is a control nobody can test. It was one of the
+            two ``BloodHoundAnalyzer`` keywords this function did not forward
+            — the other, ``debug``, is unforwarded on purpose and stays that
+            way: it echoes untruncated Cypher on *stderr*, which a library
+            caller reaches by setting the root logger's level, as this
+            module's own docstring says. ``exploit_commands`` was the one
+            whose absence mattered, because it left the feature
+            simultaneously unreachable from a library caller and armable by a
+            one-character change to a constructor default.
+            ``analyze(exploit_commands=True)`` also records itself twice: the
+            run's ``meta.argv`` marker becomes
+            ``bhqc.api.analyze(exploit_commands=True)``, the way a CLI report
+            says it in the recorded command line, and ``meta.exploit_commands``
+            is ``True`` — the machine-readable half, set here rather than by any
+            query, so "the flag was off and yet findings carry commands" is a
+            contradiction a consumer can detect. An unarmed run has neither:
+            the marker is unchanged and the field is absent from
+            :meth:`~utils.findings.RunMeta.as_dict`.
 
     Returns:
         The finished :class:`~utils.findings.ReportSummary`, with the chain,
@@ -189,8 +231,12 @@ def analyze(
         applies, and the one judgement this function deliberately leaves to you.
 
     Raises:
-        ValueError: If ``domain`` is malformed, or ``only``/``skip`` names a
-            query that is not registered.
+        ValueError: If ``domain`` is malformed, if ``only``/``skip`` names a
+            query that is not registered, or if ``exploit_commands`` is not a
+            ``bool`` — it is validated rather than coerced, in
+            :meth:`queries.base.BaseQuery._validate_flag` beside ``limit`` and
+            ``row_cap``, because every string spelling of "no" is truthy and
+            the failure direction of a coercion here is toward arming.
         utils.neo4j.Neo4jConnectionError: If the connection or the read-only
             probe fails.
     """
@@ -216,6 +262,7 @@ def analyze(
             tier0_sids=tier0_sids,
             owned_sids=owned_sids,
             row_cap=row_cap,
+            exploit_commands=exploit_commands,
         )
         try:
             with ctx:
@@ -250,6 +297,7 @@ def analyze(
         row_cap=row_cap,
         tier0_sids=tier0_sids,
         owned_sids=owned_sids,
+        exploit_commands=exploit_commands,
         started_at=started_at,
     )
     return _apply_analysis_blocks(analyzer.summary_data(meta=meta))
