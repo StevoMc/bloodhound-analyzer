@@ -36,7 +36,7 @@ from utils.config import (
 from utils.export import EXPORT_KINDS
 from utils.redaction import has_ambiguous_userinfo
 
-__all__ = ["EXIT_USAGE", "CliError", "parse_args", "resolve_password"]
+__all__ = ["EXIT_USAGE", "CliError", "ambient_password", "parse_args", "resolve_password"]
 
 __version__ = "1.0.0"
 
@@ -990,6 +990,87 @@ def _apply_config(parser: argparse.ArgumentParser, argv: list[str]) -> Config:
 # Password resolution
 # ---------------------------------------------------------------------------
 
+#: The two credential sources a process already holds without being asked.
+#: Named once so :func:`ambient_password` cannot drift from the resolution that
+#: actually authenticates: a second spelling would register one value for
+#: masking while the driver used another, and the mask would then miss.
+_ENV_PASSWORD = "BLOODHOUND_PASSWORD"
+_ENV_PASSWORD_FILE = "BLOODHOUND_PASSWORD_FILE"
+
+#: Longest first line :func:`ambient_password` will read out of a password file.
+#: A bound, because that function reads a file the ONLINE path would have read
+#: too but the offline actions never opened before: a 300 MB single-line
+#: ``$BLOODHOUND_PASSWORD_FILE`` took ``--export``'s peak RSS from 59 MB to
+#: 632 MB, measured. 1 KiB is far past any real Neo4j credential and every other
+#: untrusted read in this tool is capped the same way (``read_capped`` /
+#: ``MAX_BASELINE_BYTES`` / ``MAX_SID_CHARS``).
+_MAX_AMBIENT_PASSWORD_CHARS = 1024
+
+
+def ambient_password(env: Mapping[str, str] | None = None) -> str:
+    """The credential the environment is ALREADY holding, or ``""``.
+
+    Deliberately not :func:`resolve_password`, which prompts on a TTY, consumes
+    ``--password-stdin`` and raises when no source yielded anything. All three
+    are behaviours the offline actions must not have: ``--diff``, ``--tui`` and
+    ``--export`` read files the operator already has, and their contract is that
+    they work on a machine with no credential at all.
+
+    The caller does not want the value; it wants :func:`~utils.redaction.redact`
+    to *know* it. Those three actions refuse an unreadable file by raising
+    ``SystemExit(redact(...))`` naming a path the operator typed, and a path can
+    carry the password exactly as ``--output-dir`` can — measured, before this
+    existed::
+
+        BLOODHOUND_PASSWORD=hunter2 bhqc --export owned /tmp/hunter2/missing.json
+          -> --export unreadable: /tmp/hunter2/missing.json (No such file …)
+
+    So every failure here returns ``""``: an offline action must not be lost
+    over a credential it never needed.
+
+    ``is_file()`` first, and it is load-bearing rather than defensive: opening a
+    ``BLOODHOUND_PASSWORD_FILE`` that names a FIFO blocks until something
+    writes, which would turn an exit 0 into a hang.
+
+    The read is bounded at :data:`_MAX_AMBIENT_PASSWORD_CHARS` and a longer
+    first line is refused WHOLE rather than truncated. Both halves matter: an
+    unbounded read is a memory amplifier on a file this path had no reason to
+    open (300 MB file -> 632 MB peak RSS, measured), and a truncating read would
+    register a PREFIX of the password, so ``redact`` would mask the prefix and
+    publish the tail — the defect ``resolve_password``'s ``splitlines()`` fix
+    closed, arriving from the other direction.
+    """
+    env = env if env is not None else os.environ
+    password = env.get(_ENV_PASSWORD)
+    if password:
+        return password
+    path = env.get(_ENV_PASSWORD_FILE)
+    if not path:
+        return ""
+    try:
+        if not Path(path).is_file():
+            return ""
+        with Path(path).open(encoding="utf-8") as handle:
+            # Bounded read, then split, over universal newlines: this is
+            # resolve_password's ``read_text().split("\n", 1)[0]`` without
+            # reading the whole file, and it must stay that expression — a value
+            # that differs from the one the driver authenticates with masks
+            # nothing.
+            chunk = handle.read(_MAX_AMBIENT_PASSWORD_CHARS + 1)
+        line, newline, _ = chunk.partition("\n")
+        # A first line longer than the bound is refused WHOLE, never truncated:
+        # registering a prefix would mask the prefix and publish the tail, which
+        # is the defect ``resolve_password``'s ``splitlines()`` fix closed. "" is
+        # the same answer as "no credential in the environment", and the offline
+        # actions already work with that.
+        return "" if not newline and len(chunk) > _MAX_AMBIENT_PASSWORD_CHARS else line
+    except (OSError, UnicodeDecodeError):
+        # ``UnicodeDecodeError`` is a ``ValueError``, not an ``OSError``: a
+        # password file written in latin-1 escaped an OSError-only handler and
+        # turned ``--export`` into an exit 1 with a traceback, where before it
+        # had exited 0 without reading the file at all. Measured.
+        return ""
+
 
 def resolve_password(
     args: argparse.Namespace,
@@ -1024,11 +1105,11 @@ def resolve_password(
             raise CliError("--password-stdin given but stdin was empty")
         return line.rstrip("\r\n")
 
-    pw = env.get("BLOODHOUND_PASSWORD")
+    pw = env.get(_ENV_PASSWORD)
     if pw:
         return pw
 
-    pw_file = env.get("BLOODHOUND_PASSWORD_FILE")
+    pw_file = env.get(_ENV_PASSWORD_FILE)
     if pw_file:
         try:
             content = Path(pw_file).read_text(encoding="utf-8")

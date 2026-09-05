@@ -10,7 +10,9 @@ same class of defect ``utils.chains``' expansion bound exists to prevent.
 
 from __future__ import annotations
 
-from utils.findings import Finding, QuerySummaryRow, ReportSummary
+import json
+
+from utils.findings import Finding, QuerySummaryRow, ReportSummary, RunMeta
 from utils.graph import MAX_GRAPH_EDGES, MAX_GRAPH_NODES, graph_prose, project
 
 
@@ -45,12 +47,13 @@ def _edge_finding(
     )
 
 
-def _report(*findings: Finding) -> ReportSummary:
+def _report(*findings: Finding, meta: RunMeta | None = None) -> ReportSummary:
     return ReportSummary(
         critical_total=sum(1 for f in findings if f.severity == "critical"),
         info_total=sum(1 for f in findings if f.severity == "info"),
         queries=(QuerySummaryRow("acl_analysis", "high", len(findings)),),
         findings=findings,
+        meta=meta,
     )
 
 
@@ -90,16 +93,78 @@ def test_a_node_takes_the_worst_severity_that_touches_it() -> None:
     assert next(n for n in graph.nodes if n.objectid == "S-1-A").severity == "critical"
 
 
-def test_tier0_targets_and_owned_sources_are_marked() -> None:
-    graph = project(_report(_edge_finding("S-1-A", "S-1-T", tier0=True, owned=True)))
+def test_a_tier0_target_is_marked_and_its_attacker_is_not() -> None:
+    graph = project(_report(_edge_finding("S-1-A", "S-1-T", tier0=True)))
     by_id = {n.objectid: n for n in graph.nodes}
 
     assert by_id["S-1-T"].tier0 is True
     assert by_id["S-1-A"].tier0 is False
-    # OWNED describes the SOURCE of the finding: marking the target owned would
-    # invent a compromise the graph never observed.
+
+
+#: The live case, by objectid. ``T1_TONYMONTANA -> NOPREAUTH`` is the single
+#: ``OWNED``-badged finding of a heavy run on the reference forest, and the badge
+#: belongs to the TARGET: ``NOPREAUTH`` carries ``:Tag_Owned`` on the graph and
+#: ``T1_TONYMONTANA`` does not.
+_TONY = "S-1-5-21-2697957641-2271029196-387917394-2110"
+_NOPREAUTH = "S-1-5-21-2697957641-2271029196-387917394-2220"
+
+
+def test_a_node_is_drawn_owned_when_the_run_was_told_it_is_owned() -> None:
+    """The marker's one source: ``RunMeta.owned_sids``, the SIDs the run was
+    given with ``--owned-from-file``, joined to ``GraphNode.objectid`` by exact
+    string equality — the same join ``queries.constants._sid_override`` makes in
+    Cypher. It is a fact the report carries, not something derived from a row.
+
+    Mutation target: drop ``_owned_objectids`` from ``project``'s call to
+    ``_facts`` (or return ``frozenset()`` from it) and this fails.
+    """
+    graph = project(_report(_edge_finding("S-1-A", "S-1-T"), meta=RunMeta(owned_sids=("S-1-A",))))
+    by_id = {n.objectid: n for n in graph.nodes}
+
     assert by_id["S-1-A"].owned is True
     assert by_id["S-1-T"].owned is False
+
+
+def test_a_badge_alone_can_never_mark_a_node_owned() -> None:
+    """The live regression, reproduced exactly, in both directions.
+
+    ``flags`` is the source's badges concatenated with the target's, so a bare
+    ``OWNED`` names neither end — and every finding that reaches ``project``
+    names BOTH ends, because ``edge_set`` yields an edge only for a finding
+    carrying a source objectid and a target objectid. So the badge is never
+    attributable, and the drawing must ignore it entirely. It used to give it to
+    the source, which drew the ATTACKING principal of this very row as
+    compromised.
+
+    Two halves, and the second is the one that matters: with the run's owned set
+    naming the TARGET, the badge's source must STILL not be owned. A projection
+    that ORed a badge into the meta join would pass the first half alone.
+
+    Mutation target: OR ``OWNED in f.flags`` into the owned decision, by either
+    end, and one half of this fails.
+    """
+    badged = _edge_finding(_TONY, _NOPREAUTH, owned=True)
+
+    no_meta = {n.objectid: n for n in project(_report(badged)).nodes}
+    assert no_meta[_TONY].owned is False
+    assert no_meta[_NOPREAUTH].owned is False
+
+    told = {
+        n.objectid: n
+        for n in project(_report(badged, meta=RunMeta(owned_sids=(_NOPREAUTH,)))).nodes
+    }
+    assert told[_NOPREAUTH].owned is True
+    assert told[_TONY].owned is False
+
+
+def test_a_report_with_no_meta_at_all_draws_no_owned_node() -> None:
+    """``ReportSummary.meta`` is optional, and ``None`` is not an error: a
+    projection of a hand-built summary simply has no owned set. Pinned because
+    ``frozenset(None)`` would raise and take the HTML reporter with it."""
+    graph = project(_report(_edge_finding("S-1-A", "S-1-T", owned=True)))
+
+    assert [n.owned for n in graph.nodes] == [False, False]
+    assert json.dumps(graph.as_dict()).count('"owned": false') == 2
 
 
 def test_the_node_cap_bites_and_says_so() -> None:

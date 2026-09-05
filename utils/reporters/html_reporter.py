@@ -727,7 +727,10 @@ def _graph_section(graph: GraphProjection) -> str:
         f"{_esc(graph_prose(graph))}</p>"
         f"<div class='graph-legend'>{legend}"
         "<span class='chip static'>ring = Tier-0 target</span>"
-        "<span class='chip static'>square = owned</span></div>"
+        # Named for the flag it comes from, because it is NOT the whole owned
+        # set: BloodHound's own :Tag_Owned marks cannot be attributed from a
+        # report (utils.graph), so no square is not "this principal is clean".
+        "<span class='chip static'>square = owned (--owned-from-file)</span></div>"
         "<div class='graph-wrap'>"
         "<canvas id='graph-canvas' aria-hidden='true'></canvas>"
         "<svg id='graph-svg' role='img' "

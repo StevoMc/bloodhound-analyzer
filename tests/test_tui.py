@@ -816,26 +816,51 @@ def test_scrolling_up_moves_the_window_back(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "extra",
+    ("extra", "message"),
     [
-        ["-r", "json"],
-        ["--baseline", "old.json"],
-        ["--suppress", "s.txt"],
-        ["--fail-on-new", "--baseline", "old.json", "--fail-on", "critical"],
-        ["--fail-on-new", "--fail-on", "critical"],
+        (["-r", "json"], "--tui reads a report; it does not write one"),
+        (["--baseline", "old.json"], "--tui reads the one report it is given"),
+        (["--suppress", "s.txt"], "--tui reads the one report it is given"),
+        # Measured, not assumed: --baseline is refused FIRST, so this input
+        # never reaches the --fail-on-new clause at all. Kept because it is what
+        # an operator actually types; named for the refusal it really gets, so
+        # it cannot be mistaken for a --fail-on-new pin.
+        (
+            ["--fail-on-new", "--baseline", "old.json", "--fail-on", "critical"],
+            "--tui reads the one report it is given",
+        ),
+        (["--fail-on-new", "--fail-on", "critical"], "--tui gates nothing and always exits 0"),
     ],
-    ids=["report", "baseline", "suppress", "fail-on-new+baseline", "fail-on-new"],
+    ids=["report", "baseline", "suppress", "baseline-beats-fail-on-new", "fail-on-new"],
 )
-def test_tui_refuses_the_flags_it_would_silently_ignore(tmp_path, extra):
+def test_tui_refuses_the_flags_it_would_silently_ignore(tmp_path, capsys, extra, message):
     """``--tui`` returns before ``_load_gate_inputs`` and writes no report, so
     each of these would be read by nothing and change nothing. Same refusal
     ``--diff`` makes, for the same reason: a silent no-op is worse than an
-    error."""
+    error.
+
+    The MESSAGE is asserted, not only the code. 64 is what every refusal in this
+    parser answers with, and both ``--fail-on-new`` inputs exit 64 for ANOTHER
+    reason once the ``--tui`` clause is deleted — the ``--baseline``/
+    ``--suppress`` refusal catches one and the generic "--fail-on-new requires
+    --baseline" rule catches the other. An exit-code assertion therefore could
+    not fail, and deleting ``cli.py``'s
+    ``"--tui gates nothing and always exits 0"`` passed all 4786 tests. The
+    ``--diff`` twin of this clause was already pinned by
+    ``tests/test_baseline.py::test_diff_alongside_fail_on_new_is_refused_before_the_baseline_pairing``;
+    this is the twin that was not.
+
+    Mutation target: delete any single clause of the ``--tui`` arm of
+    ``cli._validate_gate_flags``, or the ``--tui`` arm of
+    ``_reject_reports_on_terminal_actions``, and the rows that named it fail.
+    """
     import cli
 
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args(["--tui", _report(tmp_path, []), *extra])
+
     assert excinfo.value.code == cli.EXIT_USAGE
+    assert message in capsys.readouterr().err
 
 
 def test_an_open_state_in_the_sidecar_is_dropped_rather_than_stored(model):

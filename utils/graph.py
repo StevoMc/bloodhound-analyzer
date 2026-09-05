@@ -10,6 +10,38 @@ The projection is a VIEW, on the same terms as ``chains`` / ``principals`` /
 ``risk``: it re-renders objectids that were already in ``findings``, joins on
 ``objectid`` only (a display name is attacker-forgeable and not unique on a real
 graph), reads no severity into a gate, and moves no fingerprint.
+
+**The owned marker comes from ``meta.owned_sids`` and NEVER from a badge.**
+A finding's ``OWNED`` flag is a badge on the ROW: every relationship renderer
+concatenates the source's badges with the target's
+(``formatting.print_relationship_row``, ``acl_analysis._emit_pair`` and
+``_emit_broad_control``, ``adcs``), so a bare ``OWNED`` names neither end — and
+every finding that reaches this module named BOTH ends, because ``edge_set``
+only yields an edge for a finding carrying a source objectid and a target
+objectid. No badge here is attributable to a principal. This module used to
+give it to the finding's source anyway: measured on the reference forest, the
+one ``OWNED``-badged finding in a heavy run is ``T1_TONYMONTANA -> NOPREAUTH``,
+the badge belongs to the **target** (``NOPREAUTH`` carries ``:Tag_Owned`` on the
+live graph and ``T1_TONYMONTANA`` does not), and the drawing marked the
+ATTACKING principal compromised. Inventing a compromise is the one error this
+marker may never make — ``.gauntlet/memory/baseline.md`` records it as a
+do-not-regress defence and ``utils.export`` refuses the same derivation.
+
+``RunMeta.owned_sids`` is the honest route, and it is SID-keyed: it is the set
+the run was *given* with ``--owned-from-file``, validated by
+``overrides.load_sid_list``, and it joins to ``GraphNode.objectid`` by exact
+string equality — the same join ``queries.constants._sid_override`` makes in
+Cypher (``coalesce(n.objectid, '') IN $owned_sids``). A square therefore means
+"the operator declared this principal owned", which is a fact the report
+carries; it is never derived from a row.
+
+Two honest limits, both in the safe direction — the marker can be MISSING, never
+wrong. BloodHound's own ``:Tag_Owned`` set is not in the report at all (only per
+row, as the unattributable badge), and ``owned_sids`` is bounded at
+``MAX_META_SIDS`` while ``owned_count`` keeps the full total, so a very large
+owned list draws a prefix. The absence of a square is therefore not a claim that
+a principal is clean, which is why the legend names the flag the marker comes
+from rather than saying "owned" unqualified.
 """
 
 from __future__ import annotations
@@ -33,9 +65,6 @@ MAX_GRAPH_NODES = 400
 #: any measured run reaches (the reference report projects 7), so this cap
 #: costs a real report nothing and costs a pathological one everything.
 MAX_GRAPH_EDGES = 2000
-
-#: The flag a query stamps on a principal BloodHound has marked owned.
-OWNED_FLAG = "OWNED"
 
 
 @dataclass(frozen=True)
@@ -131,13 +160,12 @@ class _NodeFacts:
     owned: bool = False
     degree: int = 0
 
-    def see(self, *, name: str, severity: str, owned: bool) -> None:
+    def see(self, *, name: str, severity: str) -> None:
         self.degree += 1
         if not self.name and name:
             self.name = name
         if not self.severity or severity_rank(severity) < severity_rank(self.severity):
             self.severity = severity
-        self.owned = self.owned or owned
 
 
 def _severity_by_fingerprint(findings: Iterable[Finding]) -> dict[str, str]:
@@ -146,29 +174,38 @@ def _severity_by_fingerprint(findings: Iterable[Finding]) -> dict[str, str]:
     return {f.fingerprint: severity_tier(f.severity) for f in findings}
 
 
-def _owned_by_fingerprint(findings: Iterable[Finding]) -> frozenset[str]:
-    """Fingerprints whose finding carried the ``OWNED`` badge."""
-    return frozenset(f.fingerprint for f in findings if OWNED_FLAG in f.flags)
+def _owned_objectids(report: ReportSummary) -> frozenset[str]:
+    """The objectids this run was TOLD are owned, from ``meta.owned_sids``.
+
+    Read from the run's own metadata rather than from any finding, because a
+    finding's ``OWNED`` badge names neither of its ends (see the module
+    docstring). ``meta`` is optional on :class:`ReportSummary` — a projection of
+    a hand-built summary has none — and no metadata simply means no marker.
+    """
+    meta = report.meta
+    return frozenset(meta.owned_sids) if meta is not None else frozenset()
 
 
 def _facts(
     edges: tuple[ChainEdge, ...],
     severities: dict[str, str],
-    owned: frozenset[str],
     tier0: frozenset[str],
+    owned: frozenset[str],
 ) -> dict[str, _NodeFacts]:
     nodes: dict[str, _NodeFacts] = {}
     for edge in edges:
         severity = severities.get(edge.fingerprint, "info")
-        is_owned = edge.fingerprint in owned
         for objectid, name in ((edge.source, edge.source_name), (edge.target, edge.target_name)):
             fact = nodes.get(objectid)
             if fact is None:
-                fact = nodes[objectid] = _NodeFacts(tier0=objectid in tier0)
-            # The OWNED badge describes the SOURCE principal of a finding; a
-            # target that merely appears in an owned principal's row is not
-            # itself owned, and marking it so would invent compromise.
-            fact.see(name=name, severity=severity, owned=is_owned and objectid == edge.source)
+                # Both marks are decided ONCE, from the node's own objectid,
+                # exactly as ``tier0`` is — never accumulated across the edges
+                # that touch it. An edge-driven mark is how the badge version
+                # came to depend on which end of which row a node appeared on.
+                fact = nodes[objectid] = _NodeFacts(
+                    tier0=objectid in tier0, owned=objectid in owned
+                )
+            fact.see(name=name, severity=severity)
     return nodes
 
 
@@ -208,7 +245,7 @@ def project(
     findings = report.findings
     edges = edge_set(findings)
     severities = _severity_by_fingerprint(findings)
-    nodes = _facts(edges, severities, _owned_by_fingerprint(findings), tier0_targets(findings))
+    nodes = _facts(edges, severities, tier0_targets(findings), _owned_objectids(report))
     ranked = sorted(
         nodes.items(),
         key=lambda item: (severity_rank(item[1].severity), -item[1].degree, item[0]),
