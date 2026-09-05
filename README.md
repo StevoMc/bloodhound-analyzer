@@ -537,7 +537,7 @@ when the run produced it — so a consumer written against v5 today stays valid:
 read the blocks you know, tolerate the ones you do not, and never read an absent
 block as an error or as a zero.
 
-The three analysis blocks emitted under that rule today:
+The analysis blocks emitted under that rule today:
 
 - **`chains`** — attack paths stitched client-side from the per-hop shape the
   path queries now record (`extra.hop_index`, `path_length`,
@@ -560,10 +560,24 @@ The three analysis blocks emitted under that rule today:
 - **`risk`** — the run's damped weight, its A-F grade and the counts behind
   them (see **Risk score and grade** below). It is a view, never a gate: no
   score can move an exit code.
+- **`reach`** — every node of the same `objectid` graph `chains` walks, ranked
+  by how many shortest routes between OTHER principals run *through* it. The
+  score is published as **`bounded_betweenness`**, and the name is the point:
+  it is Brandes' betweenness over routes of at most `bounds.max_depth` hops,
+  not textbook centrality, and the two order a graph differently. All three
+  bounds — depth, ranked-list cap, expansion budget — set **`partial: true`**
+  and are named in `bounds_hit`, so a ranking cut from 848 rows to 500 can
+  never read as the whole graph. `reaches`/`reaches_tier0`/`reached_by` are the
+  same measurement's forward and reverse closure sizes, bounded by the same
+  depth.
 
 `report.md`/`report.txt`/`report.html` render these as "Attack paths", "Fix
-first" and "Remediation"; the rendered chain and principal lists are capped,
-and the full sets are always in `report.json`.
+first", "Remediation" and "Chokepoints"; the rendered chain, principal and
+chokepoint lists are capped, and the full sets are always in `report.json`. The
+"Chokepoints" section is rendered whenever a measurement exists — including one
+that found nothing, which is what the reference forest's default run produces —
+because an absent section means "not measured" and must not read as "no
+chokepoints".
 
 ### Migration — v3→v4 (per-query telemetry)
 

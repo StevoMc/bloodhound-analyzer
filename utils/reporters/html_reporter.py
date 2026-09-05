@@ -46,6 +46,7 @@ from utils.findings import (
 )
 from utils.graph import GraphProjection, graph_prose, project
 from utils.principals import PRINCIPAL_PREVIEW, source_objectid
+from utils.reach import ReachNode, reach_prose
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -516,6 +517,72 @@ def _principals_section(report: ReportSummary) -> str:
         "<th scope='col' class='num'>Chains</th><th scope='col'>Reaches Tier-0</th>"
         "<th scope='col'>Queries</th></tr></thead>"
         f"<tbody>{rows}</tbody></table>{more}</div></section>"
+    )
+
+
+def _reach_rows(nodes: tuple[ReachNode, ...]) -> str:
+    """The two AD-derived cells are the name and the objectid; both escaped.
+
+    No ``data-finding-key`` / ``data-sev``: this is a view over findings listed
+    below, and the filter and Copy-JSON machinery must not count them twice.
+    """
+    return "".join(
+        f"<tr><td data-label='Principal'>{_esc(n.name)}</td>"
+        f"<td data-label='objectid'><code>{_esc(n.objectid)}</code></td>"
+        f"<td class='num' data-label='Routes crossing'>{n.bounded_betweenness:.2f}</td>"
+        f"<td class='num' data-label='Reaches'>{n.reaches}</td>"
+        f"<td class='num' data-label='Tier-0 reached'>{n.reaches_tier0}</td>"
+        f"<td class='num' data-label='Reached by'>{n.reached_by}</td></tr>"
+        for n in nodes
+    )
+
+
+def _reach_table(caption: str, nodes: tuple[ReachNode, ...]) -> str:
+    """One ranked table, or nothing at all when the ranking is empty."""
+    if not nodes:
+        return ""
+    return (
+        f"<h3>{caption}</h3><div class='table-wrap'><table class='findings'>"
+        "<thead><tr><th scope='col'>Principal</th><th scope='col'>objectid</th>"
+        "<th scope='col' class='num'>Routes crossing</th>"
+        "<th scope='col' class='num'>Reaches</th>"
+        "<th scope='col' class='num'>Tier-0 reached</th>"
+        "<th scope='col' class='num'>Reached by</th></tr></thead>"
+        f"<tbody>{_reach_rows(nodes)}</tbody></table></div>"
+    )
+
+
+def _reach_section(report: ReportSummary) -> str:
+    """Who stands in the middle of the routes, and who only launches them.
+
+    Rendered whenever a measurement EXISTS, including one that found nothing —
+    the same rule ``_risk_hero`` states for an absent grade, read the other
+    way: an absent section must not read as "no chokepoints", so a measured
+    graph with no chokepoint says so in words rather than by omitting itself.
+    On the reference forest that is the branch an operator meets first.
+    """
+    reach = report.reach
+    if reach is None:
+        return ""
+    headline, detail = reach_prose(reach)
+    chokepoints = reach.chokepoints()
+    hidden = reach.chokepoint_count - len(chokepoints)
+    more = (
+        f"<p class='muted-small'>\u2026 and {hidden} more; every ranked "
+        "principal is in report.json.</p>"
+        if hidden > 0
+        else ""
+    )
+    note_class = "banner bad" if reach.partial else "muted-small"
+    return (
+        "<section class='panel' aria-labelledby='reach-h'>"
+        "<header><h2 id='reach-h'>Chokepoints</h2><span class='spacer'></span>"
+        f"<small class='muted-small'>{reach.chokepoint_count}</small></header>"
+        f"<div class='body'><p class='{note_class}'>{_esc(headline)}</p>"
+        f"<p class='muted-small'>{_esc(detail)}</p>"
+        f"{_reach_table('Chokepoints', chokepoints)}{more}"
+        f"{_reach_table('Widest reach (launch points, not chokepoints)', reach.launch_points())}"
+        "</div></section>"
     )
 
 
@@ -1055,6 +1122,8 @@ def _data_payload(report: ReportSummary, graph: GraphProjection) -> str:
         }
     if report.risk is not None:
         payload["risk"] = report.risk.as_dict()
+    if report.reach is not None:
+        payload["reach"] = report.reach.as_dict()
     # The one payload key with no ``report.json`` counterpart: it is a drawing
     # instruction, not a finding. Everything in it is re-projected from
     # ``findings``, so a consumer that wants the graph rebuilds it from the
@@ -1094,6 +1163,7 @@ def _render(report: ReportSummary) -> str:
         f"{_summary_section(report)}"
         f"{_chains_section(report)}"
         f"{_principals_section(report)}"
+        f"{_reach_section(report)}"
         f"{_findings_section(report)}"
         f"{_remediation_section(report)}"
         "</main>"

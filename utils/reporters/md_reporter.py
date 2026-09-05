@@ -19,6 +19,7 @@ from utils.findings import (
     scope_prose,
 )
 from utils.principals import PRINCIPAL_PREVIEW, PrincipalRollup
+from utils.reach import Reach, ReachNode, reach_prose
 from utils.reporters.base import (
     Reporter,
     atomic_write_text,
@@ -257,6 +258,59 @@ def _principals_section(report: ReportSummary) -> list[str]:
     return out
 
 
+_REACH_HEADER = (
+    "| Principal | objectid | Routes crossing | Reaches | Tier-0 reached | Reached by |",
+    "|---|---|---:|---:|---:|---:|",
+)
+
+
+def _reach_rows(nodes: tuple[ReachNode, ...]) -> list[str]:
+    """The two AD-derived cells are the name and the objectid; both escaped."""
+    return [
+        f"| {_esc(n.name)} | `{_esc(n.objectid)}` | {n.bounded_betweenness:.2f} "
+        f"| {n.reaches} | {n.reaches_tier0} | {n.reached_by} |"
+        for n in nodes
+    ]
+
+
+def _launch_rows(reach: Reach) -> list[str]:
+    """The widest-reaching principals, which are NOT the chokepoints."""
+    launch = reach.launch_points()
+    if not launch:
+        return []
+    return [
+        "### Widest reach (launch points, not chokepoints)",
+        "",
+        *_REACH_HEADER,
+        *_reach_rows(launch),
+        "",
+    ]
+
+
+def _reach_section(report: ReportSummary) -> list[str]:
+    """Who stands in the middle of the routes, and who only launches them.
+
+    Rendered whenever a measurement EXISTS, including one that found nothing:
+    an absent section means "never measured", and the two must not look alike.
+    """
+    reach = report.reach
+    if reach is None:
+        return []
+    headline, detail = reach_prose(reach)
+    out = [f"## Chokepoints ({reach.chokepoint_count})", ""]
+    if reach.partial:
+        out.append("> [!WARNING]")
+    out.extend([f"> {_esc(headline)}", ">", f"> {_esc(detail)}", ""])
+    chokepoints = reach.chokepoints()
+    if chokepoints:
+        out.extend([*_REACH_HEADER, *_reach_rows(chokepoints)])
+        if reach.chokepoint_count > len(chokepoints):
+            out.append(f"| \u2026 and {reach.chokepoint_count - len(chokepoints)} more | | | | | |")
+        out.append("")
+    out.extend(_launch_rows(reach))
+    return out
+
+
 def _remediation_section(report: ReportSummary) -> list[str]:
     """Per-query fix guidance. Static text, never templated with AD data."""
     if not report.remediation:
@@ -414,6 +468,7 @@ class MarkdownReporter(Reporter):
             _summary_section(report)
             + _chains_section(report)
             + _principals_section(report)
+            + _reach_section(report)
             + _toc(report.findings)
             + _findings_section(report)
             + _remediation_section(report)
