@@ -869,3 +869,83 @@ and fingerprints **byte-identical** (289 / 408, 0 lost, 0 new), `schema_version`
 unhashable `severity_basis`. Reproduced at HEAD from a pristine checkout. Mirrored at `risk.py:130`
 and `principals.py:73`, and now reachable through `reach` as well (`measure()` calls
 `tier0_targets()`). Fix all three call sites at the source.
+
+## Wave I — `--export owned|triage` (merged; PASS on function, weak pin set)
+
+**Baselines after Wave I: default 289 / heavy 408, both exit 0, findings byte-identical to the
+pre-wave master.** Wave I is additive-only: no detection, gate, exit code, fingerprint or
+`SCHEMA_VERSION` change.
+
+### Do not regress
+
+- **`--export` must stay offline and must stay dispatched before credential resolution.**
+  `cli._is_offline_action` is the single list of actions that skip the password; a new offline
+  action added to `main`'s dispatch and not to that list will prompt for a credential on a machine
+  that has none. Dropping `--export` from the list is killed by the suite. (Moving the `main.py`
+  dispatch itself past `_resolved_secrets` is an **equivalent mutant** — measured, not assumed:
+  `_is_offline_action` leaves `args.password` empty so nothing is registered either way. Do not
+  spend a round "fixing" it.)
+- **`overrides.is_sid()` is the one SID grammar, in both directions.** `load_sid_list` accepts a
+  line iff `is_sid` accepts it, and `--export owned` writes only what `is_sid` accepts — so a file
+  bhqc writes is by construction a file bhqc reads. Proven behaviour-preserving against master by
+  differential fuzz over 8,037 inputs (0 divergences in accepted tuples *and* exception
+  type/message). **Any test comparing writer to loader must pin literal values FIRST**, or a
+  widening of the shared grammar satisfies both sides at once — that is how `.match`-for-
+  `.fullmatch` still survives today.
+- **An owned export must refuse rather than truncate.** `RunMeta` records only the first
+  `MAX_META_SIDS` SIDs while `owned_count` keeps the full total; handing back the prefix would
+  publish a shorter owned set than the run used, silently. `_refuse_a_short_list` fires only for a
+  genuine `int` (`bool` excluded deliberately; `"6"`, `6.0`, `1e400` slip through — real reports
+  always write an int).
+- **No SID may ever be derived from a finding's `OWNED` badge.** Every relationship renderer
+  concatenates source and target badges (`formatting.py:512`, `acl_analysis.py:558,633`,
+  `adcs.py:404`), so a bare `OWNED` names neither end. Measured live: the single OWNED-badged
+  finding in a heavy run is `T1_TONYMONTANA -> NOPREAUTH` and the badge belongs to the **target** —
+  a badge-derived exporter marks the *attacking* principal compromised. Inventing a compromise is
+  the one error an owned list may never make.
+
+### Known-weak pins — close these before trusting them
+
+The no-connection property is the wave's headline claim and its guard is bypassable three ways.
+The shipped code is clean; the *pin* is not.
+
+- `_imports_of` reads only `ast.Import`/`ast.ImportFrom` with `not node.level`. **`importlib`,
+  `__import__`, and relative imports all defeat it** — each passes all 4713 tests. Confirmed by
+  two agents with three independent vectors. Fix: teach it `node.level`, and grep the export
+  closure's source for `importlib`/`__import__`.
+- `test_the_export_action_opens_no_socket` drives only `--export owned`; a socket in the `triage`
+  branch survives. Parametrize over `EXPORT_KINDS`.
+- The audit hook **raises**, so `try/except Exception: pass` defeats it — and connection code
+  handles its own errors. Make the hook write a marker file (or `os._exit`) instead; that closes
+  the triage gap and the swallow gap together.
+- `test_export_refuses_the_flags_it_would_silently_ignore[fail-on-new*]` **cannot fail**: both
+  parametrized inputs exit 64 for other reasons and the test asserts only the exit code. Assert the
+  message.
+- `EXPORT_KINDS` and `export_lines`' branches can drift — adding `"tier0"` passes CLI validation
+  and dies at exit 1. Parametrize `export_lines` over the tuple.
+
+### False claim in a docstring — fix at the source, all three actions
+
+`_run_export`'s docstring says `redact()` scrubs the credential from its error message. **It does
+not at that point**: `--export` returns before `register_secret` is called, so `redact`'s
+registered-secret half is empty and only the `scheme://user:pw@` half works. Measured with a fake
+secret, the value is printed verbatim when it appears in the report path. **`--diff` and `--tui`
+do the identical thing on master** — inherited, not a regression, but now falsely documented.
+Either register secrets before the offline dispatch or drop the claim, and pin it with a test that
+asserts the secret is *absent*.
+
+### Pre-existing, flagged, unfixed
+
+- `utils/graph.py:149 _owned_by_fingerprint` attributes an `OWNED` badge to the finding's
+  **source** and draws that node as owned in the HTML attack graph — same defect as above, drawing
+  `T1_TONYMONTANA` as owned live. Reporting-only: no gate, no fingerprint, no exit code.
+- `--fail-on` alongside `--export`/`--diff`/`--tui` is silently ignored while every other
+  incompatible flag is refused.
+- `test_the_report_is_read_through_the_bounded_reader_not_a_bare_open` **hangs** under its own
+  mutation (FIFO + blocking `open`, no pytest timeout) — a CI hang, not a red test.
+
+### Measurement note
+
+"Byte-identical to master" is safe to assert for this tool **only when both sides run
+contemporaneously**. A handful of findings carry wall-clock-derived age values. Run back-to-back,
+Wave I's four runs matched exactly with no field masking; hours apart they will not.
