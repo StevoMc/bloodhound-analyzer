@@ -35,6 +35,7 @@ from utils.chains import stitch
 from utils.colors import C
 from utils.colors import configure as _configure_colors
 from utils.config import render_config_lines
+from utils.export import export_lines
 from utils.findings import MAX_META_SIDS, ReportSummary, RunMeta, count_at_or_above
 from utils.formatting import print_banner
 from utils.hardening import _LOG_FORMAT as _LOG_FORMAT
@@ -524,6 +525,32 @@ def _run_tui(args: argparse.Namespace) -> int:
     return run_tui(model)
 
 
+def _run_export(args: argparse.Namespace) -> int:
+    """``--export KIND REPORT``: write one run's state to stdout and exit 0.
+
+    The third instance of the ``_run_diff`` seam: before the password is
+    resolved, before any connection, and before the stdout tee is installed —
+    so ``utils.export`` ANSI-strips and line-break-flattens everything it emits
+    itself rather than relying on a redirect that is not there.
+
+    That placement is the feature, not an optimisation. The backlog asked for
+    owned/triage state to be written back into BloodHound; it is exported
+    instead, and an export that could open a connection is only a write nobody
+    has asked for yet. ``utils.export`` cannot reach ``Neo4jConnection`` — it
+    does not import anything that names it, which ``tests/test_export.py`` pins
+    as an import closure.
+    """
+    try:
+        lines = export_lines(args.export[0], args.export[1])
+    except (BaselineError, TuiError) as e:
+        # Same seam as _run_diff/_run_tui: SystemExit's message goes to stderr
+        # unformatted, and the path it quotes is user input.
+        raise SystemExit(redact(str(e))) from e
+    for line in lines:
+        print(line)
+    return 0
+
+
 def _apply_gate_inputs(report: ReportSummary, gate: _GateInputs) -> ReportSummary:
     """Attach the baseline delta and the suppression set to a finished report."""
     if gate.baseline is None and not gate.suppressed:
@@ -775,6 +802,13 @@ def main() -> int:
             # before the stdout tee is installed: the tee would be writing into
             # a screen curses owns.
             return _run_tui(args)
+
+        if args.export is not None:
+            # Offline for the same reasons, and it is the one action here whose
+            # correctness DEPENDS on that: the operator chose an export over a
+            # write-back precisely so this tool never holds a session that could
+            # mark the wrong principal owned in a shared graph.
+            return _run_export(args)
 
         # Teach every log handler both resolved credentials — the one the CLI
         # resolved and the one embedded in the bolt URL — before anything can

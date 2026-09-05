@@ -33,6 +33,7 @@ from utils.config import (
     load_config,
     settable_keys,
 )
+from utils.export import EXPORT_KINDS
 from utils.redaction import has_ambiguous_userinfo
 
 __all__ = ["EXIT_USAGE", "CliError", "parse_args", "resolve_password"]
@@ -247,6 +248,7 @@ Examples:
   bhqc -oA scan-2026-04-29       # writes scan-2026-04-29.{txt,md,json,...csv}
   bhqc --baseline last/report.json --fail-on critical --fail-on-new
   bhqc --diff last/report.json new/report.json   # offline, no database
+  bhqc --export owned report.json > owned.txt    # then: --owned-from-file owned.txt
 
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
@@ -467,6 +469,20 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
             "browse and triage a report.json in a full-screen terminal UI, then "
             "exit; offline, no database connection and no report files. Triage "
             "state is written to <REPORT>.triage.json beside it"
+        ),
+    )
+    actions.add_argument(
+        "--export",
+        nargs=2,
+        default=None,
+        metavar=("KIND", "REPORT"),
+        help=(
+            f"write what a finished report knows to stdout and exit. KIND is one "
+            f"of {{{','.join(EXPORT_KINDS)}}}: 'owned' emits one SID per line for "
+            "--owned-from-file, 'triage' emits the accepted/false-positive "
+            "fingerprints for --suppress. Redirect it to a file and apply it "
+            "yourself - bhqc never writes to the database. Offline, no database "
+            "connection and no report files"
         ),
     )
 
@@ -780,6 +796,31 @@ def _reject_reports_on_terminal_actions(
         parser.error("--diff does not produce reports; drop -r/-o/-oA")
     if args.tui is not None:
         parser.error("--tui reads a report; it does not write one. Drop -r/-o/-oA")
+    if args.export is not None:
+        parser.error("--export writes to stdout, not to a report. Drop -r/-o/-oA")
+
+
+def _validate_export_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Refuse an unknown ``--export`` KIND, and the flags it would ignore.
+
+    ``nargs=2`` cannot carry ``choices`` per position, so the kind is checked
+    here rather than left to fail deep inside the exporter — a typo'd kind must
+    cost a usage error naming the two that exist, not a refusal quoting a path.
+    The gate-flag refusals are the ones ``--diff`` and ``--tui`` already make,
+    for the same reason: ``--export`` returns before ``_load_gate_inputs``, so a
+    baseline or a suppression file alongside it would change nothing, silently.
+    """
+    if args.export is None:
+        return
+    # The kind is NOT echoed back. argparse's own ``invalid choice: 'x'`` would
+    # have, and this message reaches a terminal before any secret is registered
+    # and so before ``redact`` can scrub one out of a mistyped token.
+    if args.export[0] not in EXPORT_KINDS:
+        parser.error(f"--export KIND must be one of {', '.join(EXPORT_KINDS)}")
+    if args.baseline is not None or args.suppress is not None:
+        parser.error("--export reads the one report it is given; drop --baseline/--suppress")
+    if args.fail_on_new:
+        parser.error("--export gates nothing and always exits 0; drop --fail-on-new")
 
 
 def _validate_gate_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -803,6 +844,7 @@ def _validate_gate_flags(args: argparse.Namespace, parser: argparse.ArgumentPars
             parser.error("--tui reads the one report it is given; drop --baseline/--suppress")
         if args.fail_on_new:
             parser.error("--tui gates nothing and always exits 0; drop --fail-on-new")
+    _validate_export_flags(args, parser)
     if not args.fail_on_new:
         return
     if args.baseline is None:
@@ -1018,6 +1060,23 @@ def resolve_password(
 # ---------------------------------------------------------------------------
 
 
+def _is_offline_action(args: argparse.Namespace) -> bool:
+    """True for the actions that reach a result without a database.
+
+    One list, because the consequence is one thing — no credential is resolved —
+    and a second spelling of "which flags are offline" is how the third one gets
+    added to ``main``'s dispatch and forgotten here, leaving an offline action
+    prompting for a password on a machine that has none.
+    """
+    return bool(
+        args.show_config
+        or args.list_queries
+        or args.diff is not None
+        or args.tui is not None
+        or args.export is not None
+    )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments, validate them, and resolve the password.
 
@@ -1035,11 +1094,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.config_layers = config
     args.config_sources = effective_sources(config, cli_dests=_cli_supplied_dests(parser, tokens))
     _post_validate(args, parser)
-    if args.show_config or args.list_queries or args.diff is not None or args.tui is not None:
+    if _is_offline_action(args):
         # Offline actions: no database, so no password to resolve — resolving
         # one anyway would demand a credential (or block on an interactive
         # prompt) for flags whose entire point is working without either.
-        # ``--diff`` and ``--tui`` read report files the operator already has.
+        # ``--diff``, ``--tui`` and ``--export`` read report files the operator
+        # already has.
         return args
     try:
         args.password = resolve_password(args)
