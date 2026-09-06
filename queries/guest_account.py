@@ -20,7 +20,7 @@ class GuestAccountQuery(BaseQuery):
 
     def execute(self) -> None:
         query = f"""
-        MATCH (u:User{self.domain_filter})
+        MATCH (u:User{self.domain_filter:u})
         WHERE u.objectid =~ '(?i).*S-1-5-.*-501$'
         RETURN u.name, u.domain, u.enabled, u.owned
         ORDER BY u.domain ASC

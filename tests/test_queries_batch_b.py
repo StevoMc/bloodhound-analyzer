@@ -26,6 +26,7 @@ from queries.dcsync import DCSyncQuery
 from queries.guest_account import GuestAccountQuery
 from queries.protected_users import ProtectedUsersQuery
 from queries.tier_zero_sessions import TierZeroSessionsQuery
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped
 from utils.findings import UNATTRIBUTED_DOMAIN, Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
@@ -157,9 +158,9 @@ def test_no_ad_value_is_interpolated_into_cypher(cls: type[BaseQuery], row: list
     """Only the validated domain filter varies; row data never reaches Cypher."""
     plain = cypher_of(cls)
     filtered = cypher_of(cls, "CORP.LOCAL")
-    assert plain == [q.replace(" {domain: $domain}", "") for q in filtered]
+    assert plain == [DOMAIN_SELECTOR_RE.sub("", q) for q in filtered]
     for body in filtered:
-        assert body.count("{domain: $domain}") >= 1
+        assert DOMAIN_SELECTOR_RE.search(body)
 
 
 # ---------------------------------------------------------------------------
@@ -182,8 +183,8 @@ class TestTierZeroSessions:
 
     def test_both_ends_of_the_session_carry_the_domain_filter(self) -> None:
         (body,) = cypher_of(TierZeroSessionsQuery, "CORP.LOCAL")
-        assert "MATCH (c:Computer {domain: $domain})" in body
-        assert "(u:User {domain: $domain})" in body
+        assert f"MATCH {domain_scoped('c:Computer')}" in body
+        assert domain_scoped("u:User") in body
 
     def test_session_is_recorded_as_a_high_severity_source_target_pair(self) -> None:
         _, findings, stdout = run(
@@ -253,7 +254,7 @@ class TestProtectedUsers:
         cross-domain membership into a missed hardening finding.
         """
         (body,) = cypher_of(ProtectedUsersQuery, "CORP.LOCAL")
-        assert "OPTIONAL MATCH (u)-[:MemberOf*1..]->(g:Group {domain: $domain})" in body
+        assert f"OPTIONAL MATCH (u)-[:MemberOf*1..]->{domain_scoped('g:Group')}" in body
 
     def test_members_and_non_members_are_split(self) -> None:
         query, findings, stdout = run(

@@ -21,10 +21,10 @@ class ProtectedUsersQuery(BaseQuery):
 
     def execute(self) -> None:
         query = f"""
-        MATCH (u:User{self.domain_filter})
+        MATCH (u:User{self.domain_filter:u})
         WHERE coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'
         AND u.enabled = TRUE
-        OPTIONAL MATCH (u)-[:MemberOf*1..]->(g:Group{self.domain_filter})
+        OPTIONAL MATCH (u)-[:MemberOf*1..]->(g:Group{self.domain_filter:g})
             WHERE g.objectid =~ '(?i).*S-1-5-.*-525$'
         WITH u, count(g) AS protected
         RETURN u.name, u.owned, protected, u.sensitive

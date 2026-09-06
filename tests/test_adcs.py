@@ -31,6 +31,7 @@ import pytest
 from queries import all_queries, critical_queries
 from queries.adcs import ADCSControlQuery, ADCSEscalationQuery
 from queries.base import BaseQuery, _domain_from_principal
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped
 from utils.findings import UNATTRIBUTED_DOMAIN, Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
@@ -322,13 +323,13 @@ def test_the_source_is_untyped_and_the_filter_lands_on_both_ends(
     assert "(u:" not in unfiltered
 
     filtered = statement(cls, domain_filter="CORP.LOCAL")
-    assert filtered.count(" {domain: $domain}") == 2
+    assert DOMAIN_SELECTOR_RE.findall(filtered) == ["g", "u"]
     if varlen:
-        assert "MATCH p=(g {domain: $domain})-" in filtered
-        assert "->(u {domain: $domain})" in filtered
+        assert f"MATCH p={domain_scoped('g')}-" in filtered
+        assert f"->{domain_scoped('u')}" in filtered
     else:
-        assert "MATCH (g {domain: $domain})" in filtered
-        assert "MATCH (u {domain: $domain})" in filtered
+        assert f"MATCH {domain_scoped('g')}" in filtered
+        assert f"MATCH {domain_scoped('u')}" in filtered
 
 
 @pytest.mark.parametrize(("cls", "name", "edges", "title", "varlen"), CASES, ids=CASE_IDS)

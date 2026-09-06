@@ -28,7 +28,7 @@ class KrbtgtPasswordQuery(BaseQuery):
         # Match the krbtgt user by RID (case-insensitive samaccountname is
         # not always reliable across collectors). RID 502 is fixed.
         query = f"""
-        MATCH (u:User{self.domain_filter})
+        MATCH (u:User{self.domain_filter:u})
         WHERE u.objectid =~ '(?i).*S-1-5-.*-502$'
         RETURN u.name, u.domain, u.pwdlastset
         ORDER BY u.domain ASC

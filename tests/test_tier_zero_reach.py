@@ -28,6 +28,7 @@ import pytest
 from queries._registry import all_queries, critical_queries, heavy_queries
 from queries.constants import OWNED_TAG_LABEL
 from queries.tier_zero_reach import TierZeroReachQuery
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped
 from utils.findings import Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
@@ -457,11 +458,10 @@ def test_the_statement_carries_no_server_side_limit() -> None:
 def test_the_domain_selector_reaches_both_node_patterns_when_filtering() -> None:
     """``-d`` must scope both the Tier-0 target and the reporting principal, or
     one side silently ignores it; and an unfiltered run grows no selector."""
-    selector = " {domain: $domain}"
     filtered = statement(domain_filter="WRAITH.CORP")
-    assert f"(t{selector})" in filtered
-    assert f"(s{selector})" in filtered
-    assert "{domain:" not in statement()
+    assert domain_scoped("t") in filtered
+    assert domain_scoped("s") in filtered
+    assert not DOMAIN_SELECTOR_RE.search(statement())
 
 
 def test_a_rejected_domain_filter_never_reaches_cypher() -> None:

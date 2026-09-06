@@ -843,7 +843,7 @@ def test_a_domain_value_with_no_domain_node_is_still_a_match(fake_connection, ca
 
 
 def test_the_probe_asks_the_namespace_the_queries_filter_on(fake_connection):
-    """``queries/base.py`` builds ``{domain: $domain}`` — a node *property*.
+    """``queries/base.py`` filters on ``<node>.domain`` — a node *property*.
     A probe that asks ``MATCH (d:Domain) RETURN d.name`` answers for a different
     set of nodes, and the first question asked must be the deciding one.
 
@@ -1085,7 +1085,7 @@ def test_both_probe_statements_are_what_the_run_needs_them_to_be():
     three separate edits to them survive the whole suite.
 
     * a label on ``(n)`` narrows the probe to a different node set than the one
-      ``queries/base.py``'s ``{domain: $domain}`` filter selects from, which is
+      ``queries/base.py``'s ``<node>.domain`` filter selects from, which is
       round 2's HIGH verbatim;
     * without ``DISTINCT`` the run's own self-described heaviest unbounded
       statement returns one row per node instead of one per domain — the BAR's

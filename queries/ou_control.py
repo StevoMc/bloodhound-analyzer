@@ -50,10 +50,10 @@ class OUControlQuery(BaseQuery):
         # is not sorted churns run-over-run diffs for no reason.
         print("\n[*] Non-Tier-0 principals that can write an OU/Container holding Tier-0")
         query = f"""
-        MATCH (holder{self.domain_filter})-[:Contains*1..5]->(t{self.domain_filter})
+        MATCH (holder{self.domain_filter:holder})-[:Contains*1..5]->(t{self.domain_filter:t})
         WHERE (holder:OU OR holder:Container) AND ({_TIER0_HELD})
         WITH holder, count(DISTINCT t) AS tier0_held, min(t.name) AS tier0_example
-        MATCH (s{self.domain_filter})-[rr:{WRITE_CONTROL_EDGES_RE}]->(holder)
+        MATCH (s{self.domain_filter:s})-[rr:{WRITE_CONTROL_EDGES_RE}]->(holder)
         WHERE coalesce(s.enabled, true) = true
           AND s.name IS NOT NULL AND holder.name IS NOT NULL
           AND NOT ({_TIER0_SOURCE})

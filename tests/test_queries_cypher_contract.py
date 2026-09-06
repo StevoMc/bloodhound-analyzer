@@ -58,6 +58,7 @@ from queries.tier_zero_sessions import TierZeroSessionsQuery
 from queries.unconstrained_delegation import UnconstrainedDelegationQuery
 from queries.unsupported_os import UnsupportedOSQuery
 from queries.weak_password_policy import WeakPasswordPolicyQuery
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped
 from tests.test_queries_record_rows import run_sections
 from utils.neo4j import Neo4jConnection
 
@@ -280,7 +281,6 @@ def test_no_batch_d_query_compares_owned_against_false(query_cls: type[BaseQuery
 # ---------------------------------------------------------------------------
 
 DOMAIN = "WRAITH.CORP"
-SELECTOR = " {domain: $domain}"
 
 
 @pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
@@ -289,7 +289,7 @@ def test_every_statement_carries_the_domain_selector_when_filtering(
 ) -> None:
     """``-d`` must reach every section, or one section silently ignores it.
 
-    The selector is the CONSTANT `` {domain: $domain}``: the raw value must
+    The selector is the CONSTANT node-pattern ``WHERE``: the raw value must
     never appear in statement text (it travels as the ``$domain`` Bolt
     parameter, asserted per-call here), so every domain shares one plan-cache
     entry server-side and no interpolated text varies with the value.
@@ -301,7 +301,7 @@ def test_every_statement_carries_the_domain_selector_when_filtering(
         query.execute()
     assert connection.run_query.call_args_list
     for call in connection.run_query.call_args_list:
-        assert SELECTOR in call.args[0]
+        assert DOMAIN_SELECTOR_RE.search(call.args[0])
         assert DOMAIN not in call.args[0]
         # Exact equality, deliberately: a parameter map that grows silently is a
         # statement whose meaning changed without a test noticing. The two SID
@@ -318,9 +318,9 @@ def test_every_statement_carries_the_domain_selector_when_filtering(
 def test_no_statement_carries_the_selector_when_not_filtering(
     query_cls: type[BaseQuery],
 ) -> None:
-    """The unfiltered run must not grow a property selector."""
+    """The unfiltered run must not grow a selector."""
     for text in statements(query_cls):
-        assert "{domain:" not in text
+        assert not DOMAIN_SELECTOR_RE.search(text)
 
 
 def test_group_membership_queries_deliberately_do_not_filter_the_member() -> None:
@@ -347,37 +347,46 @@ def test_group_membership_queries_deliberately_do_not_filter_the_member() -> Non
     """
     for query_cls, index in ((DomainAdminsQuery, 0), (StaleAccountsQuery, 0)):
         membership = statements(query_cls, domain_filter=DOMAIN)[index]
-        assert f"(n:Group{SELECTOR})<-[:MemberOf*1..]-(m" in membership
-        assert f"-(m{SELECTOR})" not in membership
+        assert f"{domain_scoped('n:Group')}<-[:MemberOf*1..]-(m" in membership
+        assert f"-{domain_scoped('m')}" not in membership
 
 
 def test_subject_scoped_queries_filter_the_principal_they_report() -> None:
     """The other four report a principal they matched under the filter."""
     chain, admin_to, generic_all, nested = statements(HighPrivilegeChainQuery, DOMAIN)
-    assert f"(u:User{SELECTOR})" in chain
-    assert f"(c:Computer{SELECTOR})" in admin_to
-    assert f"(u:User{SELECTOR})" in generic_all
-    assert f"(u:User{SELECTOR})" in nested
+    assert domain_scoped("u:User") in chain
+    # Every alias the chain statement scopes, in order. ``existing_da`` builds
+    # the exclusion list the escalation match then subtracts, and Neo4j 4.4
+    # ACCEPTS a node-pattern predicate naming ``da`` there — an alias typo that
+    # is legal Cypher, leaves ``existing_da`` unscoped and so grows the
+    # exclusion, silently dropping escalation paths. Measured: the whole suite
+    # passed with that typo in place, and on this reference forest the rows are
+    # identical because no principal is a cross-domain member of a RID-512
+    # group, so no live gate can see it either. Nothing but this list can.
+    assert DOMAIN_SELECTOR_RE.findall(chain) == ["da", "existing_da", "u"]
+    assert domain_scoped("c:Computer") in admin_to
+    assert domain_scoped("u:User") in generic_all
+    assert domain_scoped("u:User") in nested
 
-    assert f"(c:Computer{SELECTOR})" in statements(MissingLAPSQuery, DOMAIN)[0]
-    assert f"(u:User{SELECTOR})" in statements(KrbtgtPasswordQuery, DOMAIN)[0]
+    assert domain_scoped("c:Computer") in statements(MissingLAPSQuery, DOMAIN)[0]
+    assert domain_scoped("u:User") in statements(KrbtgtPasswordQuery, DOMAIN)[0]
     users, dcs, non_dcs, coercion = statements(UnconstrainedDelegationQuery, DOMAIN)
-    assert f"(u:User{SELECTOR})" in users
-    assert f"(dc:Computer{SELECTOR})" in dcs
-    assert f"(c:Computer{SELECTOR})" in non_dcs
+    assert domain_scoped("u:User") in users
+    assert domain_scoped("dc:Computer") in dcs
+    assert domain_scoped("c:Computer") in non_dcs
     # The CoerceToTGT section scopes the DOMAIN it names, not the coercing
     # principal: an unconstrained-delegation host in one domain of a forest
     # can capture a DC's TGT in another, and filtering the source end would
     # drop that cross-domain row silently.
-    assert f"(d:Domain{SELECTOR})" in coercion
-    assert f"(n{SELECTOR})" not in coercion
+    assert domain_scoped("d:Domain") in coercion
+    assert domain_scoped("n") not in coercion
 
 
 def test_stale_accounts_spn_and_computer_sections_filter_their_own_subject() -> None:
     """Only the group-membership section leaves the member unfiltered."""
     _, spn_section, computer_section = statements(StaleAccountsQuery, DOMAIN)
-    assert f"(u:User{SELECTOR})" in spn_section
-    assert f"(c:Computer{SELECTOR})" in computer_section
+    assert domain_scoped("u:User") in spn_section
+    assert domain_scoped("c:Computer") in computer_section
 
 
 @pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)

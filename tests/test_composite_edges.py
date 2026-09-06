@@ -35,6 +35,7 @@ from queries.adcs import ADCSGoldenCertQuery
 from queries.base import BaseQuery
 from queries.severity_basis import SEVERITY_BASIS_VOCABULARY
 from queries.unconstrained_delegation import UnconstrainedDelegationQuery
+from tests.conftest import domain_scoped
 from utils.findings import Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
@@ -155,8 +156,8 @@ def test_the_domain_filter_scopes_the_domain_end_not_the_ca() -> None:
     that cross-domain row, which is the one worth reporting."""
     statement = statements(ADCSGoldenCertQuery, "CORP.LOCAL")[0]
 
-    assert "(d:Domain {domain: $domain})" in statement
-    assert "(ca {domain: $domain})" not in statement
+    assert domain_scoped("d:Domain") in statement
+    assert domain_scoped("ca") not in statement
     assert "MATCH (ca)-[r:GoldenCert]" in statement
 
 
@@ -244,8 +245,8 @@ def test_the_coercion_section_scopes_the_domain_end_only() -> None:
     one domain coerces and captures the TGT of a DC in another."""
     statement = _coercion_statement("CORP.LOCAL")
 
-    assert "(d:Domain {domain: $domain})" in statement
-    assert "(n {domain: $domain})" not in statement
+    assert domain_scoped("d:Domain") in statement
+    assert domain_scoped("n") not in statement
 
 
 def test_a_null_named_coercion_endpoint_is_a_failure_not_a_silent_drop() -> None:

@@ -48,7 +48,81 @@ Row = Sequence[Any]
 #   * defence in depth — the allow-list below still rejects hostile values,
 #     but even a value that slipped it could no longer change statement text,
 #     because no interpolated text varies with the value at all.
-_DOMAIN_SELECTOR = " {domain: $domain}"
+#
+# A node-pattern ``WHERE``, not the ``{domain: $domain}`` property map it
+# replaced: a ``WHERE`` can hold a disjunction and a property map cannot. It is
+# a bare ``=``, NOT ``coalesce({alias}.domain, '') = $domain`` — the two select
+# the same nodes, but only the bare one keeps the planner's estimate.
+#
+# Measured live (2026-09-06, Neo4j 4.4.42, 1,520 nodes / 16,663 edges): all 49
+# statements PROFILEd under each of WRAITH / PHANTOM / GHOST.
+#   * Same rows — 147/147 statement x scope pairs return an equal row multiset
+#     under the property map, the ``coalesce`` form and this one.
+#   * Same plan — the property map desugars to exactly ``x.domain = $domain``,
+#     so this spelling's PROFILE tree is byte-identical to the property map's
+#     on 49/49 statements in all three scopes, dbHits included (37,651 /
+#     211,557 / 134,685 per scope).
+#   * ``coalesce`` was not free: it is opaque to the cardinality estimator
+#     where a bare comparison is a selectivity hint on the pattern, so the
+#     planner reversed the expand on ``acl_analysis`` — ``NodeByLabelScan
+#     g:Group`` then ``(g)-[rr]->(u)`` rows=67 became ``AllNodesScan u`` then
+#     ``(u)<-[rr]-(g)`` rows=9,972, 2,007 -> 18,771 dbHits (9.35x), +12% /
+#     +0.8% / +12% on the three per-scope run totals.
+#
+# Dropping it is safe because the ONLY value the two spellings disagree on is
+# ``$domain = ''`` — ``coalesce`` then matches the 27 live nodes carrying no
+# ``domain`` property and the bare ``=`` matches none — and that value is
+# unreachable: ``DOMAIN_FILTER_RE`` requires a non-empty string and a falsy
+# filter emits no selector at all. Every other awkward case already agreed:
+# null and absent properties, and the lower-case ``wraith.corp`` /
+# ``phantom.corp`` nodes both spellings exclude from an upper-case scope.
+_DOMAIN_SELECTOR = " WHERE ({alias}.domain = $domain)"
+
+
+# A rendered alias is a Cypher variable and nothing else. The alias arrives as
+# a format SPEC, and a spec is ordinary runtime text: an f-string can build one
+# (``f"{sel:{value}}"``). The D9 sweep requires every spec in a Cypher f-string
+# to be literal, but it walks ``queries/*.py`` and ``docs/plugins.md`` states
+# it "cannot see your file" — so an out-of-tree plugin could put an AD-derived
+# value there. Measured: the spec ``u.domain = $domain OR true OR u`` renders a
+# predicate that is always true, and a ``-d GHOST.CORP`` run then returned 99
+# findings across all three domains at exit 0. A lint cannot reach that caller;
+# this check runs for every caller, plugins included, and an identifier can
+# neither close a pattern nor open a clause.
+_CYPHER_ALIAS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class _DomainSelector(str):
+    """The domain-scoping fragment, rendered for the one node it filters.
+
+    A node-pattern ``WHERE`` has to name that node, so the fragment above is a
+    template and the call site supplies the alias as the format spec::
+
+        f"MATCH (u:User{self.domain_filter:u})"
+
+    The alias travels in the *spec* rather than in a second interpolation
+    because the D9 sweep (``tests/test_base_query.py``) admits exactly one
+    expression inside a Cypher f-string — ``self.domain_filter`` — and now
+    also requires every spec to be literal text. That holds D9's property for
+    the modules D9 sweeps; :meth:`__format__` holds it for the ones it cannot.
+
+    An unscoped run holds ``""``, which renders empty for every spec — the
+    empty one included, so a plugin still writing ``{self.domain_filter}``
+    sends the statement it always sent when no ``--domain`` is in play.
+    """
+
+    def __format__(self, alias: str, /) -> str:
+        """Render the fragment for ``alias``; empty when no domain is set."""
+        if not self:
+            return ""
+        if not alias:
+            raise ValueError(
+                "the domain filter renders per node: interpolate it as "
+                "{self.domain_filter:<node alias>}"
+            )
+        if not _CYPHER_ALIAS_RE.fullmatch(alias):
+            raise ValueError(f"not a Cypher node alias: {alias!r}")
+        return self.format(alias=alias)
 
 
 # Two bounds the shared ``--domain`` allow-list does not carry, because that
@@ -370,11 +444,12 @@ class BaseQuery(ABC):
         Args:
             connection: Live :class:`~utils.neo4j.Neo4jConnection`.
             domain_filter: Optional AD domain (e.g. ``"CORP.LOCAL"``). When
-                set, the constant Cypher property selector
-                `` {domain: $domain}`` is exposed as ``self.domain_filter`` so
-                queries can apply it as ``(n:User{self.domain_filter})``;
-                :meth:`run_query` binds the value itself as the ``$domain``
-                Bolt parameter.
+                set, the constant Cypher node-pattern selector
+                ``WHERE (n.domain = $domain)`` is exposed as
+                ``self.domain_filter`` so queries can apply it as
+                ``(n:User{self.domain_filter:n})``, naming the node the
+                fragment filters; :meth:`run_query` binds the value itself as
+                the ``$domain`` Bolt parameter.
             debug: When ``True``, generated Cypher is echoed before each
                 request.
             limit: Optional per-section row limit, counted per
@@ -413,12 +488,11 @@ class BaseQuery(ABC):
         self.connection = connection
         # The raw, validated value — what ``run_query`` binds to ``$domain``.
         # Private so no query module is tempted to interpolate it; the public
-        # contract stays ``self.domain_filter``, whose *shape* is unchanged
-        # (queries still write ``(g{self.domain_filter})``) but whose value is
-        # now the constant ``_DOMAIN_SELECTOR`` rather than a per-domain
-        # literal.
+        # contract stays ``self.domain_filter``, whose value is the constant
+        # ``_DOMAIN_SELECTOR`` rather than a per-domain literal. Queries write
+        # ``(g{self.domain_filter:g})``, naming the node the fragment filters.
         self._domain_value = self._validate_domain_filter(domain_filter)
-        self.domain_filter = _DOMAIN_SELECTOR if self._domain_value else ""
+        self.domain_filter = _DomainSelector(_DOMAIN_SELECTOR if self._domain_value else "")
         self.debug = debug
         self.limit = self._validate_limit(limit)
         # Materialised once: the Bolt parameter map is rebuilt per statement and

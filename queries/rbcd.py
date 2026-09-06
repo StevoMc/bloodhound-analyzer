@@ -153,7 +153,7 @@ class RBCDQuery(BaseQuery):
         # Active RBCD edges
         print("\n[*] Resource-Based Constrained Delegation abuse")
         query = f"""
-        MATCH p=(m{self.domain_filter})-[r:AllowedToAct]->(n{self.domain_filter})
+        MATCH p=(m{self.domain_filter:m})-[r:AllowedToAct]->(n{self.domain_filter:n})
         RETURN DISTINCT m.name,n.name,m.owned,n.owned,m.objectid,n.objectid
         ORDER BY m.name,n.name
         """
@@ -181,12 +181,12 @@ class RBCDQuery(BaseQuery):
         # rows as a capability the target cannot hold.
         print("\n[*] Can configure Resource-Based Constrained Delegation")
         query = f"""
-        MATCH (admins{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
+        MATCH (admins{self.domain_filter:admins})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter:g1})
         WHERE g1.objectid =~ "{PRIVILEGED_RIDS_RE}"
                 OR g1.objectid =~ "{WELL_KNOWN_NOISE_SID_RE}"
                 OR {_PRIV_GROUP_CLAUSE}
                 WITH COLLECT(admins) AS exclude
-        MATCH p=(m{self.domain_filter})-[r:AddAllowedToAct|GenericAll|GenericWrite|Owns|OwnsRaw|WriteAccountRestrictions|WriteDacl|WriteOwner|WriteOwnerRaw|AllExtendedRights]->(n:Computer{self.domain_filter})
+        MATCH p=(m{self.domain_filter:m})-[r:AddAllowedToAct|GenericAll|GenericWrite|Owns|OwnsRaw|WriteAccountRestrictions|WriteDacl|WriteOwner|WriteOwnerRaw|AllExtendedRights]->(n:Computer{self.domain_filter:n})
         WHERE NOT m IN exclude
         AND {_NOISE_EXCLUDE_CLAUSE} AND NOT ({_NOISE_SID_M})
         WITH m, n, relationships(p) AS hops

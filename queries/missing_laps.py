@@ -69,10 +69,10 @@ class MissingLAPSQuery(BaseQuery):
         # admin, so a DC without LAPS is expected, not a finding. Same
         # collect-then-exclude shape unconstrained_delegation.py uses for DCs.
         query = f"""
-        MATCH (dc:Computer{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
+        MATCH (dc:Computer{self.domain_filter:dc})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter:g1})
         WHERE g1.objectid =~ "{_DC_RODC_SID_RE}"
         WITH COLLECT(dc) AS exclude
-        MATCH (c:Computer{self.domain_filter})
+        MATCH (c:Computer{self.domain_filter:c})
         WHERE c.haslaps = FALSE
         AND c.enabled = TRUE
         AND c.distinguishedname IS NOT NULL

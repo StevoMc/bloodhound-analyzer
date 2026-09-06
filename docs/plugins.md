@@ -138,7 +138,7 @@ class ShadowCredentialsQuery(BaseQuery):
 
     def execute(self) -> None:
         query = f"""
-        MATCH (s{self.domain_filter})-[:AddKeyCredentialLink]->(t:User{self.domain_filter})
+        MATCH (s{self.domain_filter:s})-[:AddKeyCredentialLink]->(t:User{self.domain_filter:t})
         RETURN s.name, t.name, t.objectid
         ORDER BY s.name
         """
@@ -170,11 +170,36 @@ Rules that are not optional, because the tool's guarantees rest on them:
 - **Give it the `min_columns` your `RETURN` actually projects.** It *skips*
   every shorter row, so a `min_columns` that outgrows the projection yields
   `findings=0, complete=true, exit 0` — the same silent false clean.
-- **Never interpolate an AD-derived value into Cypher.** `self.domain_filter` is
-  a validated constant selector and the operator's value travels as the `$domain`
-  Bolt parameter; anything else you need should be a module-level constant or a
-  parameter. The structural sweep that enforces this for shipped queries
-  (`test_d9_...`) walks `queries/*.py` and **cannot see your file**.
+- **Never interpolate an AD-derived value into Cypher.** `self.domain_filter`
+  is a validated constant selector and the operator's value travels as the
+  `$domain` Bolt parameter; anything else you need should be a module-level
+  constant or a parameter. The structural sweep that enforces this for shipped
+  queries (`test_d9_...`) walks `queries/*.py` and **cannot see your file**.
+- **Render the selector for the node it filters: `{self.domain_filter:<alias>}`.**
+  It is a node-pattern `WHERE`, so it has to name a node, and the alias rides in
+  the *format spec*. The alias must be a Cypher identifier — letters, digits and
+  `_`, not starting with a digit — and that is checked when the fragment
+  renders, for your file as much as for a shipped one. **Never build the spec
+  from a value you read out of the graph.** Unchecked, a plugin that did exactly
+  that turned a `-d GHOST.CORP` run into 99 findings spanning GHOST.CORP,
+  PHANTOM.CORP and WRAITH.CORP, with `errors: []` and exit 0 — the filter was
+  gone and nothing said so.
+
+### Migrating a plugin written before the alias
+
+Earlier versions of this page wrote `(s{self.domain_filter})`, with no alias.
+That spelling is still what an unscoped run always did — the fragment is empty,
+the statement is byte-identical — so a plugin that never sees `-d` keeps
+working unchanged. **Under `-d` it now raises**, the query is recorded as
+failed, the run is incomplete and the process exits 3. That is a breaking
+change and a deliberate one: an aliasless node-pattern `WHERE` names no node,
+and the alternative to failing loudly is quietly running the query with no
+domain filter at all. Add the alias to every occurrence:
+
+```diff
+- MATCH (s{self.domain_filter})-[:AddKeyCredentialLink]->(t:User{self.domain_filter})
++ MATCH (s{self.domain_filter:s})-[:AddKeyCredentialLink]->(t:User{self.domain_filter:t})
+```
 - **Carry a stable identity.** Put the principal's SID in `extra["objectid"]`
   so `Finding.fingerprint` keys on something an attacker cannot rename. If one
   `(source, target)` pair can yield several findings, give each a distinct

@@ -37,7 +37,7 @@ class TestBaseQuery:
         assert query.connection == mock_neo4j_connection
         # The public fragment is the CONSTANT selector; the value itself is
         # held privately and travels as the ``$domain`` Bolt parameter.
-        assert query.domain_filter == " {domain: $domain}"
+        assert query.domain_filter == " WHERE ({alias}.domain = $domain)"
         assert query._domain_value == "TESTDOMAIN"
         assert query.debug is True
 
@@ -150,7 +150,7 @@ class TestBaseQuery:
             connection=mock_neo4j_connection,
             domain_filter="CORP.LOCAL",
         )
-        assert query.domain_filter == " {domain: $domain}"
+        assert query.domain_filter == " WHERE ({alias}.domain = $domain)"
 
 
 # ===========================================================================
@@ -308,7 +308,7 @@ def test_d4_the_full_legal_alphabet_is_accepted(mock_neo4j_connection, value):
     query = ConcreteQuery(connection=mock_neo4j_connection, domain_filter=value)
     # Every legal value renders the SAME constant fragment — the value never
     # varies statement text; it is stored raw for the ``$domain`` parameter.
-    assert query.domain_filter == " {domain: $domain}"
+    assert query.domain_filter == " WHERE ({alias}.domain = $domain)"
     assert query._domain_value == value
 
 
@@ -319,16 +319,117 @@ def test_d5_an_empty_filter_means_no_filter(mock_neo4j_connection):
 
 def test_d6_the_fragment_is_exactly_one_property_selector(mock_neo4j_connection):
     """D6: the fragment is spliced straight into ``(n:User{...})``, so its shape
-    is part of the defence — one selector, one parameter reference, and no
-    quoting at all: with no string literal in the fragment there is nothing a
-    hostile value could break out of."""
+    is part of the defence — one selector, one parameter reference, and one
+    place a value could enter: ``{alias}``, which the call site fills from a
+    format spec the D9 sweep requires to be literal and ``__format__`` requires
+    to be an identifier. No quoting at all, and nothing interpolated beside
+    it — the operator's value is only ever the ``$domain`` reference."""
     fragment = ConcreteQuery(
         connection=mock_neo4j_connection, domain_filter="CORP.LOCAL"
     ).domain_filter
-    assert fragment == " {domain: $domain}"
+    assert fragment == " WHERE ({alias}.domain = $domain)"
     assert fragment.count("{") == fragment.count("}") == 1
+    assert fragment.count("$domain") == 1
     assert '"' not in fragment
     assert "CORP.LOCAL" not in fragment
+    # Rendered for a node, the placeholder is gone and the alias is the only
+    # thing that varies between the 86 sites.
+    assert f"{fragment:n}" == " WHERE (n.domain = $domain)"
+    # And it refuses to render without one: a node-pattern ``WHERE`` that
+    # names no node is a scoping hole, so ``{self.domain_filter}`` — the
+    # spelling every site used before this stage — is an error, not a
+    # statement that quietly filters nothing.
+    with pytest.raises(ValueError, match="renders per node"):
+        f"{fragment}"
+
+
+@pytest.mark.parametrize(
+    ("alias", "attack"),
+    [
+        ("u.domain = $domain OR true OR u", "always-true predicate: the scope is gone"),
+        ("u) RETURN u.name //", "close the pattern, comment out the rest"),
+        ("u:Tag_Tier_Zero", "a label test smuggled into the node pattern"),
+        ("u.domain", "a property expression, not a variable"),
+        ("`u`", "back-quoted: legal Cypher, deliberately not admitted"),
+        ("2u", "an identifier may not lead with a digit"),
+        ("u-1", "a hyphen reads as subtraction"),
+        ("u ", "trailing space"),
+        (" u", "leading space"),
+        ("u\n", "a newline the anchoring must not let through"),
+        ("u\x00", "NUL truncation"),
+        ("\u00fc", "non-ASCII, matching the domain allow-list's own bound"),
+    ],
+)
+def test_d12_a_hostile_node_alias_is_refused_at_render_time(mock_neo4j_connection, alias, attack):
+    """D12: the alias is a format SPEC, and a spec is ordinary runtime text.
+
+    D9 requires every spec in a Cypher f-string to be literal, but it walks
+    ``queries/*.py`` and ``docs/plugins.md`` states it "cannot see your file".
+    Measured on the live forest (2026-09-06, 1,520 nodes): an out-of-tree
+    plugin taking its spec from a row value turned ``-d GHOST.CORP`` into **99
+    findings spanning GHOST.CORP, PHANTOM.CORP and WRAITH.CORP** — past the
+    statement lint, ``errors: []``, ``complete: true``, exit 0. That is the
+    silent scope violation this wave exists to remove, reintroduced by the
+    wave's own mechanism.
+
+    Deleting only the ``_CYPHER_ALIAS_RE`` arm of ``__format__`` reproduces
+    those 99 findings exactly; with it the run raises here and exits 3. A lint
+    cannot reach a caller whose file it never reads, and this does.
+    """
+    fragment = ConcreteQuery(
+        connection=mock_neo4j_connection, domain_filter="CORP.LOCAL"
+    ).domain_filter
+    with pytest.raises(ValueError, match="not a Cypher node alias"):
+        format(fragment, alias)
+
+
+def test_d12b_the_alias_check_admits_every_alias_this_tree_writes(mock_neo4j_connection):
+    """Both directions, so D12 cannot be tightened into a broken tool.
+
+    Read off the sources rather than listed here: a hand-kept list of aliases
+    stops covering the tree the moment a query adds a node. The count is exact
+    so that a sweep which silently stopped finding sites cannot pass as a green
+    loop over nothing.
+    """
+    import pathlib
+    import re
+
+    fragment = ConcreteQuery(
+        connection=mock_neo4j_connection, domain_filter="CORP.LOCAL"
+    ).domain_filter
+    aliases = [
+        alias
+        for path in sorted(pathlib.Path("queries").glob("*.py"))
+        if path.name != "base.py"
+        for alias in re.findall(r"\{self\.domain_filter:([^}]*)\}", path.read_text("utf-8"))
+    ]
+    assert len(aliases) == 86
+    for alias in aliases:
+        assert format(fragment, alias) == f" WHERE ({alias}.domain = $domain)"
+
+
+def test_d13_an_unscoped_filter_renders_empty_for_every_spec(mock_neo4j_connection):
+    """D13: no scope, no node to name — including when no name was given.
+
+    ``docs/plugins.md`` published ``(s{self.domain_filter})`` for the whole life
+    of the plugin API, so out-of-tree plugins are written that way. Checking the
+    spec BEFORE checking whether a filter is set broke every one of them in runs
+    where nothing was being scoped and the selector is irrelevant. Measured with
+    the template ``docs/plugins.md`` publishes on master, loaded via
+    ``--plugin-dir`` against the live forest: exit 3 / 0 findings /
+    ``complete=false`` under that ordering, and exit 0 / **113 critical** /
+    ``complete=true`` under this one — master's own numbers, restored.
+
+    A *scoped* run still raises on the empty spec (``test_d6``): there, quietly
+    dropping the filter is the scoping hole the raise exists to prevent.
+    """
+    fragment = ConcreteQuery(connection=mock_neo4j_connection, domain_filter="").domain_filter
+    assert fragment == ""
+    for alias in ("", "u", "u.domain = $domain OR true OR u"):
+        assert format(fragment, alias) == ""
+    assert f"MATCH (s{fragment})-[:AddKeyCredentialLink]->(t:User{fragment})" == (
+        "MATCH (s)-[:AddKeyCredentialLink]->(t:User)"
+    )
 
 
 def test_d10_the_raw_domain_value_travels_only_as_a_bolt_parameter(mock_neo4j_connection):
@@ -341,12 +442,12 @@ def test_d10_the_raw_domain_value_travels_only_as_a_bolt_parameter(mock_neo4j_co
     plan-cache key server-side, so the constant statement is what lets 14
     domains share one plan)."""
     query = ConcreteQuery(connection=mock_neo4j_connection, domain_filter="CORP.LOCAL")
-    query.run_query(f"MATCH (u:User{query.domain_filter}) RETURN u.name")
+    query.run_query(f"MATCH (u:User{query.domain_filter:u}) RETURN u.name")
 
     call = mock_neo4j_connection.run_query.call_args
     sent_cypher = call.args[0]
     assert "CORP.LOCAL" not in sent_cypher
-    assert " {domain: $domain}" in sent_cypher
+    assert " WHERE (u.domain = $domain)" in sent_cypher
     assert call.kwargs["parameters"] == {
         "tier0_sids": [],
         "owned_sids": [],
@@ -489,6 +590,16 @@ def test_d9_no_ad_derived_value_is_ever_interpolated_into_cypher():
                 for part in body.values:
                     if not isinstance(part, ast.FormattedValue):
                         continue
+                    # The node alias a site hands ``self.domain_filter`` rides
+                    # in the format SPEC, and an f-string can build one at
+                    # runtime (``{x:{width}}``) — so the spec is swept too and
+                    # only literal text is allowed in it.
+                    spec = part.format_spec
+                    if spec is not None and not (
+                        isinstance(spec, ast.JoinedStr)
+                        and all(isinstance(v, ast.Constant) for v in spec.values)
+                    ):
+                        offenders.append(f"{path.name}: non-literal format spec")
                     expr = ast.unparse(part.value)
                     if expr not in constants:
                         used_dynamic.add(expr)
@@ -554,7 +665,7 @@ def test_db3_the_echoed_query_carries_no_control_bytes(mock_neo4j_connection, ca
     """DB3/D4: the only caller-controlled part of a query body is the domain
     filter, and the allow-list keeps ANSI/NUL/newline out of it."""
     query = ConcreteQuery(connection=mock_neo4j_connection, domain_filter="CORP.LOCAL", debug=True)
-    body = f"MATCH (u:User{query.domain_filter}) RETURN u.name"
+    body = f"MATCH (u:User{query.domain_filter:u}) RETURN u.name"
     query.run_query(body)
     out = capsys.readouterr().err
     assert body in out

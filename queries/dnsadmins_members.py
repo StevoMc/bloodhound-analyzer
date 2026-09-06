@@ -64,7 +64,7 @@ class DNSAdminsMembersQuery(BaseQuery):
         # ``--no-limit`` cannot recover.
         print("\n[*] Members of a Tier-0 DnsAdmins group who are not Tier-0")
         query = f"""
-        MATCH p=(m{self.domain_filter})-[:MemberOf*1..3]->(g:Group{self.domain_filter})
+        MATCH p=(m{self.domain_filter:m})-[:MemberOf*1..3]->(g:Group{self.domain_filter:g})
         WHERE ({_TIER0_GROUP})
           AND g.name =~ "{DNSADMINS_NAME_RE}"
           AND coalesce(m.enabled, true) = true

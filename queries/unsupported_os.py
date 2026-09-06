@@ -448,7 +448,7 @@ class UnsupportedOSQuery(BaseQuery):
         # remaining predicates read *other* attributes to bound the row count and
         # are not part of the OS concealment class.
         query = f"""
-        MATCH (c:Computer{self.domain_filter})
+        MATCH (c:Computer{self.domain_filter:c})
         WHERE c.enabled = TRUE
           AND c.name IS NOT NULL
           AND c.operatingsystem IS NOT NULL

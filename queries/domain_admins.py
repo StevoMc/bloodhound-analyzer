@@ -17,7 +17,7 @@ class DomainAdminsQuery(BaseQuery):
         # Restrict to User/Computer principals; nested Groups are not actual
         # admin members and produce confusing "(group)" rows.
         query = f"""
-        MATCH p=(n:Group{self.domain_filter})<-[:MemberOf*1..]-(m)
+        MATCH p=(n:Group{self.domain_filter:n})<-[:MemberOf*1..]-(m)
         WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}"
         AND (m:User OR m:Computer)
         RETURN DISTINCT m.name,m.enabled,m.hasspn,m.dontreqpreauth,

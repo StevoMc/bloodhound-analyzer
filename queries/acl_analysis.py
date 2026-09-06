@@ -418,14 +418,14 @@ class ACLAnalysisQuery(BaseQuery):
         # Group ACL paths
         print("\n[*] relationships - testing which group can do what to others (all)")
         query = f"""
-        MATCH (dagroup:Group{self.domain_filter}) WHERE dagroup.objectid =~ "{_GROUP_RIDS_RE}"
+        MATCH (dagroup:Group{self.domain_filter:dagroup}) WHERE dagroup.objectid =~ "{_GROUP_RIDS_RE}"
             OR dagroup.objectid =~ "{WELL_KNOWN_NOISE_SID_RE}"
             OR {_GROUP_EXCLUDE_CLAUSE}
             WITH COLLECT(dagroup) AS exclude
 
-            MATCH (g:Group{self.domain_filter})
+            MATCH (g:Group{self.domain_filter:g})
                 WHERE NOT g IN exclude
-            MATCH (g)-[rr]->(u{self.domain_filter})
+            MATCH (g)-[rr]->(u{self.domain_filter:u})
                 WHERE NOT g.name = u.name AND type(rr) <> "MemberOf"
                 AND {_TARGET_EXCLUDE_CLAUSE} AND NOT ({_NOISE_SID_U})
             RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,{_OWNED_G},{_OWNED_U},u.objectid,{_TIER0_TARGET_U},g.objectid
@@ -460,13 +460,13 @@ class ACLAnalysisQuery(BaseQuery):
         # User ACL paths
         print("\n[*] relationships - testing which (non admins) users can do what to others (all)")
         query = f"""
-        MATCH (admins{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
+        MATCH (admins{self.domain_filter:admins})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter:g1})
             WHERE g1.objectid =~ "{PRIVILEGED_RIDS_RE}"
             OR {_PRIV_GROUP_CLAUSE}
             WITH COLLECT(admins) AS exclude
-            MATCH (u1:User{self.domain_filter})
+            MATCH (u1:User{self.domain_filter:u1})
                 WHERE NOT u1 IN exclude
-            MATCH (u1)-[rr]->(u2{self.domain_filter})
+            MATCH (u1)-[rr]->(u2{self.domain_filter:u2})
                 WHERE NOT u1.name = u2.name AND type(rr) <> "MemberOf"
                 AND {_TARGET_EXCLUDE_CLAUSE.replace("u.name", "u2.name")} AND NOT ({_NOISE_SID_U2})
             RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,{_OWNED_U1},{_OWNED_U2},u1.domain,u2.objectid,{_TIER0_TARGET_U2},u1.objectid

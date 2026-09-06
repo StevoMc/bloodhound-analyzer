@@ -27,7 +27,7 @@ class WeakPasswordPolicyQuery(BaseQuery):
         # Domain Admins with pre-auth not required
         print("\n[*] Domain Admins with passwords not required")
         query = f"""
-        MATCH p=(n:Group{self.domain_filter})<-[:MemberOf*1..]-(m:User)
+        MATCH p=(n:Group{self.domain_filter:n})<-[:MemberOf*1..]-(m:User)
         WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}"
         AND m.dontreqpreauth = TRUE
         AND m.enabled = TRUE
@@ -40,7 +40,7 @@ class WeakPasswordPolicyQuery(BaseQuery):
         # Service accounts with pre-auth not required
         print("\n[*] Service Accounts (SPN) with passwords not required")
         query = f"""
-        MATCH (u:User{self.domain_filter})
+        MATCH (u:User{self.domain_filter:u})
         WHERE u.hasspn = TRUE
         AND u.dontreqpreauth = TRUE
         AND u.enabled = TRUE
@@ -53,7 +53,7 @@ class WeakPasswordPolicyQuery(BaseQuery):
         # Privileged accounts with PasswordNeverExpires
         print("\n[*] Privileged accounts with password never expires")
         query = f"""
-        MATCH (u:User{self.domain_filter})
+        MATCH (u:User{self.domain_filter:u})
         WHERE u.pwdneverexpires = TRUE
         AND u.enabled = TRUE
         AND (u.admincount = TRUE OR u.hasspn = TRUE)
@@ -73,7 +73,7 @@ class WeakPasswordPolicyQuery(BaseQuery):
         # broken query.
         print("\n[*] Privileged accounts with password not required")
         query = f"""
-        MATCH (u:User{self.domain_filter})
+        MATCH (u:User{self.domain_filter:u})
         WHERE u.passwordnotreqd = TRUE
         AND u.enabled = TRUE
         AND (u.admincount = TRUE OR u.hasspn = TRUE)

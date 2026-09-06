@@ -40,12 +40,12 @@ class HighPrivilegeChainQuery(BaseQuery):
             "(2 <= path length <= 3, excludes existing DAs)"
         )
         query = f"""
-        MATCH (da:Group{self.domain_filter})
+        MATCH (da:Group{self.domain_filter:da})
         WHERE da.objectid =~ ".*(?i)S-1-5-.*-512"
         WITH da
-        OPTIONAL MATCH (existing_da:User{self.domain_filter})-[:MemberOf*1..]->(da)
+        OPTIONAL MATCH (existing_da:User{self.domain_filter:existing_da})-[:MemberOf*1..]->(da)
         WITH da, COLLECT(DISTINCT existing_da) AS existing_das
-        MATCH p=(u:User{self.domain_filter})-[r:MemberOf|AdminTo|CanPSRemote|CanRDP|ExecuteDCOM|AllowedToDelegate|AddMember|GenericAll|GenericWrite|WriteOwner|WriteDacl|ForceChangePassword|AllowedToAct*2..3]->(da)
+        MATCH p=(u:User{self.domain_filter:u})-[r:MemberOf|AdminTo|CanPSRemote|CanRDP|ExecuteDCOM|AllowedToDelegate|AddMember|GenericAll|GenericWrite|WriteOwner|WriteDacl|ForceChangePassword|AllowedToAct*2..3]->(da)
         WHERE u.enabled = TRUE
         AND NOT u IN existing_das
         AND NOT ({_TIER0_U})
@@ -70,7 +70,7 @@ class HighPrivilegeChainQuery(BaseQuery):
         # add an OWNED badge, never remove a target.
         print("\n[*] Computers with direct admin path to critical servers")
         query = f"""
-        MATCH p=(c:Computer{self.domain_filter})-[r:AdminTo]->(target:Computer{self.domain_filter})
+        MATCH p=(c:Computer{self.domain_filter:c})-[r:AdminTo]->(target:Computer{self.domain_filter:target})
         WHERE coalesce(target.owned, false) = false AND NOT target:Tag_Owned
         AND c.enabled = TRUE
         RETURN DISTINCT c.name, target.name, {_OWNED_C} AS owned
@@ -81,7 +81,7 @@ class HighPrivilegeChainQuery(BaseQuery):
         # Non-admin users with GenericAll on privileged objects
         print("\n[*] Non-admin users with GenericAll over privileged objects")
         query = f"""
-        MATCH p=(u:User{self.domain_filter})-[r:GenericAll]->(target)
+        MATCH p=(u:User{self.domain_filter:u})-[r:GenericAll]->(target)
         WHERE u.admincount = FALSE
         AND u.enabled = TRUE
         AND (target:User OR target:Computer OR target:Group)
@@ -100,7 +100,7 @@ class HighPrivilegeChainQuery(BaseQuery):
         # built-in RID (512/519/544) instead, keeping only real tier-0/DA nests.
         print("\n[*] Dangerous nested group memberships")
         query = f"""
-        MATCH p=(u:User{self.domain_filter})-[r:MemberOf*1..3]->(g:Group{self.domain_filter})
+        MATCH p=(u:User{self.domain_filter:u})-[r:MemberOf*1..3]->(g:Group{self.domain_filter:g})
         WHERE ({_TIER0_G})
         AND u.admincount = FALSE
         AND u.enabled = TRUE
