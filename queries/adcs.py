@@ -329,6 +329,35 @@ class _EscalationAccumulator:
         self.edges.append(edge)
 
 
+def _resolved_domain(g_name: str, acc: _EscalationAccumulator) -> str | None:
+    """One roll-up's domain: the source's name, then the target's own property.
+
+    SOURCE first, exactly as ``BaseQuery._attribute_domain`` orders it — the
+    finding is about the principal an operator has to go and change, so a
+    GHOST.CORP group holding an ESC edge into PHANTOM.CORP is filed under
+    GHOST.CORP (the actor), not PHANTOM.CORP (the victim). The live forest holds
+    two such principals, visible the moment ``_TIER0_SOURCE`` stops hiding them,
+    and for both the shared name derivation is already right.
+
+    Only the TARGET arm is repaired here: that arm applies a NAME parser to the
+    target's name, and ``_domain_from_principal`` reads ``HOST.DOMAIN.FQDN``, so
+    the ``:Domain`` node ``PHANTOM.CORP`` comes back as ``CORP`` — a domain no
+    forest holds. The node's own ``domain`` property answers instead, and it
+    travels on the row precisely because ``record()`` has no way to ask for it.
+
+    ``None``, never ``""``: with no property AND no derivable name this hands the
+    question back to the shared derivation rather than recording the
+    unattributed marker over what it used to say.
+
+    A function rather than three arms inline in
+    :meth:`ADCSEscalationQuery._emit_principal`: each arm is load-bearing (each
+    dies to its own mutation), so the branch count is *relocatable*, not
+    avoidable, and it reads better beside the accumulator whose property it
+    consults than buried in that method's ``record()`` call.
+    """
+    return _domain_from_principal(g_name) or acc.target_domain or None
+
+
 @register_query("adcs_escalation", critical=True)
 class ADCSEscalationQuery(_ADCSQuery):
     title = "Critical: ADCS Domain Escalation (ESCx)"
@@ -490,24 +519,7 @@ class ADCSEscalationQuery(_ADCSQuery):
             flags=flags,
             severity=self.SEVERITY,
             detail=techniques,
-            # SOURCE first, exactly as ``BaseQuery._attribute_domain`` orders
-            # it — the finding is about the principal an operator has to go and
-            # change, so a GHOST.CORP group holding an ESC edge into
-            # PHANTOM.CORP is filed under GHOST.CORP (the actor), not
-            # PHANTOM.CORP (the victim). The live forest holds two such
-            # principals, visible the moment ``_TIER0_SOURCE`` stops hiding
-            # them, and for both the shared name derivation is already right.
-            # Only the TARGET arm is repaired here: that arm applies a NAME
-            # parser to the target's name, and ``_domain_from_principal`` reads
-            # ``HOST.DOMAIN.FQDN``, so the ``:Domain`` node ``PHANTOM.CORP``
-            # comes back as ``CORP`` — a domain no forest holds. The node's own
-            # ``domain`` property answers instead, and it travels on the row
-            # precisely because ``record()`` has no way to ask for it.
-            #
-            # ``None``, never ``""``: with no property AND no derivable name
-            # this hands the question back to the shared derivation rather than
-            # recording the unattributed marker over what it used to say.
-            domain=_domain_from_principal(g_name) or acc.target_domain or None,
+            domain=_resolved_domain(g_name, acc),
             extra=extra,
         )
         # Same tier word as the record above, from the same attribute: this line
