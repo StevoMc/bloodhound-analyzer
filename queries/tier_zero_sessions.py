@@ -22,7 +22,7 @@ class TierZeroSessionsQuery(BaseQuery):
 
     def execute(self) -> None:
         query = f"""
-        MATCH (c:Computer{self.domain_filter})-[:HasSession]->(u:User{self.domain_filter})
+        MATCH (c:Computer{self.domain_filter:c})-[:HasSession]->(u:User{self.domain_filter:u})
         WHERE coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'
         AND NOT coalesce(c.system_tags, '') CONTAINS 'admin_tier_0'
         RETURN DISTINCT u.name, c.name, c.operatingsystem, u.owned, c.owned

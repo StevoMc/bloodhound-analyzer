@@ -944,6 +944,82 @@ def test_the_documented_plugin_example_runs_as_written(tmp_path, clean_registry,
     assert (query.rows_seen, query.rows_shown, query.failures) == (1, 1, [])
 
 
+def _load_documented_plugin(directory, source: str):
+    """Write ``source`` as the one plugin in ``directory`` and load it."""
+    directory.mkdir()
+    (directory / "shadow.py").write_text(source, encoding="utf-8")
+    assert [p.name for p in load_plugins([str(directory)])] == ["shadow_creds"]
+    return all_queries()["shadow_creds"]
+
+
+def _run(query_cls, domain: str):
+    """Execute ``query_cls`` under ``domain``; return its statement + findings."""
+    from unittest.mock import MagicMock
+
+    from utils.findings import FindingSink
+    from utils.neo4j import Neo4jConnection
+
+    connection = MagicMock(spec=Neo4jConnection)
+    connection.run_query = MagicMock(return_value=[["SRC", "TGT", "S-1-5-21-1-1-1-1105"]])
+    sink = FindingSink()
+    query = query_cls(
+        connection, domain, False, sink=sink, query_name="shadow_creds", severity="critical"
+    )
+    query.execute()
+    return connection.run_query.call_args.args[0], sink.all()
+
+
+def test_the_documented_plugin_example_scopes_each_node_it_names(
+    tmp_path, clean_registry, clean_sys_modules
+):
+    """The document has to be runnable *under ``-d``*, not only without it.
+
+    The example is the only spelling an out-of-tree author is given, and the
+    selector is now a node-pattern ``WHERE`` that has to name its node. If the
+    document reverted to the aliasless ``{self.domain_filter}``,
+    ``test_the_documented_plugin_example_runs_as_written`` would stay green —
+    it runs unscoped, where the fragment is empty under either spelling. This
+    is the half that notices.
+    """
+    query_cls = _load_documented_plugin(tmp_path / "det", _documented_example())
+    statement, findings = _run(query_cls, "CORP.LOCAL")
+
+    assert " WHERE (s.domain = $domain)" in statement
+    assert " WHERE (t.domain = $domain)" in statement
+    assert [finding.target for finding in findings] == ["TGT"]
+
+
+def test_a_plugin_written_from_the_old_document_still_runs_unscoped(
+    tmp_path, clean_registry, clean_sys_modules
+):
+    """Every plugin in the field carries the spelling the document used to give.
+
+    ``docs/plugins.md`` published ``(s{self.domain_filter})`` for the whole life
+    of the plugin API. Making the fragment a template turned that spelling into
+    a ``ValueError`` — and it raised in UNSCOPED runs too, where no scope is
+    being applied and master's behaviour was correct. Measured with this exact
+    module against the live forest via ``--plugin-dir``: **exit 3 / 0 findings /
+    complete=false** under that ordering, **exit 0 / 113 critical /
+    complete=true** once an unset filter renders ``""`` before the spec is
+    looked at — master's own numbers.
+
+    A SCOPED run raising is a deliberate breaking change, recorded in the
+    document's migration note: dropping the filter silently is the scoping hole
+    the raise exists to prevent, so the run fails loudly and the process exits 3.
+    """
+    old = _documented_example().replace("{self.domain_filter:s}", "{self.domain_filter}")
+    old = old.replace("{self.domain_filter:t}", "{self.domain_filter}")
+    assert "domain_filter:" not in old
+
+    query_cls = _load_documented_plugin(tmp_path / "det", old)
+    statement, findings = _run(query_cls, "")
+    assert "MATCH (s)-[:AddKeyCredentialLink]->(t:User)" in statement
+    assert [finding.target for finding in findings] == ["TGT"]
+
+    with pytest.raises(ValueError, match="renders per node"):
+        _run(query_cls, "CORP.LOCAL")
+
+
 class _EveryRowBlowsUp(BaseQuery):
     """Same query twice over, once through the wrapper and once around it."""
 

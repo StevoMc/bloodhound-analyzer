@@ -52,11 +52,11 @@ class DCSyncQuery(BaseQuery):
 
     def execute(self) -> None:
         query = f"""
-        MATCH (admins{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
+        MATCH (admins{self.domain_filter:admins})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter:g1})
         WHERE g1.objectid =~ "{PRIVILEGED_RIDS_RE}"
                 OR {_PRIV_GROUP_CLAUSE}
                 WITH COLLECT(admins) AS exclude
-        MATCH (n1{self.domain_filter})-[:MemberOf*0..]->(holder)-[r:{_REPLICATION_EDGES_RE}]->(u:Domain{self.domain_filter})
+        MATCH (n1{self.domain_filter:n1})-[:MemberOf*0..]->(holder)-[r:{_REPLICATION_EDGES_RE}]->(u:Domain{self.domain_filter:u})
         WHERE NOT n1 IN exclude and (n1:Computer or n1:User)
         WITH n1, u, collect(DISTINCT type(r)) AS rights
         WHERE "DCSync" IN rights

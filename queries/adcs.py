@@ -394,7 +394,7 @@ class ADCSEscalationQuery(_ADCSQuery):
         # dedups repeated (technique, target) pairs, and the live gate measured
         # identical findings on the reference forest.
         query = f"""
-        MATCH p=(g{self.domain_filter})-[r:ADCSESC1|ADCSESC3|ADCSESC4|ADCSESC6a|ADCSESC6b|ADCSESC9a|ADCSESC9b|ADCSESC10a|ADCSESC10b|ADCSESC13*1..3]->(u{self.domain_filter})
+        MATCH p=(g{self.domain_filter:g})-[r:ADCSESC1|ADCSESC3|ADCSESC4|ADCSESC6a|ADCSESC6b|ADCSESC9a|ADCSESC9b|ADCSESC10a|ADCSESC10b|ADCSESC13*1..3]->(u{self.domain_filter:u})
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
@@ -554,8 +554,8 @@ class ADCSControlQuery(_ADCSQuery):
     def execute(self) -> None:
         # Single-hop control primitives spelled as literals for the same reason.
         query = f"""
-        MATCH (g{self.domain_filter})
-        MATCH (u{self.domain_filter})
+        MATCH (g{self.domain_filter:g})
+        MATCH (u{self.domain_filter:u})
         MATCH p=(g)-[r:ManageCA|ManageCertificates|WritePKIEnrollmentFlag|WritePKINameFlag]->(u)
         WHERE u <> g
         AND g.name IS NOT NULL
@@ -634,7 +634,7 @@ class ADCSGoldenCertQuery(BaseQuery):
         # only ``self.domain_filter`` is interpolated (D9).
         print("\n[*] Enterprise CAs that can forge a certificate for any principal")
         query = f"""
-        MATCH (ca)-[r:GoldenCert]-(d:Domain{self.domain_filter})
+        MATCH (ca)-[r:GoldenCert]-(d:Domain{self.domain_filter:d})
         WHERE NOT ca:Domain
         AND ca.name IS NOT NULL AND d.name IS NOT NULL
         RETURN DISTINCT ca.name, d.name, ca.objectid, d.objectid, {_OWNED_CA} AS owned, d.domain

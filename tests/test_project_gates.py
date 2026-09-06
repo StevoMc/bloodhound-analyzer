@@ -383,7 +383,7 @@ def test_the_readme_does_not_claim_the_domain_filter_is_interpolated():
     on the one page a reviewer reads to decide whether to trust it.
     """
     base = (_ROOT / "queries" / "base.py").read_text(encoding="utf-8")
-    assert '_DOMAIN_SELECTOR = " {domain: $domain}"' in base
+    assert '_DOMAIN_SELECTOR = " WHERE ({alias}.domain = $domain)"' in base
     assert "DOMAIN_FILTER_RE" in base
 
     body = " ".join((_ROOT / "README.md").read_text(encoding="utf-8").split())

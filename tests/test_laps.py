@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from queries.laps import LAPSQuery
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped
 from utils.findings import Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
@@ -363,9 +364,9 @@ def test_the_domain_filter_scopes_both_ends_of_the_edge() -> None:
         query.execute()
 
     sent = connection.run_query.call_args[0][0]
-    assert sent.count(" {domain: $domain}") == 2
-    assert "MATCH p=(g {domain: $domain}" in sent
-    assert "(u:Computer {domain: $domain}" in sent
+    assert DOMAIN_SELECTOR_RE.findall(sent) == ["g", "u"]
+    assert f"MATCH p={domain_scoped('g')}" in sent
+    assert domain_scoped("u:Computer") in sent
 
 
 def test_the_edge_this_query_exists_to_find_is_the_edge_it_traverses() -> None:

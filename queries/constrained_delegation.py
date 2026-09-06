@@ -40,7 +40,7 @@ class ConstrainedDelegationQuery(BaseQuery):
         # ``<> "null"`` string-compare matched empty/missing lists too,
         # producing 100s of false positives.
         query = f"""
-        MATCH (u:User{self.domain_filter})
+        MATCH (u:User{self.domain_filter:u})
         WHERE u.allowedtodelegate IS NOT NULL AND size(u.allowedtodelegate) > 0
         RETURN u.name,u.enabled,u.admincount,u.allowedtodelegate,u.owned,u.trustedtoauth
         ORDER BY u.enabled DESC,u.name
@@ -55,7 +55,7 @@ class ConstrainedDelegationQuery(BaseQuery):
         # Computers
         print("\n[*] Enumerating Constrained computer")
         query = f"""
-        MATCH (u:Computer{self.domain_filter})
+        MATCH (u:Computer{self.domain_filter:u})
         WHERE u.allowedtodelegate IS NOT NULL AND size(u.allowedtodelegate) > 0
         RETURN u.name,u.enabled,u.admincount,u.allowedtodelegate,u.owned,u.trustedtoauth
         ORDER BY u.enabled DESC,u.name

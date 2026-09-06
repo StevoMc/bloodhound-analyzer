@@ -22,7 +22,7 @@ from queries.acl_analysis import (
     _is_high_severity_edge,
 )
 from queries.constants import CRITICAL_ACL_EDGES, OWNED_TAG_LABEL, WELL_KNOWN_NOISE_SID_RE
-from tests.conftest import neo4j_record
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped, neo4j_record
 from utils.findings import UNATTRIBUTED_DOMAIN
 
 
@@ -618,24 +618,18 @@ def test_every_node_in_both_sections_is_domain_filtered(run_query_class):
     """
     _, _, connection = run_query_class(ACLAnalysisQuery, [], [], domain_filter="CORP.LOCAL")
 
-    selector = " {domain: $domain}"
     group_q, user_q = connection.queries
-    for pattern in (f"(dagroup:Group{selector})", f"(g:Group{selector})", f"(u{selector})"):
-        assert pattern in group_q
-    for pattern in (
-        f"(admins{selector})",
-        f"(g1:Group{selector})",
-        f"(u1:User{selector})",
-        f"(u2{selector})",
-    ):
-        assert pattern in user_q
+    for pattern in ("dagroup:Group", "g:Group", "u"):
+        assert domain_scoped(pattern) in group_q
+    for pattern in ("admins", "g1:Group", "u1:User", "u2"):
+        assert domain_scoped(pattern) in user_q
 
 
 def test_an_empty_domain_filter_adds_no_selector(run_query_class):
-    """An unfiltered run must not smuggle a property selector into Cypher."""
+    """An unfiltered run must not smuggle a domain selector into Cypher."""
     _, _, connection = run_query_class(ACLAnalysisQuery, [], [])
 
-    assert all("domain:" not in statement for statement in connection.queries)
+    assert not any(DOMAIN_SELECTOR_RE.search(s) for s in connection.queries)
 
 
 def test_the_user_section_excludes_noise_on_its_own_variable(run_query_class):

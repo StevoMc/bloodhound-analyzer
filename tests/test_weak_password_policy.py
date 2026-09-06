@@ -27,6 +27,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from queries.weak_password_policy import WeakPasswordPolicyQuery
+from tests.conftest import DOMAIN_SELECTOR_RE
 from utils.findings import Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
@@ -312,13 +313,13 @@ def test_the_domain_filter_scopes_every_section() -> None:
     run(connection, domain_filter="CORP.LOCAL")
     assert len(sent(connection)) == SECTIONS
     for statement in sent(connection):
-        assert " {domain: $domain}" in statement, statement
+        assert DOMAIN_SELECTOR_RE.search(statement), statement
 
 
 def test_an_unfiltered_run_sends_no_selector() -> None:
     connection = section_connection()
     run(connection)
-    assert not any("domain:" in statement for statement in sent(connection))
+    assert not any(DOMAIN_SELECTOR_RE.search(s) for s in sent(connection))
 
 
 @pytest.mark.parametrize(

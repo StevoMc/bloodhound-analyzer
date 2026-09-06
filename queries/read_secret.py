@@ -250,7 +250,7 @@ class ReadGMSAPasswordQuery(_ReadSecretQuery):
         # is still one real edge of the graph, and the live gate measured
         # identical findings on the reference forest.
         query = f"""
-        MATCH p=(g{self.domain_filter})-[r:ReadGMSAPassword*1..3]->(u{self.domain_filter})
+        MATCH p=(g{self.domain_filter:g})-[r:ReadGMSAPassword*1..3]->(u{self.domain_filter:u})
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
@@ -274,7 +274,7 @@ class SyncLAPSPasswordQuery(_ReadSecretQuery):
         # the WHY note there (allShortestPaths with unbound endpoints paid the
         # full node-pair cartesian for 2 edges in the whole database).
         query = f"""
-        MATCH p=(g{self.domain_filter})-[r:SyncLAPSPassword*1..3]->(u{self.domain_filter})
+        MATCH p=(g{self.domain_filter:g})-[r:SyncLAPSPassword*1..3]->(u{self.domain_filter:u})
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
@@ -298,7 +298,7 @@ class DumpSMSAPasswordQuery(_ReadSecretQuery):
         # the WHY note there (allShortestPaths with unbound endpoints paid the
         # full node-pair cartesian for 1 edge in the whole database).
         query = f"""
-        MATCH p=(g{self.domain_filter})-[r:DumpSMSAPassword*1..3]->(u{self.domain_filter})
+        MATCH p=(g{self.domain_filter:g})-[r:DumpSMSAPassword*1..3]->(u{self.domain_filter:u})
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL

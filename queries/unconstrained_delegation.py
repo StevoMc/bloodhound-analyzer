@@ -84,7 +84,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
         # Users
         print("\n[*] Enumerating Unconstrained user account")
         query = f"""
-        MATCH (u:User{self.domain_filter})
+        MATCH (u:User{self.domain_filter:u})
         WHERE u.unconstraineddelegation = TRUE
         RETURN u.name,u.enabled,u.admincount,u.owned
         ORDER BY u.enabled DESC,u.name
@@ -100,9 +100,9 @@ class UnconstrainedDelegationQuery(BaseQuery):
         # listed for visibility but annotated as such)
         print("\n[*] Enumerating Unconstrained computer (DC) [expected on DCs]")
         query = f"""
-        MATCH (dc:Computer{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
+        MATCH (dc:Computer{self.domain_filter:dc})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter:g1})
         WHERE g1.objectid =~ "{DC_GROUP_SID_RE}" WITH COLLECT(dc) AS exclude
-        MATCH (c:Computer{self.domain_filter})
+        MATCH (c:Computer{self.domain_filter:c})
         WHERE c.unconstraineddelegation = TRUE AND (c IN exclude OR {_IS_DC})
         RETURN DISTINCT c.name,c.enabled,c.operatingsystem,c.owned
         ORDER BY c.enabled DESC,c.name
@@ -123,9 +123,9 @@ class UnconstrainedDelegationQuery(BaseQuery):
         # Non-DC Computers
         print("\n[*] Enumerating Unconstrained computer (not a DC)")
         query = f"""
-        MATCH (dc:Computer{self.domain_filter})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter})
+        MATCH (dc:Computer{self.domain_filter:dc})-[r1:MemberOf*0..]->(g1:Group{self.domain_filter:g1})
         WHERE g1.objectid =~ "{DC_GROUP_SID_RE}" WITH COLLECT(dc) AS exclude
-        MATCH p=(c:Computer{self.domain_filter})
+        MATCH p=(c:Computer{self.domain_filter:c})
         WHERE NOT (c IN exclude OR {_IS_DC}) AND c.unconstraineddelegation = TRUE
         RETURN DISTINCT c.name,c.enabled,c.operatingsystem,c.owned
         ORDER BY c.enabled DESC,c.name
@@ -161,7 +161,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
         # post-processing, where it returns no rows and no error.
         print("\n[*] Enumerating CoerceToTGT (coerce a DC, capture its TGT)")
         query = f"""
-        MATCH (n)-[r:CoerceToTGT]-(d:Domain{self.domain_filter})
+        MATCH (n)-[r:CoerceToTGT]-(d:Domain{self.domain_filter:d})
         WHERE NOT n:Domain
         AND n.name IS NOT NULL AND d.name IS NOT NULL
         RETURN DISTINCT n.name, d.name, n.objectid, d.objectid, {_OWNED_N} AS owned, d.domain

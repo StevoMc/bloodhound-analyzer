@@ -160,9 +160,10 @@ class StatsQuery(BaseQuery):
 
         Reads ``BaseQuery._domain_value`` — the validated raw ``--domain``
         value — because ``self.domain_filter`` is now the constant
-        `` {domain: $domain}`` selector and no longer embeds the value (it
-        travels as a Bolt parameter). This used to regex the literal back out
-        of the fragment; the raw value itself is the honest source.
+        ``WHERE (coalesce(<alias>.domain, '') = $domain)`` selector and no
+        longer embeds the value (it travels as a Bolt parameter). This used
+        to regex the literal back out of the fragment; the raw value itself
+        is the honest source.
         """
         return self._domain_value or "all domains"
 
@@ -180,7 +181,7 @@ class StatsQuery(BaseQuery):
         # counting disabled DAs against it put GHOST.CORP at 200% the moment the
         # filter above started working.
         counts["users_da"] = self._scalar(
-            f"MATCH (n:Group)<-[:MemberOf*1..]-(m:User{self.domain_filter}) "
+            f"MATCH (n:Group)<-[:MemberOf*1..]-(m:User{self.domain_filter:m}) "
             f'WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}" '
             f"AND m.enabled = TRUE "
             f"RETURN count(DISTINCT m)",
@@ -199,7 +200,7 @@ class StatsQuery(BaseQuery):
         )
         query = f"""
         WITH datetime().epochseconds AS now
-        MATCH (u:User{self.domain_filter})
+        MATCH (u:User{self.domain_filter:u})
         RETURN count(u) AS users_all,
              sum(CASE WHEN u.enabled = TRUE THEN 1 ELSE 0 END) AS users_enabled,
              sum(CASE WHEN u.enabled = FALSE THEN 1 ELSE 0 END) AS users_disabled,
@@ -222,7 +223,7 @@ class StatsQuery(BaseQuery):
 
     def _gather_computer_counts(self) -> dict[str, int]:
         query = f"""
-        MATCH (c:Computer{self.domain_filter})
+        MATCH (c:Computer{self.domain_filter:c})
         RETURN count(c) AS computers_all,
                sum(CASE WHEN c.haslaps = TRUE THEN 1 ELSE 0 END) AS computers_laps
         """

@@ -43,6 +43,7 @@ from queries.unsupported_os import (
     _classify,
     _normalise,
 )
+from tests.conftest import domain_scoped
 from utils.findings import Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
@@ -1093,7 +1094,7 @@ def test_the_domain_filter_scopes_the_computer_scan() -> None:
     connection.run_query.return_value = []
     with contextlib.redirect_stdout(io.StringIO()):
         UnsupportedOSQuery(connection=connection, domain_filter="CORP.LOCAL").execute()
-    assert "MATCH (c:Computer {domain: $domain})" in connection.run_query.call_args[0][0]
+    assert f"MATCH {domain_scoped('c:Computer')}" in connection.run_query.call_args[0][0]
 
 
 def test_the_activity_cutoff_is_an_integer_epoch_in_the_recent_past() -> None:

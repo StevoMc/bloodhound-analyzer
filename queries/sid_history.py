@@ -76,7 +76,7 @@ class SIDHistoryQuery(BaseQuery):
         # is a LIST, and the string compare that shape replaced matched empty
         # and missing lists alike.
         query = f"""
-        MATCH (n:User{self.domain_filter})
+        MATCH (n:User{self.domain_filter:n})
         WHERE n.sidhistory IS NOT NULL
         AND size(n.sidhistory) > 0
         AND n.name IS NOT NULL
@@ -94,7 +94,7 @@ class SIDHistoryQuery(BaseQuery):
 
         print("\n[*] Enumerating computers with a populated sIDHistory")
         query = f"""
-        MATCH (n:Computer{self.domain_filter})
+        MATCH (n:Computer{self.domain_filter:n})
         WHERE n.sidhistory IS NOT NULL
         AND size(n.sidhistory) > 0
         AND n.name IS NOT NULL

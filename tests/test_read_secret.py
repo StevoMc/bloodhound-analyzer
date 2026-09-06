@@ -28,6 +28,7 @@ from queries.read_secret import (
     SyncLAPSPasswordQuery,
     _ReadSecretQuery,
 )
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped
 from utils.findings import Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
@@ -218,9 +219,9 @@ def test_the_source_is_untyped_so_the_path_reaches_computers(
     assert "->(u:" not in unfiltered
 
     filtered = statement(cls, domain_filter="CORP.LOCAL")
-    assert filtered.count(" {domain: $domain}") == 2
-    assert "MATCH p=(g {domain: $domain})-" in filtered
-    assert "->(u {domain: $domain})" in filtered
+    assert DOMAIN_SELECTOR_RE.findall(filtered) == ["g", "u"]
+    assert f"MATCH p={domain_scoped('g')}-" in filtered
+    assert f"->{domain_scoped('u')}" in filtered
 
 
 @pytest.mark.parametrize(("cls", "name", "edge", "title"), CASES, ids=CASE_IDS)

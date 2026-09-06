@@ -107,9 +107,9 @@ class TierZeroReachQuery(BaseQuery):
         # RID-500 User), so the name alone cannot identify what was reached.
         print("\n[*] Users/groups that can reach Tier-0 (1 <= path length <= 3)")
         query = f"""
-        MATCH (t{self.domain_filter})
+        MATCH (t{self.domain_filter:t})
         WHERE {_TIER0_TARGET}
-        MATCH p=(s{self.domain_filter})-[:{ESCALATION_EDGES_RE}*1..3]->(t)
+        MATCH p=(s{self.domain_filter:s})-[:{ESCALATION_EDGES_RE}*1..3]->(t)
         WHERE (s:User OR s:Group)
           AND coalesce(s.enabled, true) = true
           AND NOT ({_TIER0_SOURCE})

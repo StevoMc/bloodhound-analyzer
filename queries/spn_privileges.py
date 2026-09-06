@@ -25,7 +25,7 @@ class SPNPrivilegesQuery(BaseQuery):
         # Privileged accounts holding SPNs (Domain Admins / Administrators)
         print("\n[*] Enumerating privileges SPN")
         query = f"""
-        MATCH p=(n:Group{self.domain_filter})<-[:MemberOf*1..]-(m{self.domain_filter})
+        MATCH p=(n:Group{self.domain_filter:n})<-[:MemberOf*1..]-(m{self.domain_filter:m})
         WHERE n.objectid =~ "{_SPN_PRIV_GROUP_RE}" AND m.hasspn = TRUE
         RETURN DISTINCT m.name,m.enabled,m.owned
         ORDER BY m.enabled DESC,m.name
@@ -41,7 +41,7 @@ class SPNPrivilegesQuery(BaseQuery):
         # attributes and is not actionable as a kerberoast finding)
         print("\n[*] Enumerating all SPN")
         query = f"""
-        MATCH (u:User{self.domain_filter})
+        MATCH (u:User{self.domain_filter:u})
         WHERE u.hasspn = TRUE AND NOT u.objectid =~ "{KRBTGT_RID_RE}"
         AND NOT EXISTS {{
             MATCH (u)-[:MemberOf*1..]->(g:Group)

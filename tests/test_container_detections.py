@@ -39,6 +39,7 @@ from queries.gpo_control import GPOControlQuery
 from queries.ou_control import OUControlQuery
 from queries.remediation import REMEDIATIONS
 from queries.severity_basis import SEVERITY_BASIS_VOCABULARY
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped
 from tests.test_queries_cypher_contract import return_arity, sections, statements
 from tests.test_queries_record_rows import build_row, run_sections
 from utils.findings import UNATTRIBUTED_DOMAIN
@@ -848,9 +849,9 @@ def test_the_domain_selector_reaches_every_node_pattern(
     the ``$domain`` Bolt parameter and never as statement text."""
     filtered = statement(query_cls, domain_filter="WRAITH.CORP")
     for pattern in patterns:
-        assert f"({pattern} {{domain: $domain}})" in filtered, pattern
+        assert domain_scoped(pattern) in filtered, pattern
     assert "WRAITH.CORP" not in filtered
-    assert "{domain:" not in statement(query_cls)
+    assert not DOMAIN_SELECTOR_RE.search(statement(query_cls))
 
 
 def test_the_readme_documents_all_three_and_the_adidns_non_goal() -> None:

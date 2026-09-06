@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from queries.constrained_delegation import ConstrainedDelegationQuery
-from tests.conftest import neo4j_record
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped, neo4j_record
 
 LIVE_TARGETS = [
     "cifs/DC01.phantom.corp/phantom.corp",
@@ -217,14 +217,14 @@ def test_both_sections_are_domain_filtered(run_query_class, section, label):
         ConstrainedDelegationQuery, [], [], domain_filter="CORP.LOCAL"
     )
 
-    assert f"(u:{label} {{domain: $domain}})" in connection.queries[section]
+    assert domain_scoped(f"u:{label}") in connection.queries[section]
 
 
 def test_an_empty_domain_filter_adds_no_selector(run_query_class):
-    """An unfiltered run must not smuggle a property selector into Cypher."""
+    """An unfiltered run must not smuggle a domain selector into Cypher."""
     _, _, connection = run_query_class(ConstrainedDelegationQuery, [], [])
 
-    assert all("domain:" not in statement for statement in connection.queries)
+    assert not any(DOMAIN_SELECTOR_RE.search(s) for s in connection.queries)
 
 
 def test_empty_delegation_lists_are_excluded_server_side(run_query_class):

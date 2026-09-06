@@ -14,7 +14,7 @@ import pytest
 
 from queries.constants import WELL_KNOWN_NOISE_SID_RE
 from queries.rbcd import RBCDQuery
-from tests.conftest import neo4j_record
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped, neo4j_record
 
 EXTCA02_SID = "S-1-5-21-3702535222-3822678775-2090119576-1169"
 EXTCA01_SID = "S-1-5-21-3702535222-3822678775-2090119576-1120"
@@ -309,21 +309,21 @@ def test_both_ends_of_every_rbcd_edge_are_domain_filtered(run_query_class):
     """
     _, _, connection = run_query_class(RBCDQuery, [], [], domain_filter="CORP.LOCAL")
 
-    selector = " {domain: $domain}"
-    assert f"(m{selector})-[r:AllowedToAct]->(n{selector})" in connection.queries[0]
-    assert f"(admins{selector})" in connection.queries[1]
-    assert f"(g1:Group{selector})" in connection.queries[1]
-    assert f"(m{selector})-[" in connection.queries[1]
+    m, n = domain_scoped("m"), domain_scoped("n")
+    assert f"{m}-[r:AllowedToAct]->{n}" in connection.queries[0]
+    assert domain_scoped("admins") in connection.queries[1]
+    assert domain_scoped("g1:Group") in connection.queries[1]
+    assert f"{m}-[" in connection.queries[1]
     # The can-configure target is pinned to ``:Computer`` (RBCD lives only on a
     # computer/gMSA resource), so the selector lands after the label.
-    assert f"]->(n:Computer{selector})" in connection.queries[1]
+    assert f"]->{domain_scoped('n:Computer')}" in connection.queries[1]
 
 
 def test_an_empty_domain_filter_adds_no_selector(run_query_class):
-    """An unfiltered run must not smuggle a property selector into Cypher."""
+    """An unfiltered run must not smuggle a domain selector into Cypher."""
     _, _, connection = run_query_class(RBCDQuery, [], [])
 
-    assert all("domain:" not in statement for statement in connection.queries)
+    assert not any(DOMAIN_SELECTOR_RE.search(s) for s in connection.queries)
 
 
 def test_no_ad_value_is_interpolated_into_either_statement(run_query_class):

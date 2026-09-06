@@ -28,7 +28,7 @@ class StaleAccountsQuery(BaseQuery):
         # NOTE: BloodHound stores "never logged in" as -1 (sometimes 0/NULL).
         # We treat those as stale findings too, but render them differently.
         query = f"""
-        MATCH p=(n:Group{self.domain_filter})<-[:MemberOf*1..]-(m:User)
+        MATCH p=(n:Group{self.domain_filter:n})<-[:MemberOf*1..]-(m:User)
         WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}"
         AND (
             m.lastlogontimestamp IS NULL
@@ -43,7 +43,7 @@ class StaleAccountsQuery(BaseQuery):
 
         print(f"\n[*] Stale Service Accounts with SPN (last logon > {self.STALE_DAYS} days ago)")
         query = f"""
-        MATCH (u:User{self.domain_filter})
+        MATCH (u:User{self.domain_filter:u})
         WHERE u.hasspn = TRUE
         AND (
             u.lastlogontimestamp IS NULL
@@ -99,7 +99,7 @@ class StaleAccountsQuery(BaseQuery):
         # No ``LIMIT``: the old cap of 20 dropped 11 of 31 live stale computers
         # from the report, and --no-limit could not lift a server-side cap.
         query = f"""
-        MATCH (c:Computer{self.domain_filter})
+        MATCH (c:Computer{self.domain_filter:c})
         WHERE (
             c.lastlogontimestamp IS NULL
             OR c.lastlogontimestamp <= 0

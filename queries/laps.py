@@ -27,7 +27,7 @@ class LAPSQuery(BaseQuery):
         # the reference forest. The four appended columns are additive: the
         # first six keep their positions, so no fingerprint input moves.
         query = f"""
-        MATCH p=(g{self.domain_filter})-[r:ReadLAPSPassword*1..3]->(u:Computer{self.domain_filter})
+        MATCH p=(g{self.domain_filter:g})-[r:ReadLAPSPassword*1..3]->(u:Computer{self.domain_filter:u})
         WHERE u <> g
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL

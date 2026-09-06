@@ -1,5 +1,6 @@
 """Pytest configuration and fixtures for BloodHound Analyzer tests."""
 
+import re
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -114,6 +115,26 @@ class RecordingConnection:
         self.queries.append(query)
         self.parameters.append(parameters)
         return self.batches.pop(0) if self.batches else []
+
+
+# The domain selector as a query writes it today: a node-pattern ``WHERE``
+# that has to NAME the node it filters. Spelled out here rather than imported
+# from ``queries.base`` on purpose — a pin that reads the constant it checks
+# stops being a pin the moment that constant changes. Two spellings because
+# the old `` {domain: $domain}`` string served two jobs: locating a selector
+# anywhere in a statement (the regex, which also captures the alias) and
+# asserting one lands on a named node pattern (the helper).
+DOMAIN_SELECTOR_RE = re.compile(r" WHERE \((\w+)\.domain = \$domain\)")
+
+
+def domain_scoped(pattern: str) -> str:
+    """``pattern`` (``alias`` or ``alias:Label``) as a domain-scoped node pattern.
+
+    The alias is derived from the pattern, so a statement that filtered on some
+    OTHER node's ``domain`` — the one mistake the property map made impossible
+    and an inline ``WHERE`` does not — fails the assertion.
+    """
+    return f"({pattern} WHERE ({pattern.split(':')[0]}.domain = $domain))"
 
 
 def neo4j_record(*values: object) -> tuple:

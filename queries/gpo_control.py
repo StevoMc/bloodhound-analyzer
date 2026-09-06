@@ -55,7 +55,7 @@ class GPOControlQuery(BaseQuery):
         # ``--no-limit`` cannot recover (see queries/tier_zero_reach.py).
         print("\n[*] Non-Tier-0 principals that can rewrite a Tier-0-scoped GPO")
         query = f"""
-        MATCH (s{self.domain_filter})-[rr:{WRITE_CONTROL_EDGES_RE}]->(g:GPO{self.domain_filter})
+        MATCH (s{self.domain_filter:s})-[rr:{WRITE_CONTROL_EDGES_RE}]->(g:GPO{self.domain_filter:g})
         WHERE coalesce(s.enabled, true) = true
           AND s.name IS NOT NULL AND g.name IS NOT NULL
           AND NOT ({_TIER0_SOURCE})

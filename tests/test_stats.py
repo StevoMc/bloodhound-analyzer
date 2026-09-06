@@ -36,14 +36,15 @@ from queries.stats import (
     _format_pct,
     _read_int,
 )
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped
 from utils.neo4j import Neo4jConnection
 
 DOMAIN = "WRAITH.CORP"
-SELECTOR = " {domain: $domain}"
 
 # The three ``MATCH`` targets whose population every row of the table is a count
-# or a percentage of.
-_MATCH_TARGETS = ("(u:User", "(c:Computer", "(m:User")
+# or a percentage of, as ``alias:Label`` — the alias is what the domain
+# selector has to name, so it can no longer be pinned as a bare prefix.
+_MATCH_TARGETS = ("u:User", "c:Computer", "m:User")
 
 USER_KEYS = [
     "users_all",
@@ -76,7 +77,9 @@ def fake_connection(
     def dispatch(query: str, *, parameters: dict | None = None) -> list[Any]:
         # ``scoped=True`` proves the filter is *used*: the statement must carry
         # the constant selector AND the parameter map must bind the value.
-        if scoped and (SELECTOR not in query or (parameters or {}).get("domain") != DOMAIN):
+        if scoped and (
+            not DOMAIN_SELECTOR_RE.search(query) or (parameters or {}).get("domain") != DOMAIN
+        ):
             return [(0,) * len(USER_KEYS)]
         if "count(u) AS users_all" in query:
             return [] if user_row is None else [user_row]
@@ -458,10 +461,10 @@ def test_every_stats_match_target_carries_the_domain_selector() -> None:
     statements = sent(connection)
     assert len(statements) == 3
     for target in _MATCH_TARGETS:
-        assert any(f"{target}{SELECTOR})" in q for q in statements), target
+        assert any(domain_scoped(target) in q for q in statements), target
         # No statement may keep counting the whole graph alongside the filtered
         # ones: an unscoped denominator is what made the percentages lie.
-        assert not any(f"{target})" in q for q in statements), target
+        assert not any(f"({target})" in q for q in statements), target
 
 
 def test_an_unfiltered_run_sends_no_selector_at_all() -> None:
@@ -472,8 +475,8 @@ def test_an_unfiltered_run_sends_no_selector_at_all() -> None:
     statements = sent(connection)
     assert len(statements) == 3
     for target in _MATCH_TARGETS:
-        assert any(f"{target})" in q for q in statements), target
-    assert not any("domain:" in q for q in statements)
+        assert any(f"({target})" in q for q in statements), target
+    assert not any(DOMAIN_SELECTOR_RE.search(q) for q in statements)
 
 
 def test_the_counts_move_when_the_filter_is_applied() -> None:

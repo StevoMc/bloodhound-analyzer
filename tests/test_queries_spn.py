@@ -8,7 +8,7 @@ section returns three columns where the all-SPN section returns four.
 from __future__ import annotations
 
 from queries.spn_privileges import SPNPrivilegesQuery
-from tests.conftest import neo4j_record
+from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped, neo4j_record
 
 # ADMINISTRATOR@PHANTOM.CORP and SVC_KERB_DEL@PHANTOM.CORP, as measured live.
 PRIV_ROWS = [("ADMINISTRATOR@PHANTOM.CORP", True, None)]
@@ -172,17 +172,16 @@ def test_both_ends_of_the_memberof_walk_are_domain_filtered(run_query_class):
     """
     _, _, connection = run_query_class(SPNPrivilegesQuery, [], [], domain_filter="CORP.LOCAL")
 
-    selector = " {domain: $domain}"
-    assert f"(n:Group{selector})" in connection.queries[0]
-    assert f"(m{selector})" in connection.queries[0]
-    assert f"(u:User{selector})" in connection.queries[1]
+    assert domain_scoped("n:Group") in connection.queries[0]
+    assert domain_scoped("m") in connection.queries[0]
+    assert domain_scoped("u:User") in connection.queries[1]
 
 
 def test_an_empty_domain_filter_adds_no_selector(run_query_class):
-    """An unfiltered run must not smuggle a property selector into Cypher."""
+    """An unfiltered run must not smuggle a domain selector into Cypher."""
     _, _, connection = run_query_class(SPNPrivilegesQuery, [], [])
 
-    assert all("domain:" not in statement for statement in connection.queries)
+    assert not any(DOMAIN_SELECTOR_RE.search(s) for s in connection.queries)
 
 
 def test_krbtgt_is_excluded_from_the_kerberoast_list(run_query_class):
