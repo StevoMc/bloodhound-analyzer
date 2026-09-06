@@ -141,7 +141,10 @@ CORPUS: dict[str, list[list[tuple[Any, ...]]]] = {
     ],
     "stats": [[(1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)], [(1, 1)], [(1,)]],
     "tier_zero_reach": [
-        [(U, 2, "DOMAIN ADMINS@CORP.LOCAL", False, SID_U, ["User", "Base"], D)],
+        # The third column is the TARGET's objectid — the value that won the
+        # tie-break inside the ``min()`` aggregate, projected so a reader can
+        # tell which of several same-named Tier-0 nodes was reached.
+        [(U, 2, SID_D, "DOMAIN ADMINS@CORP.LOCAL", False, SID_U, ["User", "Base"], D)],
     ],
     "tier_zero_sessions": [[(U, C, "Windows 10", False, False)]],
     "unconstrained_delegation": [
