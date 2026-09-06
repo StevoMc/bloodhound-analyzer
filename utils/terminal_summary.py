@@ -152,7 +152,10 @@ def print_delta_and_suppressions(report: ReportSummary) -> None:
             f"  Baseline: {C.RED}{counts['new']} new{C.RESET}, "
             f"{C.BRIGHT_RED}{counts['escalated']} escalated{C.RESET}, "
             f"{counts['persisting']} persisting, "
-            f"{C.GREEN}{counts['fixed']} fixed{C.RESET} "
+            f"{C.GREEN}{counts['fixed']} fixed{C.RESET}, "
+            # Not green: supersession is the refusal to claim a remediation, and
+            # colouring it like one is how the roll-up crossing read as good news.
+            f"{C.YELLOW}{counts['superseded']} superseded{C.RESET} "
             f"(vs {_one_line(delta.baseline_path)}, {delta.baseline_total} finding(s))"
         )
         if delta.fixed_withheld:

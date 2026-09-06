@@ -85,7 +85,7 @@ Key flags:
 - `--quiet`             Suppress stdout (reports still written)
 - `--fail-on {never,critical,high,medium,low,any}` Exit-code policy for CI. A named tier trips on a finding **at that tier or above** (`critical` on critical only; `low` on anything low-or-worse); `any` trips on any finding at all including `info`; `never` never trips on findings (default)
 - `--min-severity {critical,high,medium,low,info}` Hide rows below this tier in the **end-of-run Summary roll-up** (default `info` = show every tier). The live per-query finding lines printed during the scan are *not* filtered — this is the only call site. On-disk reports and `--fail-on` always see every finding, so it can never change the exit code
-- `--baseline FILE`     A previous `report.json` to compare this run against by finding fingerprint. Every format then reports new / escalated / persisting / fixed counts
+- `--baseline FILE`     A previous `report.json` to compare this run against by finding fingerprint. Every format then reports new / escalated / persisting / fixed / superseded counts
 - `--fail-on-new`       Evaluate `--fail-on` over only what the baseline did not already carry. Requires `--baseline` **and** a `--fail-on` tier other than `never`
 - `--suppress FILE`     Fingerprints to drop from the `--fail-on` gate (one sha256 per line, `#` comments). Suppressed findings stay in every report, flagged
 - `--diff OLD NEW`      Compare two `report.json` files offline and exit; no database connection, no report files
@@ -705,7 +705,7 @@ bhqc --baseline baselines/2026-09-01.json -r all    # next week's, compared
 bhqc --diff baselines/2026-09-01.json new/report.json   # offline, no database
 ```
 
-With `--baseline` every format gains four counts:
+With `--baseline` every format gains five counts:
 
 | Bucket | Meaning |
 | --- | --- |
@@ -713,6 +713,7 @@ With `--baseline` every format gains four counts:
 | `escalated` | It *is* in the baseline, at a **less severe** tier than today |
 | `persisting` | In the baseline, and no worse |
 | `fixed` | In the baseline, and not in this run |
+| `superseded` | In the baseline, and not in this run — because this run reports its subject **inside a breadth roll-up** instead |
 
 **`escalated` exists because severity is deliberately not part of the
 fingerprint basis.** A finding that was `info` last week and is `critical`
@@ -723,6 +724,37 @@ would gate that escalation as clean. `--fail-on-new` therefore evaluates
 `--fail-on-new` requires `--baseline` and a `--fail-on` tier: with neither
 partner it could only ever pass, and a gate that quietly always passes is worse
 than no gate. Both spellings are rejected at argument-parse time.
+
+**`superseded` exists because a roll-up threshold is not a remediation.**
+`acl_analysis` stops emitting a source's individual control grants and emits one
+breadth roll-up once that source controls enough objects. Crossing that
+threshold between two runs deletes every one of those fingerprints and creates
+one new one, which by identity alone is indistinguishable from a fix: measured
+on the reference forest, **26 live HIGH grants were reported `fixed`**. Those
+entries are now reported as `superseded`, with a `rollup_superseded` warning,
+and the roll-up's own row says how many baseline findings it absorbed. The
+claim is deliberately narrow — *no longer reported individually; nothing is
+known to have changed* — because a roll-up carries only a sample of its
+targets, so a grant genuinely revoked in the same run that crossed the
+threshold cannot be told from one merely absorbed.
+
+The join needs the SIDs the report records in `extra`, normalised the one way
+on both sides — a SID longer than 256 characters or carrying a lone surrogate
+would otherwise key differently in the baseline file and in the live run, and
+the crossing would be missed silently. **A baseline missing those SIDs, in a
+query this run reports a SID-keyed roll-up for, raises
+`baseline_identity_keys_missing`** rather than quietly claiming a remediation.
+That covers a baseline stripped of the keys; it does **not** cover a crossing
+whose *roll-up* is keyless — whether neither side is keyed, or the baseline is
+keyed and only the run is not. A roll-up is keyless when its own source carries
+no `objectid`, which neither `acl_analysis` statement requires. Such a crossing is
+still reported as `fixed`, because nothing distinguishes it from ordinary
+churn: the same warning applied to every query that records no SIDs at all
+would fire on any run where some findings went away and others appeared. It is
+also not reachable on a collected graph — `objectid` is BloodHound's own merge
+key, and 0 of the 1,519 `:Base` nodes on the reference forest lack one. (One
+node of the 1,520 has none: BHCE's own `:MigrationData` schema marker, which
+carries no relationship and can never be named by a finding.)
 
 **`fixed` is withheld when this run was narrower than the baseline** — a
 different `--domain`, a narrower `--only`/`--skip`, `--heavy` dropped, or a
@@ -771,7 +803,7 @@ load failure aborts the run before it connects rather than degrading to
   code-scanning dashboard read the incompleteness as an improvement.
 - **A top-level `delta` block**, emitted only for a run given `--baseline`:
   `counts`, the `new`/`escalated`/`persisting` fingerprint lists, the `fixed`
-  entries, `fixed_withheld`, and any `warnings`. `meta.json`, the HTML
+  and `superseded` entries, `fixed_withheld`, and any `warnings`. `meta.json`, the HTML
   `#bha-data` payload, `run_delta*` rows in `summary.csv` and a
   `runs[0].properties.bhqcBaselineDelta` bag in SARIF carry the same record.
 - **A top-level `suppressed` block**, emitted only for a run given

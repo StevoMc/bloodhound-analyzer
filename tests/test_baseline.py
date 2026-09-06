@@ -30,6 +30,7 @@ from utils.baseline import (
     Baseline,
     BaselineError,
     RunScope,
+    _regime_key,
     compute_delta,
     load_baseline,
     load_suppressions,
@@ -38,15 +39,20 @@ from utils.baseline import (
 from utils.findings import (
     DELTA_BASELINE_INCOMPLETE,
     DELTA_HOST_MISMATCH,
+    DELTA_IDENTITY_KEYS_MISSING,
+    DELTA_ROLLUP_SUPERSEDED,
     DELTA_SCOPE_MISMATCH,
     FINGERPRINT_SCHEME,
     SCHEMA_VERSION,
     SCOPE_UNKNOWN,
+    SUPERSEDED_HEADING,
     BaselineEntry,
+    Delta,
     Finding,
     QuerySummaryRow,
     ReportSummary,
     RunMeta,
+    finding_marks,
 )
 from utils.reporters import (
     CsvReporter,
@@ -657,7 +663,13 @@ def test_delta_state_index_answers_every_bucket():
     assert delta.state_of(findings[1].fingerprint) == "escalated"
     assert delta.state_of(findings[2].fingerprint) == "unchanged"
     assert delta.state_of(_fp("f")) == ""
-    assert delta.counts() == {"new": 1, "escalated": 1, "persisting": 1, "fixed": 0}
+    assert delta.counts() == {
+        "new": 1,
+        "escalated": 1,
+        "persisting": 1,
+        "fixed": 0,
+        "superseded": 0,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1152,6 +1164,7 @@ def test_json_carries_the_delta_block_and_the_per_finding_flags(tmp_path: Path):
         "escalated": 0,
         "persisting": 1,
         "fixed": 1,
+        "superseded": 0,
     }
     assert payload["suppressed"] == {"suppressed": 1, "new_suppressed": 1, "listed": 1}
     states = {f["source"]: f.get("baseline_state") for f in payload["findings"]}
@@ -1905,3 +1918,563 @@ def test_ordinary_newlines_in_a_suppression_file_still_parse(tmp_path):
     path.write_text(f"# a real comment\n{'a' * 64}\n{'b' * 64}\r\n{'c' * 64}\r", encoding="utf-8")
 
     assert load_suppressions(str(path)) == frozenset({"a" * 64, "b" * 64, "c" * 64})
+
+
+# ---------------------------------------------------------------------------
+# The roll-up regime switch — "fixed" must never mean "reported differently"
+#
+# ``queries/acl_analysis.py`` stops emitting a source's individual control
+# grants and emits one breadth roll-up instead once that source controls
+# ``_BROAD_CONTROL_TARGETS`` objects. Measured on the reference forest, crossing
+# that threshold between two runs made the differ name 26 live HIGH grants
+# FIXED. Nothing in the directory had changed.
+# ---------------------------------------------------------------------------
+
+_SID = "S-1-5-21-1-2-3-513"
+_OTHER_SID = "S-1-5-21-1-2-3-1104"
+
+
+def _pair(target: str, *, sid: str = _SID, query: str = "acl") -> Finding:
+    """One individually-reported control grant, keyed on its SOURCE's SID."""
+    return Finding(
+        query=query,
+        severity="high",
+        title="ACL",
+        source="DOMAIN USERS",
+        target=target,
+        extra={"relation": f"WriteDacl:{target}", "source_objectid": sid},
+    )
+
+
+def _rollup(*, sid: str = _SID, query: str = "acl") -> Finding:
+    """The breadth roll-up that replaces them, keyed on the SAME SID."""
+    return Finding(
+        query=query,
+        severity="critical",
+        title="Broad object control",
+        source="DOMAIN USERS",
+        extra={"target_count": 26, "objectid": sid},
+    )
+
+
+def _baseline_of(findings: tuple[Finding, ...], tmp_path: Path, name: str = "b") -> Baseline:
+    """A baseline written from ``findings`` and read back through the loader.
+
+    Through the file rather than by hand: the join keys the regime switch needs
+    live in ``extra``, and a hand-built :class:`BaselineEntry` would pin the
+    comparison while leaving the loader free to drop them.
+    """
+    payload = _baseline_payload([f.as_dict() for f in findings])
+    return load_baseline(_write(tmp_path / f"{name}.json", payload))
+
+
+def test_p6_the_counts_mapping_carries_a_superseded_key():
+    """The anchor. Without it a no-op edit and an un-pinned property look alike."""
+    assert "superseded" in Delta().counts()
+
+
+def test_the_loader_carries_both_identity_keys_off_a_baseline_entry(tmp_path: Path):
+    """The join is only as good as what survives the file."""
+    entry = next(iter(_baseline_of((_pair("T0"),), tmp_path).entries.values()))
+    assert entry.source_objectid == _SID
+    assert entry.objectid == ""
+
+
+@pytest.mark.parametrize("extra", [["boom"], "boom", 7, None])
+def test_the_loader_tolerates_an_extra_that_is_not_an_object(tmp_path: Path, extra: object):
+    """``extra`` is attacker-shaped: a non-object must not abort the load."""
+    payload = _baseline_payload([{"fingerprint": _fp("a"), "severity": "info", "extra": extra}])
+    entry = next(iter(load_baseline(_write(tmp_path / "b.json", payload)).entries.values()))
+    assert (entry.source_objectid, entry.objectid) == ("", "")
+
+
+def test_the_loader_refuses_to_read_a_non_string_identity_key(tmp_path: Path):
+    """A nested object must not be ``str()``-ed into a plausible-looking SID."""
+    payload = _baseline_payload(
+        [
+            {
+                "fingerprint": _fp("a"),
+                "severity": "info",
+                "extra": {"objectid": {"nested": 1}, "source_objectid": "S" * 1000},
+            }
+        ]
+    )
+    entry = next(iter(load_baseline(_write(tmp_path / "b.json", payload)).entries.values()))
+    assert entry.objectid == ""
+    # Capped like every other text field the loader keeps.
+    assert entry.source_objectid == "S" * 256
+
+
+def test_p1_a_crossed_rollup_threshold_reports_superseded_not_fixed(tmp_path: Path):
+    """P1. Baseline pairs on SID S, absent now, and this run rolls S up."""
+    pairs = tuple(_pair(f"T{i}") for i in range(3))
+    delta = compute_delta((_rollup(),), _baseline_of(pairs, tmp_path), meta=RunMeta())
+
+    assert delta.counts()["fixed"] == 0
+    assert delta.counts()["superseded"] == 3
+    assert delta.fixed == ()
+    assert {e.target for e in delta.superseded} == {"T0", "T1", "T2"}
+    assert DELTA_ROLLUP_SUPERSEDED in delta.warnings
+
+
+def test_p2_one_comparison_tells_a_removal_from_an_absorbed_pair(tmp_path: Path):
+    """P2. The discrimination every rejected alternative fails.
+
+    Both entries are gone from this run, both are in the same query, and one of
+    them is genuinely gone. Withholding the whole ``fixed`` tuple would hide the
+    real remediation; reporting both as fixed is the defect.
+    """
+    absorbed, removed = _pair("T0"), _pair("T9", sid=_OTHER_SID)
+    delta = compute_delta((_rollup(),), _baseline_of((absorbed, removed), tmp_path), meta=RunMeta())
+
+    assert [e.target for e in delta.fixed] == ["T9"]
+    assert [e.target for e in delta.superseded] == ["T0"]
+
+
+def test_p3_a_baseline_of_this_very_run_supersedes_nothing_and_says_nothing(tmp_path: Path):
+    """P3. The null case: no supersession, no warning, no prose."""
+    findings = (_rollup(), _pair("T0", sid=_OTHER_SID))
+    delta = compute_delta(findings, _baseline_of(findings, tmp_path), meta=RunMeta())
+
+    assert delta.counts()["superseded"] == 0
+    assert delta.superseded == ()
+    assert delta.superseded_by == {}
+    assert delta.warnings == ()
+
+
+def test_p4_a_rollup_present_in_both_runs_supersedes_nothing(tmp_path: Path):
+    """P4. No over-fire.
+
+    The gone entry carries the roll-up's OWN SID, so a design that joined on any
+    roll-up rather than a NEW one would call it superseded. Nothing switched
+    regime between these two runs, so the removal is genuine.
+    """
+    rollup, gone = _rollup(), _pair("T9")
+    delta = compute_delta((rollup,), _baseline_of((rollup, gone), tmp_path), meta=RunMeta())
+
+    assert delta.counts()["superseded"] == 0
+    assert [e.target for e in delta.fixed] == ["T9"]
+    assert DELTA_ROLLUP_SUPERSEDED not in delta.warnings
+
+
+def test_p5_the_reverse_crossing_supersedes_the_rollup_itself(tmp_path: Path):
+    """P5. Wide -> narrow: the roll-up went away, its pairs came back."""
+    delta = compute_delta(
+        (_pair("T0"), _pair("T1")), _baseline_of((_rollup(),), tmp_path), meta=RunMeta()
+    )
+
+    assert delta.counts()["fixed"] == 0
+    assert [e.title for e in delta.superseded] == ["Broad object control"]
+    # No single new finding absorbed it, so no row claims to have.
+    assert delta.superseded_by == {}
+
+
+def test_p7_a_baseline_with_no_identity_keys_warns_instead_of_failing_silently(tmp_path: Path):
+    """P7. Fail open.
+
+    Stripping one JSON key from a committed baseline is all it takes to blind
+    the join. The entry stays in ``fixed`` — nothing here knows better — but it
+    is no longer *silent*, which is the whole difference.
+    """
+    blind = Finding(query="acl", severity="high", title="ACL", source="X", target="T0")
+    delta = compute_delta((_rollup(),), _baseline_of((blind,), tmp_path), meta=RunMeta())
+
+    assert DELTA_IDENTITY_KEYS_MISSING in delta.warnings
+    assert delta.counts()["fixed"] == 1
+    assert delta.counts()["superseded"] == 0
+
+
+def test_p7_stays_quiet_when_this_run_rolled_nothing_up(tmp_path: Path):
+    """The same keyless entry, with no roll-up anywhere: an ordinary removal."""
+    blind = Finding(query="acl", severity="high", title="ACL", source="X", target="T0")
+    delta = compute_delta((_pair("T5"),), _baseline_of((blind,), tmp_path), meta=RunMeta())
+
+    assert delta.warnings == ()
+    assert delta.counts()["fixed"] == 1
+
+
+def test_p8_a_sid_reported_in_both_regimes_claims_no_supersession(tmp_path: Path):
+    """P8. One ``(query, SID)`` in both regimes joins nothing, in either direction.
+
+    No collector produces this today — a node cannot be ``:Group:User`` — but
+    that is the collector's promise, not this module's, and the failure mode of
+    trusting it is a false "superseded".
+    """
+    delta = compute_delta(
+        (_rollup(), _pair("T5")), _baseline_of((_pair("T0"),), tmp_path), meta=RunMeta()
+    )
+
+    assert delta.counts()["superseded"] == 0
+    assert [e.target for e in delta.fixed] == ["T0"]
+
+
+def test_supersession_is_reported_even_when_fixed_is_withheld(tmp_path: Path):
+    """Withholding says "this run may never have looked"; supersession says it did.
+
+    The live reproduction is exactly this shape — a scoped baseline against an
+    unscoped run — so a build that let the withholding warning swallow the
+    superseded list would report the crossing as nothing at all.
+    """
+    pairs = tuple(_pair(f"T{i}") for i in range(3))
+    delta = compute_delta(
+        (_rollup(),),
+        _baseline_of(pairs, tmp_path),
+        meta=RunMeta(domain_filter="NARROWER.CORP"),
+    )
+
+    assert delta.fixed_withheld is True
+    assert delta.fixed == ()
+    assert delta.counts()["superseded"] == 3
+
+
+def test_the_rollup_row_says_how_many_baseline_findings_it_supersedes(tmp_path: Path):
+    """The one CRITICAL row an operator would otherwise triage as a compromise."""
+    rollup = _rollup()
+    delta = compute_delta(
+        (rollup,), _baseline_of(tuple(_pair(f"T{i}") for i in range(3)), tmp_path), meta=RunMeta()
+    )
+    report = _summary((rollup,), delta=delta)
+
+    assert finding_marks(report, rollup) == ("new (supersedes 3 baseline finding(s))",)
+
+
+def test_an_ordinary_new_row_gains_no_supersession_mark(tmp_path: Path):
+    """The mark must name a real absorption, not decorate every new row."""
+    fresh = _pair("T1", sid=_OTHER_SID)
+    delta = compute_delta(
+        (_rollup(), fresh),
+        _baseline_of((_pair("T0"),), tmp_path),
+        meta=RunMeta(),
+    )
+    report = _summary((fresh,), delta=delta)
+
+    assert finding_marks(report, fresh) == ("new",)
+
+
+def _superseded_report(tmp_path: Path) -> ReportSummary:
+    rollup = _rollup()
+    delta = compute_delta(
+        (rollup,), _baseline_of(tuple(_pair(f"T{i}") for i in range(3)), tmp_path), meta=RunMeta()
+    )
+    return _summary((rollup,), meta=RunMeta(tool_version="1.0.0"), delta=delta)
+
+
+# What each format prints for the superseded bucket, in a token only that
+# format's superseded ARTEFACT produces — the same rule ``_RUN_DELTA_TOKEN``
+# follows, and two of these entries got it wrong first time in exactly the way
+# ``_RUN_DELTA_TOKEN``'s own note warns about:
+#
+# * ``"run_delta,baseline_total,"`` is a row master emits for ANY delta run, so
+#   deleting the superseded row from ``csv_reporter`` left the suite green with
+#   ``run_delta,superseded,26`` gone from summary.csv. The count is in the token
+#   now, so the row itself is what is pinned.
+# * bare ``'"superseded"'`` is satisfied by the ``counts`` sub-dict, so deleting
+#   the entry list from ``Delta.as_dict`` failed nothing while the JSON delta
+#   lost the list the README documents as part of the v5 block. ``": ["`` can
+#   only come from the list (``indent=2`` renders the count as ``": 3"``).
+#
+# SARIF is pinned on its COUNT, which is all its bag carries. If SARIF ever
+# gains an entry list of its own, this token goes on satisfying itself from
+# ``counts`` — add a second, list-shaped token then, the way JSON has one.
+_SUPERSEDED_TOKEN = {
+    "CsvReporter": "run_delta,superseded,3,",
+    "HtmlReporter": SUPERSEDED_HEADING,
+    "JsonReporter": '"superseded": [',
+    "MarkdownReporter": SUPERSEDED_HEADING,
+    "SarifReporter": '"superseded": 3',
+    "TxtReporter": SUPERSEDED_HEADING,
+}
+
+
+def test_every_format_reports_the_superseded_bucket(tmp_path: Path):
+    for name, text in _render_all(_superseded_report(tmp_path), tmp_path).items():
+        assert _SUPERSEDED_TOKEN[name] in text, name
+
+
+def test_no_human_format_mentions_supersession_for_the_null_case(tmp_path: Path):
+    """P3's other half: an unchanged run must read exactly as it did before."""
+    findings = (_rollup(),)
+    delta = compute_delta(findings, _baseline_of(findings, tmp_path), meta=RunMeta())
+    report = _summary(findings, meta=RunMeta(tool_version="1.0.0"), delta=delta)
+
+    for name, text in _render_all(report, tmp_path).items():
+        assert SUPERSEDED_HEADING not in text, name
+        assert DELTA_ROLLUP_SUPERSEDED not in text, name
+
+
+def test_the_terminal_delta_line_names_the_superseded_count(tmp_path: Path, capsys):
+    from utils.terminal_summary import print_delta_and_suppressions
+
+    print_delta_and_suppressions(_superseded_report(tmp_path))
+
+    assert "3 superseded" in strip_ansi(capsys.readouterr().out)
+
+
+def test_diff_reports_the_regime_switch_as_superseded(tmp_path: Path):
+    """``--diff`` never calls ``compute_delta``: it needs its own proof."""
+    old = _write(
+        tmp_path / "old.json",
+        _baseline_payload([_pair(f"T{i}").as_dict() for i in range(3)]),
+    )
+    new = _write(tmp_path / "new.json", _baseline_payload([_rollup().as_dict()]))
+
+    text = "\n".join(render_diff_lines(old, new))
+    assert "fixed       0" in text
+    assert "superseded  3" in text
+    assert f"{SUPERSEDED_HEADING} (3)" in text
+    assert DELTA_ROLLUP_SUPERSEDED in text
+
+
+def test_diff_of_a_file_against_itself_supersedes_nothing_and_warns_nothing(tmp_path: Path):
+    """The positive control: the gate must be able NOT to fire."""
+    path = _write(
+        tmp_path / "b.json",
+        _baseline_payload([_rollup().as_dict(), _pair("T0", sid=_OTHER_SID).as_dict()]),
+    )
+
+    text = "\n".join(render_diff_lines(path, path))
+    assert "fixed       0" in text
+    assert "superseded  0" in text
+    assert "  ! " not in text
+    assert SUPERSEDED_HEADING not in text
+
+
+def test_diff_does_not_supersede_across_a_rollup_that_did_not_move(tmp_path: Path):
+    """P4 on the ``--diff`` path, which has its own index and its own way to be wrong.
+
+    The roll-up is in BOTH files, so it absorbed nothing between them, and the
+    pair that vanished — carrying the roll-up's own SID — is a genuine removal.
+    """
+    rollup, gone = _rollup(), _pair("T9")
+    old = _write(tmp_path / "old.json", _baseline_payload([rollup.as_dict(), gone.as_dict()]))
+    new = _write(tmp_path / "new.json", _baseline_payload([rollup.as_dict()]))
+
+    text = "\n".join(render_diff_lines(old, new))
+    assert "fixed       1" in text
+    assert "superseded  0" in text
+    assert DELTA_ROLLUP_SUPERSEDED not in text
+
+
+def test_diff_warns_when_the_baseline_carries_no_identity_keys(tmp_path: Path):
+    """P7 on the ``--diff`` path, where the live reproduction actually runs."""
+    blind = Finding(query="acl", severity="high", title="ACL", source="X", target="T0")
+    old = _write(tmp_path / "old.json", _baseline_payload([blind.as_dict()]))
+    new = _write(tmp_path / "new.json", _baseline_payload([_rollup().as_dict()]))
+
+    text = "\n".join(render_diff_lines(old, new))
+    assert DELTA_IDENTITY_KEYS_MISSING in text
+    assert "fixed       1" in text
+
+
+# ---------------------------------------------------------------------------
+# The join key itself — one function, or the fix is correct on one entry point
+# and silently wrong on the other
+#
+# The two sides normalised differently: the baseline side through ``_text``
+# (``encodable`` plus a 256-character cap), the live side through
+# ``str(... or "")``. Measured, both cases below reported the crossing as
+# ``fixed=3 superseded=0`` on ``--baseline`` with NO warning, while ``--diff``
+# — whose two sides both come off the loader — reported ``superseded 3``. The
+# entry still carried *a* SID, so the fail-open guard could not fire either.
+# ---------------------------------------------------------------------------
+
+#: One character past ``utils.baseline._MAX_FIELD_CHARS``, so the baseline side
+#: truncates and the live side used not to.
+_LONG_SID = "S-1-5-21-" + "9" * 248
+#: A lone surrogate, which ``encodable`` folds to U+FFFD on the baseline side
+#: and the live side used to carry through raw. This repo treats a lone
+#: surrogate in an AD value as live: ``Finding.fingerprint`` hashes with
+#: ``surrogatepass`` for exactly it.
+_SURROGATE_SID = "S-1-5-21-\ud800-1104"
+
+
+@pytest.mark.parametrize("sid", [_LONG_SID, _SURROGATE_SID], ids=["over-the-cap", "lone-surrogate"])
+def test_f1_a_sid_the_two_sides_normalise_supersedes_on_both_entry_points(tmp_path: Path, sid: str):
+    """The same crossing, the same verdict, through ``--baseline`` and ``--diff``.
+
+    Asserted together on purpose: each entry point was individually defensible
+    while they disagreed, and a pin on either one alone passes with the split
+    still in place.
+    """
+    assert len(_LONG_SID) == 257, "the cap case must actually exceed the cap"
+    pairs = tuple(_pair(f"T{i}", sid=sid) for i in range(3))
+    rollup = _rollup(sid=sid)
+
+    delta = compute_delta((rollup,), _baseline_of(pairs, tmp_path), meta=RunMeta())
+    old = _write(tmp_path / "old.json", _baseline_payload([f.as_dict() for f in pairs]))
+    new = _write(tmp_path / "new.json", _baseline_payload([rollup.as_dict()]))
+    text = "\n".join(render_diff_lines(old, new))
+
+    assert delta.counts()["fixed"] == 0
+    assert delta.counts()["superseded"] == 3
+    assert DELTA_ROLLUP_SUPERSEDED in delta.warnings
+    assert "fixed       0" in text
+    assert "superseded  3" in text
+
+
+def test_f1_the_join_key_is_the_one_the_loader_would_have_kept(tmp_path: Path):
+    """The property that keeps the two sides from diverging again.
+
+    Not "they agree today": the live side is keyed by the same function the
+    baseline side is, so a value the loader normalises away is not a join key
+    on either side. A non-string SID is the case where that bites — it is
+    dropped by both, and the crossing joins nothing on ``--baseline`` and on
+    ``--diff`` alike. See ``_AbsentSplit.identity_blind`` for why that shared
+    blindness is recorded rather than warned about.
+    """
+    entry = next(iter(_baseline_of((_pair("T0", sid=_LONG_SID),), tmp_path).entries.values()))
+
+    assert entry.source_objectid == _LONG_SID[:256]
+    assert _regime_key("acl", None, _LONG_SID) == ("pair", "acl", entry.source_objectid)
+    assert _regime_key("acl", None, 12345) is None
+    assert _regime_key("acl", None, None) is None
+
+
+def test_f3_a_finding_carrying_both_identity_keys_claims_one_regime(tmp_path: Path):
+    """A finding is in the regime its OWN fingerprint is keyed by, and no other.
+
+    Carrying ``objectid=A`` and ``source_objectid=B``, this finding registered
+    as the roll-up for A *and* as a pair for B, and absorbed two unrelated
+    baseline findings at once — ``superseded`` 2, one of them a genuine
+    removal that an operator would then never have been told about.
+    ``Finding.fingerprint`` calls it "the object keyed A" and never looks at B;
+    the join now says the same thing.
+
+    No in-tree query emits both on one finding. ``--plugins`` registers
+    arbitrary queries into the same namespace, which is the same reason the
+    cross-finding ambiguity guard (P8) exists.
+    """
+    both = Finding(
+        query="acl",
+        severity="critical",
+        title="Both",
+        source="X",
+        extra={"objectid": "A", "source_objectid": "B"},
+    )
+    absorbed = _pair("T0", sid="A")
+    unrelated = Finding(
+        query="acl", severity="high", title="R", source="Y", extra={"objectid": "B"}
+    )
+    delta = compute_delta((both,), _baseline_of((absorbed, unrelated), tmp_path), meta=RunMeta())
+
+    assert [e.target for e in delta.superseded] == ["T0"]
+    assert [e.title for e in delta.fixed] == ["R"]
+
+
+def test_f2_a_crossing_with_no_sid_on_either_side_is_invisible_to_the_join(tmp_path: Path):
+    """The recorded boundary of ``baseline_identity_keys_missing``, not a wish.
+
+    Neither ``acl_analysis`` statement requires ``g.objectid``, so a roll-up
+    whose source has none is keyless — and so are the pairs it absorbed. Both
+    regimes are then empty, the guard has nothing to key on, and the crossing
+    is reported as an ordinary remediation on both entry points.
+
+    This is the gap ``_AbsentSplit.identity_blind`` and the README name, and it
+    is asserted here so a future author meets it at the line that produces it.
+    **If this test fails because you closed the gap, delete it** — but check
+    first that your rule does not also fire on ordinary churn in the many
+    queries that record no SIDs at all, which is why it was left open.
+    """
+    keyless_pairs = tuple(
+        Finding(query="acl", severity="high", title="ACL", source="DU", target=f"T{i}")
+        for i in range(3)
+    )
+    keyless_rollup = Finding(
+        query="acl", severity="critical", title="Broad object control", source="DU"
+    )
+    delta = compute_delta((keyless_rollup,), _baseline_of(keyless_pairs, tmp_path), meta=RunMeta())
+    old = _write(tmp_path / "old.json", _baseline_payload([f.as_dict() for f in keyless_pairs]))
+    new = _write(tmp_path / "new.json", _baseline_payload([keyless_rollup.as_dict()]))
+    text = "\n".join(render_diff_lines(old, new))
+
+    assert delta.counts() == {
+        "new": 1,
+        "escalated": 0,
+        "persisting": 0,
+        "fixed": 3,
+        "superseded": 0,
+    }
+    assert delta.warnings == ()
+    # The point of asserting it twice: the two entry points are wrong the SAME
+    # way here. A gap both share is a gap; a gap one has is the F1 defect.
+    assert "fixed       3" in text
+    assert "superseded  0" in text
+
+
+def test_f2_a_keyed_baseline_against_a_keyless_run_is_silent_too(tmp_path: Path):
+    """The gap's second shape, which the ``identity_blind`` guard also cannot see.
+
+    Here the baseline pairs DO carry their SIDs — so every entry keys cleanly and
+    ``identity_blind`` stays False, because that flag only fires on an entry the
+    baseline never keyed. What is keyless is the ROLL-UP: the index holds nothing
+    for the pairs to join to, and the crossing is an ordinary remediation again.
+
+    Recorded, like its sibling above, rather than closed: the guard would have to
+    fire on "a keyed entry vanished and some keyless finding appeared", which is
+    ordinary churn in every query that records no SIDs — 17 of the 24 queries on
+    the reference forest, carrying 246 of its 408 findings.
+
+    **If this test fails because you closed the gap, delete it** — after checking
+    your rule against those 17 queries.
+    """
+    pairs = tuple(_pair(f"T{i}") for i in range(3))
+    keyless_rollup = Finding(
+        query="acl", severity="critical", title="Broad object control", source="DU"
+    )
+    delta = compute_delta((keyless_rollup,), _baseline_of(pairs, tmp_path), meta=RunMeta())
+    old = _write(tmp_path / "old.json", _baseline_payload([f.as_dict() for f in pairs]))
+    new = _write(tmp_path / "new.json", _baseline_payload([keyless_rollup.as_dict()]))
+    text = "\n".join(render_diff_lines(old, new))
+
+    assert delta.counts()["fixed"] == 3
+    assert delta.counts()["superseded"] == 0
+    assert delta.warnings == ()
+    assert "fixed       3" in text
+    assert "superseded  0" in text
+
+
+def test_f4_the_json_delta_names_the_superseded_entries_not_just_the_count(tmp_path: Path):
+    """The v5 block the README documents, pinned by content.
+
+    ``'"superseded"'`` alone was satisfied by the ``counts`` sub-dict, so
+    deleting the entry list from ``Delta.as_dict`` failed nothing.
+    """
+    JsonReporter().write(_superseded_report(tmp_path), _ctx(tmp_path))
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+
+    assert payload["delta"]["counts"]["superseded"] == 3
+    assert [e["target"] for e in payload["delta"]["superseded"]] == ["T0", "T1", "T2"]
+    assert payload["delta"]["fixed"] == []
+
+
+def test_f5_the_superseded_wording_and_both_warning_slugs_are_literal(tmp_path: Path):
+    """The heading IS the safety claim, so it is pinned as text, not as a name.
+
+    Three of the six entries in ``_SUPERSEDED_TOKEN`` are the imported constant
+    itself, so renaming the constant's VALUE keeps every one of them green
+    while 26 live grants move under a heading that says they were fixed. Same
+    for the two slugs, which reach CI as ``run_delta_warning,<slug>`` rows and
+    JSON ``warnings[].kind`` — a rename is an interface break for whatever
+    greps them.
+
+    Scope note: the pre-existing ``baseline_scope_mismatch`` slug and the
+    pre-existing "Fixed since the baseline" heading are unpinned the same way
+    and can be renamed with the suite green. That is an inherited convention,
+    not a regression from this change, and closing it is not this change's job.
+    """
+    assert SUPERSEDED_HEADING == "Superseded by a roll-up - no longer reported individually"
+    assert DELTA_ROLLUP_SUPERSEDED == "rollup_superseded"
+    assert DELTA_IDENTITY_KEYS_MISSING == "baseline_identity_keys_missing"
+
+    rendered = _render_all(_superseded_report(tmp_path), tmp_path)
+    assert "run_delta_warning,rollup_superseded,1," in rendered["CsvReporter"]
+    assert '"kind": "rollup_superseded"' in rendered["JsonReporter"]
+
+
+def test_f5_the_identity_warning_slug_reaches_both_machine_formats(tmp_path: Path):
+    blind = Finding(query="acl", severity="high", title="ACL", source="X", target="T0")
+    delta = compute_delta((_rollup(),), _baseline_of((blind,), tmp_path), meta=RunMeta())
+    rendered = _render_all(_summary((_rollup(),), delta=delta), tmp_path)
+
+    assert "run_delta_warning,baseline_identity_keys_missing,1," in rendered["CsvReporter"]
+    assert '"kind": "baseline_identity_keys_missing"' in rendered["JsonReporter"]

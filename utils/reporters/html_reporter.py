@@ -36,6 +36,7 @@ from utils.findings import (
     DELTA_FIXED_PREVIEW,
     FIXED_WITHHELD_NOTE,
     SCOPE_MATCHED,
+    SUPERSEDED_HEADING,
     BaselineEntry,
     Finding,
     ReportContext,
@@ -391,16 +392,20 @@ def _scope_banner(report: ReportSummary) -> str:
     )
 
 
-def _fixed_section(fixed: tuple[BaselineEntry, ...]) -> str:
-    """Name the remediated findings.
+def _entry_section(slug: str, heading: str, entries: tuple[BaselineEntry, ...]) -> str:
+    """Name the baseline findings this run no longer carries, under ``heading``.
 
     Every cell is baseline-supplied — it came out of a graph an attacker
     populates and a file a second party may have edited — so it goes through
     ``_esc`` exactly like a live finding's does. The rows carry no
     ``data-finding-key``/``data-sev``, so the filter and Copy-JSON machinery
     never mistakes a fixed finding for a current one.
+
+    ``slug`` names the section's heading anchor and ``heading`` states what the
+    tool will claim about the rows; both are literals from this repository, so
+    neither is escaped and neither may ever be given a value read out of a file.
     """
-    if not fixed:
+    if not entries:
         return ""
     rows = "".join(
         f"<tr><td data-label='Severity'>"
@@ -409,17 +414,17 @@ def _fixed_section(fixed: tuple[BaselineEntry, ...]) -> str:
         f"<td data-label='Title'>{_esc(e.title)}</td>"
         f"<td data-label='Source'><code>{_esc(e.source)}</code></td>"
         f"<td data-label='Target'>{_esc(e.target)}</td></tr>"
-        for e in fixed[:DELTA_FIXED_PREVIEW]
+        for e in entries[:DELTA_FIXED_PREVIEW]
     )
     more = (
-        f"<p class='muted-small'>… and {len(fixed) - DELTA_FIXED_PREVIEW} more.</p>"
-        if len(fixed) > DELTA_FIXED_PREVIEW
+        f"<p class='muted-small'>… and {len(entries) - DELTA_FIXED_PREVIEW} more.</p>"
+        if len(entries) > DELTA_FIXED_PREVIEW
         else ""
     )
     return (
-        "<section class='panel' aria-labelledby='fixed-h'>"
-        f"<header><h2 id='fixed-h'>Fixed since the baseline</h2>"
-        f"<span class='spacer'></span><small class='muted-small'>{len(fixed)}</small></header>"
+        f"<section class='panel' aria-labelledby='{slug}-h'>"
+        f"<header><h2 id='{slug}-h'>{heading}</h2>"
+        f"<span class='spacer'></span><small class='muted-small'>{len(entries)}</small></header>"
         "<div class='table-wrap body'><table class='findings'>"
         "<thead><tr><th scope='col'>Severity</th><th scope='col'>Query</th>"
         "<th scope='col'>Title</th><th scope='col'>Source</th>"
@@ -763,7 +768,8 @@ def _delta_banner(report: ReportSummary) -> str:
             "<section class='run-status run-delta' role='status' aria-label='Baseline delta'>"
             "<strong>Baseline delta</strong> <span>"
             f"{counts['new']} new, {counts['escalated']} escalated, "
-            f"{counts['persisting']} persisting, {counts['fixed']} fixed "
+            f"{counts['persisting']} persisting, {counts['fixed']} fixed, "
+            f"{counts['superseded']} superseded "
             f"(vs {_esc(delta.baseline_path)}, {delta.baseline_total} finding(s)).</span>"
             "</section>"
         )
@@ -785,7 +791,8 @@ def _delta_banner(report: ReportSummary) -> str:
             "They are still listed below and excluded from --fail-on only.</span></section>"
         )
     if delta is not None:
-        out.append(_fixed_section(delta.fixed))
+        out.append(_entry_section("fixed", "Fixed since the baseline", delta.fixed))
+        out.append(_entry_section("superseded", SUPERSEDED_HEADING, delta.superseded))
     return "".join(out)
 
 

@@ -10,6 +10,7 @@ from utils.findings import (
     DELTA_FIXED_PREVIEW,
     FIXED_WITHHELD_NOTE,
     SCOPE_MATCHED,
+    SUPERSEDED_HEADING,
     BaselineEntry,
     Finding,
     ReportContext,
@@ -124,12 +125,17 @@ def _scope_block(report: ReportSummary) -> list[str]:
     return ["> [!WARNING]", banner, ""]
 
 
-def _fixed_table(fixed: tuple[BaselineEntry, ...]) -> list[str]:
-    """Name the remediated findings. Every cell is baseline-supplied, so ``_esc``."""
-    if not fixed:
+def _entry_table(heading: str, entries: tuple[BaselineEntry, ...]) -> list[str]:
+    """Name the baseline findings this run no longer carries, under ``heading``.
+
+    One table for both claims — remediated, and merely no longer reported on
+    its own — because the rows are identical and only the heading differs.
+    Every cell is baseline-supplied, so ``_esc``.
+    """
+    if not entries:
         return []
     out = [
-        f"## Fixed since the baseline ({len(fixed)})",
+        f"## {heading} ({len(entries)})",
         "",
         "| Severity | Query | Title | Source | Target |",
         "|---|---|---|---|---|",
@@ -137,10 +143,10 @@ def _fixed_table(fixed: tuple[BaselineEntry, ...]) -> list[str]:
     out.extend(
         f"| {_esc(e.severity)} | {_esc(e.query)} | {_esc(e.title)} "
         f"| {_esc(e.source)} | {_esc(e.target)} |"
-        for e in fixed[:DELTA_FIXED_PREVIEW]
+        for e in entries[:DELTA_FIXED_PREVIEW]
     )
-    if len(fixed) > DELTA_FIXED_PREVIEW:
-        out.append(f"| | | … and {len(fixed) - DELTA_FIXED_PREVIEW} more | | |")
+    if len(entries) > DELTA_FIXED_PREVIEW:
+        out.append(f"| | | … and {len(entries) - DELTA_FIXED_PREVIEW} more | | |")
     out.append("")
     return out
 
@@ -161,7 +167,8 @@ def _delta_section(report: ReportSummary) -> list[str]:
         out.extend(
             [
                 f"> **Baseline delta:** {counts['new']} new, {counts['escalated']} escalated, "
-                f"{counts['persisting']} persisting, {counts['fixed']} fixed "
+                f"{counts['persisting']} persisting, {counts['fixed']} fixed, "
+                f"{counts['superseded']} superseded "
                 f"(vs `{_esc(delta.baseline_path)}`, {delta.baseline_total} finding(s)).",
                 "",
             ]
@@ -184,7 +191,8 @@ def _delta_section(report: ReportSummary) -> list[str]:
             ]
         )
     if delta is not None:
-        out.extend(_fixed_table(delta.fixed))
+        out.extend(_entry_table("Fixed since the baseline", delta.fixed))
+        out.extend(_entry_table(SUPERSEDED_HEADING, delta.superseded))
     return out
 
 
