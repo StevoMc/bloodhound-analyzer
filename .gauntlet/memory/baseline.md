@@ -1393,3 +1393,73 @@ is load-bearing rather than stylistic.
   describe is real BHCE semantics that **this graph does not exercise**, so `*1..3`'s prefix
   behaviour and the multi-domain consensus are reasoned-about, not measured, on this corpus. Keep
   the distinction in the wording; a fixture is the only place that case is currently exercised.
+
+## Wave L3a — `_DOMAIN_SELECTOR` as a node-pattern `WHERE` (merged; round 1 FAILED on a plan regression, round 2 PASS)
+
+- **A scope comparison must assert `domain_filter_state` from the run's own report, never trust
+  the argv it believes it passed.** The round-2 builder's own four-scope comparison silently
+  dropped `-d` and reported `408/408/408/408, 0 moved` — a green result computed over four copies
+  of the same unscoped run, caught only because the counts were implausible. The live scopes are
+  **408 / 123 / 288 / 15** (unscoped / WRAITH / PHANTOM / GHOST) and `meta.domain_filter_state`
+  reads `unfiltered` / `matched` / `matched` / `matched`. Read those two fields out of each report
+  before reading a count, in sensitivity controls as well as in baselines. A harness that drops a
+  flag produces a green result that means nothing.
+- **The node alias must be validated where it RENDERS, because no lint can see an out-of-tree
+  plugin.** The alias travels as the format spec of `self.domain_filter`, and a spec is ordinary
+  runtime text an f-string can build. `test_d9_…` requires every spec to be literal, but it walks
+  `pathlib.Path("queries").glob("*.py")` and `docs/plugins.md` says in as many words that it
+  "cannot see your file". Measured: a plugin loaded with `--plugin-dir`, taking the spec from a
+  value the server returned (`u.domain = $domain OR true OR u`), turned `-d GHOST.CORP` into **99
+  findings across GHOST.CORP (7), PHANTOM.CORP (52) and WRAITH.CORP (40)** at **exit 0**,
+  `complete: true`, `errors: null`, `domain_filter_state: matched` — live truth for that scope is
+  7. Deleting only the `_CYPHER_ALIAS_RE` arm of `_DomainSelector.__format__` reproduces all 99
+  exactly. Keep the check in `__format__`; a lint is defence for the modules it reads and nothing
+  else.
+- **An unset filter must render `""` for ANY spec, checked BEFORE the spec is looked at.**
+  `docs/plugins.md` published `(s{self.domain_filter})` for the whole life of the plugin API, so
+  every plugin in the field carries the aliasless spelling. Checking the spec first broke all of
+  them in runs where nothing was being scoped: measured with the template master publishes, exit
+  3 / 0 findings / `complete=false` under that ordering versus **exit 0 / 113 critical /
+  `complete=true`** — master's own numbers — under `if not self: return ""` first. A **scoped**
+  run must still raise: silently dropping the filter is the scoping hole the raise exists to
+  prevent, and it is measured too (master `-d WRAITH.CORP` 68 findings at exit 0; the branch exits
+  3 with the query recorded failed).
+- **`coalesce(x.domain, '')` in a node-pattern `WHERE` is opaque to the cardinality estimator. Do
+  not reintroduce it.** A bare `x.domain = $domain` is a selectivity hint on the pattern; wrapping
+  it reverses the expand. Measured on `acl_analysis` at `WRAITH.CORP`: `NodeByLabelScan g:Group` ->
+  `(g)-[rr]->(u)` **rows=67** became `AllNodesScan u` **rows=1,520** -> `(u)<-[rr]-(g)`
+  **rows=9,972**, **2,007 -> 18,771 dbHits (9.35x)**, and **+12.3% / +0.8% / +11.9%** on the
+  WRAITH / PHANTOM / GHOST run totals. It bought nothing: the only value the two spellings disagree
+  on is `$domain = ''` (coalesce matches the 27 property-less nodes, the bare form matches none),
+  and that is unreachable three ways — `DOMAIN_FILTER_RE` requires >= 1 character, a falsy filter
+  emits no selector at all, and `$domain` is not even BOUND when no domain is set.
+- **A property map desugars to exactly the bare predicate — so a PROFILE comparison over the two
+  is a real equivalence check, not a formality.** With the tool's own wall-clock cutoff literal
+  held constant, master's and the branch's plans agree on **50/50 statements in all three scopes**
+  with every arg kept (`operatorType`, `identifiers`, `Details`, `EstimatedRows`, `Rows`,
+  `DbHits`, `Order`, `PageCache*`, `Memory`, planner/runtime versions); per-scope dbHits over the
+  49 domain-scoped statements **134,685 / 211,557 / 37,651**, unmoved. The volatility floor is 0.
+- **Normalise the wall-clock literal before comparing two captures.** Four of the 50 statements
+  interpolate `cutoff`, an epoch computed at run time. Two captures seconds apart differ there —
+  and in one derived `EstimatedRows` float (`0.027200000000000002` vs `…005`) — with no code
+  change at all. Master's own WRAITH capture differs from master's own PHANTOM capture for the
+  same reason. Unnormalised, that is a spurious 4/50 delta today and cover for a real one
+  tomorrow.
+- **`NULL` passes `_CYPHER_ALIAS_RE` and is legal Cypher — the one alias that is neither a node
+  nor a loud failure.** `NULL`, `null` and `Null` all fullmatch `[A-Za-z_][A-Za-z0-9_]*`, and
+  `` WHERE (NULL.domain = $domain)`` evaluates to null, so the pattern matches **nothing**.
+  Measured at `queries/guest_account.py:23`: `{self.domain_filter:NULL}` leaves the **entire suite
+  green (5402 passed)** while the query can only ever return zero rows — a silent false clean.
+  Every other identifier-shaped non-variable is loud (`true`/`TRUE`/`false` are type errors;
+  `count`, `datetime`, `Inf`, `NaN` and any unbound name are `Neo.ClientError.Statement.SyntaxError`),
+  and an unbound identifier is refused at **86/86** selectors. Open; close it in the pattern plus a
+  `test_d12` case.
+- **The wrong-alias residual is ten legal swaps, all pinned — not one.** Substituting each
+  selector's alias with another alias of the same statement: 104 substitutions, **96 syntax errors,
+  8 accepted**; widening to every identifier-shaped token of the statement adds two more slots. The
+  ten legal-and-silent slots are `adcs.py:558 u->g`, `privilege_escalation.py:46
+  existing_da->da`, `privilege_escalation.py:48 u->da`, `tier_zero_reach.py:112 s->t`,
+  `acl_analysis.py:428 u->g`, `acl_analysis.py:469 u2->u1`, `ou_control.py:56 s->holder` and
+  `s->tier0_example`, `protected_users.py:27 g->u`, `stats.py:203 u->now`. Every one of them turns
+  the suite red. The "25 unpinned sites" from the alias sweep are unpinned only against
+  substitutions the SERVER refuses; do not read that count as scope risk.
