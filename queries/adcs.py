@@ -80,7 +80,7 @@ from dataclasses import dataclass, field
 from functools import partial
 
 from queries._registry import register_query
-from queries.base import BaseQuery, Row
+from queries.base import BaseQuery, Row, _domain_from_principal
 from queries.constants import _is_owned, _is_tier0
 from utils.chains import HOPS, MAX_PATH_LENGTH
 from utils.colors import C
@@ -220,6 +220,7 @@ class _EscalationAccumulator:
     _seen_edges: set[tuple[str, str]] = field(default_factory=set)
     max_path_length: int = 0
     _seen_hops: set[tuple[str, str, str]] = field(default_factory=set)
+    _target_domains: set[str] = field(default_factory=set)
 
     def add_hop(
         self,
@@ -261,6 +262,30 @@ class _EscalationAccumulator:
             for source, target, relation in sorted(self._seen_hops)[:_MAX_ROLLUP_HOPS]
         ]
 
+    @property
+    def target_domain(self) -> str:
+        """The ``domain`` property this roll-up's ESC targets agree on, or ``""``.
+
+        Authoritative where the name derivation is not: nine of the ten ESC
+        edges end at a ``:Domain`` node, and
+        ``queries.base._domain_from_principal`` reads one called
+        ``PHANTOM.CORP`` as ``CORP`` — a domain no forest holds.
+
+        "Targets" is every node the var-length pattern reaches as a terminal,
+        which is more than the deepest one: ``*1..3`` matches each PREFIX of a
+        chain too, so ``P -[ESC13]-> Group -[ESC1]-> Domain`` returns the Group
+        on its own row and the Domain on another, and both domains land here.
+
+        ``""`` when the set is empty — every target carried no property — and
+        ``""`` again when it holds more than one, because a principal that
+        escalates into two domains at once has no single answer and this
+        statement has no ORDER BY: picking the first would churn the column
+        between runs on the same graph, the reason :attr:`hops` sorts before it
+        caps. A NULL alongside a populated one is not a tie — :meth:`add` never
+        records the NULL — so that pair keeps the populated value.
+        """
+        return next(iter(self._target_domains)) if len(self._target_domains) == 1 else ""
+
     def add(
         self,
         rel_type: object,
@@ -268,6 +293,7 @@ class _EscalationAccumulator:
         admincount: object,
         u_owned: object,
         u_objectid: object,
+        u_domain: object,
     ) -> None:
         rel = str(rel_type)
         if rel not in self.techniques:
@@ -275,6 +301,15 @@ class _EscalationAccumulator:
         target = str(u_name)
         if target not in self.targets:
             self.targets.append(target)
+        # ``str(...)`` on a truthy value, this module's and eight other call
+        # sites' idiom (see ``queries/acl_analysis.py``'s ``add``): ``u.domain``
+        # is AD data of unpromised type, and ``record()`` rejects a non-str
+        # field while ``_capture`` swallows the rejection. A SET, and the
+        # de-duplication is load-bearing: every live finding repeats its target
+        # domain over 2-4 rows, so a list would make :attr:`target_domain` read
+        # every one of them as a disagreement and drop the value it just found.
+        if u_domain:
+            self._target_domains.add(str(u_domain))
         if flag_is_set(admincount):
             self.target_admincount = True
         if flag_is_set(u_owned):
@@ -338,7 +373,7 @@ class ADCSEscalationQuery(_ADCSQuery):
         UNWIND range(0, size(r) - 1) AS i
         WITH g, u, r[i] AS rr, i AS hop_index, size(r) AS path_length
         RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,g.objectid,
-               hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid
+               hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid,u.domain
         """
         principals: dict[str, _EscalationAccumulator] = {}
         order: list[str] = []
@@ -349,6 +384,7 @@ class ADCSEscalationQuery(_ADCSQuery):
             admincount, g_owned, u_owned = row[3], row[4], row[5]
             u_objectid, g_objectid = row[6], row[7]
             path_length, hop_source, hop_target = row[9], row[10], row[11]
+            u_domain = row[12]
             if g_name is None or u_name is None or rel_type is None:
                 raise ValueError("ADCS escalation edge with a null principal or relationship type")
             # Accumulate per SID, falling back to the name only when the row
@@ -360,13 +396,13 @@ class ADCSEscalationQuery(_ADCSQuery):
                 acc = _EscalationAccumulator(g_owned=g_owned, g_objectid=g_objectid, g_name=g_name)
                 principals[key] = acc
                 order.append(key)
-            acc.add(rel_type, u_name, admincount, u_owned, u_objectid)
+            acc.add(rel_type, u_name, admincount, u_owned, u_objectid, u_domain)
             acc.add_hop(rel_type, path_length, hop_source, hop_target)
 
         self.process_rows(
             self.run_query(query),
             handler,
-            min_columns=12,
+            min_columns=13,
             context=f"{self.query_name} row",
             # The handler only accumulates — it prints nothing — so the row cap
             # and its "N of M rows printed" notice would describe a screen on
@@ -419,6 +455,22 @@ class ADCSEscalationQuery(_ADCSQuery):
             # extra['objectid']), so a rename of the principal — or a second
             # technique reaching the same target — does not fork this into a
             # second finding.
+            #
+            # That preference is also why changing ``domain`` above moved none
+            # of this query's fingerprints, and the exemption is CONDITIONAL on
+            # this branch: ``Finding.fingerprint``'s other regime puts
+            # ``domain`` in the basis, so a run that reaches it re-keys every
+            # corrected finding and a ``--baseline`` reads one gone plus one
+            # new. Three ways in, none of them dead code: the statement has no
+            # ``g.objectid IS NOT NULL`` clause (``_TIER0_SOURCE`` reads it
+            # through ``coalesce``, which passes a null straight through), this
+            # ``if`` codes for the null explicitly, and ``g.objectid = ""``
+            # passes the ``is not None`` test and stores a FALSY value — key
+            # present, names regime anyway. The reference forest exercises
+            # none of them (0 null, 0 empty over 91 ESC rows), which is why
+            # ``FINGERPRINT_SCHEME`` is deliberately NOT bumped: that would
+            # invalidate every operator's baseline across all 25 detections to
+            # cover a case this graph does not have.
             extra["objectid"] = str(acc.g_objectid)
         # Recorded directly, not through ``print_relationship_row``: that
         # helper's auto-capture always passes ``increment=False`` on the
@@ -438,6 +490,24 @@ class ADCSEscalationQuery(_ADCSQuery):
             flags=flags,
             severity=self.SEVERITY,
             detail=techniques,
+            # SOURCE first, exactly as ``BaseQuery._attribute_domain`` orders
+            # it — the finding is about the principal an operator has to go and
+            # change, so a GHOST.CORP group holding an ESC edge into
+            # PHANTOM.CORP is filed under GHOST.CORP (the actor), not
+            # PHANTOM.CORP (the victim). The live forest holds two such
+            # principals, visible the moment ``_TIER0_SOURCE`` stops hiding
+            # them, and for both the shared name derivation is already right.
+            # Only the TARGET arm is repaired here: that arm applies a NAME
+            # parser to the target's name, and ``_domain_from_principal`` reads
+            # ``HOST.DOMAIN.FQDN``, so the ``:Domain`` node ``PHANTOM.CORP``
+            # comes back as ``CORP`` — a domain no forest holds. The node's own
+            # ``domain`` property answers instead, and it travels on the row
+            # precisely because ``record()`` has no way to ask for it.
+            #
+            # ``None``, never ``""``: with no property AND no derivable name
+            # this hands the question back to the shared derivation rather than
+            # recording the unattributed marker over what it used to say.
+            domain=_domain_from_principal(g_name) or acc.target_domain or None,
             extra=extra,
         )
         # Same tier word as the record above, from the same attribute: this line
