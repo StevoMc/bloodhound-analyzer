@@ -1274,3 +1274,114 @@ is load-bearing rather than stylistic.
   redirects bytecode *lookup* away from the repo's `__pycache__` entirely, so nothing has to be
   deleted), and prove each mutation observable in behaviour — regenerate the statement in a fresh
   interpreter and assert it changed — before trusting any test result about it.
+
+## Wave L2a — `adcs_escalation` domain attribution (merged; round 1 FAILED on regressions, round 2 PASS)
+
+- **A finding's domain is attributed SOURCE-first, and a target property must never override it.**
+  `BaseQuery._attribute_domain` tries `source` then `target` because the finding is about the
+  principal an operator has to go and change. Round 1 resolved `domain=acc.target_domain or None`
+  — the target's own property first — and that is a REGRESSION, not a refinement: measured with
+  `_TIER0_SOURCE` lifted so the cross-domain rows are reachable (30 findings), it changed **3**
+  domain values against master where only **1** was wrong. `ADMINISTRATORS@GHOST.CORP` and
+  `DOMAIN ADMINS@GHOST.CORP`, both holding an ESC edge into `PHANTOM.CORP`, were refiled from
+  `GHOST.CORP` (the actor) to `PHANTOM.CORP` (the victim). Round 2's
+  `_domain_from_principal(g_name) or acc.target_domain or None` changes **1** — the repair alone.
+  Repair one arm of a fallback chain; do not reorder the chain.
+- **The production filter HID the regression: measure a domain change with `_TIER0_SOURCE`
+  lifted.** In production scope both rounds look identical — 12 findings, exactly 1 domain value
+  changed, 0 fingerprints moved, every other field byte-identical. The two principals that expose
+  the reordering are Tier-0 sources, excluded server-side by `AND NOT ({_TIER0_SOURCE})`, so a
+  live gate run at production scope scores a regression and its fix the same. The exclusion is
+  orthogonal to domain; lift it before believing a domain measurement.
+- **A consensus over a `set` cannot be pinned by a one-row fixture — use the PRODUCTION row shape
+  (>= 2 rows agreeing).** `_EscalationAccumulator._target_domains` is a set and
+  `target_domain` returns its single element or `""`. Turn the set into a list and the `.add` into
+  an `.append` and **every live finding** reaches `len >= 2`, because each repeats its target
+  domain over 2–4 rows; `target_domain` then reads a principal's own repeats as a disagreement,
+  returns `""`, and the fabricated domain comes back **on the live graph with the whole suite
+  green**. Measured: that mutation SURVIVES round 1's 5384 tests and is killed only by a fixture
+  built from two rows that AGREE (`assert 'CORP' == 'PHANTOM.CORP'`). One row exercises neither
+  the de-duplication nor the consensus; two rows that DISAGREE exercise only the consensus.
+- **`_domain_from_principal` is a NAME parser and reads a `:Domain` node's name wrong.** It splits
+  `HOST.DOMAIN.FQDN` at the FIRST dot, so the `:Domain` node `PHANTOM.CORP` derives as `CORP` — a
+  domain no forest holds. It is right for a computer and wrong for the domain itself, and
+  `_attribute_domain` reaches it whenever the source derives nothing. The live source
+  `(PHANTOM.CORP) S-1-5-21-…-2213` derives `""` (no `@`; the first-dot split yields
+  `CORP) S-1-5-21-…` which fails `DOMAIN_FILTER_RE`), so the target arm ran and one CRITICAL was
+  filed under `CORP`. The node's own `domain` property is the authoritative answer.
+- **Residual, structural today and NOT closed: a target `:Domain` node with no `domain` property
+  re-opens the fabrication.** With round 2's shape, a source that derives nothing AND a target
+  carrying no property yields `None`, so `_attribute_domain` runs the name parser on the target
+  name again. Two `:Domain` nodes on this forest carry no `domain` property — `REVENANT.CORP` and
+  `CHILD.WRAITH.CORP` (uncollected stubs, one node each) — and they would derive `CORP` and,
+  worse because it is plausible, **`WRAITH.CORP`**, filing a child-domain finding under the
+  parent. Measured NOT reachable: **0** ESC targets at any label and any depth `*1..3` lack a
+  `domain` property, neither stub is an ESC target at all, and their only edges are trusts
+  (`SameForestTrust` x2, `CrossForestTrust` x1). Collect either domain, or land an ESC edge into
+  one, and the residual becomes live.
+- **The "0 fingerprints moved" result is CONDITIONAL on the `extra['objectid']` regime — it is not
+  a property of the change.** `Finding.fingerprint` keys on `(query, objectid)` when
+  `extra['objectid']` is truthy, and `domain` is absent from that basis; the other regime puts
+  `domain` IN the basis. Verified by execution, not by reading: suppress `extra['objectid']` in
+  **both** master and the branch and the same single domain repair moves that finding's
+  fingerprint (`47a4ca02…` -> `4f4d2e88…`), so a `--baseline` would read one gone plus one new.
+  Three ways into the names regime, none dead code: the statement has no `g.objectid IS NOT NULL`
+  clause (`_TIER0_SOURCE` reads it through `coalesce`, which passes a null through), the emit
+  codes for the null explicitly, and `g.objectid = ""` passes `is not None` while storing a FALSY
+  value — key present, names regime anyway. The reference forest exercises none of them (0 null,
+  0 empty over 91 ESC rows), which is why `FINGERPRINT_SCHEME` was deliberately NOT bumped:
+  bumping invalidates every operator's baseline across all 25 detections for a case this graph
+  does not have.
+- **A `min_columns` widening can drop rows SILENTLY — instrument the sweep, do not infer it from a
+  green suite.** `utils.row_processor.process_rows` skips a short row with a debug log, so a
+  fixture left at the old width produces zero findings and any test that does not assert a
+  finding still passes. Counting call sites is not enough; the check that settles it wraps
+  `process_rows` for the whole run. Measured here: **668** escalation rows across the suite, all
+  at `min_columns=13`, exactly **1** skipped — and that one is
+  `test_escalation_a_row_shorter_than_the_return_clause_is_skipped_not_mis_indexed`, which feeds
+  `esc_row(...)[:7]` on purpose. `tests/test_display_cap_unit.py` needed no edit only because it
+  imports `esc_row` from `tests/test_adcs.py`; a file with its own tuple literal would not have
+  been so lucky.
+- **Equivalent mutant, do not write a test for it:** moving the `_target_domains` accumulation
+  from before the `_seen_edges` early return to after it. Measured byte-identical live findings in
+  both scopes (12 production, 30 lifted) and 5386 green. The first row of each `(technique,
+  target)` pair passes the guard either way and the set de-duplicates the rest, so no input on
+  this graph makes the position observable.
+- **`u.domain` reaches the report WITHOUT the sanitisation the derivation applies.**
+  `_domain_from_principal` drops any candidate failing `DOMAIN_FILTER_RE`, a 253-char bound, or
+  `_DOMAIN_LABEL_RE` — explicitly because "names are attacker-controlled" and the domain column is
+  output no reporter had to escape before. A caller-supplied `domain=` bypasses all three:
+  `BaseQuery._resolve_domain` returns it as-is. This is PRE-EXISTING house pattern, not new here —
+  `dnsadmins_members`, `ou_control`, `gpo_control`, `tier_zero_reach`,
+  `unconstrained_delegation`, `krbtgt_password`, `missing_laps` and `adcs_golden_cert` all pass
+  `str(dom) if dom else ""` — and this wave makes it eight queries plus one. Recorded so the next
+  reader does not rediscover it; closing it is its own wave.
+- **`_emit_principal` at B(9) is relocatable, not required.** Each of the three branches in
+  `_domain_from_principal(g_name) or acc.target_domain or None` is load-bearing (all three are
+  killed by their own mutation), so none is *avoidable* — but the complexity need not sit in
+  `_emit_principal`. Measured: with the expression reduced to `domain=None` the method is B(7),
+  master's rank; extracted into a module-level `_resolved_domain(g_name, acc)` helper it is B(7)
+  again with the helper at A(3), and the module average falls to **3.47**, below master's 3.59
+  and the shipped 3.67. xenon's rank-C ceiling passes either way; the ceiling is a floor, not a
+  target.
+- **The source-side fix for this defect CANNOT work — the defective node has no `domain` key.**
+  Reading `g.domain` (the source's own property) instead of `u.domain` is the obvious symmetric fix
+  and it is null on exactly the row that has the defect: the live source
+  `(PHANTOM.CORP) S-1-5-21-…-2213` is a `['Base']`-only node whose keys are
+  `['domainsid', 'lastseen', 'name', 'objectid']`. "Most sources already agree" is the weak form of
+  this argument; "the one broken source carries nothing to read" is the decisive one. Check the
+  property EXISTS on the failing row before designing around it.
+- **There is no `domains` counter over `Finding.domain`.** The only "domains" surface is
+  `--list-domains`, which reads the **graph**, not the findings. A brief that asks for a "domains
+  counter delta" is asking for something the product does not expose; the distribution has to be
+  computed from the report. Do not describe it as a product surface.
+- **A review's "reproduced:" block can be borrowed from a reviewer who never ran it.** In this wave
+  one reviewer attributed live-graph measurements to another that the other explicitly could not
+  perform (no working DB credentials, and it said so). The underlying facts happened to be
+  corroborated elsewhere; the attribution was still false. Treat a cross-cited measurement as
+  unverified until the citing agent's own execution is shown — provenance is part of the claim.
+- **The forest has ZERO `ADCSESC13` edges and every live ESC path is length 1** (91 ESC edges,
+  path-length histogram `[[1, 91]]`). The `P -[ESC13]-> Group -[ESC1]-> Domain` chain the docstrings
+  describe is real BHCE semantics that **this graph does not exercise**, so `*1..3`'s prefix
+  behaviour and the multi-domain consensus are reasoned-about, not measured, on this corpus. Keep
+  the distinction in the wording; a fixture is the only place that case is currently exercised.
