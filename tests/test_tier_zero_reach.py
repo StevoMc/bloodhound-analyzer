@@ -5,7 +5,7 @@ finding per principal that can reach Tier-0, keyed on the source objectid.
 
 Row shape returned by the single Cypher section, in order::
 
-    (s.name, path_length, reached.name, owned, sid, labels(s), domain)
+    (s.name, path_length, target_objectid, reached_name, owned, sid, labels(s), domain)
 
 The DB is mocked, so a row here stands for one the Cypher already selected;
 the pure-Cypher decisions (the non-``MemberOf`` filter, the Tier-0 predicate,
@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import io
 import re
+from collections.abc import Sequence
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -59,6 +60,42 @@ def statement(domain_filter: str = "") -> str:
     return " ".join(call.args[0].split())
 
 
+#: Every column the statement projects, in the order the server emits them, as
+#: the expression text the server is asked for. The handler unpacks them
+#: POSITIONALLY, so the order is as much of the contract as the width — and the
+#: width is what ``min_columns`` has to equal. Named by expression rather than by
+#: ``AS`` alias on purpose: an alias can stay while the index behind it moves.
+RETURN_COLUMNS = (
+    "s.name",
+    "best[0] AS path_length",
+    "best[2] AS target_objectid",
+    "best[3] AS reached_name",
+    "owned",
+    "sid",
+    "lbls",
+    "dom",
+)
+
+
+def tuple_row(
+    name: object = "ALICE@CORP",
+    path_length: object = 2,
+    target_objectid: object = "S-1-5-21-1-2-3-512",
+    reached: object = "DOMAIN ADMINS@CORP",
+    owned: object = None,
+    sid: object = "S-1-5-21-1-2-3-1105",
+    lbls: Sequence[object] = ("User",),
+    dom: object = "CORP",
+) -> tuple[Any, ...]:
+    """One row shaped exactly as :data:`RETURN_COLUMNS`, built in one place.
+
+    Every test below drives the handler through this, so the eight-column order
+    is written down once and pinned once — against the statement, by
+    ``test_the_projection_matches_its_column_list_and_the_fixture_width``.
+    """
+    return (name, path_length, target_objectid, reached, owned, sid, list(lbls), dom)
+
+
 # ---------------------------------------------------------------------------
 # Behaviour over mocked rows
 # ---------------------------------------------------------------------------
@@ -66,15 +103,38 @@ def statement(domain_filter: str = "") -> str:
 
 def test_a_control_edge_row_is_exactly_one_critical_finding() -> None:
     """Mechanism: one CRITICAL finding per principal reaching Tier-0, with the
-    source, the reached target and the hop count carried through verbatim."""
+    source, the reached target and the hop count carried through verbatim.
+
+    Every one of the eight columns carries a value distinguishable from every
+    other, and each is asserted in its own destination field. That is what makes
+    :func:`tuple_row` evidence rather than a shared assumption: a handler that
+    unpacks two columns the wrong way round fails HERE, and a statement that
+    emits them the wrong way round fails the projection pin below.
+    """
     _, findings, stdout = run(
-        [("ALICE@CORP", 2, "DOMAIN ADMINS@CORP", None, "S-1-5-21-1-2-3-1105", ["User"], "CORP")]
+        [
+            tuple_row(
+                name="ALICE@CORP",
+                path_length=2,
+                target_objectid="S-1-5-21-1-2-3-512",
+                reached="DOMAIN ADMINS@CORP",
+                owned=None,
+                sid="S-1-5-21-1-2-3-1105",
+                lbls=("User",),
+                dom="CORP",
+            )
+        ]
     )
     (finding,) = findings
     assert finding.source == "ALICE@CORP"
     assert finding.target == "DOMAIN ADMINS@CORP"
     assert finding.title == "Escalation path to Tier-0"
+    assert finding.domain == "CORP"
+    assert finding.flags == ()
     assert finding.extra["path_length"] == 2
+    assert finding.extra["source_type"] == "User"
+    assert finding.extra["objectid"] == "S-1-5-21-1-2-3-1105"
+    assert finding.extra["target_objectid"] == "S-1-5-21-1-2-3-512"
     assert finding.extra["reaches_tier0"] is True
     assert finding.detail == "reaches Tier-0 in 2 hop(s)"
     assert "ALICE@CORP" in stdout
@@ -94,7 +154,9 @@ def test_band_and_source_type_are_derived_from_length_and_labels(
 ) -> None:
     """Mechanism: <=2 hops is CRITICAL and longer is HIGH; a Group label makes
     the source a Group. Both live in ``extra`` for downstream triage."""
-    _, findings, _ = run([("P@CORP", path_length, "DA@CORP", None, "S-1-5-x", labels, "CORP")])
+    _, findings, _ = run(
+        [tuple_row(name="P@CORP", path_length=path_length, reached="DA@CORP", lbls=labels)]
+    )
     (finding,) = findings
     assert finding.extra["severity_band"] == band
     assert finding.extra["source_type"] == source_type
@@ -107,7 +169,9 @@ def test_band_and_source_type_are_derived_from_length_and_labels(
 def test_an_owned_source_carries_the_owned_flag(owned: object) -> None:
     """Mechanism: ``flag_is_set(owned)`` stamps OWNED. 0 owned nodes exist on
     the live graph, so only a mocked row can pin this path."""
-    _, findings, _ = run([("BOB@CORP", 1, "DA@CORP", owned, "S-1-5-x", ["Group"], "CORP")])
+    _, findings, _ = run(
+        [tuple_row(name="BOB@CORP", path_length=1, reached="DA@CORP", owned=owned, lbls=("Group",))]
+    )
     assert findings[0].flags == ("OWNED",)
 
 
@@ -119,7 +183,9 @@ def test_an_owned_source_carries_the_owned_flag(owned: object) -> None:
 def test_an_unmarked_or_stringy_source_is_not_flagged_owned(owned: object) -> None:
     """NULL (every live node) must not read as OWNED, and neither may the
     truthy string ``"False"`` — that would claim compromise on a critical row."""
-    _, findings, _ = run([("BOB@CORP", 1, "DA@CORP", owned, "S-1-5-x", ["Group"], "CORP")])
+    _, findings, _ = run(
+        [tuple_row(name="BOB@CORP", path_length=1, reached="DA@CORP", owned=owned, lbls=("Group",))]
+    )
     assert findings[0].flags == ()
 
 
@@ -130,8 +196,8 @@ def test_the_source_objectid_drives_a_rename_stable_fingerprint() -> None:
     fallback would fork them."""
     _, findings, _ = run(
         [
-            ("OLD-NAME@CORP", 2, "DA@CORP", None, "S-1-5-21-9-9-9-1200", ["User"], "CORP"),
-            ("RENAMED@CORP", 3, "DA@CORP", None, "S-1-5-21-9-9-9-1200", ["User"], "CORP"),
+            tuple_row(name="OLD-NAME@CORP", path_length=2, sid="S-1-5-21-9-9-9-1200"),
+            tuple_row(name="RENAMED@CORP", path_length=3, sid="S-1-5-21-9-9-9-1200"),
         ]
     )
     assert len(findings) == 2
@@ -146,8 +212,8 @@ def test_severity_follows_the_computed_band() -> None:
     always being ``critical``."""
     _, findings, _ = run(
         [
-            ("ALICE@CORP", 2, "DA@CORP", None, "S-1-5-a", ["User"], "CORP"),
-            ("STAFF@CORP", 3, "DA@CORP", None, "S-1-5-b", ["Group"], "CORP"),
+            tuple_row(name="ALICE@CORP", path_length=2, sid="S-1-5-a"),
+            tuple_row(name="STAFF@CORP", path_length=3, sid="S-1-5-b", lbls=("Group",)),
         ]
     )
     by_source = {f.source: f.severity for f in findings}
@@ -159,15 +225,15 @@ def test_severity_follows_the_computed_band() -> None:
 @pytest.mark.parametrize(
     "row",
     [
-        (None, 2, "DA@CORP", None, "S-1-5-x", ["User"], "CORP"),
-        ("ALICE@CORP", 2, None, None, "S-1-5-x", ["User"], "CORP"),
+        tuple_row(name=None),
+        tuple_row(name="ALICE@CORP", reached=None),
     ],
     ids=["null-source", "null-target"],
 )
 def test_a_row_missing_an_endpoint_records_nothing(row: tuple[Any, ...]) -> None:
     """A reachability finding needs both ends; a half-NULL row is not renderable
     and must not be counted, while a healthy row beside it still renders."""
-    query, findings, _ = run([row, ("BOB@CORP", 3, "DA@CORP", None, "S-1-5-y", ["User"], "CORP")])
+    query, findings, _ = run([row, tuple_row(name="BOB@CORP", path_length=3, sid="S-1-5-y")])
     assert [f.source for f in findings] == ["BOB@CORP"]
     assert query.finding_count == 1
     assert query.rows_seen == 2
@@ -228,6 +294,158 @@ def test_the_tier0_predicate_gates_both_the_target_and_the_source_exclusion() ->
     # The RID fallback keys on the unforgeable SID tail (512/519/544).
     assert "t.objectid, '') =~ '.*(?i)S-1-5-.*-(512|519|544)'" in stmt
     assert re.search(r"NOT \(s:Tag_Tier_Zero OR coalesce\(s\.system_tags", stmt)
+
+
+def test_the_hop_count_and_the_reported_target_come_from_one_aggregate() -> None:
+    """The named target must be the one that ACHIEVES the reported hop count.
+
+    ``min(length(p))`` beside ``head(collect(DISTINCT t))`` was two independent
+    aggregations over the same group: the distance to the *nearest* Tier-0 asset,
+    and an arbitrary unordered member of the reachable set. Nothing tied them, so
+    a CRITICAL finding could assert a path that does not exist. Swept live over
+    all 18 findings against per-(source, target) ground truth: **1 row wrong
+    before, 0 after** — ``HR@PHANTOM.CORP`` was reported "reaches Tier-0 in 1
+    hop(s)" naming ``GHOST.CORP``, whose real distance is 2; the genuine 1-hop
+    target is ``DNSADMINS@PHANTOM.CORP``. A cross-domain claim carried on a
+    same-domain hop count.
+
+    ``min()`` over ``[length, principal rank, objectid, name]`` compares
+    element-wise, so the winning list IS the shortest path's own target and
+    every projected cell is indexed out of that one value. That makes the cells
+    DERIVABLE from one aggregate; it does not make them inseparable, and the
+    original claim that "a later edit cannot decouple the two fields again" is
+    false. Measured: a mutation that leaves the ``min()`` whole and every index
+    read intact, and only reorders the RETURN columns, ships ``target`` = the
+    SOURCE's own SID with the whole suite green. What holds the property is
+    ``test_the_projection_matches_its_column_list_and_the_fixture_width``.
+
+    The objectid is the tie-break ahead of the name because it is the
+    unforgeable key, never the localizable display name, so a DC's locale cannot
+    decide which target a report names; the name is only the last tie-break,
+    keeping the order total. What ranks ahead of the objectid is pinned by
+    ``test_the_tiebreak_prefers_a_principal_over_a_container_or_template``.
+
+    Mutation targets: restoring either half of the old pair fails this test, and
+    so does reordering the list to tie-break on the name.
+    """
+    stmt = statement()
+    assert "min([length(p), CASE WHEN" in stmt
+    assert "t.objectid, t.name]) AS best" in stmt
+    # Every projected cell reads out of the SAME aggregate.
+    assert "best[0] AS path_length" in stmt
+    assert "best[2] AS target_objectid" in stmt
+    assert "best[3] AS reached_name" in stmt
+    # The decoupled pair is GONE, not merely supplemented by the new aggregate.
+    assert "head(collect(" not in stmt
+    assert "min(length(p))" not in stmt
+
+
+def test_the_tiebreak_prefers_a_principal_over_a_container_or_template() -> None:
+    """Ascending ``objectid`` is ascending ASCII, and that is not neutral.
+
+    176 of this forest's 287 Tier-0 nodes are GUID-keyed (106 of them
+    CertTemplates), and a GUID starts ``0``-``F`` — all below ``S``. Ordering on
+    the objectid alone therefore names a template, OU or container ahead of an
+    equidistant security principal **100% of the time, by construction**. Every
+    such target is a true Tier-0 asset, so this is not a correctness bug; it is
+    a systematic bias toward the least actionable name in the tie. Measured on
+    the reference forest: 4 of 18 sources have a tie at their minimum distance
+    and exactly 1 is mixed — ``ORGANIZATION MANAGEMENT@WRAITH.CORP`` was
+    reported against the Tier-0 **OU** ``MICROSOFT EXCHANGE SECURITY GROUPS``
+    while two Tier-0 **Groups** sat at the same distance.
+
+    The rank is deliberately ``CONTAINS 'S-1-5-'`` and NOT ``STARTS WITH
+    'S-1-'``: BloodHound keys a domain's BUILTIN groups as
+    ``<DOMAIN>-S-1-5-32-<RID>``, so the anchored test demotes 29 Tier-0 groups
+    on this graph — every ``ADMINISTRATORS``, ``BACKUP OPERATORS``, ``SERVER
+    OPERATORS`` — into the container bucket, and below the GUIDs inside it,
+    which is worse than the bias it was meant to fix. The unanchored form is
+    what ``constants._is_tier0`` already matches with, and it splits this
+    graph's Tier-0 set exactly: 111 principals rank 0, 176 non-principals rank
+    1, 0 disagreements with a labels-based test.
+
+    Mutation targets: anchoring the test, dropping the CASE, or moving the rank
+    behind ``t.objectid`` (where it can no longer decide anything) all fail here.
+    """
+    stmt = statement()
+    assert (
+        "min([length(p), CASE WHEN coalesce(t.objectid, '') CONTAINS 'S-1-5-'"
+        " THEN 0 ELSE 1 END, t.objectid, t.name]) AS best"
+    ) in stmt
+
+
+def test_the_objectid_that_decided_the_tiebreak_is_projected_not_discarded() -> None:
+    """``best[2]`` wins the tie-break; a report that drops it cannot be read.
+
+    13 Tier-0 display names on this graph belong to 2-3 distinct nodes:
+    ``ADMINISTRATOR@PHANTOM.CORP`` is both a ``CertTemplate`` and the RID-500
+    ``User``, ``DOMAIN CONTROLLERS@PHANTOM.CORP`` both the RID-516 ``Group`` and
+    an ``OU``. "Reaches Tier-0 in 1 hop -> ADMINISTRATOR@PHANTOM.CORP" does not
+    say which. It is also the key ``utils.chains`` stitches on and the one
+    ``utils.chains.tier0_targets`` marks a chain terminal with.
+
+    It is a fingerprint-basis field, but only in the NAMES regime. This query is
+    one-per-principal: ``extra['objectid']`` (the SOURCE sid) is the whole basis
+    whenever it is truthy, so adding a target key moves no fingerprint — checked
+    live over all 18 findings, 0 moved.
+    """
+    _, findings, _ = run([tuple_row(target_objectid="S-1-5-21-9-9-9-512")])
+    assert findings[0].extra["target_objectid"] == "S-1-5-21-9-9-9-512"
+
+
+def test_the_target_objectid_never_moves_the_one_per_principal_fingerprint() -> None:
+    """Regime A, pinned by execution rather than by reading ``findings.py``.
+
+    Two findings for one source that name DIFFERENT Tier-0 targets are still one
+    finding about one principal, because the SOURCE sid is the whole basis.
+    """
+    _, findings, _ = run(
+        [
+            tuple_row(sid="S-1-5-21-9-9-9-1200", target_objectid="S-1-5-21-9-9-9-512"),
+            tuple_row(sid="S-1-5-21-9-9-9-1200", target_objectid="S-1-5-21-9-9-9-519"),
+        ]
+    )
+    assert findings[0].extra["target_objectid"] != findings[1].extra["target_objectid"]
+    assert findings[0].fingerprint == findings[1].fingerprint
+
+
+def test_a_null_target_objectid_is_omitted_not_stringified() -> None:
+    """House rule, same as ``adcs``/``read_secret``: ``"None"`` is not an id, and
+    a stringified NULL would stitch every such finding onto one fake chain node
+    and mark that node Tier-0."""
+    _, findings, _ = run([tuple_row(target_objectid=None)])
+    assert "target_objectid" not in findings[0].extra
+
+
+def test_the_projection_matches_its_column_list_and_the_fixture_width() -> None:
+    """The pin ``tests/test_queries_rbcd.py`` and ``tests/test_read_secret.py``
+    already make, for the RETURN this wave rewrote.
+
+    The handler unpacks POSITIONALLY. Nothing asserted that its order and the
+    statement's agreed: the module docstring merely *described* the order, and
+    the ``min_columns``-vs-arity sweep in
+    ``tests/test_queries_cypher_contract.py`` counts columns, so it passes on
+    every permutation of them. Four reorderings were measured surviving the
+    whole suite green, three of them silently:
+
+    * ``owned, sid, lbls, dom`` -> ``owned, dom, lbls, sid`` collapses 18 unique
+      fingerprints to 2 and puts a domain NAME in ``extra['objectid']`` — the
+      baseline's "fingerprint keys on the source SID" and "0 duplicate
+      fingerprints" pins both destroyed, exit 0, ``complete: true``.
+    * moving ``sid`` ahead of ``reached_name`` reports ``target`` = the source's
+      OWN sid (18 fingerprints -> 9).
+    * ``owned, sid, lbls, dom`` -> ``lbls, sid, owned, dom`` makes
+      ``source_type`` ``User`` for all 18, 13 of which are Groups.
+    * swapping ``best[0]`` and ``best[3]`` is the only one that fails loudly
+      (0 findings, exit 3).
+
+    Order is the contract, not just width, and this is what holds it.
+    """
+    (clause,) = re.findall(r"RETURN (.+?) ORDER BY", statement(), re.S)
+    assert tuple(c.strip() for c in " ".join(clause.split()).split(",")) == RETURN_COLUMNS
+    # The row every other test drives the handler with is only evidence while it
+    # is the shape the server actually sends.
+    assert len(tuple_row()) == len(RETURN_COLUMNS)
 
 
 def test_the_statement_carries_no_server_side_limit() -> None:

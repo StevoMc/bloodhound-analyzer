@@ -683,7 +683,7 @@ EXPECTED_MIN_COLUMNS: dict[str, list[int]] = {
     "ASRepRoastQuery": [3, 4],  # registry remainder
     "GuestAccountQuery": [4],
     "SPNPrivilegesQuery": [3, 4],
-    "TierZeroReachQuery": [7],
+    "TierZeroReachQuery": [8],
     "TierZeroSessionsQuery": [5],
     "UnsupportedOSQuery": [3],
 }
