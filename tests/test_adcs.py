@@ -30,8 +30,8 @@ import pytest
 
 from queries import all_queries, critical_queries
 from queries.adcs import ADCSControlQuery, ADCSEscalationQuery
-from queries.base import BaseQuery
-from utils.findings import Finding, FindingSink
+from queries.base import BaseQuery, _domain_from_principal
+from utils.findings import UNATTRIBUTED_DOMAIN, Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
 from utils.neo4j import Neo4jConnection
 
@@ -91,12 +91,19 @@ def esc_row(
     path_length: object = 1,
     hop_source: object = "S-1-5-21-1-2-3-1106",
     hop_target: object = "S-1-5-21-1-2-3-1105",
+    u_domain: object = "CORP.LOCAL",
 ) -> tuple[object, ...]:
-    """A row shaped exactly as :class:`ADCSEscalationQuery`'s twelve-column
-    RETURN yields it — five more than :class:`ADCSControlQuery`'s: the source
+    """A row shaped exactly as :class:`ADCSEscalationQuery`'s thirteen-column
+    RETURN yields it — six more than :class:`ADCSControlQuery`'s: the source
     principal's own ``objectid``, which the per-principal roll-up fingerprints
-    on, and Wave C's four per-hop path-shape columns. The default path shape is
-    the one-hop path the reference forest actually holds (``1hop: 91``)."""
+    on, Wave C's four per-hop path-shape columns, and the target ``:Domain``
+    node's own ``domain``. The default path shape is the one-hop path the
+    reference forest actually holds (``1hop: 91``).
+
+    The ``u_domain`` default decides nothing and is meant not to: the default
+    ``g_name`` derives ``CORP.LOCAL`` on its own, and the target property is
+    consulted only when the source name derives nothing. Every test that turns
+    on which arm answered passes ``g_name`` and ``u_domain`` explicitly."""
     return (
         g_name,
         u_name,
@@ -110,6 +117,7 @@ def esc_row(
         path_length,
         hop_source,
         hop_target,
+        u_domain,
     )
 
 
@@ -239,7 +247,9 @@ def test_escalation_return_clause_carries_the_source_objectid() -> None:
     assert (
         "RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,g.objectid," in esc
     )
-    assert esc.strip().endswith("hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid")
+    assert esc.strip().endswith(
+        "hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid,u.domain"
+    )
 
     ctl = statement(ADCSControlQuery)
     assert ctl.strip().endswith(
@@ -713,6 +723,132 @@ def test_escalation_fingerprint_is_keyed_on_the_source_principal_sid() -> None:
 def test_escalation_omits_the_source_objectid_when_the_row_carried_none() -> None:
     _, findings, _ = run(ADCSEscalationQuery, [esc_row(ESC_EDGES[0], g_objectid=None)])
     assert "objectid" not in findings[0].extra
+
+
+# ---------------------------------------------------------------------------
+# The domain is the target :Domain node's own property, not its name
+# ---------------------------------------------------------------------------
+#
+# Every test below drives the SOURCE whose name derives nothing
+# (``(PHANTOM.CORP) S-1-5-21-...``, the shape the live forest actually holds).
+# With a source that DOES derive, the source arm answers first and the target
+# property is never consulted — so the same rows would pass with the whole
+# accumulation deleted, and the assertion would pin nothing.
+PHANTOM_SOURCE = "(PHANTOM.CORP) S-1-5-21-1-2-3-2213"
+
+
+def test_escalation_records_the_target_domains_own_property_not_its_name() -> None:
+    """A ``:Domain`` node named ``PHANTOM.CORP`` is not in a domain called ``CORP``.
+
+    :func:`queries.base._domain_from_principal` reads a dotted name as
+    ``HOST.DOMAIN.FQDN`` and returns what follows the FIRST dot — right for a
+    computer, wrong for the domain itself — and ``_attribute_domain`` reaches
+    the target whenever the source derives nothing. The live forest holds an ESC
+    source whose entire name is ``(PHANTOM.CORP) S-1-5-21-...``, a ``Base`` node
+    carrying no ``domain`` property at all, so one CRITICAL was recorded in
+    ``domain='CORP'`` — a domain the forest does not have. The target's own
+    ``domain`` is the authoritative value, and the statement now returns it.
+    """
+    row = esc_row(
+        ESC_EDGES[0],
+        g_name=PHANTOM_SOURCE,
+        u_name="PHANTOM.CORP",
+        u_domain="PHANTOM.CORP",
+    )
+    _, findings, _ = run(ADCSEscalationQuery, [row])
+
+    assert _domain_from_principal("PHANTOM.CORP") == "CORP", "the premise: the name lies"
+    assert findings[0].domain == "PHANTOM.CORP"
+
+
+def test_escalation_keeps_one_domain_that_several_rows_agree_on() -> None:
+    """The shape 100% of live findings take, and the one the set is there for.
+
+    Every finding on the reference forest repeats its target domain over 2-4
+    rows — the principal this fix exists for holds two, ``ADCSESC6a`` and
+    ``ADCSESC6b``, both into ``PHANTOM.CORP`` — and ``count(DISTINCT u.domain)``
+    is 1 for every one of them. A single row, or two rows naming two DIFFERENT
+    domains, exercises neither the de-duplication nor the consensus: turn
+    :attr:`_EscalationAccumulator._target_domains` into a list and every live
+    principal reaches ``len >= 2``, so ``target_domain`` reads its own repeats
+    as a disagreement, returns ``""``, and the fabricated ``CORP`` comes back on
+    the live graph with the whole suite still green. This is the row shape that
+    notices."""
+    rows = [
+        esc_row(
+            ESC_EDGES[0], g_name=PHANTOM_SOURCE, u_name="PHANTOM.CORP", u_domain="PHANTOM.CORP"
+        ),
+        esc_row(
+            ESC_EDGES[1], g_name=PHANTOM_SOURCE, u_name="PHANTOM.CORP", u_domain="PHANTOM.CORP"
+        ),
+    ]
+    _, findings, _ = run(ADCSEscalationQuery, rows)
+
+    (finding,) = findings
+    assert finding.detail == f"{ESC_EDGES[0]}, {ESC_EDGES[1]}", "two techniques, one target"
+    assert finding.domain == "PHANTOM.CORP"
+
+
+def test_escalation_across_a_trust_names_the_actor_not_the_victim() -> None:
+    """SOURCE first, the order :meth:`BaseQuery._attribute_domain` documents.
+
+    The finding is about the principal an operator has to go and change, so a
+    ``GHOST.CORP`` group holding an ESC edge into ``PHANTOM.CORP`` belongs to
+    ``GHOST.CORP``. Two such principals sit in the live forest — hidden today
+    only by ``_TIER0_SOURCE``, which is orthogonal to domain — and for both the
+    source name already derives the right answer. Attributing an ESC finding to
+    the domain it escalates INTO would turn that correct value wrong, so only
+    the target arm is repaired: the property replaces the name parser exactly
+    where the name parser was being asked a question it cannot answer."""
+    row = esc_row(
+        ESC_EDGES[0],
+        g_name="ADMINISTRATORS@GHOST.CORP",
+        u_name="PHANTOM.CORP",
+        u_domain="PHANTOM.CORP",
+    )
+    _, findings, _ = run(ADCSEscalationQuery, [row])
+
+    assert _domain_from_principal("ADMINISTRATORS@GHOST.CORP") == "GHOST.CORP"
+    assert findings[0].domain == "GHOST.CORP"
+
+
+def test_escalation_falls_back_to_a_name_when_no_target_carries_a_domain() -> None:
+    """``domain=None`` on a NULL, never ``domain=""``.
+
+    An ESC13 path ends at a *Group*, and any node can be missing the property.
+    Passing the empty string would record ``UNATTRIBUTED_DOMAIN`` over what the
+    shared derivation used to say, churning every such row for nothing. Both
+    arms: a source name that derives answers by itself, and one that does not
+    hands the question back to ``_attribute_domain``, which parses the target's
+    NAME — the pre-existing answer, restored rather than overwritten."""
+    _, derivable, _ = run(ADCSEscalationQuery, [esc_row(ESC_EDGES[0], u_domain=None)])
+    assert derivable[0].source == "IT-STAFF@CORP.LOCAL"
+    assert derivable[0].domain == "CORP.LOCAL"
+
+    row = esc_row(ESC_EDGES[0], g_name=PHANTOM_SOURCE, u_name="PHANTOM.CORP", u_domain=None)
+    _, opaque, _ = run(ADCSEscalationQuery, [row])
+    assert opaque[0].domain == "CORP", "the old, wrong answer — but not the marker"
+
+
+def test_escalation_into_two_domains_at_once_names_neither() -> None:
+    """The roll-up is per SOURCE, so one principal's targets can disagree.
+
+    The statement carries no ORDER BY — the reason :attr:`hops` sorts before it
+    caps — so "the first target's domain" is whatever the server happened to
+    send and would churn the column between runs on the same graph. Both are
+    dropped, and with a source name that derives nothing either there is
+    genuinely no answer to give."""
+    rows = [
+        esc_row(
+            ESC_EDGES[0], g_name=PHANTOM_SOURCE, u_name="PHANTOM.CORP", u_domain="PHANTOM.CORP"
+        ),
+        esc_row(ESC_EDGES[1], g_name=PHANTOM_SOURCE, u_name="WRAITH.CORP", u_domain="WRAITH.CORP"),
+    ]
+    _, findings, _ = run(ADCSEscalationQuery, rows)
+
+    (finding,) = findings
+    assert finding.target == "PHANTOM.CORP, WRAITH.CORP"
+    assert finding.domain == UNATTRIBUTED_DOMAIN
 
 
 # ---------------------------------------------------------------------------

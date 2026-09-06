@@ -100,7 +100,7 @@ def _secret_hop(
 def _esc_hop(
     edge: str, hop_index: int, hop_source: str, hop_target: str, path_length: int
 ) -> tuple:
-    """One row of the twelve-column ADCS escalation RETURN."""
+    """One row of the thirteen-column ADCS escalation RETURN."""
     return (
         "ATTACKER@CORP.LOCAL",
         "CORP.LOCAL",
@@ -114,6 +114,7 @@ def _esc_hop(
         path_length,
         hop_source,
         hop_target,
+        "CORP.LOCAL",
     )
 
 
@@ -259,7 +260,7 @@ def test_an_adcs_row_with_no_hop_shape_still_yields_its_finding() -> None:
     carries neither key rather than an empty ``hops: []`` — which a consumer
     would read as "we looked and this principal has no hops".
     """
-    row = (*_esc_hop("ADCSESC1", 0, SRC, MID, 1)[:9], None, None, None)
+    row = (*_esc_hop("ADCSESC1", 0, SRC, MID, 1)[:9], None, None, None, "CORP.LOCAL")
     query, findings, _ = _run(ADCSEscalationQuery, [row])
 
     (finding,) = findings

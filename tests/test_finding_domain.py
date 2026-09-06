@@ -69,7 +69,7 @@ CORPUS: dict[str, list[list[tuple[Any, ...]]]] = {
         [(U, U2, "WriteDacl", False, False, False, D, SID_U, False, SID_G)],
     ],
     "adcs_escalation": [
-        [(U, D, "ADCSESC1", False, False, False, SID_U, SID_G, 0, 1, SID_G, SID_U)],
+        [(U, D, "ADCSESC1", False, False, False, SID_U, SID_G, 0, 1, SID_G, SID_U, D)],
     ],
     "adcs_control": [[(U, "CA01@CORP.LOCAL", "ManageCA", False, False, False, SID_U)]],
     "adcs_golden_cert": [[("CORP-CA01", D, SID_G, SID_D, False, D)]],

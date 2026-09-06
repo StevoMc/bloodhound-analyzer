@@ -664,7 +664,7 @@ EXPECTED_MIN_COLUMNS: dict[str, list[int]] = {
     "MissingLAPSQuery": [5],
     "KrbtgtPasswordQuery": [3],
     "UnconstrainedDelegationQuery": [4, 4, 4, 6],  # users, DCs, non-DCs, CoerceToTGT
-    "ADCSEscalationQuery": [12],
+    "ADCSEscalationQuery": [13],  # + ``u.domain``, the authoritative target domain
     "ADCSControlQuery": [7],
     "LAPSQuery": [10],
     "RBCDQuery": [6, 11],  # abuse, can-configure
