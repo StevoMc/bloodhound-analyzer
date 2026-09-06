@@ -1191,3 +1191,86 @@ is load-bearing rather than stylistic.
   runnable-looking command naming a **different object**. The fixtures now outrun the forest's
   longest command cell (584). This closes the window and **cannot close the class**: the `extra` cell
   has no length bound at all.
+
+## Wave L1 — `tier_zero_reach`: hop count vs target (merged; round 1 FAILED, round 2 PASS)
+
+- **Two aggregations over one group must never be paired in output.** `min(length(p))` beside
+  `head(collect(DISTINCT t))` reported the distance to the *nearest* Tier-0 asset next to an
+  arbitrary unordered member of the reachable set. Nothing tied them, so a CRITICAL finding named a
+  target it does not reach in the hop count it reports — `HR@PHANTOM.CORP`, "reaches Tier-0 in 1
+  hop(s)" naming `GHOST.CORP` whose real distance is 2. The fix is one aggregate,
+  `min([length, rank, objectid, name])`, compared element-wise so the winning list IS the shortest
+  path's own target. **The minimum was always correct; only the pairing was wrong** — 18/18 on "the
+  reported length is the true minimum" both before and after — so no length-based assertion could
+  ever have found it. Ground truth has to be built from the graph *without* the aggregate under
+  test: 451 `(source, target, min-length)` rows enumerated with the same path predicates and the
+  argmin recomputed independently.
+- **A rewritten `RETURN` needs a projection pin naming columns by EXPRESSION, not by `AS` alias.**
+  One aggregate makes two cells *derivable* from one value; it does not make them *inseparable*.
+  Four column reorderings that leave the `min()` whole and every index read intact survived the
+  whole suite, three silently. The load-bearing one: `owned, sid, lbls, dom` →
+  `owned, dom, lbls, sid` collapses **18 unique fingerprints to 2** and puts a domain NAME
+  (`PHANTOM.CORP` ×15, `WRAITH.CORP` ×3) into `extra['objectid']`, at **exit 0** and
+  **`complete: true`** — two baseline pins destroyed with nothing in the run saying so. The pin
+  must compare raw expression text: swapping `best[0]` and `best[3]` behind unchanged
+  `AS path_length` / `AS reached_name` aliases leaves an alias-named tuple **byte-identical**, so
+  an alias-named pin is structurally blind to it. Cross-check the fixture's width against the pin
+  too, or the row every other test drives can drift from the shape the server sends.
+- **`min_columns`-vs-arity sweeps count columns, so they pass on every PERMUTATION of them.** They
+  are not a projection pin and must not be mistaken for one. They did their job here — the arity
+  change 7 → 8 forced both shared test modules to be updated — but width is not order.
+- **The Tier-0 tie-break rank is `objectid CONTAINS 'S-1-5-'`, and the anchored `STARTS WITH
+  'S-1-'` is WRONG.** BloodHound keys a domain's built-in groups as `<DOMAIN>-S-1-5-32-<RID>` —
+  and `<DOMAIN>-S-1-5-9` for `ENTERPRISE DOMAIN CONTROLLERS`, so the rule is the `<DOMAIN>-`
+  prefix, not the `-32-` authority. Anchoring demotes **29** Tier-0 groups here into the container
+  bucket and below the GUIDs inside it, which is worse than the ASCII bias it was meant to fix:
+  176 of 287 Tier-0 nodes are GUID-keyed (106 CertTemplates) and a GUID starts `0`–`F`, all below
+  `S`. The unanchored form is the one `constants._is_tier0` already matches with.
+- **"0 disagreements with a labels test" is TRUE ONLY OF THE TIER-0 SUBSET — keep the claim
+  scoped.** On the 287 Tier-0 nodes, `CONTAINS 'S-1-5-'` and `User ∪ Group ∪ Computer ∪ Domain ∪
+  ADLocalGroup` agree exactly (111 / 176). Swept over the whole 1,520-node graph they disagree
+  **19** times: twelve `Group`s with no `S-1-5-` objectid (`EVERYONE@…` = `S-1-1-0`; the
+  `S-1-18-*` claims `AUTHENTICATION AUTHORITY ASSERTED IDENTITY`, `KEY TRUST`, `MFA KEY PROPERTY`)
+  and seven `Base`-only nodes carrying orphan `S-1-5-*` SIDs. The string test is **not** the label
+  test; it only coincides on the subset the rank is applied to. Same lesson as the
+  verify-from-first-principles note: a check that reuses the corpus cannot find what the corpus
+  omits.
+- **Order the tie-break on the objectid BEFORE the name, or the order is not total.** Across the
+  194 reachable Tier-0 targets there are only **182 distinct names** — 13 Tier-0 display names
+  belong to 2–3 distinct nodes each (`ADMINISTRATOR@PHANTOM.CORP` is both a CertTemplate and the
+  RID-500 User). Objectids are 194 distinct raw, casefolded and NFKC-normalised, with 0 non-ASCII
+  and 0 NULL, so `(rank, objectid, name)` is distinct on all 194: a total order. Name-first would
+  leave 12 ambiguous, and would let a DC's locale decide which target a report names.
+- **`--diff` cannot see a changed target on a regime-A finding, and SARIF equality is VACUOUS.**
+  `Finding.fingerprint` keys on `extra['objectid']` alone when it is truthy, so `--diff old new`
+  reported **`unchanged 408`** while 5 of 18 findings changed the target they name and all 18
+  gained a field. `report.sarif` was **byte-identical** old vs new — not reassurance: SARIF carries
+  the source (`logicalLocations[].fullyQualifiedName`), the message and the fingerprint, and
+  **drops the target entirely**, so a wrong pairing was never visible there. Do not accept either
+  as a regression signal for a change to a finding's target.
+- **`target_objectid` DOES enter the fingerprint basis — in the names regime.** It moves nothing
+  here only because `extra['objectid']` is truthy on all 18 rows, and 0 of 320 enabled User/Group
+  candidate sources on this graph lack an objectid. Verified by execution with `sid=None` and
+  `sid=""`: fingerprints diverge. Adding the field to a query whose source SID can be absent is a
+  fingerprint change, not an additive one.
+- **Adding `target_objectid` to a `reaches_tier0` finding is a CHAINS change, not a cosmetic one.**
+  `utils.chains.tier0_targets` marks chain *terminals* from that field, so it can truncate other
+  queries' chains one hop early. Check it stronger than "0 lost": here chains went 130 → 155 with
+  all **130 pre-existing chains byte-identical**, 0 surviving chain shortened, and `partial: false`
+  on both sides. It also silently switched on 18 edges in the HTML graph
+  (`html_reporter._row_objectids` needs *both* endpoints; drawable edges 138 → 156) — additive,
+  correct, and pinned by nothing.
+- **Equivalent mutant, do not write a test for it:** dropping `, s.name` from
+  `ORDER BY owned DESC, path_length ASC, s.name`. Measured byte-identical live output including
+  finding order, and 5381 green. It removes a deterministic tie-break among rows sharing
+  `(owned, path_length)`, but no input produces an observable difference.
+- **Two bytecode traps that have faked results in this engagement — new to this record.**
+  (1) The editable install writes `/home/kali/Dev/bloodhound-analyzer` into
+  `.venv/…/_editable_impl_bloodhound_quickwin.pth`, so a script-mode run from a **copied** tree
+  imports the **real repo**. Assert `module.__file__` in every harness. (2) CPython invalidates
+  `.pyc` on `(mtime, size)` with **1-second** granularity, so a **same-size** edit within a second
+  runs the previous bytecode — a mutation that never applied is indistinguishable from one that
+  survived. Set `PYTHONDONTWRITEBYTECODE=1` **and** `PYTHONPYCACHEPREFIX` to a scratch path (which
+  redirects bytecode *lookup* away from the repo's `__pycache__` entirely, so nothing has to be
+  deleted), and prove each mutation observable in behaviour — regenerate the statement in a fresh
+  interpreter and assert it changed — before trusting any test result about it.
