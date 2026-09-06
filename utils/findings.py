@@ -361,6 +361,11 @@ BASELINE_UNCHANGED = "unchanged"
 DELTA_BASELINE_INCOMPLETE = "baseline_incomplete"
 DELTA_SCOPE_MISMATCH = "baseline_scope_mismatch"
 DELTA_HOST_MISMATCH = "baseline_host_mismatch"
+# The two the roll-up regime needs. Unlike the three above, which say the two
+# runs may not be comparable, these say the ``fixed`` list itself would have
+# been a false remediation claim without them.
+DELTA_ROLLUP_SUPERSEDED = "rollup_superseded"
+DELTA_IDENTITY_KEYS_MISSING = "baseline_identity_keys_missing"
 
 _DELTA_WARNING_PROSE: dict[str, str] = {
     DELTA_BASELINE_INCOMPLETE: (
@@ -376,7 +381,26 @@ _DELTA_WARNING_PROSE: dict[str, str] = {
         "the baseline was produced on a different host, so it may describe a "
         "different database entirely."
     ),
+    DELTA_ROLLUP_SUPERSEDED: (
+        "a breadth roll-up threshold was crossed between the two runs, so some "
+        "baseline findings are no longer reported individually. They are listed as "
+        "superseded, not fixed: nothing in the directory is known to have changed "
+        "for them."
+    ),
+    DELTA_IDENTITY_KEYS_MISSING: (
+        "this run rolled up a query for which the baseline records no object SIDs, "
+        "so findings absent from it could not be told apart from findings the "
+        "roll-up absorbed — re-baseline against a current run before trusting fixed."
+    ),
 }
+
+# What ``superseded`` claims, in one wording for every format. Deliberately NOT
+# "still present in the directory": a roll-up carries only a sample of its
+# targets, so a grant genuinely revoked in the same run that crossed the
+# threshold is indistinguishable from one that was merely absorbed. The honest
+# claim is the narrower one — the finding stopped being reported on its own, and
+# nothing was measured that says it went away.
+SUPERSEDED_HEADING = "Superseded by a roll-up - no longer reported individually"
 
 # Why ``fixed`` is empty even though findings disappeared. A narrower run that
 # claimed a remediation it never checked for is the worst output this feature
@@ -430,6 +454,14 @@ class BaselineEntry:
     source: str = ""
     target: str = ""
     domain: str = ""
+    # The two identity keys :attr:`Finding.fingerprint` picks its regime on,
+    # read back off the file's ``extra``. They are the only thing that tells "a
+    # grant was remediated" from "a grant stopped being reported on its own
+    # because its source crossed the breadth roll-up threshold": by fingerprint
+    # those two are the same event. Join keys for the comparison, so they are
+    # deliberately absent from ``as_dict`` — the on-disk delta gains no field.
+    source_objectid: str = ""
+    objectid: str = ""
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -462,6 +494,18 @@ class Delta:
     warnings: tuple[str, ...] = ()
     baseline_path: str = ""
     baseline_total: int = 0
+    # Appended, like ``RunMeta``'s later fields, so every existing positional
+    # caller keeps meaning what it meant.
+    #
+    # Baseline findings absent from this run because the run reports their
+    # subject inside a breadth roll-up instead. That is a change in how the tool
+    # REPORTS, not in the directory, so they are held apart from ``fixed``:
+    # ``fixed`` is a remediation claim and this is the refusal to make one.
+    # ``superseded_by`` maps the fingerprint of the roll-up that absorbed them
+    # to how many it absorbed, so its own row can say so instead of reading as a
+    # fresh compromise.
+    superseded: tuple[BaselineEntry, ...] = ()
+    superseded_by: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def gated(self) -> frozenset[str]:
@@ -482,12 +526,13 @@ class Delta:
         return self._state_index.get(fingerprint, "")
 
     def counts(self) -> dict[str, int]:
-        """The four numbers every format renders, most-actionable first."""
+        """The five numbers every format renders, most-actionable first."""
         return {
             "new": len(self.new),
             "escalated": len(self.escalated),
             "persisting": len(self.persisting),
             "fixed": len(self.fixed),
+            "superseded": len(self.superseded),
         }
 
     def as_dict(self) -> dict[str, object]:
@@ -500,6 +545,7 @@ class Delta:
             "persisting": list(self.persisting),
             "fixed": [e.as_dict() for e in self.fixed],
             "fixed_withheld": self.fixed_withheld,
+            "superseded": [e.as_dict() for e in self.superseded],
             "warnings": [
                 {"kind": slug, "message": delta_warning_prose(slug)} for slug in self.warnings
             ],
@@ -1182,7 +1228,13 @@ def finding_marks(report: ReportSummary, finding: Finding) -> tuple[str, ...]:
         if state in (BASELINE_NEW, BASELINE_ESCALATED):
             return (f"suppressed ({state})",)
         return ("suppressed",)
-    return (state,) if state else ()
+    if not state:
+        return ()
+    # A roll-up that has just absorbed 24 individually-reported grants is NEW by
+    # fingerprint and CRITICAL by severity, and reads on every row as a fresh
+    # compromise unless the row itself says where it came from.
+    absorbed = report.delta.superseded_by.get(finding.fingerprint, 0) if report.delta else 0
+    return (f"{state} (supersedes {absorbed} baseline finding(s))",) if absorbed else (state,)
 
 
 @dataclass(frozen=True)

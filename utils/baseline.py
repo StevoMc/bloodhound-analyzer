@@ -32,17 +32,20 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from utils.findings import (
     DELTA_BASELINE_INCOMPLETE,
     DELTA_HOST_MISMATCH,
+    DELTA_IDENTITY_KEYS_MISSING,
+    DELTA_ROLLUP_SUPERSEDED,
     DELTA_SCOPE_MISMATCH,
     FINGERPRINT_RE,
     FINGERPRINT_SCHEME,
     SEVERITY_ORDER,
+    SUPERSEDED_HEADING,
     BaselineEntry,
     Delta,
     Finding,
@@ -250,6 +253,11 @@ def _entry(raw: object, index: int, shown: str, label: str) -> BaselineEntry:
     severity = raw.get("severity")
     if not isinstance(severity, str) or severity not in SEVERITY_ORDER:
         raise BaselineError(f"{label} findings[{index}] has an unknown severity: {shown}")
+    # ``extra`` is the one field of a baseline entry that is a nested object an
+    # attacker shapes, so it is never kept whole: exactly the two identity keys
+    # are read out of it, through the same ``_text`` cap every other field gets.
+    extra = raw.get("extra")
+    extra = extra if isinstance(extra, Mapping) else {}
     return BaselineEntry(
         fingerprint=fingerprint,
         severity=severity,
@@ -258,6 +266,8 @@ def _entry(raw: object, index: int, shown: str, label: str) -> BaselineEntry:
         source=_text(raw.get("source")),
         target=_text(raw.get("target")),
         domain=_text(raw.get("domain")),
+        source_objectid=_text(extra.get("source_objectid")),
+        objectid=_text(extra.get("objectid")),
     )
 
 
@@ -444,6 +454,193 @@ def _current_tiers(findings: Iterable[Finding]) -> dict[str, str]:
     return current
 
 
+# ---------------------------------------------------------------------------
+# The roll-up regime switch
+#
+# ``queries/acl_analysis.py`` stops emitting a source's individual control
+# grants and emits one breadth roll-up instead once that source controls
+# ``_BROAD_CONTROL_TARGETS`` objects. Crossing that threshold between two runs
+# deletes every one of those pair fingerprints and creates one new one, which
+# by identity alone is indistinguishable from a remediation — measured on the
+# reference forest, 26 live HIGH grants were reported FIXED. The two regimes
+# key on the same SID under different ``extra`` names (``source_objectid`` on a
+# pair, ``objectid`` on a roll-up), which is what makes them joinable at all.
+# ---------------------------------------------------------------------------
+
+
+_ROLLUP = "rollup"
+_PAIR = "pair"
+#: ``(regime, query, SID)`` — what both sides of the join are keyed by.
+_RegimeKey = tuple[str, str, str]
+
+
+def _regime_key(query: str, objectid: object, source_objectid: object) -> _RegimeKey | None:
+    """The join key for one finding or entry, or ``None`` when it has no usable SID.
+
+    **One function, both sides.** It was two — ``_text`` on the baseline side,
+    ``str(... or "")`` on the live side — and that is not a bug either side can
+    see, because each was right on its own terms and the join simply missed. A
+    SID over ``_MAX_FIELD_CHARS`` or carrying a lone surrogate then normalised
+    to two different strings, the crossing went undetected, and ``--baseline``
+    reported the live grants FIXED while ``--diff`` reported the same crossing
+    superseded. Both inputs are attacker-shaped, and a lone surrogate in an AD
+    name is live enough here that :attr:`~utils.findings.Finding.fingerprint`
+    hashes with ``surrogatepass`` for it.
+
+    ``objectid`` wins over ``source_objectid`` because that is the precedence
+    ``Finding.fingerprint`` picks its OWN regime by: a finding carrying both is
+    one finding with one identity. Registering it under both let a single new
+    finding absorb two unrelated baseline entries at once.
+
+    A non-string is dropped rather than ``str()``-ed, exactly as the loader
+    drops one: a key the loader will not keep cannot be joined against, so
+    honouring it on the live side alone would re-open the same split.
+
+    The cap now applies on both sides, so two SIDs sharing a 256-character
+    prefix collide here as they have always collided inside a baseline file.
+    A collision merges two identities into one join: usually a supersession
+    claimed where there was none, which only withholds a ``fixed`` entry, but
+    through the ambiguity drop in ``_regime_index`` it can also cost a real
+    crossing its warning. Reaching either needs 256-character objectids in the
+    graph; a real SID is about 50, the longest on the reference forest is 51.
+    """
+    rollup = _text(objectid)
+    if rollup:
+        return (_ROLLUP, query, rollup)
+    pair = _text(source_objectid)
+    if pair:
+        return (_PAIR, query, pair)
+    return None
+
+
+@dataclass(frozen=True)
+class _RegimeIndex:
+    """Which ``(query, SID)`` pairs this run reports under which identity regime.
+
+    Built from the findings this comparison calls NEW, because supersession is
+    a claim about a regime that *switched*: a roll-up present on both sides
+    absorbed nothing between these two runs, and a finding that vanished
+    alongside it is a genuine removal.
+    """
+
+    #: ``(query, SID)`` -> fingerprint of the roll-up reporting that SID.
+    rollup: Mapping[tuple[str, str], str]
+    #: ``(query, SID)`` reported as an individual pair.
+    pair: frozenset[tuple[str, str]]
+    #: Queries that gained a roll-up, for the fail-open check below.
+    rollup_queries: frozenset[str]
+
+
+def _regime_index(rows: Iterable[tuple[str, _RegimeKey | None]]) -> _RegimeIndex:
+    """Index ``(fingerprint, key)`` rows by the regime each key names.
+
+    A ``(query, SID)`` claimed by BOTH regimes in one run is dropped from both:
+    the join could not then say which regime a vanished baseline entry left, so
+    it says nothing. No query does that today — the collector cannot label a
+    node ``:Group:User`` — but that is the collector's promise, not this
+    module's, and the failure mode of trusting it is a false "superseded".
+    """
+    rollup: dict[tuple[str, str], str] = {}
+    pair: set[tuple[str, str]] = set()
+    for fingerprint, key in rows:
+        if key is None:
+            continue
+        if key[0] == _ROLLUP:
+            rollup.setdefault(key[1:], fingerprint)
+        else:
+            pair.add(key[1:])
+    ambiguous = pair.intersection(rollup)
+    for claimed_twice in ambiguous:
+        del rollup[claimed_twice]
+    return _RegimeIndex(
+        rollup=rollup,
+        pair=frozenset(pair - ambiguous),
+        rollup_queries=frozenset(query for query, _ in rollup),
+    )
+
+
+def _identity_rows(
+    findings: Iterable[Finding], gate: frozenset[str]
+) -> Iterator[tuple[str, _RegimeKey | None]]:
+    """The regime-index rows for the findings whose fingerprint is in ``gate``."""
+    for f in findings:
+        fingerprint = f.fingerprint
+        if fingerprint not in gate:
+            continue
+        extra = f.extra or {}
+        yield fingerprint, _regime_key(f.query, extra.get("objectid"), extra.get("source_objectid"))
+
+
+@dataclass(frozen=True)
+class _AbsentSplit:
+    """Baseline findings this run does not carry, split by what explains that."""
+
+    superseded: tuple[BaselineEntry, ...]
+    removed: tuple[BaselineEntry, ...]
+    superseded_by: Mapping[str, int]
+    #: True when an entry could not be joined for want of a SID the baseline
+    #: never recorded, in a query this run reports a SID-keyed roll-up for. Its
+    #: absence is then unexplained rather than remediated, and saying so is the
+    #: whole point: stripping one JSON key from a committed baseline otherwise
+    #: turns 26 live grants back into a silent "fixed".
+    #:
+    #: That asymmetry — a baseline without the keys against a run with them —
+    #: is exactly and only what this covers. What it does NOT cover is any
+    #: crossing whose ROLL-UP is keyless, and there are two such shapes:
+    #:
+    #: * neither side keyed — the absorbed pairs carry no SID either; and
+    #: * a KEYED baseline against a keyless run — the pairs key fine, but the
+    #:   roll-up they would join to has no ``objectid``, so the index holds
+    #:   nothing for them and ``identity_blind`` never trips, because the
+    #:   ENTRY was keyable. Measured, both are silent on both entry points.
+    #:
+    #: A roll-up is keyless when its source carries no ``objectid`` (neither
+    #: ``acl_analysis`` statement requires ``g.objectid``) or when that
+    #: ``objectid`` is not a string and is dropped by ``_regime_key`` (only a
+    #: ``--plugins`` query can produce that; every in-tree producer writes
+    #: ``str(...)``, and all 1,519 objectids on the reference forest are
+    #: strings). Such a roll-up is, to this module, an ordinary new finding,
+    #: and the pairs it absorbed are reported fixed with nothing said.
+    #:
+    #: The gap is recorded rather than closed because no rule that fired on it
+    #: could avoid firing on ordinary churn in every query that records no SIDs
+    #: at all: the two runs are then identical in shape to "some findings went
+    #: away, others appeared". It is also not reachable on a collected graph —
+    #: ``objectid`` is BloodHound's own merge key, and 0 of the 1,519 ``:Base``
+    #: nodes on the reference forest lack one. (Exactly one node of the 1,520
+    #: has no ``objectid`` — BHCE's ``:MigrationData`` schema marker, which
+    #: carries no label and no relationship, so no finding can name it.)
+    identity_blind: bool
+
+
+def _split_absent(absent: Iterable[BaselineEntry], index: _RegimeIndex) -> _AbsentSplit:
+    """Split ``absent`` into superseded-by-a-regime-switch and genuinely removed.
+
+    Each entry is keyed by the same ``_regime_key`` the index was built from, so
+    an entry is looked up in exactly the one regime its own identity names.
+    """
+    superseded: list[BaselineEntry] = []
+    removed: list[BaselineEntry] = []
+    by: dict[str, int] = {}
+    blind = False
+    for entry in absent:
+        key = _regime_key(entry.query, entry.objectid, entry.source_objectid)
+        if key is None:
+            removed.append(entry)
+            blind = blind or entry.query in index.rollup_queries
+            continue
+        absorber = index.rollup.get(key[1:]) if key[0] == _PAIR else None
+        if absorber is not None:
+            superseded.append(entry)
+            by[absorber] = by.get(absorber, 0) + 1
+        elif key[0] == _ROLLUP and key[1:] in index.pair:
+            # The reverse crossing: this run split a roll-up back into pairs.
+            superseded.append(entry)
+        else:
+            removed.append(entry)
+    return _AbsentSplit(tuple(superseded), tuple(removed), by, blind)
+
+
 def compute_delta(
     findings: Iterable[Finding], baseline: Baseline, *, meta: RunMeta | None
 ) -> Delta:
@@ -453,8 +650,14 @@ def compute_delta(
     part of the fingerprint basis, so a finding that was ``info`` last week and
     is ``critical`` today is byte-identical by identity. Without this bucket
     that escalation is "not new" and ``--fail-on-new`` reports it clean.
+
+    ``superseded`` is reported even when ``fixed`` is withheld. Withholding says
+    "this run may never have looked"; supersession says "this run *did* look and
+    found the subject reported another way", which is strictly more than the
+    withholding warning knows and never a remediation claim.
     """
-    current = _current_tiers(findings)
+    items = list(findings)
+    current = _current_tiers(items)
     new: list[str] = []
     escalated: list[str] = []
     persisting: list[str] = []
@@ -467,24 +670,27 @@ def compute_delta(
         else:
             persisting.append(fingerprint)
 
-    warnings = _warnings(baseline, meta)
-    withheld = delta_withholds_fixed(warnings)
-    fixed = (
-        ()
-        if withheld
-        else tuple(
-            entry for fingerprint, entry in baseline.entries.items() if fingerprint not in current
-        )
+    absent = _split_absent(
+        (entry for fingerprint, entry in baseline.entries.items() if fingerprint not in current),
+        _regime_index(_identity_rows(items, frozenset(new))),
     )
+    warnings = _warnings(baseline, meta)
+    if absent.superseded:
+        warnings += (DELTA_ROLLUP_SUPERSEDED,)
+    if absent.identity_blind:
+        warnings += (DELTA_IDENTITY_KEYS_MISSING,)
+    withheld = delta_withholds_fixed(warnings)
     return Delta(
         new=tuple(new),
         escalated=tuple(escalated),
         persisting=tuple(persisting),
-        fixed=fixed,
+        fixed=() if withheld else absent.removed,
         fixed_withheld=withheld,
         warnings=warnings,
         baseline_path=baseline.path,
         baseline_total=len(baseline.entries),
+        superseded=absent.superseded,
+        superseded_by=absent.superseded_by,
     )
 
 
@@ -514,7 +720,7 @@ def _entry_line(entry: BaselineEntry) -> str:
     return "  " + " | ".join(p for p in parts if p)
 
 
-def _bucket_lines(label: str, entries: list[BaselineEntry]) -> list[str]:
+def _bucket_lines(label: str, entries: Sequence[BaselineEntry]) -> list[str]:
     if not entries:
         return []
     out = [f"{label} ({len(entries)})"]
@@ -537,7 +743,16 @@ def render_diff_lines(old_path: str, new_path: str) -> list[str]:
     new = load_baseline(new_path, label="--diff NEW")
 
     added = [e for fingerprint, e in new.entries.items() if fingerprint not in old.entries]
-    removed = [e for fingerprint, e in old.entries.items() if fingerprint not in new.entries]
+    # Same split ``compute_delta`` makes, over the same index — ``--diff`` reads
+    # two files and never calls it, which is how the prior design shipped a
+    # correct ``--baseline`` alongside a ``--diff`` still naming 26 live grants
+    # fixed.
+    absent = _split_absent(
+        (e for fingerprint, e in old.entries.items() if fingerprint not in new.entries),
+        _regime_index(
+            (e.fingerprint, _regime_key(e.query, e.objectid, e.source_objectid)) for e in added
+        ),
+    )
     escalated = [
         e
         for fingerprint, e in new.entries.items()
@@ -555,13 +770,16 @@ def render_diff_lines(old_path: str, new_path: str) -> list[str]:
         f"  new         {len(added)}",
         f"  escalated   {len(escalated)}",
         f"  unchanged   {unchanged}",
-        f"  fixed       {len(removed)}",
+        f"  fixed       {len(absent.removed)}",
+        f"  superseded  {len(absent.superseded)}",
         "",
     ]
     for slug, tripped in (
         (DELTA_BASELINE_INCOMPLETE, not old.complete or not new.complete),
         (DELTA_SCOPE_MISMATCH, _is_narrower(old.scope, new.scope)),
         (DELTA_HOST_MISMATCH, bool(old.host and new.host and old.host != new.host)),
+        (DELTA_ROLLUP_SUPERSEDED, bool(absent.superseded)),
+        (DELTA_IDENTITY_KEYS_MISSING, absent.identity_blind),
     ):
         if tripped:
             lines.append(f"  ! {slug}: {delta_warning_prose(slug)}")
@@ -569,5 +787,6 @@ def render_diff_lines(old_path: str, new_path: str) -> list[str]:
         lines.append("")
     lines.extend(_bucket_lines("New findings", added))
     lines.extend(_bucket_lines("Escalated findings", escalated))
-    lines.extend(_bucket_lines("Fixed findings", removed))
+    lines.extend(_bucket_lines("Fixed findings", absent.removed))
+    lines.extend(_bucket_lines(SUPERSEDED_HEADING, absent.superseded))
     return lines

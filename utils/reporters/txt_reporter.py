@@ -8,6 +8,7 @@ from utils.chains import CHAIN_PREVIEW, Chain, chain_prose
 from utils.findings import (
     DELTA_FIXED_PREVIEW,
     FIXED_WITHHELD_NOTE,
+    SUPERSEDED_HEADING,
     BaselineEntry,
     Finding,
     ReportContext,
@@ -118,25 +119,29 @@ def _errors_block(report: ReportSummary) -> list[str]:
     return out
 
 
-def _fixed_lines(fixed: tuple[BaselineEntry, ...]) -> list[str]:
-    """Name the remediated findings, not just how many there were.
+def _entry_lines(heading: str, entries: tuple[BaselineEntry, ...]) -> list[str]:
+    """Name the baseline findings this run no longer carries, not just count them.
 
     Every field is baseline-supplied, i.e. it came out of a graph an attacker
     populates and a file a second party may have edited, so it goes through
     ``_one_line`` exactly like a live finding's does. "  ~ " and not "  - ":
     these rows are not in this run, and a parser reading this file must not
     mistake a fixed finding for a current one.
+
+    ``heading`` is what the tool is willing to claim about them — remediated,
+    or merely no longer reported on their own. One renderer, because the rows
+    are the same rows and only the claim differs.
     """
-    if not fixed:
+    if not entries:
         return []
-    out = [f"  Fixed since the baseline ({len(fixed)}):"]
+    out = [f"  {heading} ({len(entries)}):"]
     out.extend(
         f"  ~ [{_one_line(e.severity)}] {_one_line(e.query)} | {_one_line(e.title)} "
         f"| source={_one_line(e.source)} | target={_one_line(e.target)}"
-        for e in fixed[:DELTA_FIXED_PREVIEW]
+        for e in entries[:DELTA_FIXED_PREVIEW]
     )
-    if len(fixed) > DELTA_FIXED_PREVIEW:
-        out.append(f"  ~ ... and {len(fixed) - DELTA_FIXED_PREVIEW} more")
+    if len(entries) > DELTA_FIXED_PREVIEW:
+        out.append(f"  ~ ... and {len(entries) - DELTA_FIXED_PREVIEW} more")
     return out
 
 
@@ -161,7 +166,8 @@ def _delta_block(report: ReportSummary) -> list[str]:
         if delta.fixed_withheld:
             out.append(f"  ! {FIXED_WITHHELD_NOTE}")
         out.extend(f"  ! {_one_line(s)}: {delta_warning_prose(s)}" for s in delta.warnings)
-        out.extend(_fixed_lines(delta.fixed))
+        out.extend(_entry_lines("Fixed since the baseline", delta.fixed))
+        out.extend(_entry_lines(SUPERSEDED_HEADING, delta.superseded))
     if report.suppressed:
         counts = report.suppression_counts()
         out.append(

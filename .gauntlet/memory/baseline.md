@@ -1512,3 +1512,89 @@ continued — see the four pins above it.
   interpolates a per-site node alias, which is exactly the channel the two pins above are about. The
   sentence now says whose value it means and points at `__format__`. A comment that was written when
   it was the whole story reads, unqualified, as a claim that there is no interpolation to worry about.
+
+## Wave L3c — `superseded`, a fifth delta bucket (merged; round 1 FAILED on a split join, round 2 PASS)
+
+### Do not regress
+
+- **A roll-up threshold is not a remediation, and `master` shipped it as one.** Crossing
+  `acl_analysis._BROAD_CONTROL_TARGETS = 25` between two runs deletes N pair fingerprints and
+  creates one roll-up; by identity that is a fix. On `ade6ced`, both entry points reported
+  **26 live HIGH grants as `fixed`**, `fixed_withheld: False`, `warnings: []`. All 26 were
+  re-queried against the graph by `(source.objectid, target.objectid, type(r))` for every relation
+  named: **26 still live, 0 gone.** They are now `superseded`, with `rollup_superseded`.
+- **`superseded` means "no longer reported individually; nothing is *known* to have changed" — not
+  "still live".** A roll-up carries only a **sample** of its targets (10 of 26 in the reproduction),
+  so a grant genuinely revoked in the same run that crossed the threshold cannot be told from one
+  merely absorbed. The heading, the prose and the README all say the narrow thing on purpose.
+- **A join across two identity regimes must produce its key from ONE function, or the entry points
+  diverge silently.** Round 1 normalised the baseline side through `_text()` (`encodable()` + a
+  256-char cap) and the live side through a bare `str()`. Each side was defensible alone; the join
+  simply missed. A 257-char or lone-surrogate SID then restored the full false-remediation claim on
+  `--baseline` (`fixed 3`, no warning) while `--diff` stayed correct. `_regime_key` is now the sole
+  producer, called from exactly three sites, and **both** entry points are asserted together — a pin
+  on either one alone passes with the split still in place.
+- **`--diff` does not call `compute_delta`.** `render_diff_lines` reads two files and builds its own
+  index. Any change to delta semantics needs a proof on **both** paths; a prior design in this area
+  shipped correct on one and silently wrong on the other.
+- **A format pin must assert the artefact, not a token another code path also emits.**
+  `run_delta,baseline_total,` is emitted by `_build_delta_rows` for *any* delta run — master emits
+  it too — so it survived deleting the `superseded` row from `summary.csv`. Bare `"superseded"` is
+  satisfied by the `counts` sub-dict, so it survived deleting the entry list from `Delta.as_dict`.
+  The shipped pins carry the count (`run_delta,superseded,3,`) and the list shape
+  (`"superseded": [`). **Verified as a pair:** mutation fails the new pin, the same mutation
+  survives the old one.
+- **A heading that *is* the safety claim must be pinned by literal, not by the constant it names.**
+  Three of six format tokens were the imported `SUPERSEDED_HEADING`, so renaming the constant's
+  **value** kept every one green — while `--diff` rendered 26 verified-live grants under
+  **`Fixed since the baseline (26)`**. Only a literal assertion catches it. The same applies to the
+  two warning slugs, which reach CI as `run_delta_warning,<slug>` rows and JSON `warnings[].kind`.
+- **A sensitivity control must be shown to fire in EVERY scope it claims to cover.** Perturbing only
+  the `objectid` branch of the fingerprint basis fires in **3 of 4** scopes — **GHOST.CORP's 15
+  findings contain no objectid-regime finding**, so it would report "0 moved" there for the wrong
+  reason. Use a **whole-basis** perturbation (at the `sha256` call): 4 of 4 scopes, 100%. A zero is
+  only evidence once the control is shown to be able to produce a non-zero in that same scope.
+
+### The F2 gap — recorded, not closed, and why that is right
+
+- **The guard covers one asymmetry only: a baseline missing the SIDs against a run that has them.**
+  It does **not** cover any crossing whose **roll-up** is keyless, in either of two shapes: neither
+  side keyed, or a **keyed baseline against a keyless run** (the pairs key fine, but there is no
+  roll-up in the index to join to, so `identity_blind` never trips — it fires only on an entry the
+  *baseline* never keyed). Both are silent on both entry points. Both are pinned by boundary tests
+  that say "if this fails because you closed the gap, delete it".
+- **Closing it would fire on ordinary churn, with prose that is false.** 246 of 408 findings, across
+  **17 of 24 queries**, carry no identity key at all. With the gap closed, removing **one**
+  genuinely-remediated `stale_accounts` finding — no roll-up anywhere in the run — emits
+  "this run rolled up a query for which the baseline records no object SIDs". The run rolled up
+  nothing. A warning whose stated cause is false is worse than silence.
+- **Reachability: 0 of the 1,519 `:Base` nodes lack `objectid`**, and 0 nodes carrying any
+  relationship lack one. Exactly **one** node of the 1,520 has none — BHCE's `:MigrationData` schema
+  marker, degree 0, no `:Base` label, which no finding can name. Quote the `:Base` figure; "0 of
+  1,520" is wrong and was corrected in the docstring and README.
+
+### Key collisions worth knowing
+
+- **The 256-char cap now applies to live SIDs too.** Two SIDs sharing a 256-char prefix collide.
+  Usually that only withholds a `fixed` entry — but through the ambiguity drop in `_regime_index`
+  (a `(query, SID)` claimed by both regimes is dropped from both) it can cost a **real** crossing
+  its supersession *and* its warning, restoring the original defect. Needs ≥256-char objectids;
+  **longest on the reference forest is 58, and 0 nodes reach 256.**
+- **`Finding.fingerprint` and `_regime_key` disagree about regime membership.** For
+  `extra={"objectid": 12345}`, `fingerprint` interpolates the int and produces an objectid-regime
+  hash, while `_regime_key` drops the non-string and calls the finding keyless — fingerprinted as a
+  roll-up, joined as keyless. Reachable only via `--plugins` (all 1,519 graph objectids are `str`;
+  in-tree producers are `str`-typed under `mypy --strict`). Closing it properly needs either a
+  `BaselineEntry` "key present but unusable" field or a `FINGERPRINT_SCHEME` bump — the latter
+  invalidates every committed baseline. Start any follow-up from this disagreement, not from the
+  symptom.
+- **A lone surrogate cannot round-trip a real baseline file.** `dumps_strict` refuses to emit one
+  and the loader refuses invalid UTF-8; the suite's case is reachable only through the test's own
+  `json.dumps`. The normalisation pin is still worth having as defence in depth — but do not
+  describe that case as live end-to-end.
+
+### Residual, non-blocking
+
+- The pre-existing `baseline_scope_mismatch` slug and the "Fixed since the baseline" heading are
+  unpinned in exactly the way F5 fixes for the new ones — an inherited convention, not a regression
+  from this change.
