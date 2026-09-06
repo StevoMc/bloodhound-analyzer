@@ -358,6 +358,11 @@ def test_d6_the_fragment_is_exactly_one_property_selector(mock_neo4j_connection)
         ("u\n", "a newline the anchoring must not let through"),
         ("u\x00", "NUL truncation"),
         ("\u00fc", "non-ASCII, matching the domain allow-list's own bound"),
+        ("NULL", "a literal, not a variable: the pattern matches nothing at all"),
+        ("null", "the same literal; Cypher keywords are case-insensitive"),
+        ("nUlL", "and in any of its 16 spellings"),
+        ("TRUE", "the second identifier-shaped literal"),
+        ("false", "and the third"),
     ],
 )
 def test_d12_a_hostile_node_alias_is_refused_at_render_time(mock_neo4j_connection, alias, attack):
@@ -375,6 +380,18 @@ def test_d12_a_hostile_node_alias_is_refused_at_render_time(mock_neo4j_connectio
     Deleting only the ``_CYPHER_ALIAS_RE`` arm of ``__format__`` reproduces
     those 99 findings exactly; with it the run raises here and exits 3. A lint
     cannot reach a caller whose file it never reads, and this does.
+
+    The literal cases are the residual that pattern alone leaves, and they are
+    the quiet ones: ``NULL`` fullmatches ``[A-Za-z_][A-Za-z0-9_]*`` and
+    ``WHERE (NULL.domain = $domain)`` is legal Cypher evaluating to null, so
+    the pattern matches nothing and the query can only ever return zero rows —
+    measured with that spec at ``queries/guest_account.py``, the whole suite
+    stayed green. The set is read off the server, not recalled (2026-09-06,
+    Neo4j 4.4.42): of 3,458 identifier-shaped tokens swept, ``RETURN <token>``
+    evaluates exactly ``null``/``true``/``false`` in either case and rejects
+    the other 3,450 as an undefined variable; an exhaustive sweep of all 3,392
+    one- and two-character identifiers in the rendered position accepted only
+    the statement's own bound alias.
     """
     fragment = ConcreteQuery(
         connection=mock_neo4j_connection, domain_filter="CORP.LOCAL"

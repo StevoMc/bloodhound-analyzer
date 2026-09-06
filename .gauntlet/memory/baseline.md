@@ -1463,3 +1463,52 @@ is load-bearing rather than stylistic.
   `s->tier0_example`, `protected_users.py:27 g->u`, `stats.py:203 u->now`. Every one of them turns
   the suite red. The "25 unpinned sites" from the alias sweep are unpinned only against
   substitutions the SERVER refuses; do not read that count as scope risk.
+
+## Wave L3a follow-ups — the `NULL` residual closed, plus three L3a merge-gate leftovers (merged)
+
+Four items the L3a merge gate found and left for their own commit. No new ledger: this is L3a's,
+continued — see the four pins above it.
+
+- **The silent alias set is exactly `null`, in all 16 spellings — and `true`/`false` are SYNTAX
+  errors, not the type errors the L3a pin above says they are.** Read off the server rather than
+  recalled (2026-09-06, Neo4j 4.4.42, 1,520 / 16,663): `RETURN <token>` over 3,458 identifier-shaped
+  tokens evaluates exactly six of them — `null`, `true`, `false` in either case — and rejects the
+  other 3,450 as an undefined variable, so the identifier-shaped Cypher LITERALS are those three and
+  nothing else. In the rendered position (`MATCH (u:User WHERE (X.domain = $domain))`) only `null`
+  is accepted, and it returns 0 rows; `TRUE`/`True`/`true`/`FALSE`/`False`/`false` are all
+  `Neo.ClientError.Statement.SyntaxError`, as is every other keyword swept and — exhaustively —
+  all 3,391 non-bound identifiers of length 1-2. Correcting the earlier wording matters because
+  "type error" and "syntax error" are both loud but only one of them is what the server does.
+- **`_CYPHER_LITERALS` is the fix; do not narrow it and do not make it case-sensitive.** Six
+  mutations, each killed by exactly the cases it should: dropping the arm entirely (master's guard)
+  or emptying the set fails all 5 new `test_d12` cases; `alias in` instead of `alias.lower() in`
+  fails `NULL`/`nUlL`/`TRUE`; dropping `null`, `true` or `false` fails 3/1/1 respectively. All 86
+  shipped aliases still render (`test_d12b`), and 0 fingerprints move in any scope.
+- **The defect is a false clean in the live product, not only in the suite.** `{self.domain_filter:NULL}`
+  at `queries/guest_account.py:23` on master: `-d WRAITH.CORP` / `PHANTOM.CORP` / `GHOST.CORP` all
+  finish **exit 0, `complete: true`, `errors: []`** with **122 / 287 / 14** findings against a true
+  **123 / 288 / 15** — one critical detection deleted and nothing said so — while the whole suite
+  stayed green at 5402 passed. With `_CYPHER_LITERALS` the same edit is 2 suite failures
+  (`test_d12b`, and the per-query interpolation sweep) and an **exit 3** run recording
+  `guest_account` / `alias` / `DomainAliasError: not a Cypher node alias: 'NULL'`. Unscoped it is
+  correctly a no-op both ways: an unset filter renders `""` for any spec (D13).
+- **A refused alias is filed under `alias`, not `unknown`, and the generic arm reads the kind off
+  the exception.** `core._run_guarded`'s `except Exception` hard-coded `kind="unknown"`, so a
+  deterministic, locatable refusal arrived in every reporter with the label this tree keeps for a
+  failure it cannot place. It now uses the same `getattr(exc, "kind", "") or "unknown"` as the
+  `Neo4jConnectionError` arm directly above it, and `DomainAliasError` carries `kind = "alias"`.
+  There is no closed kind catalogue to sweep — kinds are per-site strings the reporters print — so
+  this cost nothing; an exception without a kind is still `unknown` (pinned by the `OverflowError`
+  test that predates this).
+- **A fenced block inside a bullet list ends the list in the renderer, so a mid-list heading splits
+  a rule set in two.** L3a inserted `### Migrating a plugin written before the alias` between
+  bullets 4 and 5 of `docs/plugins.md`'s "Rules that are not optional": rendered, master's document
+  held **4 top-level lists** with the six rules split **4 + 2**, so two mandatory rules read as
+  migration advice. Moved below the list — 3 lists, the rules contiguous at 6 items. Check the
+  RENDERED structure (`markdown.markdown` + an HTML parse), not the source: the source looks fine.
+  The document's other two lists were checked the same way and are intact.
+- **"No interpolated text varies with the value at all" had quietly narrowed.** It is still true of
+  the operator's `--domain` value — that travels as a Bolt parameter — but since L3a the fragment
+  interpolates a per-site node alias, which is exactly the channel the two pins above are about. The
+  sentence now says whose value it means and points at `__format__`. A comment that was written when
+  it was the whole story reads, unqualified, as a claim that there is no interpolation to worry about.

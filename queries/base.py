@@ -7,7 +7,7 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence, Sized
 from time import perf_counter
-from typing import Any
+from typing import Any, ClassVar
 
 from queries.constants import (
     DOMAIN_FILTER_RE,
@@ -47,7 +47,11 @@ Row = Sequence[Any]
 #     statement once per domain;
 #   * defence in depth — the allow-list below still rejects hostile values,
 #     but even a value that slipped it could no longer change statement text,
-#     because no interpolated text varies with the value at all.
+#     because no interpolated text varies with the OPERATOR'S VALUE at all.
+#     The fragment is not textually fixed, though: it interpolates one thing,
+#     the per-site node alias, which arrives as a format spec and is where the
+#     interpolation risk now lives. :meth:`_DomainSelector.__format__` is what
+#     bounds it — see ``_CYPHER_ALIAS_RE`` and ``_CYPHER_LITERALS`` below.
 #
 # A node-pattern ``WHERE``, not the ``{domain: $domain}`` property map it
 # replaced: a ``WHERE`` can hold a disjunction and a property map cannot. It is
@@ -91,6 +95,47 @@ _DOMAIN_SELECTOR = " WHERE ({alias}.domain = $domain)"
 # neither close a pattern nor open a clause.
 _CYPHER_ALIAS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+# ...but three identifier-shaped tokens are LITERALS, which the pattern admits
+# and the grammar does not read as variables — so that first sentence is only
+# true with these excluded. Read off the server rather than recalled
+# (2026-09-06, Neo4j 4.4.42): of 3,458 identifier-shaped tokens swept,
+# ``RETURN <token>`` evaluates exactly six — ``null``, ``true`` and ``false``
+# in either case — and rejects the other 3,450 as an undefined variable.
+# Case-insensitive because Cypher keywords are: all 16 spellings of ``null``
+# were measured, and all 16 behave identically.
+#
+# ``null`` is the one that is SILENT, and is why this set exists.
+# ``WHERE (NULL.domain = $domain)`` is legal Cypher evaluating to null, so the
+# pattern matches nothing: with that spec at ``queries/guest_account.py`` the
+# whole suite stayed green (5402 passed) while the query could only ever return
+# zero rows — a false clean in a tool whose job is to not miss things. Live, the
+# same edit cost every scoped run its guest-account finding (123/288/15 ->
+# 122/287/14) at exit 0, ``complete: true``, ``errors: []``. With this set it is
+# two suite failures and an exit-3 run naming the query. Every
+# other identifier-shaped non-variable is loud, ``true`` and ``false``
+# included: they are ``Neo.ClientError.Statement.SyntaxError`` in this position,
+# as is every unbound name, and an exhaustive sweep of all 3,392 one- and
+# two-character identifiers accepted only the statement's own bound alias.
+# They are refused anyway, because "a variable and nothing else" is the
+# property, and a server that upgrades into a type error there still would not
+# be scoping the query.
+_CYPHER_LITERALS = frozenset({"null", "true", "false"})
+
+
+class DomainAliasError(ValueError):
+    """The selector was asked to render for something that is not a node alias.
+
+    A ``ValueError`` because that is what ``format()`` raises for a spec it
+    cannot honour, so every caller that already catches one keeps working.
+    The ``kind`` is the point: this refusal is deterministic and locatable —
+    one call site, one spec, named in the message — so the run files it
+    the way it files the other failures it can name (``lint``, ``capped``,
+    ``missing``) rather than under the catch-all ``unknown`` a query's
+    unrecognised exception gets.
+    """
+
+    kind: ClassVar[str] = "alias"
+
 
 class _DomainSelector(str):
     """The domain-scoping fragment, rendered for the one node it filters.
@@ -116,12 +161,12 @@ class _DomainSelector(str):
         if not self:
             return ""
         if not alias:
-            raise ValueError(
+            raise DomainAliasError(
                 "the domain filter renders per node: interpolate it as "
                 "{self.domain_filter:<node alias>}"
             )
-        if not _CYPHER_ALIAS_RE.fullmatch(alias):
-            raise ValueError(f"not a Cypher node alias: {alias!r}")
+        if not _CYPHER_ALIAS_RE.fullmatch(alias) or alias.lower() in _CYPHER_LITERALS:
+            raise DomainAliasError(f"not a Cypher node alias: {alias!r}")
         return self.format(alias=alias)
 
 
