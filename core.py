@@ -565,10 +565,16 @@ class BloodHoundAnalyzer:
             # run is still incomplete, so the exit code is still 3.
             # BaseException (KeyboardInterrupt, SystemExit) is deliberately not
             # caught here.
+            #
+            # ``unknown`` only for an exception that carries no kind of its own:
+            # a failure this tree raises deliberately (``DomainAliasError``)
+            # names itself, and filing a deterministic, locatable refusal under
+            # the catch-all label loses that in every reporter. Same ``getattr``
+            # as the arm above, so the two cannot drift.
             self._run_errors.append(
                 QueryError(
                     query=name,
-                    kind="unknown",
+                    kind=str(getattr(exc, "kind", "") or "unknown"),
                     message=redact(f"{type(exc).__name__}: {exc}"),
                 )
             )

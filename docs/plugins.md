@@ -178,12 +178,21 @@ Rules that are not optional, because the tool's guarantees rest on them:
 - **Render the selector for the node it filters: `{self.domain_filter:<alias>}`.**
   It is a node-pattern `WHERE`, so it has to name a node, and the alias rides in
   the *format spec*. The alias must be a Cypher identifier — letters, digits and
-  `_`, not starting with a digit — and that is checked when the fragment
-  renders, for your file as much as for a shipped one. **Never build the spec
-  from a value you read out of the graph.** Unchecked, a plugin that did exactly
-  that turned a `-d GHOST.CORP` run into 99 findings spanning GHOST.CORP,
-  PHANTOM.CORP and WRAITH.CORP, with `errors: []` and exit 0 — the filter was
-  gone and nothing said so.
+  `_`, not starting with a digit — and not one of Cypher's own literals (`null`,
+  `true`, `false`, in any case), which are identifier-shaped and are not
+  variables. Both are checked when the fragment renders, for your file as much
+  as for a shipped one. **Never build the spec from a value you read out of the
+  graph.** Unchecked, a plugin that did exactly that turned a `-d GHOST.CORP`
+  run into 99 findings spanning GHOST.CORP, PHANTOM.CORP and WRAITH.CORP, with
+  `errors: []` and exit 0 — the filter was gone and nothing said so. `null` is
+  the quiet one: `WHERE (NULL.domain = $domain)` is legal Cypher evaluating to
+  null, so the pattern matches nothing and the query returns no rows at all.
+- **Carry a stable identity.** Put the principal's SID in `extra["objectid"]`
+  so `Finding.fingerprint` keys on something an attacker cannot rename. If one
+  `(source, target)` pair can yield several findings, give each a distinct
+  `title` or an `extra["relation"]` so two of them cannot collapse into one.
+- **Key on SIDs and BloodHound tags, never a display name.** A DC's UI language
+  renames the built-in groups; `Domänen-Admins` is still RID 512.
 
 ### Migrating a plugin written before the alias
 
@@ -200,12 +209,6 @@ domain filter at all. Add the alias to every occurrence:
 - MATCH (s{self.domain_filter})-[:AddKeyCredentialLink]->(t:User{self.domain_filter})
 + MATCH (s{self.domain_filter:s})-[:AddKeyCredentialLink]->(t:User{self.domain_filter:t})
 ```
-- **Carry a stable identity.** Put the principal's SID in `extra["objectid"]`
-  so `Finding.fingerprint` keys on something an attacker cannot rename. If one
-  `(source, target)` pair can yield several findings, give each a distinct
-  `title` or an `extra["relation"]` so two of them cannot collapse into one.
-- **Key on SIDs and BloodHound tags, never a display name.** A DC's UI language
-  renames the built-in groups; `Domänen-Admins` is still RID 512.
 
 ## The runtime statement lint
 

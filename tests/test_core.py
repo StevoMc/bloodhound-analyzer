@@ -1424,6 +1424,34 @@ def test_a_programming_error_in_one_query_does_not_kill_the_run(fake_connection,
     assert analyzer.summary_data().complete is False
 
 
+def test_a_refused_node_alias_is_filed_under_its_own_kind_not_unknown(fake_connection, monkeypatch):
+    """The refusal above it stays ``unknown``; this one names itself.
+
+    ``_DomainSelector.__format__`` refuses a spec that is not a node alias, and
+    that raise escapes ``execute()`` into the generic arm — the run is
+    correctly incomplete either way, but ``unknown`` is the label this codebase
+    keeps for a failure it cannot place, and this one is deterministic and
+    locatable: one call site, one spec, quoted in the message.
+    """
+    from queries.base import DomainAliasError
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    doomed = analyzer._plan(heavy=False)[0]
+    monkeypatch.setattr(
+        analyzer.queries[doomed],
+        "execute",
+        MagicMock(side_effect=DomainAliasError("not a Cypher node alias: 'NULL'")),
+    )
+
+    analyzer.run_analysis(heavy=False)
+
+    assert [(e.query, e.kind) for e in analyzer.errors()] == [(doomed, "alias")]
+    assert "not a Cypher node alias" in analyzer.errors()[0].message
+    # Still incomplete: naming the failure is not excusing it.
+    assert analyzer.summary_data().complete is False
+
+
 def test_a_contained_programming_error_carries_no_credential(fake_connection, monkeypatch):
     """The message reaches all five report formats, so it goes through the
     same redaction registry every other output channel uses."""
