@@ -1364,6 +1364,14 @@ is load-bearing rather than stylistic.
   again with the helper at A(3), and the module average falls to **3.47**, below master's 3.59
   and the shipped 3.67. xenon's rank-C ceiling passes either way; the ceiling is a floor, not a
   target.
+  **Done (`wave-l2a-polish`):** measured `_emit_principal` B(7), `_resolved_domain` A(3), module
+  average **3.4737** over 19 blocks — the prediction landed exactly. Note *why* it falls rather
+  than rises: the class `ADCSEscalationQuery` also drops A(5) -> A(4), so the total is unchanged
+  at 66 over one more block; counting only the method and the helper predicts 67/19 = 3.53.
+  Live `-r all --no-limit --heavy` output unchanged (26/32 artifacts byte-identical raw, the same
+  26 that are stable run-to-run; 32/32 after stripping timing), and all five pins above still
+  kill their mutation — anchors (b) and (c) re-derived, since the expression moved into the
+  helper.
 - **The source-side fix for this defect CANNOT work — the defective node has no `domain` key.**
   Reading `g.domain` (the source's own property) instead of `u.domain` is the obvious symmetric fix
   and it is null on exactly the row that has the defect: the live source
