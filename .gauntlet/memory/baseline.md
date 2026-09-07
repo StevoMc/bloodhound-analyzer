@@ -1438,7 +1438,86 @@ is load-bearing rather than stylistic.
   held constant, master's and the branch's plans agree on **50/50 statements in all three scopes**
   with every arg kept (`operatorType`, `identifiers`, `Details`, `EstimatedRows`, `Rows`,
   `DbHits`, `Order`, `PageCache*`, `Memory`, planner/runtime versions); per-scope dbHits over the
-  49 domain-scoped statements **134,685 / 211,557 / 37,651**, unmoved. The volatility floor is 0.
+  49 domain-scoped statements **134,434 / 211,293 / 37,283** (2026-09-07 server lifetime),
+  unmoved. The volatility floor is 0.
+- **Those three totals are the NARROW selector's, and wave L3b's second arm is not free — record the
+  price rather than leave the pin looking violated.** Re-measured live 2026-09-07 (Neo4j 4.4.42,
+  1,520 / 16,663), **twice, byte-identical**, over the statement set an end-to-end CLI run sends:
+  **50 statements on master, 51 on the branch, of which 49 are domain-scoped in both**, plus one
+  unscoped domain-enumeration statement at a constant **268 dbHits**, plus — on the branch only —
+  the SID probe (`MATCH (d:Domain) WHERE d.name = $domain RETURN d.objectid`) at **3 dbHits**, held
+  outside the totals on purpose. Master over the 49: **134,434 / 211,293 / 37,283**. The widened
+  ` WHERE (x.domain = $domain OR x.objectid STARTS WITH $domain_sid_prefix)` over the same 49:
+  **145,419 / 224,880 / 51,213 — 1.08x / 1.06x / 1.37x** on WRAITH / PHANTOM / GHOST. With no
+  `--domain` at all both trees send the same 49 statements for **338,360** dbHits, equal to the
+  digit: the arm is inert when nothing is scoped. **The volatility floor is 0 within one Neo4j
+  server lifetime** — two fresh captures and four PROFILE passes agree on every per-statement
+  figure — **and it is NOT 0 across a server restart**, which is the next bullet.
+- **These totals are stamped with a server lifetime, not just a commit, and the earlier
+  134,685 / 211,557 / 37,651 were the same measurement under an earlier one.** Two causes were
+  measured and a third, plausible one refuted. (i) **Method.** `run_analysis(heavy=True)` alone
+  sends 47 / 48 statements; the CLI sends 3 more per scope — the `print_stats` re-measurement
+  statements `main` runs afterwards — worth exactly **1,267 / 2,080 / 569** dbHits, the same in
+  2026-09-06's capture as in today's. Anything quoted over 46 domain-scoped statements is that
+  method and does not reconcile with a pin written over 49. (ii) **Server lifetime.** The residual
+  **251 / 264 / 368** (0.19% / 0.12% / 0.98%) is the `neo4j:4.4.42` container having restarted at
+  2026-09-06 23:29 between the two measurements: the graph is byte-for-byte the pinned one
+  (1,520 / 16,663, 27 nodes with no `domain` property, 280 `:Tag_Tier_Zero`, 5 `:Tag_Owned`,
+  prefix-arm node counts 111 / 132 / 23), and **every statement that moved has an identical
+  operator sequence** — 9 of 50 on master, 3 of 51 on the branch, no plan change anywhere. The gap
+  is identical under both capture methods, which is what proves the two causes are orthogonal.
+  (iii) **Refuted: `tier0_sids` / `owned_sids` are not a stub-versus-real axis at all.** They are
+  the `--tier0` / `--owned-from-file` overrides; a real default run binds `{'tier0_sids': [],
+  'owned_sids': []}` exactly as a stub would, measured on all eight runs. The tier-zero set reaches
+  the queries by LABEL, never through those parameters. (iv) **The wall-clock `cutoff` literal is
+  inert for dbHits.** Replaying the same 49 statements with 1780927088 / 1780927101 / 1780964177
+  substituted gives identical totals in all six runs. Normalise it before comparing plan TEXT — it
+  is exactly 4 statements, indices 15/16/17/20 — but do not blame it for a counter. **So: quote
+  these totals only against a stated server lifetime, and treat movement under ~1% as
+  environmental, not as a code change.**
+- **`AllNodesScan` is 4 in every scoped run, master and branch alike — the earlier "0 in all six
+  runs" was an exact-match artefact, not a measurement.** This server appends the database name to
+  **every** plan operator: the 27 distinct `operatorType` strings a full sweep returns are
+  `AllNodesScan@neo4j`, `Filter@neo4j`, `NodeByLabelScan@neo4j`, `VarLengthExpand(All)@neo4j` and so
+  on, and **not one is bare**. `ops.count('AllNodesScan')` therefore reads **0** on a plan tree that
+  contains four of them. Count on `op.split('@')[0]`, or on any suffix-tolerant match; an
+  exact-string comparison against a Neo4j operator name is a defect, and this is the third time it
+  has produced a false zero in this repo. Measured 2026-09-07, twice, identical: **4 whole-graph
+  scans per scoped run, in all three scopes, in BOTH trees** — the ADCS
+  `ADCSESC1|…|ADCSESC13*1..3` walk and the `ReadGMSAPassword`, `SyncLAPSPassword` and
+  `DumpSMSAPassword` `*1..3` walks, each a variable-length expand with an **unlabelled node at both
+  ends**, which is why the planner has nothing to seek on. The unscoped run has **6** in both trees
+  — those four plus `acl_analysis`'s `MATCH (dagroup:Group) WHERE dagroup.objectid =~ …` (27,800
+  dbHits) and `ou_control`'s `(holder)-[:Contains*1..5]->(t)` (9,002) — so scoping **removes** two
+  rather than adding any. The claim the old wording was reaching for survives untouched — **4 = 4,
+  the arm adds a predicate and never a scan** — but four full-graph scans per scoped run is a
+  standing cost of the unlabelled-endpoint walks, and the baseline says so rather than hiding it
+  behind a matcher that cannot see it.
+- **Which statements move, named and measured.** Worst single statement per scope is
+  **1.55x** (WRAITH — `privilege_escalation.py:84`, `(u:User)-[r:GenericAll]->(target)`,
+  349 -> 540), **1.59x** (PHANTOM `SyncLAPSPassword`, 4,038 -> 6,404) and **2.06x** (GHOST — but on
+  68 -> 140 dbHits, the largest RATIO sitting on one of the cheapest statements). The earlier
+  "worst single statement 1.40x (WRAITH `ReadGMSAPassword`/`DumpSMSAPassword`, 4,894 -> 6,857)" is
+  reproduced exactly at 1.4011x but is only the worst among statements costing >= 1,000 dbHits —
+  say which population a "worst" is over. Largest ABSOLUTE delta is **+2,002** (WRAITH, the ADCS ESC
+  walk 14,317 -> 16,319 at 1.14x, not the GMSA walk's +1,963), **+2,366** (PHANTOM `SyncLAPSPassword`)
+  and, in GHOST, a **four-way tie at +2,861** between the ADCS ESC walk (4,184 -> 7,045, 1.68x) and
+  each of `ReadGMSA`/`SyncLAPS`/`DumpSMSA` (3,254 -> 6,115, 1.88x) — a tie, not a unique maximum.
+  One statement still improves MATERIALLY in every scope and it is `gpo_control`'s —
+  **0.72x / 0.81x / 0.72x** (283->203 / 529->427 / 196->141), reproduced to the digit a third
+  time. **The WHY is not established, and this line no longer claims one.** The first telling —
+  that the `GenericAll|GenericWrite|WriteDacl|WriteOwner|Owns|AllExtendedRights` disjunction
+  changes which side the planner expands from — is refuted by `ou_control.py:56`, which builds the
+  IDENTICAL alternation from the same `WRITE_CONTROL_EDGES_RE` constant and did not move. The two
+  differ in which END gained the widened predicate (`gpo_control.py:58` scopes both `s` and
+  `g:GPO`; `ou_control.py:56` scopes only the source), but nothing here isolates that as the cause
+  and it is recorded as an observation, not a mechanism. It is NOT `acl_analysis`, which this line
+  first named: that query's two statements get *more* expensive (**1.04x / 1.01x / 1.02x**
+  combined) and neither contains a `GenericAll|GenericWrite` alternation at all. Two further
+  statements move under 1% — `domain_admins.py:20` **0.998x / 0.996x / 0.999x** and
+  `stale_accounts.py:31` **0.997x / 0.994x / 0.999x** — which is a hair and not a win; the only
+  other sub-1.00x readings anywhere in the 49 are scope-local trivia (WRAITH `AllowedToAct`
+  10 -> 8, GHOST `da:Group …-512` 531 -> 491).
 - **Normalise the wall-clock literal before comparing two captures.** Four of the 50 statements
   interpolate `cutoff`, an epoch computed at run time. Two captures seconds apart differ there —
   and in one derived `EstimatedRows` float (`0.027200000000000002` vs `…005`) — with no code
@@ -1598,3 +1677,148 @@ continued — see the four pins above it.
 - The pre-existing `baseline_scope_mismatch` slug and the "Fixed since the baseline" heading are
   unpinned in exactly the way F5 fixes for the new ones — an inherited convention, not a regression
   from this change.
+
+## Wave L3b, containment round — measured corrections and out-of-scope residuals
+
+Captured 2026-09-07 on branch `wave-l3b-sidarm`, working tree over `ca0b7ba`. Every figure below
+was produced by running the command.
+
+### Numbers an earlier telling of this wave got wrong
+
+- **The plugin-attribute sweep found 8 unguarded reads against `master`, not 5.** Re-run with the
+  tightened helpers (`_guarded_nodes` now excludes a handler whose body ends in a bare `raise`;
+  `_core_owned` no longer exempts a query cached on `self`), `tests/test_core.py`'s
+  `_plugin_attribute_reads` over `ca0b7ba`'s `core.py` reports **9 reads / 8 unguarded** under
+  master's plugin surface *and* under the branch's — identical either way. The eight, at master's
+  line numbers: `524` `query.title` and `526` `len(query.failures)` (both above `_run_one`'s own
+  `try`), `546` `query.failures[before:]` (inside the `except Neo4jConnectionError` HANDLER),
+  `628` `query.failures` in `errors()`, and the four `summary_data` reads `656` `finding_count`,
+  `676` `population`, `690` `any(q.truncated …)`, `708` `db_rows`. The diff fixes **three more
+  than it claimed**. On the branch: 9 reads, 0 unguarded.
+- **The logging sweep's "7 offenders (four in `core`)" reproduces as neither number.** Over the
+  same 69 modules at `ca0b7ba`: the rule *as it stood* finds **6** (3 `core`, 2 `queries/base`,
+  1 `utils/row_processor`); the rule as **widened** this round — an `ast.Attribute`/`ast.Subscript`
+  chain rooted at the caught name, plus `LOG` added to the logger base names — finds **8**, the two
+  extra being `utils/neo4j.py`'s `f"…[{e.code}]…"` log lines. Against this tree both rules find 0.
+- **Coverage moved +0.01pp, not +0.22pp, and no 99.57% baseline belongs to this wave.** Measured
+  by running each tree: `ca0b7ba` → **5442 passed, 99.78%**; this tree → **5531 passed, 99.79%**
+  (5520 before this round's 11 new pins). The only `99.57%` in the repo is
+  `.gauntlet/rounds/wave-c-chains-critic.md`, a wave-C finding about a regression *within* that
+  wave; it is a historical record and is left alone.
+
+### Recorded, deliberately NOT fixed
+
+- **`QueryError.query` is unmasked**, and is safe only because all 11 production sites pass a
+  literal or a registry key. `register_query` applies no validation, so a plugin registering under
+  a credential-derived name reaches 8 artefacts. Plugin authorship is already arbitrary in-process
+  code, so this is defence-in-depth, not a privilege crossing. **Masking `query` is not the
+  answer** — measured, it corrupts the `laps` / `missing_laps` / `sync_laps_password` registry
+  names, which reporters join the per-query table on.
+- **SARIF renders a plugin-supplied query `title` unmasked** — the only one of the six formats
+  that does.
+- **`Finding.*` fields reach all six formats unmasked BY DESIGN.** That is report content, not a
+  leak. Verified 0 occurrences on the live graph today.
+- **`redact()` is not sound for a secret that itself contains `***`** — one pass leaves it.
+  Pre-existing.
+- **The suite is not `NO_COLOR`-hermetic**: 5 colour tests fail with `NO_COLOR=1` set, on `master`
+  too. Do not set it in a gate environment.
+- **`core.py`'s `logger.exception(…, exc_info)` renders the exception's own `str()`** through a
+  caller-installed plain formatter. Not reachable from any shipped exception.
+
+## Wave L3b, final round — the residuals this wave ships with
+
+Captured 2026-09-07 on branch `wave-l3b-sidarm`, same working tree, after the round that added the
+behavioural pin on `utils/neo4j.py`'s masked `code`, closed a driver leak in the read-only probe,
+and moved both `logger.exception` sites onto a pre-redacted traceback. Suite: **5537 passed,
+exit 0** (5531 before this round's 6 new pins). Every figure below was produced by running the
+command that produces it.
+
+### Do-not-regress: what the sweeps cannot see
+
+1. **The plugin-attribute sweep cannot see a computed attribute name, nor an attribute reached
+   through an object RULE-N does not bind.** MEASURED on this tree: a `_row_counters()` added to
+   `core.py` reading three attributes as `getattr(query, "trun" + suffix, 0)` leaves
+   `test_every_plugin_attribute_the_sweep_can_see_is_read_inside_a_guard` AND its anchor
+   (`assert len(reads) == 9`) both passing — the read set never changes. The live half was measured
+   in the round that found it: exit 1 and ZERO report files, where the pristine tree gives exit 0
+   and 31 files — that file count belongs to THAT round's invocation, not to `-r all`, which on the
+   final tree today gives exit 0 and 10 files with 0 cleartext occurrences in any of them. The
+   sweep is a control over the routes it can SEE, not a totality;
+   `core._plugin_read`'s docstring and the test's own name now say so instead of claiming a sixth
+   cannot ship.
+
+2. **The same sweep FALSE-POSITIVES on `logger.debug(...)` anywhere in `core.py`.** A false BLOCK,
+   not a false PASS, but it will cost someone a confusing session. MEASURED: adding one
+   `logger.debug("a benign trace line")` to `core.py` fails BOTH sweep tests, reporting
+   `(883, 'debug', False)` — "reads 'debug' outside a guard". Root cause, checked against the real
+   class: `debug` is NOT public on `BaseQuery` (`'debug' in dir(BaseQuery)` is False); it reaches
+   `_plugin_surface()` because `BaseQuery.__init__` assigns `self.debug`, and RULE-A then fires
+   because `logger` is not core-owned. It is the ONLY log-level name on that surface, so
+   `logger.info` / `logger.warning` / `logger.error` are unaffected.
+
+3. **Both logging sweeps key on the call's BASE NAME.** `logging.getLogger(__name__).error(...)`,
+   `self._log.warning(...)`, an aliased bound method, `_LOGGER.x`, and an exception inside a
+   container or a `Starred` argument all escape `_is_logging_call`, and therefore escape the
+   raw-exception rule and the new `exc_info` rule alike. MEASURED for the `getLogger` spelling
+   written over `core`'s generic arm: all 15 tests in `tests/test_credential_boundary.py` still
+   pass, and a library caller's plain handler takes **1 cleartext credential occurrence** through
+   `api.analyze()`. With a raising `__str__` on the same exception the record never reaches that
+   handler at all, and **2 cleartext occurrences plus a 68-byte `Arguments:` line** land on stderr
+   instead. CORRECTION to the first telling of this residual: the suite is no longer green under
+   that mutant — `test_the_generic_arms_traceback_is_redacted_before_any_handler_sees_it` and
+   `test_an_execute_time_exception_that_cannot_be_printed_still_leaves_a_report` both fail on it.
+   The residual is a NEW site adopting that spelling, not this one.
+
+4. **`queries/base.py` has a FIFTH `kind` site with the pre-`_kind` spelling.** Line 1069,
+   `kind = str(getattr(exc, "kind", "") or type(exc).__name__)`, inside an `except Exception as exc`
+   handler. Byte-identical on `master` and untouched here. It cannot lose the report — `core`'s
+   generic arm contains it — but a `kind` property that raises anything other than `AttributeError`
+   swaps the plugin's REAL failure for the meta-fault, and silently skips both the
+   `self.failures.append(...)` and the `Query execution failed` log line that follow it.
+
+5. **`core._kind` catches `Exception`, not `BaseException`.** A plugin `kind` property raising
+   `KeyboardInterrupt` or a bespoke `BaseException` still escapes it. That is inside the trust model
+   `docs/plugins.md` already states ("The exception is a `BaseException` … which still ends the run,
+   because Ctrl-C must work"), and `_run_one`'s own arms make the same choice deliberately.
+
+6. **The S3 pin whitelists `ast.Attribute` while its docstring says "already a bound name".**
+   `tests/test_core.py`'s `computed = [... if not isinstance(a, (ast.Name, ast.Attribute))]` accepts
+   an attribute read, and an attribute read runs property code. The fault it exists to prevent is
+   nonetheless delivered by `_ArgumentProbe` ahead of the loop, which is the documented intent — so
+   the pin is a second line here, not the only one.
+
+7. **C3's residual after the fix.** `core.py` and `main.py` now render the traceback themselves
+   through `redact()` and pass it as an ordinary argument. The measured leak is closed: **1 -> 0**
+   cleartext occurrences on a caller-installed plain handler at each site, driven through
+   `api.analyze()` and `main()` against the reference database, with the traceback still arriving
+   and its final line masked. `redact` was verified idempotent over 10 traceback shapes rather than
+   assumed, and the `RedactingFormatter` output is byte-identical to a plain formatter's for the new
+   record — no double-render, no double-mask. What is left:
+   - **`redact()` alone guards the rendered traceback.** A credential this process never registered
+     — a second server's password quoted by a driver message with no `scheme://user:password@`
+     grammar around it — is not masked there. `utils.neo4j._mask`'s by-value backstop holds the two
+     credentials a `Neo4jConnection` was handed and is not reachable from `core`/`main`.
+   - **The new `exc_info` rule cannot see a traceback rendered WITHOUT `redact()`.**
+     `logger.error("...%s", traceback.format_exc())` passes both AST rules. The two behavioural pins
+     added this round are what cover the two shipped sites; a third site would need its own.
+
+### Also recorded this round
+
+- **The read-only probe's ACCEPT arm renders `str(e.code)` eagerly.** The C2 fix moved the render
+  for the REFUSAL arm below `driver.close()` — measured, the driver was closed 0 times with the
+  binding above the branch and 1 time with it below, which is what `master` already did. The accept
+  arm (`e.code in _WRITE_REFUSED_CODES`, which returns and keeps the driver) still renders before it
+  returns, so a `code` whose `__str__` raises there would leave `__init__` with the driver open.
+  Unchanged by this round, and unreachable through the installed driver — `Neo4jError.code` is a
+  read-only property returning a `str` on neo4j 6.3.0, and reaching this arm at all needs a hostile
+  `__hash__`/`__eq__` as well as a raising `__str__`. Recorded, not fixed.
+- **Supersedes** the entry above reading "`core.py`'s `logger.exception(…, exc_info)` renders the
+  exception's own `str()` through a caller-installed plain formatter": both `logger.exception` sites
+  are gone. `tests/test_credential_boundary.py`'s
+  `test_no_logging_call_the_sweep_can_see_leaves_a_traceback_to_the_handler` finds **2** offenders
+  on `ca0b7ba` (`core.py:830`, `main.py:924`) and **0** here.
+- **The AST guard on `utils/neo4j.py`'s `code` pinned the SHAPE and not the MASKING.** MEASURED:
+  rewriting both handlers to `code = str(e.code)` — a bound local, so both sweeps still report 0
+  offenders — left `5531 passed, exit 0` before this round. Two behavioural pins in
+  `tests/test_neo4j_connection.py` now fail on exactly that mutant, with all 5531 siblings still
+  passing.

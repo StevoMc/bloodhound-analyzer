@@ -217,6 +217,11 @@ TIER0_SIDS_PARAM = "tier0_sids"
 OWNED_SIDS_PARAM = "owned_sids"
 ROW_CAP_PARAM = "row_cap"
 DOMAIN_PARAM = "domain"
+# The SID prefix arm of the domain selector (``queries/base.py``). Bound
+# only when ``--domain`` resolved to a :Domain node's ``objectid``, and only
+# ever as a Bolt parameter: an empty value here would make ``STARTS WITH``
+# match every node that has an ``objectid`` at all.
+DOMAIN_SID_PREFIX_PARAM = "domain_sid_prefix"
 
 
 def _sid_override(alias: str, parameter: str) -> str:

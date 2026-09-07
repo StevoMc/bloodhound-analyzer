@@ -12,6 +12,7 @@ from typing import Any, ClassVar
 from queries.constants import (
     DOMAIN_FILTER_RE,
     DOMAIN_PARAM,
+    DOMAIN_SID_PREFIX_PARAM,
     OWNED_SIDS_PARAM,
     ROW_CAP_PARAM,
     TIER0_SIDS_PARAM,
@@ -22,6 +23,7 @@ from utils.findings import UNATTRIBUTED_DOMAIN, Finding, FindingSink
 from utils.formatting import print_debug
 from utils.hardening import muted_stdout
 from utils.neo4j import Neo4jConnection
+from utils.redaction import describe_exception
 from utils.row_processor import process_rows
 
 logger = logging.getLogger(__name__)
@@ -81,6 +83,96 @@ Row = Sequence[Any]
 # null and absent properties, and the lower-case ``wraith.corp`` /
 # ``phantom.corp`` nodes both spellings exclude from an upper-case scope.
 _DOMAIN_SELECTOR = " WHERE ({alias}.domain = $domain)"
+
+# The same selector widened by a second arm, used when ``--domain`` resolved to
+# a :Domain node's ``objectid``. A node that carries no ``domain`` property can
+# never satisfy the first arm, and on the reference forest **27 of 1,520 nodes
+# carry no ``domain`` key at all** — so every edge touching one was dropped from
+# every scoped run. Measured on master: **8 findings, 2 of them CRITICAL, are
+# visible unscoped and producible by NO ``--domain`` value**, and the unscoped
+# critical count (31) beat the per-domain sum (29).
+#
+# Narrow on purpose. Measured alternatives, each rejected because it recovered
+# nothing:
+#   * a ``{alias}.domainsid = $domain_sid`` EQUALITY arm recovers 0 further
+#     findings. Only 3 of the 27 property-less nodes carry ``domainsid`` at
+#     all: one is already covered by the prefix arm, and the other two are the
+#     CHILD.WRAITH.CORP and REVENANT.CORP :Domain nodes — so that arm would put
+#     a node into each of the two scopes that correctly find nothing today;
+#   * case-insensitivity recovers 0 and actively harms: with a case-insensitive
+#     name -> SID resolver, ``-d wraith.corp`` emitted 59 findings (2 critical)
+#     under the "NO ANALYZABLE OBJECTS … these totals describe an empty scope"
+#     banner. ``core`` resolves the name by exact string equality for that
+#     reason, which is also the comparison ``check_domain_scope`` already makes.
+#
+# The prefix ends in ``-``. That boundary is STRUCTURAL, and this forest cannot
+# demonstrate it — say so rather than dress it up. Measured (live, 2026-09-06,
+# 1,520 / 16,663) by dropping the separator with the validator removed as well:
+# **0 fingerprints move in any of the four scopes**, and the two uncollected
+# domains still report nothing. What the separator does buy, measurably:
+#   * it excludes the :Domain node from its own scope. Without it the
+#     CHILD.WRAITH.CORP and REVENANT.CORP prefixes match one node each — their
+#     own :Domain node — where with it they match none. No detection reports
+#     that node here, so it costs no finding today; it is one node inside a
+#     scope that is meant to be empty, and the next detection to look at
+#     :Domain nodes would inherit it;
+#   * it separates sibling domains. No domain SID on this graph is a string
+#     prefix of another (checked: 0 pairs of the 5), but nothing in AD
+#     guarantees that, and the ``-`` makes the boundary hold without the
+#     coincidence;
+#   * it is what makes the value CHECKABLE. ``S-1-5-21-<a>-<b>-<c>-`` — three
+#     sub-authorities and the separator closing the third — is a shape
+#     :meth:`BaseQuery._validate_domain_sid_prefix` can refuse; "a domain SID"
+#     alone admits ``""`` by way of every truncation.
+#
+# What it selects, per scope: WRAITH 111 nodes (10 of them property-less),
+# PHANTOM 132 (6), GHOST 23 (0), CHILD.WRAITH 0, REVENANT 0. Every node the
+# arm adds that DOES carry a ``domain`` property carries the scoped domain's
+# own value — 0 cross-domain matches on this forest — so the arm widens the
+# scope only over nodes the first arm cannot see.
+#
+# That "only adds" is a NODE-level property and NOT a finding count: the section
+# rollup can merge a wider scope into fewer, broader findings. What this arm
+# claims is a gain in what is VISIBLE, and that is what is pinned. README's
+# ``-d`` bullet carries the measurement for the operator who reads a report.
+_DOMAIN_SID_SELECTOR = (
+    " WHERE ({alias}.domain = $domain OR {alias}.objectid STARTS WITH $domain_sid_prefix)"
+)
+
+# A bound SID prefix is a WHOLE domain SID with the separator already on it, and
+# the sub-authority count is FIXED at three. Not because "an AD domain SID is a
+# fixed shape" — MS-DTYP 2.4.2 says the opposite in general, that consumers
+# "SHOULD NOT rely on anything more than that the SID has the appropriate
+# structure" — but because 2.4.2.4 documents three sub-authorities for the
+# SECURITY_NT_NON_UNIQUE (``S-1-5-21``) domains this pattern is about, and a
+# fixed count is what makes the accepted set PREFIX-FREE: one domain's scope
+# cannot nest inside a sibling's. Measured live over 1,519 distinct objectids
+# (6,039 truncations ending on a ``-``): this pattern accepts 6 of them with
+# **0** proper-prefix pairs, ``S-1-5-21-(?:[0-9]+-)+`` accepts 285 with **834**
+# — e.g. ``S-1-5-21-1852147331-`` inside ``S-1-5-21-1852147331-818484528-``. A
+# :Domain node whose SID is some other shape costs the WIDENING and says so:
+# refused here, the probe recorded failed, exit 3 with the value quoted in every
+# format. A wrong guess is never a silent widening.
+#
+# ``(?:\d+-)+`` also admitted every truncation past ``S-1-``:
+# ``STARTS WITH "S-1-5-21-"`` matches **272 of the 1,519 objectid-bearing live
+# nodes**, spanning GHOST.CORP, PHANTOM.CORP, WRAITH.CORP and 19 nodes with no
+# domain property, while ``domain_filter_state`` still read ``matched`` — a
+# ``-d WRAITH.CORP`` run reporting the whole forest, which is the empty-prefix
+# defect one truncation up. ``STARTS WITH ""`` matches 1,519 of 1,520.
+#
+# ``re.ASCII`` and ``[0-9]`` are REDUNDANT with each other, not both
+# load-bearing: swept over every Unicode code point in each of four variable
+# slots (4,456,448 strings), dropping ``re.ASCII`` alone differs from this
+# pattern on 0 of them, ``[0-9]`` -> ``\d`` alone differs on 0, and each
+# mutation leaves the whole suite green. Dropping BOTH differs on 2,250 and two
+# ``test_d15`` rows fail — bare ``\d`` matches every Unicode decimal digit, so a
+# SID in Arabic-Indic or fullwidth digits validates and then matches no
+# ``objectid`` that can exist, the silent narrowing to zero at exit 0 that
+# ``utils.overrides._SID_RE`` records the same defence against. An unresolved
+# domain does not reach this at all: it renders the unwidened selector above and
+# binds no parameter.
+_DOMAIN_SID_PREFIX_RE = re.compile(r"S-1-5-21-[0-9]+-[0-9]+-[0-9]+-", re.ASCII)
 
 
 # A rendered alias is a Cypher variable and nothing else. The alias arrives as
@@ -477,6 +569,7 @@ class BaseQuery(ABC):
         limit: int | None = None,
         sink: FindingSink | None = None,
         *,
+        domain_sid_prefix: str = "",
         query_name: str | None = None,
         severity: str = "info",
         tier0_sids: Sequence[str] = (),
@@ -497,6 +590,22 @@ class BaseQuery(ABC):
                 the ``$domain`` Bolt parameter.
             debug: When ``True``, generated Cypher is echoed before each
                 request.
+            domain_sid_prefix: The scoped domain's SID with a trailing ``-``,
+                bound as the ``$domain_sid_prefix`` Bolt parameter and adding
+                the ``objectid STARTS WITH`` arm to the selector. ``""`` (the
+                default) leaves the selector and the parameter map exactly as
+                they were before this arm existed — which is what an unresolved
+                ``--domain`` gets. Ignored without a ``domain_filter``: there is
+                no selector to widen. ``core`` resolves it once per run from
+                ``:Domain.name``; see :data:`_DOMAIN_SID_SELECTOR`.
+                KEYWORD-ONLY, deliberately: ``connection``, ``domain_filter``,
+                ``debug``, ``limit`` and ``sink`` are the five published
+                positional slots, so a SIXTH could not rebind any of them —
+                but one inserted BEFORE them would, turning a plugin's
+                ``super().__init__(conn, domain, debug, limit)`` row cap into a
+                SID prefix. Keyword-only takes the position out of the question.
+                A plugin whose ``__init__`` cannot take this keyword at all is
+                handled in ``core``: see ``docs/plugins.md``.
             limit: Optional per-section row limit, counted per
                 ``process_rows`` call (a query with three sections shows up to
                 three times ``limit``). ``None`` disables truncation. The cap
@@ -527,8 +636,9 @@ class BaseQuery(ABC):
         Raises:
             ValueError: If ``domain_filter`` contains characters outside the
                 ``[A-Za-z0-9._-]`` allow-list (defense in depth against
-                Cypher injection), if ``limit`` / ``row_cap`` is not a
-                positive int, or if ``exploit_commands`` is not a ``bool``.
+                Cypher injection), if ``domain_sid_prefix`` is neither empty nor
+                a domain SID ending in ``-``, if ``limit`` / ``row_cap`` is not
+                a positive int, or if ``exploit_commands`` is not a ``bool``.
         """
         self.connection = connection
         # The raw, validated value — what ``run_query`` binds to ``$domain``.
@@ -537,7 +647,20 @@ class BaseQuery(ABC):
         # ``_DOMAIN_SELECTOR`` rather than a per-domain literal. Queries write
         # ``(g{self.domain_filter:g})``, naming the node the fragment filters.
         self._domain_value = self._validate_domain_filter(domain_filter)
-        self.domain_filter = _DomainSelector(_DOMAIN_SELECTOR if self._domain_value else "")
+        # Only ever armed inside a scoped run: with no ``--domain`` there is no
+        # selector to widen and no ``$domain`` for the SID arm to sit beside.
+        # Normalised here, in one place, so "the parameter is bound" and "the
+        # arm is in the statement" cannot come apart.
+        self._domain_sid_prefix = (
+            self._validate_domain_sid_prefix(domain_sid_prefix) if self._domain_value else ""
+        )
+        if not self._domain_value:
+            selector = ""
+        elif self._domain_sid_prefix:
+            selector = _DOMAIN_SID_SELECTOR
+        else:
+            selector = _DOMAIN_SELECTOR
+        self.domain_filter = _DomainSelector(selector)
         self.debug = debug
         self.limit = self._validate_limit(limit)
         # Materialised once: the Bolt parameter map is rebuilt per statement and
@@ -605,6 +728,39 @@ class BaseQuery(ABC):
         if not DOMAIN_FILTER_RE.fullmatch(value):
             raise ValueError(
                 "Invalid domain filter: only letters, digits, '.', '_' and '-' are allowed."
+            )
+        return value
+
+    @staticmethod
+    def _validate_domain_sid_prefix(value: str) -> str:
+        """The SID prefix the widening arm may bind, or ``""`` for no arm.
+
+        ``""`` is not a rejection, it is the absence of the arm: an unresolved
+        ``--domain`` renders :data:`_DOMAIN_SELECTOR` and binds nothing, which
+        is master's behaviour exactly. Every other value must be a WHOLE domain
+        SID with its separator (:data:`_DOMAIN_SID_PREFIX_RE`, which carries the
+        live measurement), so no shape that would silently widen the scope can be
+        bound: every truncation of a domain SID is one, not just the two extremes.
+
+        Refusing rather than falling back, because a value that got this far
+        came from a :Domain node the operator's own ``--domain`` resolved to: a
+        malformed one means the graph is not what the arm assumes, and a scope
+        silently reverting to the defect this arm exists to fix is what the
+        rest of this module is written to prevent.
+
+        Refusing is not the same as ending the run, and ``core`` does not let
+        it be: :meth:`core.BloodHoundAnalyzer._domain_sid_prefix` calls this
+        inside the same containment as the probe that produced the value, so on
+        the reference path a malformed ``objectid`` costs the widening, records
+        the probe as failed and exits 3 with a full report. Raising is still
+        the right answer HERE — a direct caller handing this a row cap or a
+        domain name must not have it quietly ignored.
+        """
+        if not value:
+            return ""
+        if not _DOMAIN_SID_PREFIX_RE.fullmatch(value):
+            raise ValueError(
+                f"Invalid domain SID prefix: expected S-1-5-21-<a>-<b>-<c>-, got {value!r}"
             )
         return value
 
@@ -737,7 +893,7 @@ class BaseQuery(ABC):
                 # utils.formatting._capture wraps this call in a suppressing
                 # handler, so a raising sink loses the finding. Recording the
                 # loss here survives that suppression.
-                self.failures.append(("sink", f"{type(exc).__name__}: {exc}"))
+                self.failures.append(("sink", describe_exception(exc)))
                 raise
         # Counted last so a sink that *rejects* the finding never reaches here:
         # the re-raise above is what keeps the count from claiming a row no
@@ -911,10 +1067,20 @@ class BaseQuery(ABC):
             # ``kind`` is set by every utils.neo4j error class (auth/network/
             # protocol) so a caller can branch without matching message text.
             kind = str(getattr(exc, "kind", "") or type(exc).__name__)
-            # utils.neo4j masks registered secrets before raising; the class
-            # name alone is safe for anything else.
-            self.failures.append((kind, f"{type(exc).__name__}: {exc}"))
-            logger.error("Query execution failed: %s", exc)
+            # Rendered ONCE, through the one renderer, and the same string is
+            # both recorded and logged. utils.neo4j masks registered secrets
+            # before raising, but this arm also sees a plugin's exception, whose
+            # text is hostile input: the old f-string handed the raw ``exc`` to
+            # ``logger.error`` as well, and a raising ``__str__`` there escapes
+            # the ``RedactingFormatter`` entirely — ``getMessage()`` raises
+            # before the formatter runs, ``Handler.emit`` catches it and
+            # ``handleError`` writes the traceback plus
+            # ``Arguments: <repr(args)>`` to stderr in cleartext. ``core``'s
+            # ``Neo4jConnectionError`` arm compares against this exact string,
+            # so the two spellings must stay identical.
+            detail = describe_exception(exc)
+            self.failures.append((kind, detail))
+            logger.error("Query execution failed: %s", detail)
             raise
         finally:
             self.db_seconds += perf_counter() - started
@@ -950,8 +1116,11 @@ class BaseQuery(ABC):
         ``tier0_sids``/``owned_sids`` are bound UNCONDITIONALLY, even when both
         are empty: the shared Tier-0 and owned predicates name them in every
         statement that carries one, and an unbound parameter is a server-side
-        rejection, not an empty list. ``domain`` and ``row_cap`` are bound only
-        when the text that reads them is present.
+        rejection, not an empty list. ``domain``, ``domain_sid_prefix``
+        and ``row_cap`` are bound only when the text that reads them is present
+        — and for the SID prefix that is the same attribute that chose the
+        widened selector, so a bound-but-unread parameter and an unbound-but-
+        read one are both unreachable.
         """
         parameters: dict[str, object] = {
             TIER0_SIDS_PARAM: list(self.tier0_sids),
@@ -959,6 +1128,8 @@ class BaseQuery(ABC):
         }
         if self._domain_value:
             parameters[DOMAIN_PARAM] = self._domain_value
+        if self._domain_sid_prefix:
+            parameters[DOMAIN_SID_PREFIX_PARAM] = self._domain_sid_prefix
         if self.row_cap is not None:
             # N + 1, never N. Binding N makes "exactly N rows" and "N of many"
             # the same observation, so the run would report complete over a
@@ -1125,8 +1296,14 @@ class BaseQuery(ABC):
                     emit()
                     printed += 1
             except (ValueError, TypeError, IndexError) as exc:
-                logger.warning("Error emitting %s finding: %s", self.query_name, exc)
-                self.failures.append(("rows", f"{type(exc).__name__}: {exc}"))
+                # Same shape, and the same two reasons, as ``run_query`` above:
+                # the recorded message reaches every reporter, and handing the
+                # raw ``exc`` to ``logger.warning`` let an unprintable
+                # ``__str__`` bypass ``RedactingFormatter`` onto stderr. The old
+                # f-string raised here too, losing the remaining emitters.
+                detail = describe_exception(exc)
+                logger.warning("Error emitting %s finding: %s", self.query_name, detail)
+                self.failures.append(("rows", detail))
                 # Counted into the total below: ``record()`` runs before the
                 # line is printed, so the finding IS in the reports even though
                 # its line never reached the screen. Leaving it out made the

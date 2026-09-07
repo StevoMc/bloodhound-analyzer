@@ -75,7 +75,9 @@ Key flags:
 - `-p/--password`       Neo4j pass. **The least private source: `-p` is visible in `ps`.** First hit wins across all five: `-p/--password` → `--password-stdin` → `$BLOODHOUND_PASSWORD` → `$BLOODHOUND_PASSWORD_FILE` → an interactive prompt (TTY only)
 - `--password-stdin`    Read the password from stdin (one line) — the recommended source, and what `--help` points at: nothing reaches `ps` and nothing reaches a child process's environment. `bhqc -u neo4j --password-stdin <<< "$PW"`
 - `$BLOODHOUND_PASSWORD_FILE` Path to a file whose **first line** is the password. Same privacy as `--password-stdin` for a run that cannot pipe
-- `-d/--domain FQDN`    Restrict queries to a single AD domain, **case-sensitive** (e.g. `CORP.LOCAL`). An empty value is a parse error, not "scan everything" — omit the flag for that, so `--domain "$DOM"` with `DOM` unset cannot silently widen the scope
+- `-d/--domain FQDN`    Restrict queries to a single AD domain, **case-sensitive** (e.g. `CORP.LOCAL`). An empty value is a parse error, not "scan everything" — omit the flag for that, so `--domain "$DOM"` with `DOM` unset cannot silently widen the scope. A scoped run selects a node by its `domain` property **or** by its `objectid` starting with that domain's SID — the second arm because a node can carry no `domain` property at all (27 of 1,520 on the reference forest, mostly machine-local groups), and every edge touching one used to drop out of every scoped run: 8 findings — 2 critical, 4 high, 2 info — were visible unscoped and producible by no `--domain` value. **This closes 6 of those 8.** The residual 2 are structural and stay: a `privilege_escalation` pair whose source and target sit in *different* domains (`SVC_PAYADMIN@PHANTOM.CORP -> DOMAIN ADMINS@GHOST.CORP` and `DU@WRAITH.CORP -> ADMINISTRATORS@PHANTOM.CORP`), so no single-domain scope can hold both ends — verified by evaluating each endpoint under all seven `-d` values the tool lists. The SID comes from the matching `:Domain` node; a domain that has no `:Domain` node is scoped by the `domain` property alone, exactly as before. Two consequences worth knowing before you read a scoped report:
+    - **A scoped run can report *fewer* findings than before, and that is not a loss.** `-d WRAITH.CORP` goes 123 -> 104, because the section rollup aggregates per source principal and a wider scope merges more targets into fewer, broader findings; the ACL source-principal set is identical either side (16 both ways). Unscoped is byte-stable — 408 findings, 31 critical, **0 fingerprints move** — and the per-domain critical sum now reconciles with it, 31 against master's 29. The guarantee is a gain in what is *visible*, not a monotone finding count
+    - **A finding's `domain` column can name something that is not a scopable domain.** The recovered nodes are mostly machine-local groups with no `domain` property, so the value is derived from the principal name: `ADMINISTRATORS@EXTCA01.WRAITH.CORP` yields `domain: EXTCA01.WRAITH.CORP`, a *computer's* FQDN, and `-d EXTCA01.WRAITH.CORP` answers `unknown`. Two findings in `-d WRAITH.CORP` carry it. The category is not new — master's own `-d WRAITH.CORP` already attributes 2 findings to `PHANTOM.CORP` — but these values are, and `domain` is part of the names-regime fingerprint and a column in CSV/JSON/SARIF
 - `-H/--heavy`          Enable expensive queries (ACL graphs, etc.)
 - `--limit N` / `--no-limit`   Per-section row cap (default 50)
 - `--report {txt,csv,md,json,html,sarif,all}` (repeatable) Write report files; `all` expands to the six formats
@@ -1333,10 +1335,14 @@ The repo is configured for **ruff** (lint + format, replacing black/isort/flake8
   `$BLOODHOUND_PASSWORD_FILE` → an interactive prompt; that is the *order they
   are consulted in*, not a ranking of how safe they are.
 - `-d/--domain` never reaches Cypher **as text**: it travels as the `$domain`
-  Bolt parameter, so every operator and every domain send the byte-identical
-  statement and there is no interpolation for a value to escape from. The
-  `^[A-Za-z0-9._-]+$` allow-list still runs (`cli.py` at parse time,
-  `queries/base.py` again for library callers) as defence in depth.
+  Bolt parameter, and the domain SID the second selector arm matches on travels
+  as `$domain_sid_prefix` beside it. No operator value is interpolated into any
+  statement, so every operator and every domain scoped the same way send the
+  byte-identical statement and there is no interpolation for a value to escape
+  from. The `^[A-Za-z0-9._-]+$` allow-list still runs (`cli.py` at parse time,
+  `queries/base.py` again for library callers) as defence in depth, and the SID
+  prefix is checked against a domain-SID shape before it can be bound — an
+  empty one would make `STARTS WITH` match every node in the database.
 - `--output-dir` refuses non-empty targets unless `--force` is passed and
   rejects symlinked targets.
 - **`--plugins` runs code you supply, with your privileges.** The statement lint

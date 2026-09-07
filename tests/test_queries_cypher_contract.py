@@ -58,7 +58,12 @@ from queries.tier_zero_sessions import TierZeroSessionsQuery
 from queries.unconstrained_delegation import UnconstrainedDelegationQuery
 from queries.unsupported_os import UnsupportedOSQuery
 from queries.weak_password_policy import WeakPasswordPolicyQuery
-from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped
+from tests.conftest import (
+    DOMAIN_SELECTOR_RE,
+    SID_DOMAIN_SELECTOR_RE,
+    SID_PREFIX,
+    domain_scoped,
+)
 from tests.test_queries_record_rows import run_sections
 from utils.neo4j import Neo4jConnection
 
@@ -284,34 +289,65 @@ DOMAIN = "WRAITH.CORP"
 
 
 @pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)
+@pytest.mark.parametrize(
+    ("sid_prefix", "selector", "expected_parameters"),
+    [
+        pytest.param(
+            "",
+            DOMAIN_SELECTOR_RE,
+            {"tier0_sids": [], "owned_sids": [], "domain": DOMAIN},
+            id="name-only",
+        ),
+        pytest.param(
+            SID_PREFIX,
+            SID_DOMAIN_SELECTOR_RE,
+            {
+                "tier0_sids": [],
+                "owned_sids": [],
+                "domain": DOMAIN,
+                "domain_sid_prefix": SID_PREFIX,
+            },
+            id="sid-widened",
+        ),
+    ],
+)
 def test_every_statement_carries_the_domain_selector_when_filtering(
     query_cls: type[BaseQuery],
+    sid_prefix: str,
+    selector: re.Pattern[str],
+    expected_parameters: dict[str, object],
 ) -> None:
     """``-d`` must reach every section, or one section silently ignores it.
+
+    Both regimes, because both ship: a ``--domain`` that resolved to a :Domain
+    node's SID sends the widened selector (every collected domain on the
+    reference forest), and one that did not sends the narrow one (a domain with
+    analyzable objects but no :Domain node, which ``core`` documents as a real
+    collection shape). A sweep over only one of them leaves the other's
+    per-statement placement asserted nowhere.
 
     The selector is the CONSTANT node-pattern ``WHERE``: the raw value must
     never appear in statement text (it travels as the ``$domain`` Bolt
     parameter, asserted per-call here), so every domain shares one plan-cache
-    entry server-side and no interpolated text varies with the value.
+    entry server-side and no interpolated text varies with the value. The SID
+    prefix travels the same way and for the same reasons.
     """
     connection = MagicMock(spec=Neo4jConnection)
     connection.run_query.return_value = []
-    query = query_cls(connection=connection, domain_filter=DOMAIN)
+    query = query_cls(connection=connection, domain_filter=DOMAIN, domain_sid_prefix=sid_prefix)
     with contextlib.redirect_stdout(io.StringIO()):
         query.execute()
     assert connection.run_query.call_args_list
     for call in connection.run_query.call_args_list:
-        assert DOMAIN_SELECTOR_RE.search(call.args[0])
+        assert selector.search(call.args[0])
         assert DOMAIN not in call.args[0]
+        assert SID_PREFIX not in call.args[0]
         # Exact equality, deliberately: a parameter map that grows silently is a
         # statement whose meaning changed without a test noticing. The two SID
         # lists are bound on every call (see ``BaseQuery._bound_parameters``);
-        # ``row_cap`` is absent because no cap was asked for.
-        assert call.kwargs["parameters"] == {
-            "tier0_sids": [],
-            "owned_sids": [],
-            "domain": DOMAIN,
-        }
+        # ``row_cap`` is absent because no cap was asked for, and
+        # ``domain_sid_prefix`` is present exactly when the arm that reads it is.
+        assert call.kwargs["parameters"] == expected_parameters
 
 
 @pytest.mark.parametrize("query_cls", ALL_BATCH_D, ids=lambda c: c.__name__)

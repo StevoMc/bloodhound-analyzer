@@ -12,6 +12,7 @@ import logging
 import socket
 import sys
 import time
+import traceback
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -921,7 +922,13 @@ def main() -> int:
     except SystemExit:
         raise
     except Exception:
-        logger.exception("Unexpected error")
+        # The traceback is rendered and redacted HERE rather than left to the
+        # handler, for the same reason as ``core``'s generic arm: ``exc_info`` is
+        # formatted by whatever handler is attached, and an embedder's plain
+        # ``logging.Formatter`` redacts nothing. Measured with a caller-installed
+        # plain handler, this line put 1 cleartext credential — the traceback's
+        # final line — on it; rendered here it is safe under any handler.
+        logger.error("Unexpected error\n%s", redact(traceback.format_exc()))
         print(
             f"\n{C.RED}[!] An unexpected error occurred. Run with --debug for details.{C.RESET}",
             file=sys.stderr,
