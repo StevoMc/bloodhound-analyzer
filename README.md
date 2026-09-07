@@ -93,6 +93,7 @@ Key flags:
 - `--diff OLD NEW`      Compare two `report.json` files offline and exit; no database connection, no report files
 - `--tui REPORT`        Browse and triage a `report.json` in a full-screen terminal UI and exit; offline, needs an interactive terminal
 - `--export {owned,triage} REPORT` Write what a finished `report.json` knows to stdout and exit; offline, no database connection. `owned` emits the run's `--owned-from-file` SIDs, `triage` emits the accepted/false-positive fingerprints for `--suppress`. bhqc never writes to the database - you apply the file yourself
+- `--serve DIR`         Publish a finished report directory in a browser over loopback and exit on Ctrl-C; offline, no database connection. The URL printed at start-up carries a per-run token, fresh every run and valid for the life of the process; it binds `127.0.0.1` on a kernel-chosen port, answers only `GET`/`HEAD`, and serves the bytes a run already wrote
 - `--plugins` / `--plugin-dir DIR` Load out-of-tree queries. **Opt-in, and arbitrary code execution** — see [docs/plugins.md](docs/plugins.md)
 - `--tier0 FILE`        Extra Tier-0 SIDs, one per line (`#` comments). **Added** to what BloodHound already tags — never subtracted
 - `--owned-from-file FILE` Extra owned SIDs, added to BloodHound's own `:Tag_Owned` marking
@@ -118,8 +119,9 @@ on **stderr** — the `DeprecationWarning` it also raises is invisible under
 Python's default filters, so the one person never told was the operator who
 typed the flag. Use `--json` for the same output, or `--report json` for a file.
 
-The six top-level actions — `-l/--list-domains`, `--list-queries`,
-`--show-config`, `--diff`, `--tui`, `--export` — are mutually exclusive: two of
+The seven top-level actions — `-l/--list-domains`, `--list-queries`,
+`--show-config`, `--diff`, `--tui`, `--export`, `--serve` — are mutually
+exclusive: two of
 them together is a usage error naming both, not a silent pick of one. And `-o -`
 is refused rather than taken as a directory literally named `-`; a report on
 stdout is `--json`.
@@ -1300,6 +1302,53 @@ while `owned_count` stays the full total) the export is **refused** rather than
 written short: a file that marks fewer principals than the run it claims to
 describe, with nothing in it saying so, is the silent partial `--owned-from-file`
 already exists to reject.
+
+## Reading a report in a browser (`--serve`)
+
+```
+bhqc --serve ./out
+[*] Serving 9 report file(s) from ./out
+[*] http://127.0.0.1:41065/?t=pyvkrntuv0C08VM-t5RMhV875fbb1k5qOZSf-BMlXDo
+[*] Loopback only, read-only, no database. Stop with Ctrl-C.
+```
+
+The fourth offline action. It publishes a report directory a run **already
+wrote** — it opens no Bolt connection, resolves no password, and runs no query,
+so a request cannot cost the engagement target anything. That is the point: a
+listener that re-ran the analysis per request would turn a page of `<img>` tags
+on an attacker's site into a denial of service against the customer's
+production Neo4j.
+
+What it does and does not do:
+
+- **Loopback only.** It binds `127.0.0.1` on a kernel-chosen port. There is no
+  `--bind` and no `--host`.
+- **Token in the URL**, fresh every run, compared in constant time. A wrong or
+  absent token answers `404`, never `401` — the report files are `0600` on
+  disk and an answer that says "wrong token" republishes their names.
+- **Names are refused.** Only `Host: 127.0.0.1:<port>` is served; a `Host`
+  naming a domain — or `localhost` — answers `421`. DNS rebinding needs a name,
+  so refusing names ends the class.
+- **`GET` and `HEAD` only.** Every other method answers `501`, `TRACE`
+  included.
+- **A fixed route table of in-memory bytes.** Symlinks are refused, files added
+  after start-up are not served, and there is no directory listing.
+- **Every served byte goes through `redact()`.** The whole body, once, at
+  start-up — the served copy is exactly `redact()` of the file on disk. A
+  credential that appears **literally** in the report text is replaced with
+  `***`, start-up warns with the count, and the unredacted originals stay
+  untouched on disk. There is no flag to weaken this.
+- **An *encoding* of a credential is not covered.** `redact()` is a literal
+  substring replace, so a password some other layer has rewritten is no longer
+  the string it searches for. Measured over a report carrying one credential six
+  ways: the raw and JSON spellings were masked; the URL-quoted, base64,
+  HTML-entity and HTML-escaped spellings were all served. Read the guarantee as
+  "the credential as written is masked", not "the credential cannot be
+  recovered".
+
+Exit codes are `0` for a clean shutdown, `1` when it cannot start (missing,
+empty, or not a report directory; a port it cannot bind) and `130` for Ctrl-C.
+It never returns `2` or `3` — it runs no analysis and applies no gate.
 
 ## Project layout
 

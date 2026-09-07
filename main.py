@@ -64,6 +64,7 @@ from utils.redaction import (
 from utils.redaction import sanitize_url as _sanitize_bolt_url
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 from utils.risk import score as risk_score
+from utils.serve import ServeError, serve_report_dir
 from utils.terminal_summary import (
     print_delta_and_suppressions,
     print_risk,
@@ -546,22 +547,48 @@ def _run_tui(args: argparse.Namespace) -> int:
     return run_tui(model)
 
 
+def _run_serve(args: argparse.Namespace) -> int:
+    """``--serve DIR``: publish a finished report over loopback until Ctrl-C.
+
+    The fourth instance of the ``_run_diff`` seam, and the one where being
+    offline is the security property rather than a convenience: before the
+    password is resolved, before any connection, and before the stdout tee is
+    installed. A prototype that answered each GET by re-running the analysis
+    cost one driver and one write-probe against the customer's production Neo4j
+    per request — 20 concurrent GETs measured 20 of each — so a page of ``<img>``
+    tags on an attacker's site was a denial-of-service against the engagement
+    target. ``utils.serve`` cannot reach ``Neo4jConnection``: it imports nothing
+    that names it, which ``tests/test_serve.py`` pins as an import closure.
+
+    ``ServeError`` becomes the same ``SystemExit`` refusal its three siblings
+    raise — stderr, unformatted, exit 1 — and the path it quotes is operator
+    input that can carry the credential exactly as ``--output-dir`` can.
+    """
+    try:
+        return serve_report_dir(Path(args.serve).expanduser())
+    except ServeError as e:
+        raise SystemExit(redact(str(e))) from e
+
+
 def _offline_runner(args: argparse.Namespace) -> Callable[[argparse.Namespace], int] | None:
     """The runner for a file-reading offline action, or ``None`` for a real run.
 
-    One list rather than three consecutive ``if`` blocks, because all three
+    One list rather than four consecutive ``if`` blocks, because all four
     share every property that matters here: each reads a file the operator
     already has, none resolves a credential (``cli._is_offline_action`` skipped
     it), none opens a log file, none connects, and each must run before the
     stdout tee is installed — ``--tui`` draws a full-screen terminal curses
     owns, and ``--diff``/``--export`` ANSI-strip and width-cap what they print
-    themselves rather than relying on a redirect that is not there. They share
-    one more, added in Wave P: each needs the ambient credential registered
+    themselves rather than relying on a redirect that is not there, and
+    ``--serve`` never writes to a terminal from a handler thread at all. They
+    share one more, added in Wave P: each needs the ambient credential registered
     before it can build a refusal message.
 
-    ``--export`` is the one whose correctness DEPENDS on being offline: the
-    operator chose an export over a write-back precisely so this tool never
-    holds a session that could mark the wrong principal owned in a shared graph.
+    ``--export`` and ``--serve`` are the two whose correctness DEPENDS on being
+    offline: the operator chose an export over a write-back precisely so this
+    tool never holds a session that could mark the wrong principal owned in a
+    shared graph, and a listener that could query would make every GET a query
+    against the engagement target.
     """
     if args.diff is not None:
         return _run_diff
@@ -569,6 +596,8 @@ def _offline_runner(args: argparse.Namespace) -> Callable[[argparse.Namespace], 
         return _run_tui
     if args.export is not None:
         return _run_export
+    if args.serve is not None:
+        return _run_serve
     return None
 
 

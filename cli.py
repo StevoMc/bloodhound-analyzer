@@ -492,6 +492,20 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
             "connection and no report files"
         ),
     )
+    actions.add_argument(
+        "--serve",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help=(
+            "serve a finished report directory in a browser over loopback and "
+            "exit on Ctrl-C. Read-only, no database connection, no password "
+            "resolved: it publishes report files a run already wrote. The URL "
+            "printed at start-up carries a per-run token, fresh every run and "
+            "valid for the life of the process; there is no way to "
+            "bind another interface and no way to turn the token off"
+        ),
+    )
 
     # -- Output -----------------------------------------------------------
     out = parser.add_argument_group(
@@ -837,9 +851,11 @@ def _reject_reports_on_terminal_actions(
         parser.error("--tui reads a report; it does not write one. Drop -r/-o/-oA")
     if args.export is not None:
         parser.error("--export writes to stdout, not to a report. Drop -r/-o/-oA")
+    if args.serve is not None:
+        parser.error("--serve publishes a report directory; it does not write one. Drop -r/-o/-oA")
 
 
-#: The six top-level actions, each with the spelling a refusal must quote.
+#: The seven top-level actions, each with the spelling a refusal must quote.
 #: The ``Actions`` group's own description has called them mutually exclusive
 #: since it was written; nothing enforced it.
 _ACTIONS: tuple[tuple[str, str], ...] = (
@@ -849,6 +865,7 @@ _ACTIONS: tuple[tuple[str, str], ...] = (
     ("diff", "--diff"),
     ("tui", "--tui"),
     ("export", "--export"),
+    ("serve", "--serve"),
 )
 
 
@@ -1265,6 +1282,7 @@ def _is_offline_action(args: argparse.Namespace) -> bool:
         or args.diff is not None
         or args.tui is not None
         or args.export is not None
+        or args.serve is not None
     )
 
 
@@ -1289,8 +1307,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         # Offline actions: no database, so no password to resolve — resolving
         # one anyway would demand a credential (or block on an interactive
         # prompt) for flags whose entire point is working without either.
-        # ``--diff``, ``--tui`` and ``--export`` read report files the operator
-        # already has.
+        # ``--diff``, ``--tui``, ``--export`` and ``--serve`` read report files
+        # the operator already has.
         return args
     try:
         args.password = resolve_password(args)

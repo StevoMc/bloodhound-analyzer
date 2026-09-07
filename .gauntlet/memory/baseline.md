@@ -2135,3 +2135,169 @@ rather than standing as a second unchecked claim.
    assert the process's `sys.stdout` is the tee — would close it permanently. `tests/test_api.py:92`
    names dropping the `_make_stdout_redirect` context as a mutation target on the API path; the CLI
    path has no equivalent.
+
+
+## Wave O — `--serve`: redaction ORDER, and what `redact()` cannot see (do not regress)
+
+`redact()` is a blind substring replace. Everything below follows from that one fact, and the wave
+found the same defect wearing three hats: **a transformation applied on the wrong side of
+`redact()` breaks the substring it is searching for.** The author wrote it correctly once — the
+directory path in `_index_page`, with a comment explaining the hazard — and incorrectly twice, and
+the 102-test suite was green over both at **100% line coverage** on `utils/serve.py`.
+
+### The three instances (fixed)
+
+1. **`_link()` escaped the label BEFORE the page-wide `redact()`** (credential leak). A registered
+   credential in a report FILENAME containing any of `& < > " '` was rewritten to `&amp;` /`&lt;`
+   /… before the scrub ran, so the scrub matched nothing and the browser un-escaped it back. Rendered
+   -leak matrix, measured end to end through the shipped CLI with `BLOODHOUND_PASSWORD='p&ss'` and a
+   file named `run-p&ss-notes.csv`: **plain False, `&` True, `<` True, `'` True, `"` True** — the
+   wire carried `run-p&amp;ss-notes.csv` and Chrome rendered the credential. It leaked in the very
+   row whose purpose is to withhold it (`name holds a credential - open it on disk`).
+2. **`log_message()` redacted the STILL-PERCENT-ENCODED path** (credential leak) while `_resolve()`
+   two methods away already computed `urllib.parse.unquote(split.path)`. Measured on the shipped CLI
+   with `BLOODHOUND_PASSWORD='Summer 2026'`, the operator's terminal read
+   `serve: GET /Summer%202026 404` — **one `unquote()` from cleartext**. Five of five realistic
+   passwords leaked: `/Summer%202026`, `/Summer%202026%21`, `/P%40ssw0rd`, `/a%26b`, `/Sommer%C3%BC`.
+   The line now decodes first, redacts second and runs `utils.formatting.display_text` **last** —
+   decoding is what makes the path hostile (`%1B%5B2J` is inert encoded and clears the screen once it
+   is not), and `display_text` deletes/respells characters, so running it before `redact()` would
+   have recreated this very bug.
+3. **M17 — `_index_page`'s directory path**, the one the author got right, had nothing holding it:
+   every pin on that line used a plain password, so reverting `redact()` out of it failed no test.
+
+### The structural control — enumeration is not a control
+
+A hand-enumerated fix list is what this project has already been bitten by (the terminal-scrub pass
+declared its site list complete and an AST sweep then found 2 of 8 missing). So the rule is read out
+of the source: `tests/test_serve.py` sweeps `utils/serve.py` in two halves that meet in the middle —
+**escape AFTER redact** (every `html.escape`/`quote`/`quote_plus`/`quote_from_bytes`/`urlencode` call
+must have `redact` inside its first argument) and **decode BEFORE redact** (every `redact()` call fed
+`self.path`/`self.requestline`, followed through local bindings, must have an `unquote` between the
+read and the redact). Held at an **EXACT 5 escape sites and 1 decode site**, spelled as the calls
+themselves, never a floor.
+
+Its blind spots, stated so a green run is not read as more than it is: it reads **one file**; it
+does not follow a `redact` that reaches an escaper through a local (the direct spelling is the only
+one this module uses, and a refactor is reported rather than passed); it cannot see a **deletion**
+(dropping `html.escape` altogether leaves no call to complain about — the exact-count anchor and the
+two markup pins are what fail then); and it knows only the transformations named in `_ESCAPERS` /
+`_DECODERS`, so a fifth encoder is invisible until it is added there.
+
+### The header contract (fixed)
+
+An **HTTP/0.9 SIMPLE REQUEST** — `GET /bh.md?t=<token>\r\nHost: …\r\n\r\n`, no version token, stdlib
+still parsing the headers — returned the full **102,695-byte** redacted body with **no status line
+and none of** `Content-Type`, `X-Content-Type-Options`, `Referrer-Policy`, `Cache-Control`,
+`Content-Security-Policy` or `Server`. `BaseHTTPRequestHandler.end_headers()` and
+`send_response_only()` both skip the header buffer when `request_version == 'HTTP/0.9'`, so this
+module's `end_headers()` seam — the one place every constant header is added — was never reached.
+`HTTP/9.9` landed the same way, because stdlib assigns its own `default_request_version` and only
+*then* decides the version is one it will not serve, so even its own 505 came back bare. Not
+browser-reachable and still token-gated, so no extra data was exposed; a body with no CSP and no
+`nosniff` is simply not the contract this listener claims. Closed with **three** changes, each
+independently necessary and each independently pinned:
+
+1. `default_request_version = "HTTP/0.0"`. Its reach is **narrower than it looks**, and an earlier
+   revision of this section overstated it: this attribute governs ONLY the request lines for which
+   stdlib never records a version of its own — the no-token simple request, and the shapes stdlib
+   refuses before assigning (`HTTP/2.0`, `HTTP/9.9`, and the malformed `HTTP/`, `HTTP`, garbage).
+   For those, naming a version that is in no branch of stdlib's parser is what keeps the header
+   writers live.
+2. A `parse_request()` override that answers **505** for any version outside `{HTTP/1.0, HTTP/1.1}`.
+3. `self.request_version = _UNVERSIONED` **inside that override, before the `send_error` call.**
+   Without it the header writers ARE still silenced for one shape: a request line carrying the
+   **literal token `HTTP/0.9`**. Change 1 cannot reach it, because stdlib's parser accepts that token
+   and assigns it itself, so the handler's default is never consulted — and the assigned value is
+   the exact string that makes `send_response_only`, `send_header` and `end_headers` write nothing,
+   so even the 505 refusal came back bare. Measured before change 3: **118 bytes, no status line, 0
+   of the 5 constant headers**, identically with an LF-only terminator, with no `Host`, with a bad
+   `Host`, with a wrong token, on an unknown path, on `POST`, and on the index route. No exposure —
+   a valid token and a valid path never returned a bare report body, and the error page carries no
+   client-controlled bytes — a contract miss, not a leak.
+
+Swept over a real socket after the fix, 11 version shapes, every one either served correctly or
+refused with all 5 constant headers plus `Content-Type` and `Server`: no token / `HTTP/0.9` /
+`HTTP/1.2` / `HTTP/2.0` / `HTTP/9.9` and a trailing-space empty token all **505**; `HTTP/` / `HTTP` /
+a garbage token **400** (stdlib's own bad-version branch); `HTTP/1.0` and `HTTP/1.1` **200**. A
+trailing-space "empty token" is not a distinct shape — `requestline.split()` drops it, so it arrives
+as the two-word no-version request line.
+
+### RECORD — `redact()` does not survive an ENCODING (inherited, deliberately NOT fixed)
+
+Re-derived independently this wave, with a never-registered CONTROL planted in every encoding at
+every site first so that "not found" is provably a masking result and not a blind probe. One
+credential (`Gauntlet F5&Secret! 2026`), six spellings, four report files, read back **over a real
+socket**:
+
+| encoding | SECRET served | CONTROL served |
+| --- | --- | --- |
+| raw | 0/4 | yes |
+| JSON | 0/4 | yes |
+| URL-quoted | **4/4** | yes |
+| base64 | **4/4** | yes |
+| HTML-entity (`&#71;&#97;…`) | **4/4** | yes |
+| HTML-escaped | **4/4** | yes |
+
+(The JSON spelling of an ASCII credential *is* the raw one, which is why it masks.) `served ==
+redact(on-disk)` held **exactly** for every file, so this is a property of `utils/redaction`, not of
+`--serve`: the listener redacts every byte it emits and `redact()` simply cannot see an encoded
+credential. **Not fixed here.** Making `redact()` encoding-aware is a cross-cutting change to the
+defence every wave depends on — the project has already paid once for a normalisation that deleted
+15,312 detections — and it is not `--serve`'s business. The README claim was reworded from "Every
+served byte is redacted" (true of bytes, optimistic about outcomes) to name the literal-substring
+guarantee and this gap beside it.
+
+### RECORD — two residuals left open, both measured (do not regress, do not read as closed)
+
+**1. The access log removes exactly ONE encoding layer.** Inherited from the same
+`redact()`-is-a-substring-replace property recorded above as F5, and the reason `log_message` decodes
+before it redacts. A client that **DOUBLE** percent-encodes the credential defeats that single
+`unquote()`: what the operator sees is the singly-encoded form, one more `unquote()` from cleartext.
+Measured over a real socket with 8 registered credentials, comparing the singly- and doubly-encoded
+request for each:
+
+| credential | singly-encoded request | doubly-encoded request |
+| --- | --- | --- |
+| `Summer 2026` | `serve: GET /*** 404` | `serve: GET /Summer%202026 404` |
+| `Summer 2026!` | `serve: GET /*** 404` | `serve: GET /Summer%202026%21 404` |
+| `P@ssw0rd` | `serve: GET /*** 404` | `serve: GET /P%40ssw0rd 404` |
+| `a&b-42` | `serve: GET /*** 404` | `serve: GET /a%26b-42 404` |
+| `Sommerü` | `serve: GET /*** 404` | `serve: GET /Sommer%C3%BC 404` |
+| `pa/ss word` | `serve: GET /*** 404` | `serve: GET /pa%2Fss%20word 404` |
+| `pw#1 x` | `serve: GET /*** 404` | `serve: GET /pw%231%20x 404` |
+| `Passw0rd42` | `serve: GET /*** 404` | `serve: GET /*** 404` |
+
+**7 of 8 leaked**; the eighth is the credential of ordinary characters, whose encoded spelling IS its
+raw one, which is exactly why every plain-password pin stayed green over the original defect. `N`
+encoding layers would need `N` `unquote()` calls, and unquoting to a fixed point is its own hazard
+(it makes a literal `%25` in a path indistinguishable from an encoding). **Not browser-reachable:**
+the requester must already know the credential in order to encode it, and `_link` never emits an
+`href` for a name that holds one. Left open deliberately — it is the F5 property, not a `--serve`
+defect — and recorded so a future wave does not rediscover it as new.
+
+**2. The redaction ORDER in `log_message` is held only by a recorded-spelling anchor.** The line is
+`display_text(redact(...))`, and the order is load-bearing in BOTH directions: `redact` first
+because `display_text` deletes and respells characters, so the substring `redact` searches for would
+no longer exist. Measured by swapping to `redact(display_text(...))` — a REAL leak, near-cleartext on
+the operator's terminal:
+
+| credential shape | access-log line after the swap |
+| --- | --- |
+| zero-width space | `serve: GET /pw<U+200B>abc 404` |
+| embedded `ESC` | `serve: GET /pwabc 404` |
+| embedded newline | `serve: GET /pw abc 404` |
+| embedded CR | `serve: GET /pw abc 404` |
+| BiDi override | `serve: GET /pw<U+202E>abc 404` |
+| soft hyphen | `serve: GET /pw<U+00AD>abc 404` |
+| plain (control) | `serve: GET /*** 404` — masked |
+
+**6 of 7 leaked.** Run against the whole module, that swap fails **exactly one** test —
+`test_the_set_of_redaction_ordered_call_sites_is_exactly_the_recorded_one`, `1 failed, 122 passed` —
+and it fails it as a *spelling* change, not as a leak. That is the gap: the AST sweep guards
+`html.escape`-class escapers and the `unquote` decode, and `display_text` is in neither `_ESCAPERS`
+nor `_DECODERS`, so the class guard only half-covers this call. A benign refactor trips the same
+anchor, and the natural repair is to update the recorded list — which would silently accept the
+defect. **The missing piece is a BEHAVIOUR pin on the order**: register a credential carrying a
+character `display_text` respells, request it, and assert the log line is masked. Recorded rather
+than written here so the next wave adds it deliberately.

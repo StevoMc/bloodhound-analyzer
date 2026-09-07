@@ -399,6 +399,7 @@ _BHQC_LOGGERS = (
     "queries.stats",
     "utils.neo4j",
     "utils.row_processor",
+    "utils.serve",
 )
 _THIRD_PARTY_ROOTS = ("neo4j",)
 
