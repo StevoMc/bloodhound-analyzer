@@ -23,7 +23,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from queries._registry import all_queries
 from utils.findings import (
     BASELINE_ESCALATED,
     BASELINE_NEW,
@@ -253,6 +252,14 @@ class SarifReporter(Reporter):
                     },
                 }
             )
+
+        # Imported HERE, not at module scope. ``queries._registry`` pulls in the
+        # whole ``queries`` package, whose modules import ``utils.formatting`` —
+        # so an eager import made ``utils.reporters`` unimportable from
+        # ``utils.formatting``, which is where R-C's terminal scrubber has to
+        # reuse ``base.strip_ansi`` from. Nothing else in ``utils.reporters``
+        # reaches into ``queries`` at all.
+        from queries._registry import all_queries
 
         for name, cls in all_queries().items():
             # ``title`` is a class attribute of this repository's own code (or a

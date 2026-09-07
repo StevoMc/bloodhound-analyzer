@@ -86,6 +86,7 @@ from utils.chains import HOPS, MAX_PATH_LENGTH
 from utils.colors import C
 from utils.formatting import (
     admincount_owned_flags,
+    display_text,
     flag_is_set,
     format_flags,
     print_relationship_row,
@@ -527,9 +528,9 @@ class ADCSEscalationQuery(_ADCSQuery):
         # (see the note above), so it has to reach for ``tier_prefix`` itself.
         print(
             f"{C.RED}{tier_prefix(self.SEVERITY)} {self.LABEL}{C.RESET}"
-            f" : {C.GREEN}{g_name}{C.RESET}{format_flags(source_flags)}"
-            f" --> {C.PURPLE}{techniques}{C.RESET} -->"
-            f" {C.GREEN}{targets}{C.RESET}{format_flags(target_flags or None)}"
+            f" : {C.GREEN}{display_text(g_name)}{C.RESET}{format_flags(source_flags)}"
+            f" --> {C.PURPLE}{display_text(techniques)}{C.RESET} -->"
+            f" {C.GREEN}{display_text(targets)}{C.RESET}{format_flags(target_flags or None)}"
         )
 
 

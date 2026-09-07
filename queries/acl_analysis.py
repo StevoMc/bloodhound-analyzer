@@ -47,6 +47,7 @@ from queries.constants import (
 from utils.colors import C
 from utils.formatting import (
     admincount_owned_flags,
+    display_text,
     flag_is_set,
     format_flags,
     tier_prefix,
@@ -231,17 +232,26 @@ def _print_edge(
 ) -> None:
     """Print one ``<label> : <source> --> <relation> --> <target>`` line.
 
-    Byte-for-byte the line :func:`utils.formatting.print_relationship_row`
-    renders, but without its auto-capture: both findings below are built
+    The line :func:`utils.formatting.print_relationship_row` renders with its
+    default ``-->`` arrow, minus the auto-capture: both findings below are built
     *after* ``process_rows`` has returned, and that helper's capture always
     passes ``increment=False`` on the assumption a row handler is tallying the
     count. ``queries.adcs._emit_principal`` splits the two for the same reason.
+
+    It said "byte-for-byte", and that claim is what let this copy drift: the
+    helper gained ``display_text`` on all four fields in the terminal-scrubbing
+    pass and this one did not, so a principal named ESC ``[2J`` still cleared
+    the screen through the heaviest query in the run. The three AD-derived
+    fields are scrubbed here now, and the docstring no longer promises a parity
+    nothing checks — ``label`` is the caller's own literal, and
+    ``tests/test_project_gates.py``'s ``display_text`` sweep is what holds the
+    three of them.
     """
     prefix = f"{label_color}{label}{C.RESET}" if label_color else label
     print(
-        f"{prefix} : {C.GREEN}{source}{C.RESET}{format_flags(source_flags)}"
-        f" --> {C.PURPLE}{relation}{C.RESET} -->"
-        f" {C.GREEN}{target}{C.RESET}{format_flags(target_flags)}"
+        f"{prefix} : {C.GREEN}{display_text(source)}{C.RESET}{format_flags(source_flags)}"
+        f" --> {C.PURPLE}{display_text(relation)}{C.RESET} -->"
+        f" {C.GREEN}{display_text(target)}{C.RESET}{format_flags(target_flags)}"
     )
 
 

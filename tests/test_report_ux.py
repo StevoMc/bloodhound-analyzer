@@ -35,6 +35,7 @@ from utils.findings import Finding, QuerySummaryRow, ReportContext, ReportSummar
 from utils.graph import project
 from utils.principals import roll_up
 from utils.reporters import HtmlReporter, JsonReporter, MarkdownReporter, TxtReporter
+from utils.reporters.base import strip_ansi
 from utils.risk import RiskScore, score
 from utils.terminal_summary import print_summary
 
@@ -700,3 +701,78 @@ def test_the_graph_frame_is_the_only_svg_element_in_the_report(
 
     assert text.count("<svg") == 1
     assert "<svg id='graph-svg'" in text
+
+
+# ---------------------------------------------------------------------------
+# R2 — the roll-up and the totals line no longer contradict each other
+# ---------------------------------------------------------------------------
+
+
+def _mixed_severity_report() -> ReportSummary:
+    """One query recording four tiers, the shape ``acl_analysis`` takes live.
+
+    Its headline severity is ``critical`` — the most severe tier any of its rows
+    reached — while 1 of its 8 findings is critical and 4 are informational.
+    """
+    return ReportSummary(
+        critical_total=1,
+        info_total=4,
+        high_total=2,
+        medium_total=1,
+        queries=(
+            QuerySummaryRow("acl_analysis", "critical", 8, critical=1, high=2, medium=1, info=4),
+        ),
+        findings=(),
+    )
+
+
+def test_the_roll_up_rows_add_up_to_the_totals_line_beneath_them(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R2: the per-query rows were bucketed by the QUERY's headline severity
+    while the totals four lines below used each FINDING's severity, so one
+    screen carried two different answers.
+
+    Measured on a 289-finding run against the reference database: per-query
+    31/90/55/83/30 against totals 30/82/24/113/40 — five mismatched tiers. A
+    408-finding heavy run led with ``CRITICAL acl_analysis 119 finding(s)``
+    when 1 of those 119 was critical and 63 were informational.
+    """
+    print_summary(
+        _mixed_severity_report(),
+        min_severity="info",
+        attempted=1,
+        domain_filter_state="unfiltered",
+        domain_filter="",
+    )
+    # ANSI-stripped, because the tier label and the totals both carry colour.
+    out = strip_ansi(capsys.readouterr().out)
+
+    rows = re.findall(r"^  (CRITICAL|HIGH|MEDIUM|LOW|INFO)\s+(\S+)\s+(\d+) finding", out, re.M)
+    per_tier = {tier: int(n) for tier, _, n in rows}
+    assert per_tier == {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 1, "INFO": 4}
+    # The one query appears once per tier it actually recorded in — never once,
+    # with its whole count, under a tier most of its findings are not in.
+    assert [q for _, q, _ in rows] == ["acl_analysis"] * 4
+    assert "  Total: 1 critical, 2 high, 1 medium, 4 informational" in out
+
+
+def test_min_severity_hides_exactly_the_findings_it_names(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--min-severity stays display-only, and its hidden count is now the count
+    of findings actually withheld rather than of whole queries. The totals line
+    is unmoved: a display filter can never turn a dirty run green."""
+    print_summary(
+        _mixed_severity_report(),
+        min_severity="high",
+        attempted=1,
+        domain_filter_state="unfiltered",
+        domain_filter="",
+    )
+    out = strip_ansi(capsys.readouterr().out)
+
+    assert "INFO" not in out
+    assert "MEDIUM" not in out
+    assert "5 finding(s) below --min-severity high hidden" in out
+    assert "  Total: 1 critical, 2 high, 1 medium, 4 informational" in out

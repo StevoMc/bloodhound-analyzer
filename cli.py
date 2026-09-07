@@ -137,6 +137,23 @@ def _bolt_url(value: str) -> str:
         raise argparse.ArgumentTypeError(
             f"scheme must be one of: {', '.join(_BOLT_SCHEMES)}",
         )
+    if has_ambiguous_userinfo(value):
+        # "bolt://neo4j:2024/Summer!@dc01:7687" and "bolt://dc01:7687/path@x"
+        # are one string shape: an embedded password containing "/" and a
+        # credential-free path containing "@". Reading it either way has to
+        # guess, and every guess so far either published the password or
+        # destroyed the host and port. The message names no part of the value.
+        #
+        # FIRST, above the port check. Both orderings refuse the URL, so this
+        # changes only the wording — but on a credential-bearing URL the port
+        # check went first and answered "port must be an integer between 0 and
+        # 65535" about a string whose port was never the problem, sending the
+        # operator to fix a number instead of to percent-encode the password.
+        # This check echoes nothing: it is a pure test of the string's shape.
+        raise argparse.ArgumentTypeError(
+            "'@' after the host is ambiguous; percent-encode an embedded "
+            "password (use %2F for '/') or pass it with -p/--password-stdin",
+        )
     try:
         # SplitResult.port raises on a non-numeric or out-of-range port. Fail here,
         # at parse time, rather than after a full analysis run has been completed.
@@ -147,16 +164,6 @@ def _bolt_url(value: str) -> str:
         raise argparse.ArgumentTypeError(
             "port must be an integer between 0 and 65535",
         ) from e
-    if has_ambiguous_userinfo(value):
-        # "bolt://neo4j:2024/Summer!@dc01:7687" and "bolt://dc01:7687/path@x"
-        # are one string shape: an embedded password containing "/" and a
-        # credential-free path containing "@". Reading it either way has to
-        # guess, and every guess so far either published the password or
-        # destroyed the host and port. The message names no part of the value.
-        raise argparse.ArgumentTypeError(
-            "'@' after the host is ambiguous; percent-encode an embedded "
-            "password (use %2F for '/') or pass it with -p/--password-stdin",
-        )
     return value
 
 
@@ -571,6 +578,11 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
     behav.add_argument(
         "-v",
         "--debug",
+        # The conventional spelling, measured as ``exit 64: unrecognized
+        # arguments: --verbose``. An alias on the SAME action, not a second
+        # flag: ``args.debug`` keeps its dest, its config key and its every
+        # consumer, and --help shows the two spellings on one line.
+        "--verbose",
         action="store_true",
         help="verbose diagnostics on stderr (DEBUG log level)",
     )
@@ -583,6 +595,11 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
             "colorize output: auto (default, only when stdout is a TTY) | "
             "always | never (NO_COLOR env always wins over this)"
         ),
+    )
+    behav.add_argument(
+        "--no-color",
+        action="store_true",
+        help="disable colour; the same as --color never (NO_COLOR env still wins)",
     )
     behav.add_argument(
         "--log-file",
@@ -658,6 +675,15 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
             "(default: info = show all); the live per-query finding lines "
             "printed during the scan are not filtered. Display only: on-disk "
             "reports and --fail-on always see every finding."
+        ),
+    )
+    behav.add_argument(
+        "--json",
+        action="store_true",
+        help=(
+            "write the whole report as JSON on stdout and nothing else "
+            "(implies --quiet). The documented spelling of the deprecated "
+            "--format json; -r/--report json writes the same payload to a file"
         ),
     )
     # Hidden legacy flag — kept for backward compatibility, deprecated.
@@ -813,6 +839,46 @@ def _reject_reports_on_terminal_actions(
         parser.error("--export writes to stdout, not to a report. Drop -r/-o/-oA")
 
 
+#: The six top-level actions, each with the spelling a refusal must quote.
+#: The ``Actions`` group's own description has called them mutually exclusive
+#: since it was written; nothing enforced it.
+_ACTIONS: tuple[tuple[str, str], ...] = (
+    ("list_domains", "-l/--list-domains"),
+    ("list_queries", "--list-queries"),
+    ("show_config", "--show-config"),
+    ("diff", "--diff"),
+    ("tui", "--tui"),
+    ("export", "--export"),
+)
+
+
+def _reject_multiple_actions(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Refuse two top-level actions at once, as the ``Actions`` group promises.
+
+    Measured: ``--list-queries --show-config`` ran the listing and dropped the
+    config silently, and ``--tui R --diff A B`` ran whichever ``_offline_runner``
+    reached first. An operator who typed both wanted both; getting one with no
+    word about the other is the silent no-op this parser refuses everywhere else.
+
+    NOT ``add_mutually_exclusive_group``: argparse renders such a group as its
+    own untitled block, which would dissolve the titled ``Actions`` section of
+    --help and the description that explains what an action is. Written as a
+    guard for the same reason — and in the same shape — as
+    :func:`_reject_reports_on_terminal_actions`.
+
+    Only a TYPED action counts, via :func:`_was_typed`: a value that reached the
+    namespace from anywhere but the command line was not a choice the operator
+    made, and refusing it would be this parser blaming a file for a flag.
+    """
+    chosen = [
+        spelling
+        for dest, spelling in _ACTIONS
+        if getattr(args, dest, None) not in (None, False) and _was_typed(args, dest)
+    ]
+    if len(chosen) > 1:
+        parser.error(f"{chosen[0]} and {chosen[1]} are alternative actions; run one at a time")
+
+
 def _validate_export_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Refuse an unknown ``--export`` KIND, and the flags it would ignore.
 
@@ -889,9 +955,15 @@ def _validate_plugin_flags(args: argparse.Namespace, parser: argparse.ArgumentPa
 
 def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Apply cross-argument validation and normalise the namespace."""
+    _reject_multiple_actions(args, parser)
     _reject_reports_on_terminal_actions(args, parser)
     _validate_gate_flags(args, parser)
     _validate_plugin_flags(args, parser)
+
+    # --no-color is the conventional spelling of --color never, and it wins:
+    # a kill switch that loses to the flag it is a shorthand for is not one.
+    if args.no_color:
+        args.color = "never"
 
     # --no-limit collapses --limit to None for downstream consumers.
     if args.no_limit:
@@ -902,6 +974,16 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     if args.domain is None:
         args.domain = ""
 
+    if args.output_dir == "-":
+        # "-" means stdout to every tool an operator has ever used, and -o took
+        # it as a directory NAME: it created ./- in the working directory,
+        # wrote six report files into it, and said nothing. Refused rather than
+        # implemented, because six files have no single stdout to go to.
+        parser.error(
+            "-o - is not stdout: -o names a DIRECTORY, and '-' would be created "
+            "as one. For a report on stdout use --json; otherwise name a directory"
+        )
+
     args.output_basename = None
     if args.output_all is not None:
         _apply_output_all(args, parser)
@@ -910,12 +992,27 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     else:
         args.report = []
 
-    # Surface the deprecation only when the user asked for legacy stdout JSON.
-    if args.format == "json":
+    if args.json:
+        # The documented spelling. Same payload, same implied --quiet, no
+        # notice: it is not the deprecated flag.
+        args.format = "json"
+    elif args.format == "json":
+        # Surface the deprecation only when the user asked for legacy stdout
+        # JSON *by the deprecated name*. The DeprecationWarning is kept for
+        # library callers and for ``-W error``, but it is INVISIBLE under
+        # Python's default filters, so the operator who typed the flag was the
+        # one person never told: measured at 265,661 bytes of JSON on stdout
+        # with not a word anywhere. Printed to stderr, never stdout — stdout is
+        # the payload, and a notice on it is a parse error in the consumer.
         warnings.warn(
-            "--format json is deprecated; use '--report json --quiet' instead.",
+            "--format json is deprecated; use --json instead.",
             DeprecationWarning,
             stacklevel=2,
+        )
+        print(
+            "[!] --format json is deprecated and will be removed; --json is the "
+            "same output, and -r/--report json writes it to a file.",
+            file=sys.stderr,
         )
 
 

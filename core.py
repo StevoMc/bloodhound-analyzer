@@ -26,7 +26,7 @@ from utils.findings import (
     ReportSummary,
     RunMeta,
 )
-from utils.formatting import print_title, reset_active_query, set_active_query
+from utils.formatting import display_text, print_title, reset_active_query, set_active_query
 from utils.neo4j import Neo4jAuthError, Neo4jConnection, Neo4jConnectionError
 from utils.redaction import describe_exception, redact
 from utils.terminal_summary import print_scope_banner
@@ -527,7 +527,7 @@ class BloodHoundAnalyzer:
                 note = "  (no collected users/computers)"
             else:
                 note = "  (no collected objects)"
-            print(f"[+] Domain name: {C.GREEN}{domain_name}{C.RESET}{note}")
+            print(f"[+] Domain name: {C.GREEN}{display_text(domain_name)}{C.RESET}{note}")
         return True
 
     # ------------------------------------------------------------------

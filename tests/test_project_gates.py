@@ -359,11 +359,403 @@ def test_no_query_hardcodes_a_tier_word_on_a_finding_line():
 
 def test_the_shared_renderer_builds_the_tier_word_from_the_recorded_severity():
     """``utils/formatting.py`` is inside the sweep's blind spot (it is not a
-    query), and it is where the defect lived. Pinned separately."""
+    query), and it is where the defect lived. Pinned separately.
+
+    The finding text is wrapped in ``display_text`` (R-C: the terminal was the
+    one artefact channel with no escape scrubber, so an AD object name could
+    clear the screen and forge a line under it). The tier word is not, and must
+    not be: ``tier_prefix`` renders one of bhqc's own five literals, and putting
+    a scrubber on it would say the tool does not trust its own vocabulary.
+    """
     source = (_ROOT / "utils" / "formatting.py").read_text(encoding="utf-8")
     code = [ln for ln in source.splitlines() if not ln.lstrip().startswith("#")]
     printed = [ln for ln in code if "parts = [" in ln]
-    assert printed == ['    parts = [f"{tier_prefix(severity)} - {finding}"]'], printed
+    assert printed == ['    parts = [f"{tier_prefix(severity)} - {display_text(finding)}"]'], (
+        printed
+    )
+
+
+# ---------------------------------------------------------------------------
+# No AD-derived field reaches the terminal unscrubbed (wave R-C)
+# ---------------------------------------------------------------------------
+
+# The identifiers that carry AD-derived text onto a printed line. Curated by
+# NAME, the way ``_FLAG_ATTRS`` above is: a parser cannot see that ``row[2]``
+# came off a driver Record, so the sweep keys on the vocabulary these renderers
+# actually use. That is also its limit — see the docstrings below.
+#
+# ``label`` is deliberately absent. In four of its five printed positions it is
+# bhqc's own status or tier word (``status_label`` / ``tier_prefix``), which
+# must NOT be scrubbed for the same reason the five tier literals must not be;
+# including it would have cost four by-name exemptions for one real site. The
+# fifth — ``print_relationship_row``'s caller-supplied ``label`` — is held by
+# the exact-set anchor below instead of by the offender scan.
+_AD_TEXT_FIELDS = frozenset(
+    {
+        "domain",
+        "domain_name",
+        "finding",
+        "g_name",
+        "kind",
+        "m_name",
+        "message",
+        "n_name",
+        "name",
+        "obj_type",
+        "operatingsystem",
+        "rel",
+        "relation",
+        "source",
+        "status",
+        "target",
+        "targets",
+        "techniques",
+        "title",
+    }
+)
+
+# The one printed ``name`` in the tree that is not AD text: ``core.list_queries``
+# prints the registered query slugs, bhqc's own registry, and scrubbing those
+# would say the tool does not trust its own vocabulary. A future offender argues
+# its case here BY NAME, the way ``_TIER_CHROME_EXEMPT`` does, so a human
+# reviews the site rather than a regex quietly widening.
+_AD_FIELD_EXEMPT = frozenset({"core.py:list_queries:name"})
+
+# Every AD field the terminal-scrubbing pass leaves scrubbed, as
+# ``<module>:<function>:<field>``. An EXACT set, never a floor: a floor absorbs
+# a silent deletion, and a deletion is exactly what the offender scan below
+# cannot see — reverting ``display_text(name)`` to ``name`` inside a function
+# that also binds ``name`` from a row leaves nothing for a by-name scan to
+# report, and only the missing entry here fails.
+_SCRUBBED_TERMINAL_FIELDS = (
+    "core.py:list_domains:domain_name",
+    "queries/acl_analysis.py:_print_edge:relation",
+    "queries/acl_analysis.py:_print_edge:source",
+    "queries/acl_analysis.py:_print_edge:target",
+    "queries/adcs.py:_emit_principal:g_name",
+    "queries/adcs.py:_emit_principal:targets",
+    "queries/adcs.py:_emit_principal:techniques",
+    "queries/rbcd.py:_emit_can_configure:relation",
+    "queries/rbcd.py:_render_abuse:m_name",
+    "queries/rbcd.py:_render_abuse:n_name",
+    "queries/unconstrained_delegation.py:_render_computer:name",
+    "queries/unconstrained_delegation.py:_render_computer:operatingsystem",
+    "utils/formatting.py:print_critical:finding",
+    "utils/formatting.py:print_critical:source",
+    "utils/formatting.py:print_critical:target",
+    "utils/formatting.py:print_finding:name",
+    "utils/formatting.py:print_finding:obj_type",
+    "utils/formatting.py:print_finding:status",
+    "utils/formatting.py:print_no_findings:message",
+    "utils/formatting.py:print_relationship_row:rel",
+    "utils/formatting.py:print_relationship_row:source",
+    "utils/formatting.py:print_relationship_row:target",
+    "utils/formatting.py:print_status_row:kind",
+    "utils/formatting.py:print_status_row:name",
+    "utils/formatting.py:print_title:title",
+)
+
+_FUNC_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _terminal_sources() -> list[Path]:
+    """Every module that can write to the operator's screen."""
+    return [
+        _ROOT / "core.py",
+        *sorted((_ROOT / "queries").rglob("*.py")),
+        *sorted((_ROOT / "utils").rglob("*.py")),
+    ]
+
+
+def _own_nodes(scope: ast.AST) -> list[ast.AST]:
+    """Every node lexically in ``scope`` but not inside a function nested in it.
+
+    So a print is attributed to the helper that holds it and read against that
+    helper's own locals — and read once, not again as part of the module.
+    """
+    out: list[ast.AST] = []
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        node = stack.pop()
+        out.append(node)
+        if not isinstance(node, _FUNC_NODES):
+            stack.extend(ast.iter_child_nodes(node))
+    return out
+
+
+def _rendered_names(expr: ast.AST) -> list[tuple[ast.Name, bool]]:
+    """Every name in ``expr`` that becomes TEXT, and whether it is scrubbed.
+
+    Two positions count: inside an f-string replacement field, and inside a
+    ``display_text(...)`` call. A name read as a CONDITION does not — without
+    that, ``print_finding``'s ``… if status else …`` reads as an unscrubbed
+    field while the very same line scrubs it, and so does the ``kind`` of a
+    comprehension in ``queries/stats.py``.
+    """
+    scrubbed: dict[int, ast.Name] = {}
+    for call in ast.walk(expr):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+            if call.func.id != "display_text":
+                continue
+            for name in ast.walk(call):
+                if isinstance(name, ast.Name) and name is not call.func:
+                    scrubbed[id(name)] = name
+    bare: dict[int, ast.Name] = {}
+    for node in ast.walk(expr):
+        if isinstance(node, ast.FormattedValue):
+            for name in ast.walk(node.value):
+                if isinstance(name, ast.Name) and id(name) not in scrubbed:
+                    bare[id(name)] = name
+    return [(n, True) for n in scrubbed.values()] + [(n, False) for n in bare.values()]
+
+
+def _local_bindings(nodes: list[ast.AST]) -> dict[str, list[ast.expr]]:
+    """Each local name in one scope, mapped to every expression bound to it.
+
+    Plain, tuple-to-tuple and annotated assignment, plus ``list.append`` /
+    ``extend``: ``print_critical`` appends its pieces to ``parts`` and prints
+    the join, so without the append there is no path from that print back to
+    the three fields it scrubs. Following these is the whole point — the
+    builder's own enumeration missed ``operatingsystem`` precisely because it
+    reaches the line through the local ``os_chunk``, not through the print.
+    """
+    bound: dict[str, list[ast.expr]] = {}
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bound.setdefault(target.id, []).append(node.value)
+                elif (
+                    isinstance(target, ast.Tuple)
+                    and isinstance(node.value, ast.Tuple)
+                    and len(target.elts) == len(node.value.elts)
+                ):
+                    for element, value in zip(target.elts, node.value.elts, strict=True):
+                        if isinstance(element, ast.Name):
+                            bound.setdefault(element.id, []).append(value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+            bound.setdefault(node.target.id, []).append(node.value)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"append", "extend"}
+            and isinstance(node.func.value, ast.Name)
+            and node.args
+        ):
+            bound.setdefault(node.func.value.id, []).append(node.args[-1])
+    return bound
+
+
+def _is_scrubbing(value: ast.expr, scrubbed: set[str]) -> bool:
+    """Is ``value`` the OUTPUT of ``display_text`` rather than raw field text?"""
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "display_text"
+        for node in ast.walk(value)
+    ) and all(
+        wrapped or name.id not in _AD_TEXT_FIELDS or name.id in scrubbed
+        for name, wrapped in _rendered_names(value)
+    )
+
+
+def _scrubbed_locals(bound: dict[str, list[ast.expr]]) -> set[str]:
+    """Locals whose every binding is already scrubbed.
+
+    ``print_finding`` does ``kind = display_text(obj_type)`` and then prints
+    ``{kind}``; without this the second read looks like a bare field. The rule
+    is deliberately narrow — a binding must actually CALL ``display_text`` —
+    because the loose spelling ("no bare field in the binding") marked
+    ``name, … = row[0], …`` scrubbed and hid the real defect.
+    """
+    scrubbed: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for local, values in bound.items():
+            if local in scrubbed or not all(_is_scrubbing(v, scrubbed) for v in values):
+                continue
+            scrubbed.add(local)
+            changed = True
+    return scrubbed
+
+
+def _ad_fields_on_printed_lines(source: str, label: str) -> tuple[list[str], list[str]]:
+    """``(unscrubbed, scrubbed)`` AD fields reaching a ``print()`` in ``source``.
+
+    Parsed, not grepped, and followed through the scope's own locals. What it
+    CANNOT see, stated so nobody reads a green run as more than it is:
+
+    * **Names it does not know.** A field arriving under an identifier outside
+      ``_AD_TEXT_FIELDS`` is invisible. That is the price of zero false
+      positives on a tree where ``label``, ``suffix``, ``err.message`` and a
+      stat-failure ``reason`` are all unscrubbed on purpose or by record.
+    * **Attribute reads.** ``control.source`` in ``queries/rbcd.py`` and
+      ``err.message`` in ``utils/terminal_summary.py`` are ``x.y``, not names;
+      the first is scrubbed anyway and the second is a recorded gap, but
+      neither is held here.
+    * **Cross-function flow.** Locals are read in the scope that prints. A
+      helper that returned pre-formatted text would pass.
+    * **A deletion.** Removing a scrubbed site removes the offender with it.
+      ``_SCRUBBED_TERMINAL_FIELDS`` is what fails then.
+    """
+    tree = ast.parse(source)
+    scopes: list[tuple[str, ast.AST]] = [("<module>", tree)]
+    scopes += [(n.name, n) for n in ast.walk(tree) if isinstance(n, _FUNC_NODES)]
+    unscrubbed: list[str] = []
+    scrubbed: list[str] = []
+    for scope_name, scope in scopes:
+        nodes = _own_nodes(scope)
+        bound = _local_bindings(nodes)
+        safe = _scrubbed_locals(bound)
+        queue: list[ast.expr] = [
+            arg
+            for node in nodes
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "print"
+            for arg in node.args
+        ]
+        seen: set[int] = set()
+        while queue:
+            expr = queue.pop()
+            if id(expr) in seen:
+                continue
+            seen.add(id(expr))
+            for node in ast.walk(expr):
+                if isinstance(node, ast.Name) and node.id in bound:
+                    queue.extend(bound[node.id])
+            for field, wrapped in _rendered_names(expr):
+                if field.id not in _AD_TEXT_FIELDS:
+                    continue
+                key = f"{label}:{scope_name}:{field.id}"
+                if wrapped:
+                    scrubbed.append(key)
+                elif field.id not in safe and key not in _AD_FIELD_EXEMPT:
+                    unscrubbed.append(f"{label}:{field.lineno} in {scope_name}(): {field.id}")
+    return unscrubbed, sorted(set(scrubbed))
+
+
+def test_the_display_text_sweep_actually_detects():
+    """Assert the construction before trusting its verdict.
+
+    Four properties, each one a way a draft of this sweep was wrong: a bare
+    field on a printed line is reported; the scrubbed spelling is not; a field
+    that reaches the line through a LOCAL is followed — that is exactly how
+    ``operatingsystem`` walked past the builder's own enumeration, inside
+    ``os_chunk`` rather than inside the ``print`` — and a name read only as a
+    CONDITION is not a rendered field.
+    """
+    drifted, _ = _ad_fields_on_printed_lines(
+        "def render(source, target):\n    print(f'[+] {source} --> {target}')\n",
+        "<drifted>",
+    )
+    assert [line.rsplit(": ", 1)[1] for line in drifted] == ["source", "target"]
+
+    clean, held = _ad_fields_on_printed_lines(
+        "def render(source, target):\n"
+        "    print(f'[+] {display_text(source)} --> {display_text(target)}')\n",
+        "<clean>",
+    )
+    assert clean == []
+    assert held == ["<clean>:render:source", "<clean>:render:target"]
+
+    indirect, _ = _ad_fields_on_printed_lines(
+        "def render(row):\n"
+        "    name, operatingsystem = row[0], row[1]\n"
+        "    chunk = f'[{operatingsystem}]'\n"
+        "    print(f'[+] {display_text(name)}{chunk}')\n",
+        "<indirect>",
+    )
+    assert [line.rsplit(": ", 1)[1] for line in indirect] == ["operatingsystem"]
+
+    condition, _ = _ad_fields_on_printed_lines(
+        "def render(status):\n"
+        "    prefix = f'({display_text(status)})' if status else ''\n"
+        "    print(f'[+] {prefix}')\n",
+        "<condition>",
+    )
+    assert condition == []
+
+
+def test_no_printed_line_renders_an_ad_field_without_display_text():
+    """One reading of "is this field safe on a terminal?" across every module
+    that can print.
+
+    The terminal-scrubbing pass wrapped 12 field positions in
+    ``utils/formatting.py`` and 6 hand-built print sites, and its own
+    enumeration MISSED two of the eight: ``queries/acl_analysis.py``'s
+    ``_print_edge`` (the heaviest query's headline row, whose docstring claimed
+    byte-for-byte parity with the helper that had been scrubbed) and
+    ``queries/unconstrained_delegation.py``'s ``_render_computer`` (on the
+    default run). Both leaked a forged ``[!] CRITICAL`` line through ``CR`` and
+    ``ESC[2J``, measured end to end through the driver. Nothing caught it,
+    which is why this exists rather than a longer checklist.
+    """
+    offenders = [
+        line
+        for path in _terminal_sources()
+        for line in _ad_fields_on_printed_lines(
+            path.read_text(encoding="utf-8"), path.relative_to(_ROOT).as_posix()
+        )[0]
+    ]
+    assert offenders == []
+
+
+def test_the_set_of_scrubbed_terminal_fields_is_exactly_the_recorded_one():
+    """The count anchor, spelled as the set so a failure names what moved.
+
+    A floor ("at least N scrubbed") passes a silent deletion, and this project
+    has already been bitten by a floor. Adding a scrubbed field fails here too
+    — deliberately: a new one is a new claim about the terminal, and it should
+    arrive with a human reading this list.
+    """
+    found = sorted(
+        entry
+        for path in _terminal_sources()
+        for entry in _ad_fields_on_printed_lines(
+            path.read_text(encoding="utf-8"), path.relative_to(_ROOT).as_posix()
+        )[1]
+    )
+    assert found == sorted(_SCRUBBED_TERMINAL_FIELDS)
+    assert len(found) == 25
+
+
+def test_the_deliberately_unscrubbed_suffix_has_only_safe_callers():
+    """``print_status_row``'s ``suffix`` is NOT scrubbed, on purpose: its
+    callers colour it themselves and scrubbing the assembled string would take
+    their ``C.PURPLE`` with it. That is a contract nothing enforces, so its
+    callers are checked here by hand rather than assumed.
+
+    Measured, the three that pass a non-empty suffix are safe and for three
+    different reasons: ``dcsync`` wraps the domain in ``display_text``;
+    ``constrained_delegation`` scrubs each delegation target BEFORE the join
+    (after the join, a trailing escape introducer eats the separator and merges
+    two principal names into one); ``domain_admins`` interpolates
+    ``describe_lastlogon``'s output, which is ``NEVER``/``UNKNOWN`` or a
+    computed age — bhqc's own vocabulary, never row text. A FOURTH caller
+    passing arbitrary text — a plugin can — would be unscrubbed, and that gap
+    is recorded in ``.gauntlet/memory/baseline.md`` rather than closed here.
+    """
+    callers = {
+        "dcsync.py": 'suffix = f" --> {C.PURPLE}{display_text(domain_text)}{C.RESET}"',
+        "constrained_delegation.py": 'suffix = f" -> {C.PURPLE}{shown}{C.RESET}"',
+        "domain_admins.py": 'suffix = f" (lastlog {age_str})"',
+    }
+    for name, expected in callers.items():
+        source = (_ROOT / "queries" / name).read_text(encoding="utf-8")
+        assert source.count(expected) == 1, name
+    scrub = (_ROOT / "queries" / "constrained_delegation.py").read_text(encoding="utf-8")
+    assert 'shown = ", ".join(display_text(t) for t in targets)' in scrub
+    formatting = (_ROOT / "utils" / "formatting.py").read_text(encoding="utf-8")
+    assert "{format_flags(flags)}{suffix}" in formatting
+
+    with_suffix = [
+        path.name
+        for path in sorted((_ROOT / "queries").glob("*.py"))
+        if "print_status_row(" in (text := path.read_text(encoding="utf-8")) and "suffix=" in text
+    ]
+    assert with_suffix == sorted(callers)
 
 
 # ---------------------------------------------------------------------------

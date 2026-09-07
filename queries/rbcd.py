@@ -18,7 +18,7 @@ from queries.constants import (
 )
 from utils.chains import MAX_PATH_LENGTH
 from utils.colors import C
-from utils.formatting import capture_finding, flag_is_set, format_flags
+from utils.formatting import capture_finding, display_text, flag_is_set, format_flags
 
 _PRIV_GROUP_CLAUSE = f"({_is_tier0('g1')}) OR " + " OR ".join(
     f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE
@@ -228,8 +228,8 @@ class RBCDQuery(BaseQuery):
         src_flags = format_flags(["OWNED"] if flag_is_set(m_owned) else None)
         tgt_flags = format_flags(["OWNED"] if flag_is_set(n_owned) else None)
         print(
-            f"[+] RBCD : from {C.GREEN}{m_name}{C.RESET}{src_flags}"
-            f" to {C.GREEN}{n_name}{C.RESET}{tgt_flags}"
+            f"[+] RBCD : from {C.GREEN}{display_text(m_name)}{C.RESET}{src_flags}"
+            f" to {C.GREEN}{display_text(n_name)}{C.RESET}{tgt_flags}"
         )
         # Single source of truth: the custom on-screen line above and the sink
         # entry are no longer two independent describe-the-finding calls — the
@@ -305,6 +305,7 @@ class RBCDQuery(BaseQuery):
             extra=extra,
         )
         print(
-            f"[+] Can configure RBCD: {C.GREEN}{control.source}{C.RESET}{src_flags}"
-            f" -[{relation}]-> {C.GREEN}{control.target}{C.RESET}{tgt_flags}"
+            f"[+] Can configure RBCD: {C.GREEN}{display_text(control.source)}{C.RESET}{src_flags}"
+            f" -[{display_text(relation)}]-> "
+            f"{C.GREEN}{display_text(control.target)}{C.RESET}{tgt_flags}"
         )

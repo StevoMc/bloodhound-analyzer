@@ -110,3 +110,58 @@ def test_resolve_output_dir_rejects_a_symlinked_parent_component(tmp_path: Path)
     with pytest.raises(OutputDirError, match="symlink"):
         resolve_output_dir(str(link / "sub"))
     assert not (real / "sub").exists()
+
+
+def test_an_uncreatable_output_dir_is_an_output_dir_error_not_a_traceback(tmp_path: Path):
+    """R4: every other refusal in ``resolve_output_dir`` is an
+    ``OutputDirError`` and ``main._resolve_report_dir`` catches only that — so a
+    ``mkdir`` that failed (a read-only parent, a full filesystem, a path
+    component that is a file) left here as a raw ``OSError``, reached ``main()``'s
+    generic handler, and told the operator "An unexpected error occurred. Run
+    with --debug for details." about a condition this function knows exactly.
+    """
+    from utils.reporters.writer import OutputDirError, resolve_output_dir
+
+    blocker = tmp_path / "afile"
+    blocker.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(OutputDirError) as excinfo:
+        resolve_output_dir(str(blocker / "reports"))
+    message = str(excinfo.value)
+    # Named in its siblings' voice: what failed, the errno, and the next action.
+    assert "could not be created" in message
+    assert "errno 20" in message
+    assert "writable directory" in message
+
+
+def test_the_uncreatable_output_dir_leaves_by_the_redacted_exit_not_the_traceback(
+    tmp_path: Path, monkeypatch
+):
+    """The half the unit test above cannot see: ``main`` has to route it.
+
+    ``main._resolve_report_dir`` wraps ``OutputDirError`` in
+    ``SystemExit(redact(...))``; the traceback path skips that ``redact`` and
+    ``-o /tmp/bhqc-$PASSWORD`` puts the credential in the path.
+    """
+    import argparse
+
+    import main as main_module
+    from utils.redaction import register_secret, unregister_secret
+
+    secret = "Summer!2026"
+    blocker = tmp_path / "afile"
+    blocker.write_text("not a directory", encoding="utf-8")
+    args = argparse.Namespace(
+        output_dir=str(blocker / f"bhqc-{secret}"), force=False, output_basename=None
+    )
+
+    register_secret(secret)
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            main_module._resolve_report_dir(args)
+    finally:
+        unregister_secret(secret)
+
+    message = str(excinfo.value.code)
+    assert "could not be created" in message
+    assert secret not in message

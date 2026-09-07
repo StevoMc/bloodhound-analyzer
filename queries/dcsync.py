@@ -25,7 +25,7 @@ from queries._registry import register_query
 from queries.base import BaseQuery, Row
 from queries.constants import PRIVILEGED_GROUP_NAMES_RE, PRIVILEGED_RIDS_RE, _is_tier0
 from utils.colors import C
-from utils.formatting import flag_is_set, print_status_row
+from utils.formatting import display_text, flag_is_set, print_status_row
 
 _PRIV_GROUP_CLAUSE = f"({_is_tier0('g1')}) OR " + " OR ".join(
     f'g1.name =~ "{n}"' for n in PRIVILEGED_GROUP_NAMES_RE
@@ -89,7 +89,7 @@ class DCSyncQuery(BaseQuery):
         # One condition for both: what the screen claims and what the report
         # records must never disagree about the replicated domain.
         domain_text = domain if isinstance(domain, str) and domain != "null" else ""
-        suffix = f" --> {C.PURPLE}{domain_text}{C.RESET}" if domain_text else ""
+        suffix = f" --> {C.PURPLE}{display_text(domain_text)}{C.RESET}" if domain_text else ""
         print_status_row(
             "DCSYNC",
             name,

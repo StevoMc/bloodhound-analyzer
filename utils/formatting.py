@@ -16,12 +16,14 @@ from __future__ import annotations
 import contextlib
 import re
 import sys
+import unicodedata
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING
 
 from utils.colors import C
 from utils.redaction import redact
+from utils.reporters.base import flatten_line_breaks, strip_ansi
 
 if TYPE_CHECKING:
     from typing import Protocol
@@ -180,6 +182,70 @@ def capture_finding(
 
 
 # ---------------------------------------------------------------------------
+# Terminal display scrubbing
+# ---------------------------------------------------------------------------
+
+# The 2,218 code points still standing after ``strip_ansi`` has taken the escape
+# sequences and the C0/C1 blocks and ``flatten_line_breaks`` has taken the ten
+# line boundaries: Unicode's format characters (Cf, 170 of them) and the lone
+# surrogates (Cs, 2,048). Swept over all 0x110000 rather than guessed, and
+# ``tests/test_formatting_capture.py`` re-derives the sweep so the set stays
+# closed. Zs is deliberately absent — NBSP prints a space and an AD name is
+# allowed to hold one — and so are Cn/Co, which are unassigned and private-use
+# rather than invisible-by-design.
+_MARKED_CATEGORIES = frozenset({"Cf", "Cs"})
+
+
+def _mark_invisible(text: str) -> str:
+    """Spell every zero-width format character as ``<U+XXXX>``.
+
+    MARKED, never deleted. All the bidi controls are in this set and ``U+202E``
+    reaches rendered output raw: an AD object named ``\u202egnp.exe`` displays
+    as ``exe.png`` — a forged filename in a security report. Deleting them is
+    the move this project has already paid for (a Unicode fold cost 15,312
+    detections), so the code point survives, respelled in ASCII that no terminal
+    reorders and no code page loses. Nothing is lost: the marked form still
+    names the exact code point.
+
+    ``str.isprintable()`` is the fast path and it is exact for this purpose —
+    it is False for every 'Other' and 'Separator' code point, so a string it
+    calls printable holds nothing this function would mark.
+    """
+    if text.isprintable():
+        return text
+    return "".join(
+        f"<U+{ord(ch):04X}>" if unicodedata.category(ch) in _MARKED_CATEGORIES else ch
+        for ch in text
+    )
+
+
+def display_text(value: object) -> str:
+    """Render one attacker-controlled field safely on a terminal.
+
+    The terminal was the last artefact channel with no escape scrubber on it:
+    every file reporter strips this, and an AD object name reaching a screen did
+    not, so a principal called ``\x1b[2J`` cleared the operator's display and
+    the next name could forge a ``[!] CRITICAL`` line under it.
+
+    Applied in the EMITTERS rather than in ``hardening._TeeStdout``, because
+    ``utils.colors``' own escapes are written through that same tee and
+    stripping there would take the colour with them. Here the field is scrubbed
+    first and the colour wrapped around it afterwards, so both survive.
+
+    The sink is handed the RAW value before any of this runs, so report.json
+    still carries the bytes the directory actually holds.
+
+    Takes ``object`` and stringifies, because that is what the f-string it
+    replaced did. A driver that hands back a non-``str`` name is a real case the
+    sink already refuses and the screen already printed — pinned by
+    ``test_rc13_a_capture_rejected_before_the_sink_is_neither_counted_nor_silent``
+    — and a scrubber that raised ``TypeError`` there would turn "printed but not
+    recorded" into a row that renders nowhere at all.
+    """
+    return _mark_invisible(flatten_line_breaks(strip_ansi(str(value))))
+
+
+# ---------------------------------------------------------------------------
 # Flag rendering (single source of truth)
 # ---------------------------------------------------------------------------
 
@@ -203,7 +269,10 @@ def format_flags(flags: Sequence[str] | None) -> str:
         return ""
     parts: list[str] = []
     for flag in flags:
-        text = flag if flag.startswith("[") else f"[{flag}]"
+        # Scrubbed before the bracket and before the colour: the lookup key
+        # stays the RAW flag, which is what ``_FLAG_COLORS`` is keyed on.
+        clean = display_text(flag)
+        text = clean if clean.startswith("[") else f"[{clean}]"
         color_code = getattr(C, _FLAG_COLORS.get(flag, "YELLOW"))
         parts.append(f" {color_code}{text}{C.RESET}")
     return "".join(parts)
@@ -303,7 +372,7 @@ def print_title(title: str) -> None:
     """Print a section title surrounded by hash separators."""
     rule = "###########################################################"
     print(f"\n{C.BLUE_DIM}{rule}")
-    print(f"[*] {title}")
+    print(f"[*] {display_text(title)}")
     print(f"{rule}{C.RESET}\n")
 
 
@@ -332,7 +401,7 @@ def print_debug(query: str) -> None:
 
 def print_no_findings(message: str = "No entries found") -> None:
     """Print a `[-] …` line indicating no entries were returned."""
-    print(f"[-] {message}")
+    print(f"[-] {display_text(message)}")
 
 
 # ---------------------------------------------------------------------------
@@ -401,11 +470,15 @@ def print_critical(
         domain=domain,
         extra=extra,
     )
-    parts = [f"{tier_prefix(severity)} - {finding}"]
-    if source:
-        parts.append(f" \t: {C.GREEN}{source}{C.RESET}")
-    if target:
-        parts.append(f" -> {C.RED}{target}{C.RESET}")
+    # Scrubbed AFTER the capture above, so the sink keeps the raw bytes, and
+    # the emptiness tests read the SCRUBBED value: a source that is nothing but
+    # escapes must not print an empty coloured field where a name should be.
+    src, tgt = display_text(source), display_text(target)
+    parts = [f"{tier_prefix(severity)} - {display_text(finding)}"]
+    if src:
+        parts.append(f" \t: {C.GREEN}{src}{C.RESET}")
+    if tgt:
+        parts.append(f" -> {C.RED}{tgt}{C.RESET}")
     parts.append(format_flags(flags))
     print("".join(parts))
 
@@ -441,9 +514,12 @@ def print_finding(
         extra=cap_extra or None,
     )
 
+    # ``status`` still decides the colour on its RAW value — it is a bhqc
+    # literal, not AD text — but it is scrubbed before it is printed.
     name_color = C.GRAY if status == "disabled" else C.GREEN
-    prefix = f"[+] {obj_type} ({status})" if status else f"[+] {obj_type}"
-    print(f"{prefix} \t: {name_color}{name}{C.RESET}{format_flags(flags)}")
+    kind = display_text(obj_type)
+    prefix = f"[+] {kind} ({display_text(status)})" if status else f"[+] {kind}"
+    print(f"{prefix} \t: {name_color}{display_text(name)}{C.RESET}{format_flags(flags)}")
 
 
 # ---------------------------------------------------------------------------
@@ -482,7 +558,13 @@ def print_status_row(
         domain=domain,
         extra=cap_extra,
     )
-    print(f"[+] {kind} ({label}) \t: {name_color}{name}{C.RESET}{format_flags(flags)}{suffix}")
+    # ``suffix`` is NOT scrubbed here: its three callers build it with their
+    # own ``C.PURPLE`` colouring and scrub the AD text they put inside it, so
+    # scrubbing the assembled string would strip exactly that colour.
+    print(
+        f"[+] {display_text(kind)} ({label}) \t: "
+        f"{name_color}{display_text(name)}{C.RESET}{format_flags(flags)}{suffix}"
+    )
 
 
 def print_relationship_row(
@@ -508,7 +590,8 @@ def print_relationship_row(
     *cleaned* label (``[+]`` / ``[!] CRITICAL`` chrome stripped) and the
     relationship type is moved into ``detail``.
     """
-    prefix = f"{label_color}{label}{C.RESET}" if label_color else label
+    shown = display_text(label)
+    prefix = f"{label_color}{shown}{C.RESET}" if label_color else shown
     combined_flags = list(source_flags or []) + list(target_flags or [])
     cap_extra = dict(extra) if extra else {}
     if rel and "relation" not in cap_extra:
@@ -524,7 +607,7 @@ def print_relationship_row(
         extra=cap_extra or None,
     )
     print(
-        f"{prefix} : {C.GREEN}{source}{C.RESET}{format_flags(source_flags)}"
-        f" {arrow} {C.PURPLE}{rel}{C.RESET} {arrow}"
-        f" {C.GREEN}{target}{C.RESET}{format_flags(target_flags)}"
+        f"{prefix} : {C.GREEN}{display_text(source)}{C.RESET}{format_flags(source_flags)}"
+        f" {arrow} {C.PURPLE}{display_text(rel)}{C.RESET} {arrow}"
+        f" {C.GREEN}{display_text(target)}{C.RESET}{format_flags(target_flags)}"
     )

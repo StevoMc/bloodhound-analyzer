@@ -2961,3 +2961,169 @@ def test_two_runs_over_the_same_graph_differ_only_in_timing_and_host(monkeypatch
 
     assert first["population"]["users_all"] == 7
     assert moved <= {"started_at", "finished_at", "duration_seconds"}
+
+
+# ---------------------------------------------------------------------------
+# R1: three banners the operator had never seen
+# ---------------------------------------------------------------------------
+
+
+def _gated_run(stub_analyzer, monkeypatch, tmp_path, *extra_argv):
+    """Point ``main()`` at ``_analysable_findings`` with a --baseline AND a
+    --suppress on disk.
+
+    Deliberately end to end through ``main.main()``. R1 exists *because* three
+    banners sat at 100% coverage while the CLI printed none of them: every test
+    drove ``utils.terminal_summary`` directly, as a library caller would, so
+    nothing ever asked whether the report those renderers were handed on a real
+    run had a ``risk`` or a ``delta`` attached yet. It did not — the analyzer
+    renders its Summary from ``summary_data()``, built before ``main`` scores it
+    and before the gate inputs are attached — so all three returned silently.
+    A renderer-level pin would certify the defect.
+    """
+    from utils.findings import FINGERPRINT_SCHEME, SCHEMA_VERSION
+
+    findings_now = _analysable_findings()
+    stub_analyzer.summary_data.side_effect = lambda meta: ReportSummary(
+        critical_total=1,
+        info_total=0,
+        high_total=1,
+        queries=(findings.QuerySummaryRow("acl_analysis", "critical", 2, critical=1, high=1),),
+        findings=findings_now,
+        meta=meta,
+    )
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(
+        json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "meta": {"complete": True, "fingerprint_scheme": FINGERPRINT_SCHEME},
+                # Only the LAPS finding was there before: the ACL one is new.
+                "findings": [{"fingerprint": findings_now[0].fingerprint, "severity": "high"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    suppress = tmp_path / "suppress.txt"
+    suppress.write_text(findings_now[0].fingerprint + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bhqc",
+            "-p",
+            _SECRET,
+            "--baseline",
+            str(baseline),
+            "--suppress",
+            str(suppress),
+            *extra_argv,
+        ],
+    )
+
+
+def test_a_run_prints_the_risk_grade_the_report_files_already_carried(
+    monkeypatch, tmp_path, capsys, stub_analyzer
+):
+    """R1: the grade is computed, written to report.md/json/html — and was never
+    printed. Measured on the reference database at ``F (94/100)``.
+
+    ``main.main()`` end to end, on the real stdout, because that is the exact
+    gap: the renderer was already covered.
+    """
+    _gated_run(stub_analyzer, monkeypatch, tmp_path)
+
+    assert main.main() == 0
+    out = capsys.readouterr().out
+    assert re.search(r"Risk grade: [A-F] \(\d+/100\)", out), out
+
+
+def test_a_run_prints_the_baseline_delta_and_the_suppression_count(
+    monkeypatch, tmp_path, capsys, stub_analyzer
+):
+    """R1, the other two banners. Both are scoped to a flag the operator typed,
+    so both must appear exactly when that flag was given."""
+    _gated_run(stub_analyzer, monkeypatch, tmp_path)
+
+    assert main.main() == 0
+    out = capsys.readouterr().out
+    assert re.search(r"Baseline: 1 new, .* 1 persisting", out), out
+    assert "1 finding(s) suppressed" in out
+    assert "excluded from --fail-on" in out
+
+
+def test_a_run_with_neither_flag_prints_neither_banner(monkeypatch, capsys, stub_analyzer):
+    """The silent half: these two blocks are scoped to flags the operator either
+    passed or did not, so a run without them must not grow a "0 new" line."""
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
+
+    assert main.main() == 0
+    out = capsys.readouterr().out
+    assert "Baseline:" not in out
+    assert "suppressed" not in out
+
+
+def test_quiet_silences_all_three_banners(monkeypatch, tmp_path, capsys, stub_analyzer):
+    """Same gate as the duration line, for a harder reason: under ``--format
+    json`` stdout IS the report and a banner on it is a parse error."""
+    _gated_run(stub_analyzer, monkeypatch, tmp_path, "--quiet")
+
+    assert main.main() == 0
+    assert capsys.readouterr().out == ""
+
+
+# ---------------------------------------------------------------------------
+# R6: a piped run showed a dead terminal
+# ---------------------------------------------------------------------------
+
+
+class _FlushCounter(io.StringIO):
+    """A stream that remembers what it held each time it was flushed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.flushes: list[str] = []
+
+    def flush(self) -> None:
+        self.flushes.append(self.getvalue())
+        super().flush()
+
+
+def test_a_completed_line_is_flushed_to_both_streams():
+    """R6: stdout is block-buffered when it is not a TTY, so ``bhqc -oA scan |
+    tee scan.log`` and every CI job sat on an empty screen until 8 KiB had
+    accumulated. Measured against the reference database on a scoped run: 8,226
+    bytes delivered in ONE chunk at t=0.281s of a 0.316s run, then 70 chunks
+    starting at t=0.133s once the flush was in place.
+    """
+    terminal, capture = _FlushCounter(), _FlushCounter()
+    tee = main._TeeStdout(terminal, capture)
+
+    tee.write("[!] CRITICAL - DA compromise\n")
+
+    for name, stream in (("terminal", terminal), ("capture", capture)):
+        assert stream.flushes == ["[!] CRITICAL - DA compromise\n"], name
+
+
+def test_a_partial_line_is_not_flushed_until_it_ends():
+    """After a write ending in ``\\n``, not after every write: ``print()`` emits
+    text and newline separately, and flushing a half-written line costs a
+    syscall per fragment for output no reader can use yet."""
+    terminal = _FlushCounter()
+    tee = main._TeeStdout(terminal, None)
+
+    tee.write("[!] CRITICAL - DA")
+    assert terminal.flushes == []
+
+    tee.write(" compromise\n")
+    assert terminal.flushes == ["[!] CRITICAL - DA compromise\n"]
+
+
+def test_a_broken_pipe_on_flush_does_not_take_down_the_run():
+    """``bhqc | head`` closes the pipe mid-run. The write path already swallows
+    that OSError; the flush beside it must not reintroduce the crash."""
+    broken = MagicMock()
+    broken.write.return_value = None
+    broken.flush.side_effect = BrokenPipeError("closed")
+
+    assert main._TeeStdout(broken, None).write("line\n") == 5

@@ -56,7 +56,23 @@ def resolve_output_dir(
                 f"--output-dir {target} is not empty. Re-run with --force to overwrite."
             )
     else:
-        target.mkdir(parents=True, exist_ok=True)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            # Every other refusal in this function is an ``OutputDirError``, and
+            # ``main._resolve_report_dir`` catches only that — so a read-only
+            # parent, a full filesystem or an ENAMETOOLONG path left here as a
+            # raw OSError and reached ``main()``'s generic handler as a
+            # traceback: "An unexpected error occurred. Run with --debug for
+            # details." for a condition this function knows exactly. The
+            # traceback path also skips the ``redact()`` that ``_resolve_report_dir``
+            # applies, and ``-o /tmp/bhqc-$PASSWORD`` puts the credential in the
+            # path. Named in its siblings' voice: what failed, why, what next.
+            reason = e.strerror or type(e).__name__
+            raise OutputDirError(
+                f"--output-dir {target} could not be created "
+                f"[errno {e.errno}: {reason}]. Point -o at a writable directory."
+            ) from e
     return target
 
 
