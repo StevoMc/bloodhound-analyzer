@@ -378,7 +378,10 @@ def test_the_tiebreak_prefers_a_principal_over_a_container_or_template() -> None
 def test_the_objectid_that_decided_the_tiebreak_is_projected_not_discarded() -> None:
     """``best[2]`` wins the tie-break; a report that drops it cannot be read.
 
-    13 Tier-0 display names on this graph belong to 2-3 distinct nodes:
+    Measured in this query's own scope on the reference forest (unscoped,
+    heavy): of the 194 Tier-0 targets it can reach, only 182 names are distinct
+    — 10 display names cover 22 of those nodes, eight at two nodes each and two
+    at three, an excess of 12 that is exactly the 194 - 182 gap.
     ``ADMINISTRATOR@PHANTOM.CORP`` is both a ``CertTemplate`` and the RID-500
     ``User``, ``DOMAIN CONTROLLERS@PHANTOM.CORP`` both the RID-516 ``Group`` and
     an ``OU``. "Reaches Tier-0 in 1 hop -> ADMINISTRATOR@PHANTOM.CORP" does not

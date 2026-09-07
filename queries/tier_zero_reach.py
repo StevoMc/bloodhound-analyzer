@@ -102,9 +102,13 @@ class TierZeroReachQuery(BaseQuery):
         # orderability is a property of the values themselves.
         #
         # ``best[2]`` — the objectid that DECIDED the tie — is projected, not
-        # discarded. 13 Tier-0 display names on this graph belong to 2-3 distinct
-        # nodes (``ADMINISTRATOR@PHANTOM.CORP`` is both a CertTemplate and the
-        # RID-500 User), so the name alone cannot identify what was reached.
+        # discarded. Measured in THIS query's own scope on the reference forest
+        # (unscoped, heavy): of the 194 Tier-0 targets it can reach, only 182
+        # names are distinct — 10 display names cover 22 of those nodes, eight
+        # at two nodes each and two at three (``PHANTOM-DC01-CA@PHANTOM.CORP``
+        # is a RootCA, an AIACA and an EnterpriseCA; ``ADMINISTRATOR@PHANTOM.CORP``
+        # is both a CertTemplate and the RID-500 User). 22 - 10 = 12, exactly
+        # the 194 - 182 gap. The name alone cannot identify what was reached.
         print("\n[*] Users/groups that can reach Tier-0 (1 <= path length <= 3)")
         query = f"""
         MATCH (t{self.domain_filter:t})
