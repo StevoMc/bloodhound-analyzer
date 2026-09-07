@@ -54,7 +54,13 @@ from utils.overrides import SidList, load_sid_list
 from utils.principals import roll_up
 from utils.reach import measure as reach_measure
 from utils.redaction import MASK as MASK
-from utils.redaction import RedactingFormatter, redact, register_secret, unregister_secret
+from utils.redaction import (
+    RedactingFormatter,
+    install_redacting_filter,
+    redact,
+    register_secret,
+    unregister_secret,
+)
 from utils.redaction import sanitize_url as _sanitize_bolt_url
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 from utils.risk import score as risk_score
@@ -68,6 +74,10 @@ _console_handler = logging.StreamHandler()
 _console_handler.setFormatter(RedactingFormatter(_LOG_FORMAT))
 logging.getLogger().addHandler(_console_handler)
 logging.getLogger().setLevel(logging.INFO)
+# The formatter only scrubs the line ITS handler renders; a library caller's own
+# handler formats the same record unscrubbed. The filter runs on the EMITTING
+# logger, before callHandlers walks to any handler at all.
+install_redacting_filter()
 logger = logging.getLogger(__name__)
 
 

@@ -270,6 +270,33 @@ renders through the redacting path. This is documented rather than fixed:
 intercepting it means `bhqc` swallowing your message and re-raising a bare code,
 and a plugin runs as you.
 
+**Your logger is not redacted; `bhqc`'s and the driver's are.** `bhqc` installs
+`utils.redaction.RedactingFilter` at import on every logger that can emit a
+record carrying a credential — its own six, plus the `neo4j*` tree — so a
+registered secret is masked before the record reaches *any* handler, including
+one a library caller installed. A plugin logger cannot be on that list: the
+loader imports arbitrary Python that may log under any name, so there is nothing
+to enumerate. Measured with a synthetic secret registered through
+`utils.redaction.register_secret`, a plugin logging under
+`some_plugin.deep.child` leaked it in **all four** fields — the message, a
+`%`-argument, the traceback and `stack_info`.
+
+Attach the filter to **the logger you actually log through**:
+
+```python
+import logging
+from utils.redaction import RedactingFilter
+
+logger = logging.getLogger(__name__)
+logger.addFilter(RedactingFilter())
+```
+
+The emitting logger, specifically. A filter on a *parent* of it does nothing,
+and neither does calling `install_redacting_filter()`: `Logger.handle` applies a
+logger's filters only to records logged through that logger, so a propagated
+record reaches an ancestor's **handlers** without ever passing its **filters**.
+Both spellings were measured leaving all four occurrences in cleartext.
+
 ## The runtime statement lint
 
 Two Cypher constructs are refused at the `BaseQuery` boundary, on the final
