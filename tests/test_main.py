@@ -1169,6 +1169,81 @@ def test_main_quiet_suppresses_the_duration_line(monkeypatch, capsys, stub_analy
     assert capsys.readouterr().out == ""
 
 
+# Two fingerprints no finding in this suite carries, in the 64-hex shape
+# ``load_suppressions`` demands.
+_ABSENT_FINGERPRINTS = ("a" * 64, "b" * 64)
+
+
+def _suppressed_run(stub_analyzer, monkeypatch, tmp_path, listed, *extra_argv):
+    """Point ``main()`` at ``_analysable_findings`` with ``listed`` in --suppress."""
+    stub_analyzer.summary_data.side_effect = lambda meta: ReportSummary(
+        critical_total=1,
+        info_total=0,
+        high_total=1,
+        queries=(findings.QuerySummaryRow("acl_analysis", "critical", 2),),
+        findings=_analysable_findings(),
+        meta=meta,
+    )
+    path = tmp_path / "suppress.txt"
+    path.write_text("\n".join(listed) + "\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "--suppress", str(path), *extra_argv])
+
+
+def test_a_run_states_how_many_listed_fingerprints_matched_nothing(
+    monkeypatch, tmp_path, capsys, stub_analyzer
+):
+    """The drift note has to survive main's plumbing, not merely render.
+
+    The suppression set is attached to the report AFTER the analyzer has
+    printed its Summary, so a note rendered from the Summary's own report
+    counts zero stale entries on every real run whatever the file says. That is
+    what a renderer-only pin would have certified, so this one drives
+    ``main()`` with a file on disk.
+    """
+    listed = (_analysable_findings()[0].fingerprint, *_ABSENT_FINGERPRINTS)
+    _suppressed_run(stub_analyzer, monkeypatch, tmp_path, listed)
+
+    assert main.main() == 0
+    assert "2 listed fingerprint(s) matched nothing in this run" in capsys.readouterr().out
+
+
+def test_a_run_says_nothing_about_drift_when_every_listed_fingerprint_matched(
+    monkeypatch, tmp_path, capsys, stub_analyzer
+):
+    """The silent half, with the file proven loaded rather than ignored.
+
+    Without the ``suppressed`` block off report.json this would pass just as
+    well for a --suppress that was never read.
+    """
+    listed = [f.fingerprint for f in _analysable_findings()]
+    out_dir = tmp_path / "reports"
+    _suppressed_run(
+        stub_analyzer, monkeypatch, tmp_path, listed, "--report", "json", "-o", str(out_dir)
+    )
+
+    assert main.main() == 0
+    assert "matched nothing in this run" not in capsys.readouterr().out
+    payload = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert payload["suppressed"] == {"suppressed": 2, "new_suppressed": 0, "listed": 2}
+
+
+def test_quiet_silences_the_drift_note(monkeypatch, tmp_path, capsys, stub_analyzer):
+    """--format json makes stdout the report, and --quiet is the same gate.
+
+    A banner printed past that gate is a parse error in the consumer, not a
+    stray line. Both directions are asserted over the same suppression file, so
+    the quiet half cannot pass by the note simply never being printed.
+    """
+    listed = (_analysable_findings()[0].fingerprint, *_ABSENT_FINGERPRINTS)
+    _suppressed_run(stub_analyzer, monkeypatch, tmp_path, listed, "--quiet")
+    assert main.main() == 0
+    assert capsys.readouterr().out == ""
+
+    _suppressed_run(stub_analyzer, monkeypatch, tmp_path, listed)
+    assert main.main() == 0
+    assert "2 listed fingerprint(s) matched nothing in this run" in capsys.readouterr().out
+
+
 def test_the_marker_legend_reaches_a_loud_terminal_and_not_a_quiet_one(
     monkeypatch, capsys, stub_analyzer
 ):

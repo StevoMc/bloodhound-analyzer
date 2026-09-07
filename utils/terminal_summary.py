@@ -171,6 +171,43 @@ def print_delta_and_suppressions(report: ReportSummary) -> None:
         )
 
 
+def print_stale_suppressions(report: ReportSummary) -> None:
+    """Say how many listed fingerprints this run never saw, when any did not.
+
+    Printed from ``main._finalize_run`` rather than from
+    :func:`print_delta_and_suppressions`, because the suppression set is
+    attached to the report *after* the analyzer has rendered the Summary — the
+    report this reads is the one the gate and the reporters see.
+
+    Nothing is printed when every listed fingerprint matched: an unconditional
+    "0 ... matched nothing" would fire on every clean run, and a banner an
+    operator learns to skip is the one that is missed the day it says
+    something. Informational only — it reads a count, moves no total and
+    reaches no gate.
+    """
+    stale = report.stale_suppressions
+    if not stale:
+        return
+    # The candidate causes are chosen on completeness, for the reason
+    # :data:`FIXED_WITHHELD_NOTE` already records for the delta: a finding
+    # absent from a run that did not check everything may simply never have
+    # been checked, so an incomplete run must not lead with a remediation it
+    # never measured. The gate is ``complete`` rather than
+    # ``delta.fixed_withheld`` because one withholding warning
+    # (``baseline_incomplete``) describes the BASELINE's coverage, not this
+    # run's — reading it here would drop a fix that did happen and blame a run
+    # that did check — and the scope case is already named in both wordings.
+    causes = (
+        "fixed since, mistyped, or from another scope"
+        if report.complete
+        else "never checked by this incomplete run, mistyped, or from another scope"
+    )
+    print(
+        f"  {C.YELLOW}[!] {stale} listed fingerprint(s) matched nothing in this run{C.RESET} "
+        f"— {causes}"
+    )
+
+
 def _one_line(text: str) -> str:
     """A baseline-supplied string, safe on a terminal and on one line."""
     return flatten_line_breaks(strip_ansi(redact(text)))
