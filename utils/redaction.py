@@ -33,16 +33,19 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import traceback
 from collections.abc import Sequence
 from typing import TypeGuard
 from urllib.parse import urlsplit
 
 __all__ = [
     "MASK",
+    "RedactingFilter",
     "RedactingFormatter",
     "clear_secrets",
     "describe_exception",
     "has_ambiguous_userinfo",
+    "install_redacting_filter",
     "maskable",
     "redact",
     "register_secret",
@@ -386,3 +389,149 @@ class RedactingFormatter(logging.Formatter):
         if record.stack_info:
             clone.stack_info = redact(record.stack_info)
         return super().format(clone)
+
+
+#: Every logger :func:`install_redacting_filter` attaches to.
+_BHQC_LOGGERS = (
+    "core",
+    "main",
+    "queries.base",
+    "queries.stats",
+    "utils.neo4j",
+    "utils.row_processor",
+)
+_THIRD_PARTY_ROOTS = ("neo4j",)
+
+
+class RedactingFilter(logging.Filter):
+    """Scrub a record BEFORE it reaches any handler — a foreign one included.
+
+    :class:`RedactingFormatter` only cleans the line ITS OWN handler renders. A
+    library caller who installs a plain ``logging.Formatter`` formats the same
+    ``LogRecord`` themselves and gets it in cleartext: measured through
+    ``api.analyze`` with the run's secret also passed as ``domain``, 37
+    occurrences in that caller's buffer per run, from ``queries.base`` (31),
+    ``neo4j.io`` (5) and ``core`` (1) — and the ``core`` one is a WARNING, so it
+    reaches the caller at bhqc's default level, not only under ``--debug``.
+
+    A filter is the only placement that fixes this, and only on the EMITTING
+    logger. ``Logger.handle`` applies a logger's filters solely to records logged
+    THROUGH that logger; a record from ``neo4j.io`` propagates straight to an
+    ancestor's HANDLERS and never touches the ancestor's filters. Measured: a
+    filter on ``neo4j`` and a filter on the ROOT logger both saw zero of them, so
+    either spelling is a fix-shaped no-op. :data:`_BHQC_LOGGERS` and
+    :func:`_redaction_targets` therefore name every emitter individually.
+
+    The whole RENDERED message is redacted, never ``msg`` and ``args``
+    separately: ``logger.debug("domain=%s.local", "corp")`` renders the secret
+    ``corp.local`` while neither field contains it, and per-field masking left it
+    in cleartext when measured.
+
+    A clean record is returned UNTOUCHED, so ``args`` and the ``%``-style format
+    string survive for a caller's structured handler; only a record that
+    actually carries a secret is collapsed to pre-rendered text. The exception is
+    a record whose ``getMessage()`` raises: ``Handler.handleError`` prints
+    ``Arguments: <repr(args)>`` to stderr past every formatter, and measured that
+    way an unprintable argument put 1 cleartext occurrence in 1 384 bytes of
+    stderr — so that record is collapsed too, which drops ``args`` and the leak
+    with it.
+
+    Nothing here may raise. Filters run in ``Logger.handle``, OUTSIDE the
+    ``try``/``except`` that contains a handler, so an exception escapes into the
+    caller's own ``logger.info(...)`` call: measured, it propagates to the call
+    site. Hence the blanket guard and :meth:`_withheld`.
+    """
+
+    @staticmethod
+    def _rendered_message(record: logging.LogRecord) -> tuple[str, bool]:
+        """``(text, forced)`` — ``forced`` when ``getMessage()`` raised."""
+        try:
+            return record.getMessage(), False
+        except Exception:
+            return RedactingFormatter._rendered(record), True
+
+    @staticmethod
+    def _exception_text(record: logging.LogRecord) -> str | None:
+        """The record's traceback as text, or ``None`` when it carries none.
+
+        The trailing newline is dropped because that is ``exc_text``'s contract:
+        ``logging.Formatter.formatException`` strips exactly one, and
+        ``Formatter.format`` appends ``exc_text`` verbatim after supplying its
+        own separator. Keeping ``traceback.format_exception``'s newline put an
+        extra blank line under every ``exc_info`` record bhqc logged while a
+        secret was registered — measured, a byte difference from master on 2 of
+        17 record shapes, in the artefact read during incident triage.
+        """
+        if record.exc_text:
+            return record.exc_text
+        if record.exc_info is None:
+            return None
+        try:
+            return "".join(traceback.format_exception(*record.exc_info)).removesuffix("\n")
+        except Exception:
+            return "<unprintable traceback>"
+
+    @staticmethod
+    def _withheld(record: logging.LogRecord) -> logging.LogRecord:
+        """A record with every secret-bearing field dropped, for a failed scrub."""
+        safe = logging.makeLogRecord(record.__dict__)
+        safe.msg = "<record withheld: redaction failed>"
+        safe.args = None
+        safe.exc_info = None
+        safe.exc_text = None
+        safe.stack_info = None
+        return safe
+
+    def filter(self, record: logging.LogRecord) -> bool | logging.LogRecord:
+        with _SECRETS_LOCK:
+            armed = bool(_SECRETS)
+        if not armed:
+            # No run is holding a credential, so there is nothing this filter
+            # could mask and no reason to rewrite a caller's record at all.
+            return True
+        try:
+            message, forced = self._rendered_message(record)
+            exception = self._exception_text(record)
+            stack = record.stack_info
+            scrubbed = (
+                redact(message),
+                redact(exception) if exception else exception,
+                redact(stack) if stack else stack,
+            )
+            if not forced and scrubbed == (message, exception, stack):
+                return True
+            clone = logging.makeLogRecord(record.__dict__)
+            clone.msg, clone.exc_text, clone.stack_info = scrubbed
+            clone.args = None
+            clone.exc_info = None
+            return clone
+        except Exception:
+            return self._withheld(record)
+
+
+_FILTER = RedactingFilter()
+
+
+def _redaction_targets() -> tuple[str, ...]:
+    """Every emitting logger the filter has to sit on, driver tree included."""
+    names = set(_BHQC_LOGGERS)
+    existing = logging.Logger.manager.loggerDict
+    for root in _THIRD_PARTY_ROOTS:
+        names.add(root)
+        names.update(
+            name
+            for name, obj in list(existing.items())
+            if isinstance(obj, logging.Logger) and (name == root or name.startswith(f"{root}."))
+        )
+    return tuple(sorted(names))
+
+
+def install_redacting_filter() -> tuple[str, ...]:
+    """Attach the shared filter to every emitting logger; return what was new."""
+    attached: list[str] = []
+    for name in _redaction_targets():
+        logger = logging.getLogger(name)
+        if _FILTER not in logger.filters:
+            logger.addFilter(_FILTER)
+            attached.append(name)
+    return tuple(attached)

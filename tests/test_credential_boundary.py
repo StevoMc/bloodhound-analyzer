@@ -18,14 +18,21 @@ plus 2 on stderr. After: 0 and 0.
 
 import ast
 import dataclasses
+import io
 import logging
 import pathlib
+import re
+import sys
 
 import pytest
 
 from utils.findings import QueryError, ReportSummary, RunMeta
 from utils.redaction import (
+    _BHQC_LOGGERS,
+    MASK,
+    RedactingFilter,
     RedactingFormatter,
+    _redaction_targets,
     clear_secrets,
     describe_exception,
     redact,
@@ -521,3 +528,200 @@ def test_a_type_name_that_is_not_a_string_is_not_interpolated_either():
             raise RuntimeError("str exploded")
 
     assert RedactingFormatter._safe_str(Hostile()) == "<unprintable object>"
+
+
+# ---------------------------------------------------------------------------
+# The filter seam: what a LIBRARY CALLER's own handler sees.
+#
+# ``RedactingFormatter`` scrubs only the line ITS handler renders. A caller who
+# installs a plain ``logging.Formatter`` renders the same record themselves and
+# got it in cleartext: measured through ``api.analyze`` with the run's secret
+# also passed as ``domain``, 36 occurrences per run in that caller's buffer at
+# DEBUG, and 1 at bhqc's default INFO with the caller changing nothing.
+#
+# Every pin below drives a PLAIN handler, never the filter's return value alone:
+# asserting "a Filter is attached" certifies the shape and not the property.
+# ---------------------------------------------------------------------------
+
+_GETLOGGER = re.compile(r"^logger = logging\.getLogger\(__name__\)$", re.M)
+
+
+@pytest.fixture
+def plain_caller_handler():
+    """A library caller's own root handler: plain ``Formatter``, no redaction."""
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(logging.Formatter("%(name)s|%(message)s"))
+    root.handlers[:] = [handler]
+    root.setLevel(logging.DEBUG)
+    yield buffer
+    root.handlers[:] = saved_handlers
+    root.setLevel(saved_level)
+
+
+def test_every_bhqc_module_logger_is_a_filter_target():
+    """A new bhqc module with a logger MUST be added to ``_BHQC_LOGGERS``.
+
+    ``Logger.handle`` applies a logger's filters only to records logged THROUGH
+    that logger, so a filter on an ancestor never sees a descendant's propagated
+    record — measured, a filter on ``neo4j`` and one on the ROOT logger each saw
+    zero of ``neo4j.io``'s. Every emitter therefore has to be named, and an
+    unlisted module logs straight past the filter into a caller's handler.
+    """
+    owners = set()
+    for path in _ROOT.rglob("*.py"):
+        if {"tests", ".venv", "dist", "build"} & set(path.parts):
+            continue
+        if _GETLOGGER.search(path.read_text(encoding="utf-8")):
+            owners.add(".".join(path.relative_to(_ROOT).with_suffix("").parts))
+    assert owners, "the sweep matched no module logger at all; the regex has rotted"
+    assert owners <= set(_BHQC_LOGGERS), (
+        f"bhqc loggers with no filter: {sorted(owners - set(_BHQC_LOGGERS))}"
+    )
+
+
+def test_every_live_driver_logger_is_a_filter_target():
+    """The driver's logger set is the driver VERSION's to choose, so walk it."""
+    import main  # noqa: F401  (importing it is what installs the filter)
+
+    live = {
+        name
+        for name, obj in logging.Logger.manager.loggerDict.items()
+        if isinstance(obj, logging.Logger) and (name == "neo4j" or name.startswith("neo4j."))
+    }
+    assert live, "the neo4j driver was never imported; this pin would pass vacuously"
+    assert live <= set(_redaction_targets())
+    for name in live:
+        filters = logging.getLogger(name).filters
+        assert any(isinstance(one, RedactingFilter) for one in filters), name
+
+
+def test_a_propagated_driver_record_is_scrubbed_for_a_foreign_handler(secret, plain_caller_handler):
+    """The measured defect: the driver's Bolt parameter map in a caller's buffer.
+
+    ``neo4j.io`` logs ``C: RUN`` with the query's parameters, so a secret passed
+    as ``--domain`` is query DATA as well as a credential.
+    """
+    import main  # noqa: F401
+
+    logging.getLogger("neo4j.io").debug("C: RUN %s", {"domain": secret})
+
+    written = plain_caller_handler.getvalue()
+    assert secret not in written
+    assert MASK in written
+
+
+def test_a_secret_spanning_the_format_arg_boundary_is_scrubbed(secret, plain_caller_handler):
+    """Masking ``msg`` and ``args`` separately leaves this one in cleartext.
+
+    Neither field contains the secret; only the RENDERED message does, which is
+    why the filter redacts ``getMessage()`` rather than the fields.
+    """
+    import main  # noqa: F401
+
+    head, _, tail = secret.partition("-")
+    logging.getLogger("core").warning("pw=%s-" + tail, head)
+
+    assert secret not in plain_caller_handler.getvalue()
+
+
+def test_an_unprintable_argument_does_not_reach_handle_error(secret, plain_caller_handler, capsys):
+    """``handleError`` prints ``Arguments: <repr(args)>`` past every formatter.
+
+    ``getMessage()`` raises before any handler formats the record, so the leak
+    lands on stderr rather than in the handler. That record must be collapsed
+    even though nothing in it matched — the ``forced`` arm of the filter.
+    """
+    import main  # noqa: F401
+
+    class Hostile:
+        def __str__(self):
+            raise RuntimeError("str exploded")
+
+        def __repr__(self):
+            return f"<Hostile pw={SECRET}>"
+
+    logging.getLogger("core").warning("row %s", Hostile())
+
+    assert secret not in plain_caller_handler.getvalue()
+    assert secret not in capsys.readouterr().err
+
+
+def test_a_clean_record_keeps_its_args_for_a_structured_handler(secret):
+    """Only a record that actually CARRIES a secret is collapsed.
+
+    A caller's JSON handler needs the ``%``-format string and the argument
+    tuple; rewriting every record would destroy both on the 96% that are clean.
+    """
+    import main  # noqa: F401
+
+    seen: list[object] = []
+
+    class Snoop(logging.Handler):
+        def emit(self, record):
+            seen.append(record.args)
+
+    root = logging.getLogger()
+    snoop = Snoop()
+    root.addHandler(snoop)
+    try:
+        logging.getLogger("core").warning("nothing secret here: %s", "value")
+    finally:
+        root.removeHandler(snoop)
+
+    assert seen == [("value",)]
+
+
+def test_an_exception_record_renders_byte_identically_to_the_formatter_alone(secret):
+    """The filter must not change what bhqc's OWN handler writes.
+
+    ``exc_text``'s contract is ``Formatter.formatException``'s: exactly one
+    trailing newline stripped, because ``Formatter.format`` supplies its own
+    separator before appending it. Handing on ``traceback.format_exception``'s
+    newline instead put a blank line under every ``exc_info`` record bhqc logged
+    while a secret was registered.
+    """
+    formatter = RedactingFormatter("%(levelname)s|%(name)s|%(message)s")
+    try:
+        raise ValueError(f"exploded with {secret}")
+    except ValueError:
+        info = sys.exc_info()
+
+    def record():
+        return logging.LogRecord("core", logging.ERROR, __file__, 1, "failed", None, info)
+
+    through_filter = RedactingFilter().filter(record())
+    assert isinstance(through_filter, logging.LogRecord)
+
+    assert formatter.format(through_filter) == formatter.format(record())
+
+
+def test_the_filter_never_raises_into_the_logging_call_site(secret, plain_caller_handler):
+    """Filters run OUTSIDE ``Handler.emit``'s guard, so a raise reaches the caller.
+
+    ``Logger.handle`` applies filters before ``callHandlers``, with none of the
+    ``try``/``except`` that contains a failing handler, so an exception here
+    turns a caller's own ``logger.warning(...)`` into a crash in their code.
+
+    The trigger is a record whose ``stack_info`` is not a ``str`` — ``redact``
+    raises ``TypeError`` on it, outside both inner guards. The filter fails
+    CLOSED, not open: the line still reaches the handler, with every
+    secret-bearing field dropped.
+    """
+    import main  # noqa: F401
+
+    class NotAString:
+        def __str__(self):
+            return f"stack carrying {SECRET}"
+
+    record = logging.makeLogRecord({"name": "core", "levelno": logging.WARNING})
+    record.msg, record.args = "fine", None
+    record.stack_info = NotAString()  # type: ignore[assignment]
+
+    logging.getLogger("core").handle(record)  # must not raise
+
+    written = plain_caller_handler.getvalue()
+    assert secret not in written
+    assert "<record withheld: redaction failed>" in written

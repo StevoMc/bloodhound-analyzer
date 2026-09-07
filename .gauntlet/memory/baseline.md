@@ -1815,9 +1815,13 @@ command that produces it.
    through `redact()` and pass it as an ordinary argument. The measured leak is closed: **1 -> 0**
    cleartext occurrences on a caller-installed plain handler at each site, driven through
    `api.analyze()` and `main()` against the reference database, with the traceback still arriving
-   and its final line masked. `redact` was verified idempotent over 10 traceback shapes rather than
-   assumed, and the `RedactingFormatter` output is byte-identical to a plain formatter's for the new
-   record — no double-render, no double-mask. What is left:
+   and its final line masked. The `RedactingFormatter` output is byte-identical to a plain
+   formatter's for the new record — no double-render, no double-mask.
+   **CORRECTED 2026-09-07:** this entry read "`redact` was verified idempotent over 10 traceback
+   shapes rather than assumed". The measurement was real and still holds *on those ten shapes*, but
+   it was written where a reader takes it for a property of `redact`, and it is not one — see
+   "`redact()` is NOT idempotent in general" in the redaction-filter section below. Nothing in this
+   round depended on the general claim: the two sites redact once. What is left:
    - **`redact()` alone guards the rendered traceback.** A credential this process never registered
      — a second server's password quoted by a driver message with no `scheme://user:password@`
      grammar around it — is not masked there. `utils.neo4j._mask`'s by-value backstop holds the two
@@ -1953,3 +1957,94 @@ own wave.**
   plugin file; the byte count follows the plugin's path) and stderr **231 bytes** (the two
   `utils.neo4j` connection `INFO` records). What is true is that nothing prints **after** the
   plugin's code runs, and the sentence now says that.
+
+## Redaction filter — a Formatter cannot protect a handler it is not attached to (gate PASS)
+
+Recorded 2026-09-07 by the merge gate for `redaction-filter`. The wave's own ledger is
+`.gauntlet/rounds/redaction-filter-critic.md`. Redaction moved from `RedactingFormatter` alone (which
+cleans only the line ITS handler renders) to `RedactingFilter` on every enumerated emitting logger,
+which runs before any handler — a library caller's included. These are the residuals a later wave
+must not mistake for solved ground.
+
+### THE REUSABLE LESSON — two of the three obvious placements are no-ops
+
+**A `logging.Filter` on a PARENT logger and a `logging.Filter` on the ROOT logger are BOTH no-ops for
+a propagated child record.** `Logger.handle()` applies a logger's own filters only to records logged
+*through that logger*; propagation is `callHandlers()`, which walks ancestors touching only their
+**HANDLERS**. An ancestor's filters are never consulted.
+
+MEASURED, three placements against the same `neo4j.io` record carrying a registered secret in three
+fields: filter on the `neo4j` parent — **3 of 3 fields still cleartext**; filter on the ROOT logger —
+**3 of 3 still cleartext**; filter on the emitting `neo4j.io` logger — **0**. The naive one-filter fix
+is fix-shaped and measures nothing, and *every direct-to-logger test would have passed it*, because
+such a test logs through the very logger it attached the filter to. This is why `_BHQC_LOGGERS` and
+`_redaction_targets()` enumerate every emitter individually instead of naming one ancestor. Do not
+"simplify" that enumeration into a root install.
+
+### Do not regress
+
+- **Enumeration is the fix, not the filter.** `utils/redaction.py:_redaction_targets()` returns bhqc's
+  six loggers plus every live `neo4j*` logger. Shrinking it to a parent silently restores the leak.
+- **The filter must fail closed, and it must not raise.** Filters run inside `Logger.handle()`,
+  **outside** the `try`/`except` that contains `Handler.emit`, so an exception escapes into the
+  caller's own `logger.info(...)` call site — measured, it propagates. Hence the blanket guard and
+  `_withheld()`, which emits `<record withheld: redaction failed>` rather than a partial scrub.
+- **Disarmed it is a pure pass-through.** With no secret registered the filter returns `True` and the
+  record — identity and `args` — reaches the handler untouched. This is what makes a
+  life-of-the-process install on six loggers bhqc does not own acceptable.
+- **Redact the RENDERED message, never `msg` and `args` separately.**
+  `logger.debug("domain=%s.local", "corp")` renders the secret `corp.local` while neither field
+  contains it; per-field masking left it cleartext when measured.
+
+### RECORD — residuals, measured, deliberately not fixed
+
+1. **`install_redacting_filter()`'s idempotence is UNPINNED.** Dropping the
+   `if _FILTER not in logger.filters` guard survives **all 5557 tests**. It is unreachable from
+   shipped code — exactly one call site, `main.py:80`, at module import — and the only observable is
+   an unbounded `logger.filters` list. Coverage independently flags `utils/redaction.py 534->532` as
+   the **sole partial branch** in the new code, which is this guard and nothing else.
+2. **The driver-logger install is a ONE-SHOT SNAPSHOT taken at `main` import.** A `neo4j.*` logger
+   created lazily *afterwards* gets no filter. The gap is **empty on neo4j 6.3.0** — all six driver
+   loggers (`neo4j`, `.auth_management`, `.io`, `.notifications`, `.pool`, `.session`) already exist
+   at import — but this is a **DRIVER-VERSION dependency**: a future release that creates a logger
+   lazily regresses it **silently**, with no test failing.
+3. **The bhqc-logger pin keys on ONE exact source spelling.**
+   `tests/test_credential_boundary.py:546` is
+   `re.compile(r"^logger = logging\.getLogger\(__name__\)$", re.M)`. A future module written
+   `LOG = logging.getLogger(__name__)` or `logging.getLogger("queries.foo")` is **invisible to the
+   sweep** and would log past the filter. The anti-rot guard fires only if the regex matches
+   *nothing at all* — it cannot notice a module it never saw.
+4. **A record ATTRIBUTE still carries a secret to a structured handler.** `extra={"pw": SECRET}`, and
+   dict-args with no placeholder, are readable by a handler that serialises `record.__dict__` or
+   `record.args`. Identical on `master`, outside `api.py`'s stated four fields, and **no prod module
+   or driver code path uses logging `extra=`**.
+5. **A host sharing the neo4j driver has its OWN driver records rewritten** whenever a bhqc secret is
+   registered. The filter sits for the life of the process on six loggers bhqc does not own and is
+   **never reversed**. Benign when disarmed (measured pure pass-through). Documented in `api.py`.
+6. **One record shape diverges from `master` AND IMPROVES.** With a non-`str` `record.stack_info`,
+   master's `RedactingFormatter` raises inside `Handler.emit`, **LOSING the line** and dumping
+   **4684 bytes** to stderr; the branch fails closed with `<record withheld: redaction failed>` and
+   **1158 bytes**. No shipped emitter produces that shape.
+7. **`rep.meta.domain_filter` echoes a registered secret back verbatim in the returned object** — on
+   **BOTH** trees, pre-existing. `api.py`'s "no credential reaches the returned object" promise is
+   about the **PASSWORD** (measured 0); a value the *caller* chose to register as a secret and also
+   passed as `domain` does survive in `meta`.
+8. **`redact()` is NOT idempotent in general.** This corrects an earlier entry (the C3 residual
+   above) that recorded idempotence as measured fact after a 10-traceback-shape check.
+   **RE-VERIFIED against the current code by this gate**, over a mask-free alphabet (`a`, `:`, `@`,
+   `/`) so nothing can coincidentally re-synthesise `MASK`: **5183 counterexamples over 349 440
+   shapes**, of which **0 leak the registered secret**, **0** fail to reach a fixpoint by the second
+   application, and **1** touches the scheme (a secret that is literally a substring of the operator's
+   own `scheme://`). The mechanism is safe **mask-collapse inside a URL userinfo**: the by-value
+   replacement pass runs *after* `_USERINFO_RE`, so it can leave a `/` or `@` that the *next* pass's
+   userinfo match now sees — `a://u:aaa/@h` -> `a://u:a***@h` -> `a://u:***@h`. Every divergence masks
+   the **same or more**, never less. Do not write a test asserting `redact(redact(x)) == redact(x)`;
+   it is false, and it is false *safely*. (The wider adversarial alphabet including `*` also produces
+   apparent "leaks" — those are secrets built from mask characters, where masking one occurrence
+   synthesises the secret's own spelling next to it. An artefact, not a credential surviving.)
+9. **Plugin loggers are NOT covered and cannot be.** `--plugins`/`--plugin-dir` import arbitrary
+   Python that may log under any name, so no enumeration reaches them; measured, a plugin logging
+   under `some_plugin.deep.child` leaks in all four fields. The remedy is in `api.py` and
+   `docs/plugins.md`: attach the filter to **the emitting logger** — which measures 0 — not to a
+   parent and not by calling `install_redacting_filter()`, both of which were measured leaving all
+   four occurrences in cleartext, by the mechanism at the head of this section.

@@ -22,11 +22,51 @@ Three properties are the point, and each is tested:
   ``main``'s own ``_redact_meta``/``_encodable_meta`` — the same two passes every
   report file goes through — rather than a second, drifting copy of them.
 
-Importing this module imports ``main``, which installs a *redacting* stderr
-handler on the root logger and sets its level to INFO. That is deliberate in the
-CLI (it is what keeps a credential out of a traceback) and is the one side effect
-a library caller inherits; a host that manages its own logging can simply reset
-``logging.getLogger().setLevel(...)`` after the import.
+Importing this module imports ``main``, which mutates process-global logging
+state twice, and a library caller inherits both:
+
+* It installs a *redacting* stderr handler on the root logger and sets its level
+  to INFO. A host that manages its own logging can reset
+  ``logging.getLogger().setLevel(...)`` after the import.
+* It installs :class:`~utils.redaction.RedactingFilter` on every logger that can
+  emit a record carrying a credential — bhqc's own six, plus the neo4j driver's
+  — for the life of the process. This is what makes redaction hold for **your**
+  handler, not just ours: a formatter scrubs only the line its own handler
+  renders, so before this a caller's plain ``logging.Formatter`` saw a
+  registered secret in cleartext (measured through :func:`analyze` with the
+  secret also passed as ``domain``: 36 occurrences per run at DEBUG, and 1 at
+  the default INFO with the caller changing nothing).
+
+What the filter guarantees, and what it does not:
+
+* **Covered:** any record emitted by a bhqc logger or a ``neo4j*`` logger, in
+  ``msg``, the ``%``-arguments, the traceback and ``stack_info`` alike.
+* **NOT covered: a record from a plugin's own logger.** ``--plugins`` /
+  ``--plugin-dir`` import arbitrary Python that may log under any name, so no
+  enumeration can reach them — measured, a plugin logging under
+  ``some_plugin.deep.child`` leaks in all four fields. A plugin that wants
+  coverage attaches the filter to **the logger it actually logs through**::
+
+      logging.getLogger(__name__).addFilter(RedactingFilter())
+
+  Not to a parent of it, and not by calling
+  :func:`~utils.redaction.install_redacting_filter`: both were measured to leave
+  all four occurrences in cleartext, because a logger's filters run only for
+  records logged through that logger.
+* **Coverage is exactly the registration bracket.** The filter reads the secret
+  registry per record, so it masks only while a run holds a credential; a record
+  logged after :func:`analyze` returns is not redacted, because by then there is
+  nothing registered to mask. It is a pure pass-through when disarmed — the
+  record, and its ``args``, reach your handler untouched — which is why it is
+  installed once rather than added and removed around each call.
+* **A record that carries a secret is delivered pre-rendered.** Its ``msg`` holds
+  the masked text with ``args`` set to ``None`` and ``exc_info`` folded into
+  ``exc_text``, because a secret can span the ``msg``/``args`` boundary
+  (``"domain=%s.local" % "corp"``) and per-field masking leaves it readable. A
+  structured/JSON handler therefore loses the format string, the argument tuple
+  and the live exception object **for those records only** — measured, 36 of 180
+  on a real run; the other 144 keep their ``args``. bhqc's own rendered output
+  is byte-identical either way.
 
 Stability: :func:`analyze`'s keyword arguments, the ``Finding`` field set and
 ``SCHEMA_VERSION`` are the public surface and follow semantic versioning against
