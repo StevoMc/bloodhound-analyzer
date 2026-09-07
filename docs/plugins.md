@@ -244,10 +244,31 @@ are told which one and why, in every report format. `bhqc` proves the keywords
 it shares with every query before the loop, so a rejection inside the loop is
 unambiguously yours. The exception is a `BaseException` — `KeyboardInterrupt`
 or `SystemExit` — which still ends the run, because Ctrl-C must work. A
-`SystemExit` ends it **silently, at your code**: measured, `SystemExit(0)` from
-a plugin `__init__` exits 0 with no report file and nothing on either stream,
-and `SystemExit(7)` exits 7. That is the trust model at the top of this page,
-not a containment this section withholds.
+`SystemExit` ends the run **where your code raised it, and nothing `bhqc` would
+have printed after that point is printed**. What is already on the streams stays
+there. Measured: `SystemExit(0)` from a plugin `__init__` exits **0** and writes
+**zero report files** — `--output-dir` is created and left empty — while stdout
+already carries the start-up banner, the finding-legend line and the two-line
+provenance block naming your file (681 bytes on the measured run; the size
+follows your path), and stderr carries the two connection `INFO` records (231
+bytes). `SystemExit(7)` exits **7** on the same terms. No summary, no report, no
+error line: that is the trust model at the top of this page, not a containment
+this section withholds.
+
+**A `SystemExit` *message* is printed, verbatim and unredacted.**
+`SystemExit("...")` raised from `execute()` exits **1**, writes **zero report
+files**, and puts its argument on stderr in cleartext. Nothing in `bhqc` renders
+it: `core._run_one` catches `Exception`, not `BaseException`, and `main` re-raises
+`SystemExit` untouched so your exit code reaches the shell — the print is CPython's
+own interpreter shutdown, below every seam this tool owns. `redact()`,
+`describe_exception` and `RedactingFormatter` are all off that path. Measured with a
+synthetic secret registered through `utils.redaction.register_secret`: `redact()`
+masked it, and the `SystemExit` message beside it did not. **Do not put a
+credential, a token or a connection string in a `SystemExit` argument** — raise an
+ordinary exception instead, which `core` records as that query's failure and
+renders through the redacting path. This is documented rather than fixed:
+intercepting it means `bhqc` swallowing your message and re-raising a bare code,
+and a plugin runs as you.
 
 ## The runtime statement lint
 

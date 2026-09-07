@@ -1236,11 +1236,27 @@ is load-bearing rather than stylistic.
   verify-from-first-principles note: a check that reuses the corpus cannot find what the corpus
   omits.
 - **Order the tie-break on the objectid BEFORE the name, or the order is not total.** Across the
-  194 reachable Tier-0 targets there are only **182 distinct names** — 13 Tier-0 display names
-  belong to 2–3 distinct nodes each (`ADMINISTRATOR@PHANTOM.CORP` is both a CertTemplate and the
-  RID-500 User). Objectids are 194 distinct raw, casefolded and NFKC-normalised, with 0 non-ASCII
-  and 0 NULL, so `(rank, objectid, name)` is distinct on all 194: a total order. Name-first would
-  leave 12 ambiguous, and would let a DC's locale decide which target a report names.
+  194 reachable Tier-0 targets there are only **182 distinct names** — **10** display names cover
+  **22** of those nodes, eight at two nodes each and two at three
+  (`PHANTOM-DC01-CA@PHANTOM.CORP` and `WRAITH-EXTCA01-CA@WRAITH.CORP` are each a RootCA, an AIACA
+  and an EnterpriseCA; `ADMINISTRATOR@PHANTOM.CORP` is both a CertTemplate and the RID-500 User).
+  22 − 10 = **12**, exactly the 194 − 182 gap. Objectids are 194 distinct raw, casefolded and
+  NFKC-normalised, with 0 non-ASCII and 0 NULL, so `(rank, objectid, name)` is distinct on all 194:
+  a total order. Name-first would leave those 12 ambiguous, and would let a DC's locale decide
+  which target a report names.
+- **CORRECTION to the entry above, re-measured 2026-09-07 against the live graph.** It read
+  "13 Tier-0 display names belong to 2–3 distinct nodes each", and that figure was copied into
+  `queries/tier_zero_reach.py` and `tests/test_tier_zero_reach.py` as well. It was not
+  arithmetically possible in the scope it was stated in: 13 groups of ≥2 cannot yield an excess of
+  12. In the reachable scope it is **10** groups over 22 nodes. **13** is the count in a DIFFERENT
+  scope — all **287** Tier-0 nodes, where **14** name-groups have more than one member: 13
+  display-name groups (eleven at two nodes, two at three) plus one group of **6** nodes whose
+  `name IS NULL` (five `ADLocalGroup`/`Base` RID-544 local Administrators, matched by the RID arm
+  and not tagged, and one `Base`/`Tag_Tier_Zero` node keyed by a DN rather than a SID). Named nodes
+  there are 281 over 266 distinct names — an excess of 15 — plus the NULL group's 5, for 20 in all.
+  **0 of the 194 reachable targets has a NULL name**, so the two scopes are not interchangeable and
+  neither figure may be quoted without naming its scope. All three sites now state the reachable
+  scope, because that is the set this query can actually put in a report.
 - **`--diff` cannot see a changed target on a regime-A finding, and SARIF equality is VACUOUS.**
   `Finding.fingerprint` keys on `extra['objectid']` alone when it is truthy, so `--diff old new`
   reported **`unchanged 408`** while 5 of 18 findings changed the target they name and all 18
@@ -1643,10 +1659,18 @@ continued — see the four pins above it.
   *baseline* never keyed). Both are silent on both entry points. Both are pinned by boundary tests
   that say "if this fails because you closed the gap, delete it".
 - **Closing it would fire on ordinary churn, with prose that is false.** 246 of 408 findings, across
-  **17 of 24 queries**, carry no identity key at all. With the gap closed, removing **one**
+  **17 of 23 queries**, carry no identity key at all. With the gap closed, removing **one**
   genuinely-remediated `stale_accounts` finding — no roll-up anywhere in the run — emits
   "this run rolled up a query for which the baseline records no object SIDs". The run rolled up
   nothing. A warning whose stated cause is false is worse than silence.
+- **DENOMINATOR CORRECTED 2026-09-07; the merged commit carries the superseded one.** The entry
+  above read "17 of **24** queries", and so does the message of `ca0b7ba`, which is merged and is
+  left alone. Re-measured on a live unscoped heavy run: the numerator is exact — **246 of 408**
+  findings return `None` from `utils.baseline._regime_key` — but only **23** queries produced a
+  finding, not 24. `report.json` carries **29** summary rows (30 queries are registered; `stats`
+  emits no row), of which **23** have `count > 0`, and the set of queries owning at least one
+  finding is that same 23. 17 of those 23 own at least one keyless finding. Quote 23; `ca0b7ba`'s
+  24 is superseded by this entry.
 - **Reachability: 0 of the 1,519 `:Base` nodes lack `objectid`**, and 0 nodes carrying any
   relationship lack one. Exactly **one** node of the 1,520 has none — BHCE's `:MigrationData` schema
   marker, degree 0, no `:Base` label, which no finding can name. Quote the `:Base` figure; "0 of
@@ -1822,3 +1846,110 @@ command that produces it.
   offenders — left `5531 passed, exit 0` before this round. Two behavioural pins in
   `tests/test_neo4j_connection.py` now fail on exactly that mutant, with all 5531 siblings still
   passing.
+
+## Wave L3d — `--suppress` says when its list has gone stale (merged `525879d`; gate PASS)
+
+Recorded 2026-09-07 by the acceptance sweep. The wave's own ledger is
+`.gauntlet/rounds/wave-l3d-suppress-critic.md`; these are the items a later wave must not regress,
+which until now lived only in that ledger and not in this memory.
+
+### Do not regress
+
+- **The stale count is over the LISTED FINGERPRINTS, and it is NOT `listed - suppressed`.**
+  `ReportSummary.stale_suppressions` (`utils/findings.py:1011`) counts listed fingerprints absent
+  from `{f.fingerprint for f in self.findings}`. The subtraction a reader of `suppression_counts()`
+  would perform reads a different number, because `suppressed_total` counts **findings** while
+  `listed` counts **fingerprints**, and `detail` is not in the fingerprint basis — two findings
+  differing only in `detail` are one identity. Two such findings plus one absent listed entry gives
+  `listed - suppressed = 2 - 2 = 0` against a true stale count of 1. Pinned by
+  `test_the_stale_count_is_not_listed_minus_suppressed`, which asserts
+  `twin.fingerprint == sibling.fingerprint` first so its premise cannot rot silently.
+- **The note must stay silent at zero.** It prints only when at least one listed fingerprint matched
+  nothing. A line that appears on every `--suppress` run is a line nobody reads.
+- **It must not claim a fix on an incomplete run.** The trailing clause is chosen on
+  `report.complete` (`utils/terminal_summary.py:202`): complete → `— fixed since, mistyped, or from
+  another scope`; incomplete → `— never checked by this incomplete run, mistyped, or from another
+  scope`. A query that never ran cannot have produced the finding, so its absence is evidence of
+  nothing, least of all a remediation — the same move `FIXED_WITHHELD_NOTE`
+  (`utils/findings.py:412`) makes for the delta. The gate is `complete` **alone**: reading
+  `delta.fixed_withheld` would, on a complete run against an incomplete baseline, drop a genuine
+  fix claim *and* assert "never checked by this incomplete run" of a run that did check — two false
+  statements introduced to fix zero. Both directions pinned;
+  `test_the_drift_note_does_not_claim_a_fix_on_an_incomplete_run` and
+  `test_the_drift_note_on_a_complete_run_still_names_a_fix_first` each die to exactly one of the
+  `if True` / `if False` mutants at that anchor.
+- **It is terminal-only BY DESIGN, and every on-disk byte matches `master`.** `suppression_counts()`
+  is unchanged and still publishes exactly `{"suppressed", "new_suppressed", "listed"}` in all six
+  formats; `git diff --name-only 9083a99 525879d -- utils/reporters/` returns 0 files and
+  `SCHEMA_VERSION` stays 5. The accepted cost is that a reader of `report.json` alone must still
+  infer drift from `listed` vs `suppressed`, which is the subtraction shown above to be wrong. The
+  gap this wave closed was that nothing in the run *said* the list had drifted — not that the data
+  was missing. Do not "improve" this by adding the count to a report: it would move a golden and
+  needs a schema bump.
+
+### RECORD — TWO terminal banners the CLI has never printed, by ONE mechanism
+
+Pre-existing, recorded, **deliberately not fixed**. Both live in `utils/terminal_summary.py`, both
+are called only from `print_summary`, and both read a field that is still `None`/empty at the moment
+`print_summary` runs.
+
+The mechanism, verified at source level so it covers every input rather than one run:
+`core.BloodHoundAnalyzer.print_summary` (`core.py:1101`) renders `self.summary_data()` — a **fresh**
+report built with no arguments. `main` calls `analyzer.print_summary(...)` at `main.py:731`; the
+gate inputs and the analysis blocks are attached 38 lines later at `main.py:769`, inside
+`_finalize_run`, to a **different** `ReportSummary` object.
+
+1. **`print_delta_and_suppressions`** (called from `utils/terminal_summary.py:120` and `:135`, no
+   other caller in the tree) renders the baseline-delta line and the `N finding(s) suppressed` line.
+   `core.py` contains zero references to `delta` or `suppressed`, so `summary_data()` cannot attach
+   either. A run given **both** `--baseline` and `--suppress` prints neither banner while
+   `report.json` carries both blocks.
+2. **`print_risk`** (`utils/terminal_summary.py:49`, called from `:110`, no other caller) is dead by
+   the **identical** mechanism and was recorded nowhere until this sweep. `ReportSummary.risk`
+   defaults to `None` (`utils/findings.py:926`) and `print_risk` returns immediately on `None` — an
+   absent measurement must not render as an A. `risk_score` is called from exactly one site,
+   `main.py:641` inside `_apply_analysis_blocks`, whose only call site is that same `main.py:769`.
+   MEASURED on a live unscoped heavy run: `report.json` carries
+   `risk {"score": 95, "grade": "F", ...}` while the terminal `Summary` prints **no grade line at
+   all** — the tier rows follow the title directly.
+
+**Why the suite is green over both.** `utils/terminal_summary.py` sits at **100%** coverage (89
+statements, 34 branches, 0 missed; total 99.79% over 5549 tests) because every test drives
+`print_summary` / `print_delta_and_suppressions` **directly, as a library caller would**, handing in
+a report it constructed with `risk` / `delta` / `suppressed` already attached —
+`tests/test_report_ux.py::test_the_terminal_summary_leads_the_findings_with_the_grade` covers the
+non-`None` arm of `print_risk`, and its sibling covers the `None` arm. They prove the renderer
+renders; they do not prove the CLI ever reaches it. **Coverage does not distinguish "this line
+executed" from "this line executes when the tool runs."** An operator-facing line must be pinned
+through the entry point that is supposed to produce it, at least once; a renderer-level test is a
+fine second pin and a worthless only pin.
+
+**Not fixed, for both.** The fix changes stdout for **every** run — three banners that have never
+appeared would start appearing, in a position and ordering that has to be chosen, and the grade line
+would land on every run rather than only on gated ones. That is a wave, not a footnote. **Needs its
+own wave.**
+
+## Acceptance sweep, 2026-09-07 — a plugin carve-out this tool cannot close
+
+- **A plugin's `SystemExit` MESSAGE reaches stderr verbatim and unredacted. Unfixable by us.**
+  MEASURED with a synthetic secret registered through `utils.redaction.register_secret` (never the
+  real credential): `SystemExit(f"...token={SECRET}")` raised from a plugin `execute()` exits **1**,
+  writes **zero report files**, and prints the argument in **cleartext** on stderr, while
+  `redact()` — asserted in the same plugin, on the same string, in the same process — masks it. No
+  `bhqc` renderer is on that path: `core._run_one` catches `Exception`, not `BaseException`
+  (`core.py:817` says so deliberately), and `main.py:929` is `except SystemExit: raise` so the
+  plugin's exit code reaches the shell. The print is CPython's own interpreter shutdown calling
+  `str()` on the argument — below every seam this tool owns, so `describe_exception`,
+  `redact` and `RedactingFormatter` never see it. Closing it means `bhqc` catching `SystemExit`,
+  discarding the plugin's message and re-raising a bare code, which trades a documented trust-model
+  fact for a swallowed diagnostic; a plugin already runs as you with a whole interpreter. Documented
+  in `docs/plugins.md` instead, with the instruction to raise an ordinary exception — which `core`
+  records as that query's failure and renders through the redacting path.
+- **CORRECTION to the same paragraph in `docs/plugins.md`: `SystemExit` is not silent on "either
+  stream".** It read "`SystemExit(0)` from a plugin `__init__` exits 0 with no report file and
+  nothing on either stream". Exit **0** and **zero report files** reproduce exactly (the
+  `--output-dir` is created and left empty), and `SystemExit(7)` exits **7** — but stdout already
+  carries **681 bytes** (start-up banner, finding-legend line, two-line provenance block naming the
+  plugin file; the byte count follows the plugin's path) and stderr **231 bytes** (the two
+  `utils.neo4j` connection `INFO` records). What is true is that nothing prints **after** the
+  plugin's code runs, and the sentence now says that.
