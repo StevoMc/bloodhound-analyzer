@@ -283,21 +283,33 @@ def analyze(
             # A host process calling analyze() in a loop would otherwise
             # accumulate one Neo4j driver per call until the GC caught up.
             analyzer.connection.close()
+
+        # INSIDE the registration, exactly as ``main()`` builds its report
+        # inside its own outermost ``finally``. The mask that keeps a
+        # credential out of this object is ``QueryError.__post_init__``, and it
+        # is a CONSTRUCTION-time mask reading the process-global registry at
+        # that instant — while ``core.errors()`` constructs every ``QueryError``
+        # here, at summary time. Releasing first therefore un-masked the very
+        # rows the docstring above promises are clean: measured on a live
+        # ``analyze()`` run, 7 leaking leaves in the RETURNED ``ReportSummary``,
+        # 7 cleartext occurrences in a caller-installed plain handler and 4 on
+        # stderr, all of which go to 0 when the release happens below instead.
+        # ``_library_meta`` is in here for the same reason — it runs ``main``'s
+        # two scrubbing passes, and one of them is by registered secret.
+        meta = _library_meta(
+            bolt_url=bolt_url,
+            password=password,
+            domain=domain,
+            heavy=heavy,
+            limit=limit,
+            only=only_names,
+            skip=skip_names,
+            row_cap=row_cap,
+            tier0_sids=tier0_sids,
+            owned_sids=owned_sids,
+            exploit_commands=exploit_commands,
+            started_at=started_at,
+        )
+        return _apply_analysis_blocks(analyzer.summary_data(meta=meta))
     finally:
         unregister_secret(password)
-
-    meta = _library_meta(
-        bolt_url=bolt_url,
-        password=password,
-        domain=domain,
-        heavy=heavy,
-        limit=limit,
-        only=only_names,
-        skip=skip_names,
-        row_cap=row_cap,
-        tier0_sids=tier0_sids,
-        owned_sids=owned_sids,
-        exploit_commands=exploit_commands,
-        started_at=started_at,
-    )
-    return _apply_analysis_blocks(analyzer.summary_data(meta=meta))

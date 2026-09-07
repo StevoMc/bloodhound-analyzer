@@ -26,9 +26,46 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from utils.redaction import describe_exception, redact
+
 logger = logging.getLogger(__name__)
 
 RowHandler = Callable[[Sequence[Any]], None]
+
+
+def _safe(value: object) -> str:
+    """A rendering of a ROW that is safe to hand a logger, or a label.
+
+    The AD row is hostile input: its ``__repr__`` is a driver object's or a
+    plugin's. Handing it to ``logger.warning`` raw is what let a
+    raising ``__str__`` bypass every redaction: ``record.getMessage()`` raises
+    *before* the formatter runs, ``logging.Handler.emit`` catches it, and
+    ``handleError`` writes the traceback plus ``Arguments: <repr(args)>`` to
+    stderr in cleartext.
+
+    ``repr`` first, because that is what the ``%r`` these call sites used asks
+    for and because a row is a data value, where ``repr`` is the right choice —
+    it shows the quoting and the type. An EXCEPTION is not a data value, and it
+    does not come here: it goes to ``describe_exception``, the one renderer this
+    wave exists to have exactly one of. ``_safe`` rendering it too gave the same
+    ``ValueError`` a THIRD spelling — ``ValueError('bad value in row')`` beside
+    ``ValueError: bad value in row`` — in a wave whose stated point was one.
+    ``str`` second, so a row with only a broken ``__repr__`` still renders.
+    The ``redact()`` is inside rather than left to the handler's formatter: a
+    LIBRARY caller registers the secret (``api.analyze``) but installs no
+    ``RedactingFormatter``, and measured that way — plain handler, producer
+    un-fixed — the run put 10 cleartext occurrences on stderr across 5
+    ``Arguments:`` lines. With ``_safe`` but no ``redact`` it was 0 on stderr
+    and still 10 in the caller's own handler; with the ``redact`` here, 0
+    everywhere. A row whose ``__repr__`` AND ``__str__`` both raise renders
+    ``<unprintable>`` and leaks nothing.
+    """
+    for render in (repr, str):
+        try:
+            return redact(render(value))
+        except Exception:
+            continue
+    return "<unprintable>"
 
 
 @dataclass(frozen=True)
@@ -103,17 +140,22 @@ def process_rows(
                 # A scalar row is a driver-shape error, not a short row:
                 # len("USER1") clears min_columns and the handler would go on
                 # to index single characters as if they were columns.
-                logger.warning("Rejecting scalar %s: %r", context, row)
+                logger.warning("Rejecting scalar %s: %s", context, _safe(row))
                 failed += 1
                 continue
             if not row or len(row) < min_columns:
-                logger.debug("Skipping malformed %s: %r", context, row)
+                logger.debug("Skipping malformed %s: %s", context, _safe(row))
                 skipped += 1
                 continue
             handler(row)
             handled += 1
         except (ValueError, TypeError, IndexError) as exc:
-            logger.warning("Error processing %s %r: %s", context, row, exc)
+            # ``describe_exception`` for the EXCEPTION and ``_safe`` for the
+            # ROW: one renderer for an exception across the whole tree, and
+            # ``repr`` where ``repr`` is right.
+            logger.warning(
+                "Error processing %s %s: %s", context, _safe(row), describe_exception(exc)
+            )
             failed += 1
             continue
 

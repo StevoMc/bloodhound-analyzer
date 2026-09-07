@@ -604,6 +604,63 @@ def test_a_credential_that_is_not_this_connections_is_still_masked(monkeypatch):
     assert f"bolt://svc_sql:{MASK}@dc02:7687" in str(error)
 
 
+def test_a_server_controlled_error_code_is_masked_in_the_probe_refusal(monkeypatch, caplog):
+    """``e.code`` is SERVER text, and the pre-flight republishes it verbatim.
+
+    The AST sweep in ``tests/test_credential_boundary.py`` pins the SHAPE — a
+    bound local instead of ``e.code`` handed straight to logging — and a shape
+    is not a mask. Measured: rewriting BOTH handlers' bindings to
+    ``code = str(e.code)`` leaves the whole suite green (5 531 passed, exit 0)
+    with both sweeps still reporting 0 offenders, and reproduces master's leak
+    exactly. This is the behavioural half of that pin, and this test is the one
+    that fails on it.
+
+    Nothing is registered with ``utils.redaction`` here — that is what library
+    use looks like — so the mask can only come from ``self._secrets``, the two
+    credentials this connection was handed.
+    """
+    gd = _mock_driver(
+        monkeypatch,
+        verify=None,
+        probe=_server_error(f"Neo.ClientError.Statement.{_SECRET}", "Invalid input"),
+    )
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="utils.neo4j"),
+        pytest.raises(Neo4jReadOnlyError) as excinfo,
+    ):
+        Neo4jConnection(_URL, "neo4j", _SECRET)
+
+    assert _SECRET not in str(excinfo.value)
+    assert f"Neo.ClientError.Statement.{MASK}" in str(excinfo.value)
+    assert _SECRET not in caplog.text
+    assert all(_SECRET not in record.getMessage() for record in caplog.records)
+    assert gd.driver.return_value.close.call_count == 1
+
+
+def test_a_server_controlled_error_code_is_masked_in_a_contained_statement_fault(conn, caplog):
+    """The second handler, and its two outlets: the log line and the record the
+    caller reads back.
+
+    ``last_statement_error`` is what ``queries.base`` files under the query's
+    failures, so an unmasked ``code`` here reaches a report file as well as a
+    log — and ``caplog``'s formatter is a plain one, which is exactly the
+    library caller this tool cannot fix from a handler.
+    """
+    conn._driver = _session_yielding(
+        run_side_effect=_server_error(f"Neo.ClientError.Statement.{_SECRET}", "Invalid input")
+    )
+
+    with caplog.at_level(logging.ERROR, logger="utils.neo4j"):
+        assert conn.run_query("MATCH (n) RETURN n") == []
+
+    assert _SECRET not in caplog.text
+    assert all(_SECRET not in record.getMessage() for record in caplog.records)
+    assert conn.last_statement_error is not None
+    assert _SECRET not in str(conn.last_statement_error)
+    assert f"Neo.ClientError.Statement.{MASK}" in conn.last_statement_error[1]
+
+
 # ---------------------------------------------------------------------------
 # G. run_query result handling
 # ---------------------------------------------------------------------------
@@ -1142,6 +1199,36 @@ def test_a_rejection_outside_the_accept_set_is_refused_not_read_as_enforcement(m
         Neo4jConnection(_URL, "neo4j", _SECRET)
 
     assert "Neo.ClientError.Statement.SyntaxError" in str(excinfo.value)
+    assert gd.driver.return_value.close.call_count == 1
+
+
+def test_a_probe_code_that_cannot_be_rendered_still_closes_the_driver(monkeypatch):
+    """The close must not sit behind anything the SERVER's code can break.
+
+    ``str(e.code)`` is third-party rendering, and the refusal arm reaches it on
+    the way to a message. With the render bound ABOVE the accept-set branch it
+    ran before ``driver.close()``, so the same fault that used to leave the
+    driver closed (measured on ``master``: ``close`` called once) escaped
+    ``__init__`` with it still open (measured: zero times) — and a constructor
+    that raises hands the caller no object, so nothing can ever close it.
+
+    Not reachable through the installed driver — ``Neo4jError.code`` is a
+    read-only property returning a ``str`` on neo4j 6.3.0 — so the render is
+    forced by overriding the backing ``_neo4j_code`` on an exception the driver
+    itself hydrated. The ORDER is what is under test, not the reachability.
+    """
+
+    class _RaisingCode:
+        def __str__(self) -> str:
+            raise RuntimeError("code exploded")
+
+    probe = _server_error("Neo.ClientError.Statement.SyntaxError", "Invalid input")
+    probe._neo4j_code = _RaisingCode()  # type: ignore[assignment]
+    gd = _mock_driver(monkeypatch, verify=None, probe=probe)
+
+    with pytest.raises(RuntimeError, match="code exploded"):
+        Neo4jConnection(_URL, "neo4j", _SECRET)
+
     assert gd.driver.return_value.close.call_count == 1
 
 

@@ -126,6 +126,20 @@ class RecordingConnection:
 # asserting one lands on a named node pattern (the helper).
 DOMAIN_SELECTOR_RE = re.compile(r" WHERE \((\w+)\.domain = \$domain\)")
 
+# ...and the same selector once a ``--domain`` has resolved to a :Domain node's
+# SID (wave L3b), which is what every scoped run on a collected domain sends.
+# Spelled out here for the same reason as the one above, and with a
+# BACKREFERENCE rather than a second capture: both arms have to name the SAME
+# node, and an arm filtering some other node's objectid is exactly the mistake
+# a node-pattern ``WHERE`` makes possible.
+SID_DOMAIN_SELECTOR_RE = re.compile(
+    r" WHERE \((\w+)\.domain = \$domain OR \1\.objectid STARTS WITH \$domain_sid_prefix\)"
+)
+
+# A domain SID prefix in the shape ``core`` resolves: the SID with the
+# separator already on it. Not any real domain's — the point is the shape.
+SID_PREFIX = "S-1-5-21-1111111111-2222222222-3333333333-"
+
 
 def domain_scoped(pattern: str) -> str:
     """``pattern`` (``alias`` or ``alias:Label``) as a domain-scoped node pattern.

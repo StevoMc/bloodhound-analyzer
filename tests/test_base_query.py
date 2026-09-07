@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from queries.base import BaseQuery
+from tests.conftest import SID_PREFIX
 from utils.findings import UNATTRIBUTED_DOMAIN, FindingSink
 from utils.neo4j import Neo4jConnection, Neo4jNetworkError
 
@@ -447,6 +448,143 @@ def test_d13_an_unscoped_filter_renders_empty_for_every_spec(mock_neo4j_connecti
     assert f"MATCH (s{fragment})-[:AddKeyCredentialLink]->(t:User{fragment})" == (
         "MATCH (s)-[:AddKeyCredentialLink]->(t:User)"
     )
+
+
+@pytest.mark.parametrize(
+    ("domain", "prefix", "expected_selector", "expected_extra"),
+    [
+        ("", "", "", {}),
+        ("", SID_PREFIX, "", {}),
+        ("CORP.LOCAL", "", " WHERE (u.domain = $domain)", {}),
+        (
+            "CORP.LOCAL",
+            SID_PREFIX,
+            " WHERE (u.domain = $domain OR u.objectid STARTS WITH $domain_sid_prefix)",
+            {"domain_sid_prefix": SID_PREFIX},
+        ),
+    ],
+    ids=["no-scope", "prefix-without-scope", "name-only", "sid-widened"],
+)
+def test_d14_the_sid_arm_is_in_the_statement_exactly_when_its_parameter_is_bound(
+    mock_neo4j_connection, domain, prefix, expected_selector, expected_extra
+):
+    """D14: the arm and the parameter that feeds it are one decision.
+
+    Split them and either half is a live defect. Bound but unread is harmless
+    noise; READ BUT UNBOUND is a server-side rejection of every statement — and
+    the third combination is the one that matters: an arm rendered with an
+    EMPTY prefix. ``STARTS WITH ""`` matches every node carrying an ``objectid``
+    (measured live 2026-09-06: **1,519 of 1,520**; the one :MigrationData marker
+    has none), so ``-d`` would select the whole forest while
+    ``domain_filter_state`` still read ``matched`` — the filter gone, and
+    nothing saying so. Rendering the widened selector unconditionally is
+    therefore the mutation this pin exists to kill.
+
+    A prefix handed in without a ``--domain`` is inert, not an error: there is
+    no selector to widen, and an unscoped run must send the statement it always
+    sent.
+    """
+    query = ConcreteQuery(
+        connection=mock_neo4j_connection, domain_filter=domain, domain_sid_prefix=prefix
+    )
+    assert f"{query.domain_filter:u}" == expected_selector
+
+    query.run_query(f"MATCH (u:User{query.domain_filter:u}) RETURN u.name")
+    parameters = mock_neo4j_connection.run_query.call_args.kwargs["parameters"]
+    expected: dict[str, object] = {"tier0_sids": [], "owned_sids": []}
+    if domain:
+        expected["domain"] = domain
+    expected.update(expected_extra)
+    assert parameters == expected
+    assert ("$domain_sid_prefix" in expected_selector) is ("domain_sid_prefix" in parameters)
+
+
+def test_the_sid_prefix_is_keyword_only_so_no_plugin_is_silently_rebound():
+    """The FIVE positional slots are the published plugin surface, in order.
+
+    ``connection, domain_filter, debug, limit, sink`` — not four; ``limit`` is
+    already fourth and ``sink`` fifth, so a sixth positional could not rebind
+    either of them, and the exact list below is what says so. The harm a
+    positional parameter does here is a function of WHERE it goes: inserted
+    *before* those five it shifts every one of them, and a plugin forwarding
+    ``super().__init__(conn, domain, debug, limit)`` would land its row cap in
+    a SID prefix — a ``ValueError`` at best and a silently unlimited query at
+    worst. Keyword-only takes the position out of the question entirely, which
+    is why this pin is on the KIND and not only on the order.
+    """
+    import inspect
+
+    parameters = inspect.signature(BaseQuery.__init__).parameters
+    assert parameters["domain_sid_prefix"].kind is inspect.Parameter.KEYWORD_ONLY
+    positional = [
+        name
+        for name, p in parameters.items()
+        if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD and name != "self"
+    ]
+    assert positional == ["connection", "domain_filter", "debug", "limit", "sink"]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "-",  # a separator with no SID in front of it
+        "S-1-",  # the SID body empty
+        "S-1-5-21-1-2-3",  # no separator, so a sibling domain's SID is a prefix
+        "None-",  # a stringified NULL, which only a direct caller can produce
+        "WRAITH.CORP-",  # a NAME where a SID belongs
+        "S-1-5-21-1-2-3-x-",  # a non-numeric component
+        " S-1-5-21-1-2-3-",  # leading whitespace, which fullmatch refuses
+        "S-1-5-",  # the identifier authority alone: 273 live nodes, every domain
+        "S-1-5-21-",  # the non-unique authority alone: 272 live nodes, 3 domains
+        "S-1-5-21-3702535222-",  # one sub-authority of a real domain SID
+        "S-1-5-21-3702535222-3822678775-",  # two of the three, so not yet a domain
+        "S-1-5-21-1-2-3-1105-",  # a principal SID: one sub-authority too many
+        "S-1-5-32-544-",  # a well-known BUILTIN group, which is not a domain
+        "S-1-5-18-",  # a well-known universal SID
+        "S-1-1-0-",  # Everyone, which prefixes nothing
+        "S-1-\u0665-",  # an Arabic-Indic digit in the identifier authority
+        "S-1-5-21-\u0661-\u0662-\u0663-",  # Arabic-Indic digits: \\d matched them, no objectid can
+        "S-1-5-21-1-2-\uff13-",  # a fullwidth digit in the last component
+    ],
+)
+def test_d15_a_sid_prefix_that_is_not_a_domain_sid_is_refused(mock_neo4j_connection, prefix):
+    """D15: the value came from a :Domain node, so a malformed one is a graph
+    that is not what the arm assumes — and falling back to the unwidened
+    selector there would silently restore the scope defect the arm removes.
+
+    ``"S-1-5-21-1-2-3"`` (no trailing separator) is the case worth stating
+    honestly. Measured live by dropping the separator AND this check together:
+    **0 fingerprints move in any of the four scopes**, so the reference forest
+    cannot show a finding lost to it. What it does show is one node: without
+    the ``-`` the CHILD.WRAITH.CORP and REVENANT.CORP prefixes each match their
+    own :Domain node, where with it they match none — a node inside a scope
+    that is meant to be empty. And no domain SID on this graph is a string
+    prefix of another (0 pairs of the 5), which is a property of this graph and
+    not of AD. The separator is the boundary; this pin is what keeps it.
+
+    Every TRUNCATION of a domain SID is refused, and that is the property the
+    pattern buys: with the sub-authority count fixed at three, no accepted
+    string can be a proper prefix of another, so the boundary holds without
+    depending on this forest's SIDs. ``(?:\\d+-)+`` had no such property, and
+    ``_DOMAIN_SID_PREFIX_RE`` carries what that cost, measured. The three
+    non-ASCII cases are the sibling defence ``utils.overrides._SID_RE`` already
+    carries: bare ``\\d`` accepts every Unicode decimal digit, and an arm bound
+    to a SID no ``objectid`` can equal narrows a scoped run to zero at exit 0.
+
+    Two of these are reachable only through a DIRECT caller, and saying so is
+    the point of listing them: ``core`` cannot produce ``"None-"`` — a NULL or
+    empty ``objectid`` is dropped by ``_domain_values`` before a prefix is
+    built, so the probe returns no rows and the run is merely narrow — and
+    ``"S-1-"`` needs a :Domain node whose ``objectid`` is the two-component
+    string ``"S-1"``. They are here because ``BaseQuery`` is a published
+    surface with callers ``core`` does not write.
+    """
+    with pytest.raises(ValueError, match="Invalid domain SID prefix"):
+        ConcreteQuery(
+            connection=mock_neo4j_connection,
+            domain_filter="CORP.LOCAL",
+            domain_sid_prefix=prefix,
+        )
 
 
 def test_d10_the_raw_domain_value_travels_only_as_a_bolt_parameter(mock_neo4j_connection):

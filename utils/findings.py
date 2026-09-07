@@ -26,6 +26,10 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
 
+# Runtime import, not TYPE_CHECKING: ``QueryError.__post_init__`` calls it.
+# No cycle — ``utils.redaction`` imports the standard library only.
+from utils.redaction import redact
+
 if TYPE_CHECKING:
     # Type-only: ``utils.chains`` and ``utils.principals`` both import THIS
     # module for :class:`Finding`, so a runtime import would close the cycle.
@@ -649,6 +653,29 @@ class QueryError:
     query: str
     kind: str
     message: str
+
+    def __post_init__(self) -> None:
+        """Mask the credential on the TYPE every reporter renders an error through.
+
+        Not at each producer: six formats read these two fields and
+        ``utils/reporters/`` holds zero ``redact()`` call sites, so one producer
+        that forgets leaks into all six. Measured live before this, with the
+        real password registered: 6 of 32 report files, 21 cleartext
+        occurrences, from two ``failures`` messages and two ``kind``s.
+
+        ``query`` is deliberately NOT masked. It is a registry key reporters
+        join the per-query table on, it never carried a credential in any
+        measured leak, and masking it does damage: under ``-p laps`` the
+        by-value pass would rewrite the ``laps``, ``missing_laps`` and
+        ``sync_laps_password`` rows to ``***``-names matching no query in the
+        table.
+
+        Re-running is safe, which matters because ``dataclasses.replace()``
+        re-enters here: measured over 162 synthetic and 50 realistic AD
+        password shapes, a second pass never re-introduces a secret.
+        """
+        object.__setattr__(self, "kind", redact(str(self.kind)))
+        object.__setattr__(self, "message", redact(str(self.message)))
 
     def as_dict(self) -> dict[str, object]:
         return {"query": self.query, "kind": self.kind, "message": self.message}

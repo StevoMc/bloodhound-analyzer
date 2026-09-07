@@ -422,3 +422,30 @@ def test_analyze_refuses_a_non_bool_exploit_commands(fake_connection):
     for value in ("false", "off", 1, None, ["x"]):
         with pytest.raises(ValueError, match="exploit_commands must be a bool"):
             api.analyze(password="pw", bolt_url="bolt://x", exploit_commands=value)  # type: ignore[arg-type]
+
+
+def test_no_credential_reaches_the_returned_errors(fake_connection):
+    """The release must happen AFTER the summary is built, as ``main`` does it.
+
+    ``QueryError.__post_init__`` is the artefact boundary, and it is a
+    CONSTRUCTION-time mask: it reads the process-global registry at the instant
+    the row is built. ``core.errors()`` builds every one of those rows at
+    SUMMARY time — so releasing the secret in a ``finally`` that closed before
+    ``summary_data`` un-masked exactly the rows this module's docstring promises
+    are clean. Measured on a live ``analyze()`` run: 7 leaking leaves in the
+    RETURNED ``ReportSummary``, 7 cleartext occurrences in a caller-installed
+    plain handler and 4 on stderr; ablating ``unregister_secret`` and changing
+    nothing else took the first and last to 0. The CLI was never affected —
+    ``main`` releases in its outermost ``finally``.
+
+    The failure text here arrives on the connection's ``last_statement_error``,
+    the one route into ``query.failures`` that no producer has already rendered.
+    """
+    secret = "Sup3rSecret-Passw0rd!"
+    fake_connection.last_statement_error = ("statement", f"server said {secret}")
+
+    report = api.analyze(password=secret, bolt_url="bolt://x")
+
+    assert report.errors, "no error rows, so the sweep would pass vacuously"
+    assert all(e.message == "server said ***" for e in report.errors), report.errors
+    assert secret not in repr(report)

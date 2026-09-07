@@ -91,7 +91,7 @@ are not there, and would read the resulting report as an answer.
 | a module registers **zero** queries | "0 loaded" reads as "ran fine" to whoever forgot the decorator; name it `_helper.py` if that is what it is |
 | a name is already registered | Two registrations under one name mean one detection silently stops running |
 | a module **un**-registers something | Popping an entry out of the registry before registering cleanly is the same outcome the duplicate-name check refuses, by a route it cannot see: measured, four popped entries produced `complete=true`, `errors=[]`, exit 0 with three CRITICAL detections missing |
-| a registered class cannot be instantiated | `@register_query` checks the base class, which a subclass that never implements `execute()` passes — so the name registers, `--list-queries` shows it, and the run dies on `TypeError` instead |
+| a registered class cannot be instantiated | `@register_query` checks the base class, which a subclass that never implements `execute()` passes — so the name registers, `--list-queries` shows it, and the run reports a failed query where a detection should have been |
 | two plugin files share a module name | Both take one `sys.modules` key, so provenance would stop matching what ran |
 
 ## Provenance
@@ -171,10 +171,13 @@ Rules that are not optional, because the tool's guarantees rest on them:
   every shorter row, so a `min_columns` that outgrows the projection yields
   `findings=0, complete=true, exit 0` — the same silent false clean.
 - **Never interpolate an AD-derived value into Cypher.** `self.domain_filter`
-  is a validated constant selector and the operator's value travels as the
-  `$domain` Bolt parameter; anything else you need should be a module-level
-  constant or a parameter. The structural sweep that enforces this for shipped
-  queries (`test_d9_...`) walks `queries/*.py` and **cannot see your file**.
+  is a validated constant selector; the operator's value travels as the
+  `$domain` Bolt parameter and, when the domain resolved to a `:Domain` node's
+  SID, the selector grows a second arm reading `$domain_sid_prefix`. Both are
+  bound for you — your statement changes shape, never its interpolations.
+  Anything else you need should be a module-level constant or a parameter. The
+  structural sweep that enforces this for shipped queries (`test_d9_...`) walks
+  `queries/*.py` and **cannot see your file**.
 - **Render the selector for the node it filters: `{self.domain_filter:<alias>}`.**
   It is a node-pattern `WHERE`, so it has to name a node, and the alias rides in
   the *format spec*. The alias must be a Cypher identifier — letters, digits and
@@ -209,6 +212,42 @@ domain filter at all. Add the alias to every occurrence:
 - MATCH (s{self.domain_filter})-[:AddKeyCredentialLink]->(t:User{self.domain_filter})
 + MATCH (s{self.domain_filter:s})-[:AddKeyCredentialLink]->(t:User{self.domain_filter:t})
 ```
+
+### Migrating a plugin that overrides `__init__`
+
+Most plugins don't, and those need no change at all: the shape at the top of
+this page inherits `BaseQuery.__init__` and keeps working through every keyword
+this tool adds. If yours **does** override it, take `**kwargs` and forward them,
+because `bhqc` constructs every registered query with a keyword set that grows:
+`domain_sid_prefix` is the newest, added when `--domain` resolves to a `:Domain`
+node's SID.
+
+```diff
+- def __init__(self, connection, domain_filter="", debug=False, limit=None, sink=None,
+-              *, query_name=None, severity="info"):
+-     super().__init__(connection, domain_filter, debug, limit, sink,
+-                      query_name=query_name, severity=severity)
++ def __init__(self, connection, domain_filter="", debug=False, limit=None, sink=None, **kwargs):
++     super().__init__(connection, domain_filter, debug, limit, sink, **kwargs)
+```
+
+The five positional slots — `connection, domain_filter, debug, limit, sink` —
+are fixed, and nothing is ever inserted before or between them; forwarding them
+positionally stays correct. Everything after is keyword-only for exactly this
+reason.
+
+A plugin whose `__init__` raises is **not fatal to the run** — whatever it
+raises, not only the `TypeError` of a keyword it cannot take: the query is
+recorded as failed with the exception as its message, every other query still
+runs and reports, and the process exits 3. You lose that one detection and you
+are told which one and why, in every report format. `bhqc` proves the keywords
+it shares with every query before the loop, so a rejection inside the loop is
+unambiguously yours. The exception is a `BaseException` — `KeyboardInterrupt`
+or `SystemExit` — which still ends the run, because Ctrl-C must work. A
+`SystemExit` ends it **silently, at your code**: measured, `SystemExit(0)` from
+a plugin `__init__` exits 0 with no report file and nothing on either stream,
+and `SystemExit(7)` exits 7. That is the trust model at the top of this page,
+not a containment this section withholds.
 
 ## The runtime statement lint
 

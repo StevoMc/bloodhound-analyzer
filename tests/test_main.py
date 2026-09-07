@@ -1423,6 +1423,38 @@ def test_main_unexpected_error_does_not_leak_details(monkeypatch, capsys, stderr
     assert _SECRET not in logged
 
 
+def test_main_unexpected_error_redacts_its_traceback_for_a_plain_handler(monkeypatch, capsys):
+    """The companion to the test above, observed through the handler an EMBEDDER
+    installs rather than through ``main``'s own.
+
+    ``stderr_log`` above is ``main._console_handler``, whose
+    ``RedactingFormatter`` scrubs ``exc_info`` — so it is structurally unable to
+    witness this leak. A plain ``logging.Formatter`` renders the traceback
+    verbatim, and measured that way ``logger.exception`` put 1 cleartext
+    occurrence on it: the traceback's final line.
+    """
+    monkeypatch.setattr(
+        main,
+        "BloodHoundAnalyzer",
+        MagicMock(side_effect=RuntimeError(f"boom {_SECRET}")),
+    )
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
+    sink = io.StringIO()
+    plain = logging.StreamHandler(sink)
+    plain.setFormatter(logging.Formatter("%(message)s"))
+    logging.getLogger().addHandler(plain)
+    try:
+        assert main.main() == 1
+    finally:
+        logging.getLogger().removeHandler(plain)
+
+    capsys.readouterr()
+    emitted = sink.getvalue()
+    assert _SECRET not in emitted
+    assert "Traceback (most recent call last)" in emitted
+    assert f"RuntimeError: boom {main.MASK}" in emitted
+
+
 def test_main_unexpected_error_message_carries_no_ansi_when_color_never(monkeypatch, capsys):
     """Regression for a raw \\033[91m literal that bypassed utils.colors
     entirely: this message stayed red no matter what --color/NO_COLOR

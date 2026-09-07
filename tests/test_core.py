@@ -1,15 +1,23 @@
 """Tests for core.BloodHoundAnalyzer (orchestration via the registry)."""
 
+import ast
 import contextlib
+import functools
+import inspect
 import io
 import logging
+import pathlib
+import textwrap
 from unittest.mock import MagicMock
 
 import pytest
 
 import core
+from queries import base
+from queries.base import BaseQuery
 from utils import findings
 from utils.neo4j import Neo4jConnection
+from utils.redaction import MASK, clear_secrets, register_secret
 
 
 @pytest.fixture
@@ -622,8 +630,9 @@ def _two_namespaces(
     collected: list[str | None],
     named: list[str | None],
     analyzable: list[str | None] | None = None,
+    sids: dict[str, str] | None = None,
 ):
-    """Answer the three probes apart.
+    """Answer the four probes apart.
 
     The whole of Wave 3 HIGH 2 is that the ``domain``-property and :Domain-name
     sets are different sets, so a fake that returns one list for every query
@@ -632,14 +641,30 @@ def _two_namespaces(
     match. It defaults to ``collected`` — every collected domain also holds
     analyzable objects — so a case that is not about stub-only domains reads
     exactly as it did before that distinction existed.
+
+    ``sids`` is the fourth, and it is the SID-prefix probe (wave L3b), which is
+    the only one that takes a parameter — so this fake resolves it the way the
+    server does, by exact string equality on the value it was passed. It
+    defaults to empty: a case that is not about the widening arm gets no arm,
+    which is master's selector exactly.
+
+    That row is keyed on the column the statement ITSELF returns, not on a
+    constant: a fake that hands back ``d.objectid`` no matter what the
+    ``RETURN`` clause asks for is blind to the statement changing under it, and
+    ``RETURN d.name`` then reads as a working probe here while every scoped run
+    on a collected domain loses its widening. The server has no such blindness.
     """
     users = collected if analyzable is None else analyzable
 
-    def answer(query: str, *_a, **_kw):
+    def answer(query: str, *_a, parameters=None, **_kw):
         if query == core.BloodHoundAnalyzer._ANALYZABLE_DOMAIN_QUERY:
             return [[name] for name in users]
         if query == core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY:
             return [[name] for name in collected]
+        if query == core.BloodHoundAnalyzer._DOMAIN_SID_QUERY:
+            wanted = (parameters or {}).get("domain")
+            column = query.split("RETURN ", 1)[1].strip()
+            return [{column: sid} for name, sid in (sids or {}).items() if name == wanted]
         return [[name] for name in named]
 
     return answer
@@ -859,6 +884,9 @@ def test_the_probe_asks_the_namespace_the_queries_filter_on(fake_connection):
         bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
     )
 
+    # The constructor asks its own probe (the SID prefix), so the record is
+    # cleared here: this test is about the order ``check_domain_scope`` asks in.
+    fake_connection.run_query.reset_mock()
     assert analyzer.check_domain_scope() == findings.SCOPE_MATCHED
 
     asked = [call.args[0] for call in fake_connection.run_query.call_args_list]
@@ -949,8 +977,14 @@ def test_a_rejected_probe_statement_is_never_read_as_an_absent_domain(fake_conne
 
     assert analyzer.check_domain_scope() == findings.SCOPE_UNVERIFIED
     errors = analyzer.errors()
-    assert [(e.query, e.kind) for e in errors] == [(core._SCOPE_PROBE, "statement")]
-    assert "OutOfMemoryError" in errors[0].message
+    # Two probes now, and the SID-prefix one runs first, in the constructor. It
+    # is contained on exactly these terms: a rejected statement must not read as
+    # "this domain has no :Domain node" and quietly cost the run its widening.
+    assert [(e.query, e.kind) for e in errors] == [
+        (core._SID_PROBE, "statement"),
+        (core._SCOPE_PROBE, "statement"),
+    ]
+    assert all("OutOfMemoryError" in e.message for e in errors)
 
 
 def test_a_rejected_probe_makes_the_run_incomplete_in_every_channel(fake_connection, monkeypatch):
@@ -1076,13 +1110,645 @@ def test_the_domain_probe_interpolates_nothing_into_cypher(fake_connection):
             core.BloodHoundAnalyzer._DOMAIN_NAME_QUERY,
             core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY,
             core.BloodHoundAnalyzer._ANALYZABLE_DOMAIN_QUERY,
+            core.BloodHoundAnalyzer._DOMAIN_SID_QUERY,
         )
         assert "WRAITH" not in sent
 
 
-def test_both_probe_statements_are_what_the_run_needs_them_to_be():
-    """These two strings are executed on every filtered run and asserted nowhere;
-    three separate edits to them survive the whole suite.
+# ---------------------------------------------------------------------------
+# Wave L3b — the SID-prefix arm
+# ---------------------------------------------------------------------------
+
+_WRAITH_SID = "S-1-5-21-3702535222-3822678775-2090119576"
+
+
+def _selector(analyzer) -> str:
+    """What every query in ``analyzer`` renders for the node alias ``u``.
+
+    Read off a query rather than off ``core``: the prefix has to travel all the
+    way into the objects that build the statements, and an analyzer that
+    resolved it perfectly and handed it to nobody looks identical from outside.
+    """
+    rendered = {f"{q.domain_filter:u}" for q in analyzer.queries.values()}
+    assert len(rendered) == 1, rendered
+    return rendered.pop()
+
+
+def test_the_sid_prefix_is_resolved_by_exact_name_equality(fake_connection):
+    """The resolver is CASE-SENSITIVE, and that is measured, not stylistic.
+
+    ``wraith.corp`` on the reference forest is a stub-only domain: one
+    cross-domain reference Group, zero users, zero computers, and no :Domain
+    node — so ``check_domain_scope`` calls it ``stub_only`` and the run exits 3
+    over an empty scope. Resolve the name case-INSENSITIVELY and it collects
+    WRAITH.CORP's SID instead, the widening arm then selects 111 WRAITH nodes,
+    and the run prints 59 findings (2 of them critical) underneath the banner
+    that says these totals describe an empty scope. Exact equality is also what
+    the three probes beside it already use.
+
+    The comparison is the server's (``d.name = $domain``) and the operator's
+    value travels as a Bolt parameter, so the statement text is still constant.
+    """
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"], sids={"WRAITH.CORP": _WRAITH_SID}
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="wraith.corp"
+    )
+
+    assert _selector(analyzer) == " WHERE (u.domain = $domain)"
+    probe = next(
+        call
+        for call in fake_connection.run_query.call_args_list
+        if call.args[0] == core.BloodHoundAnalyzer._DOMAIN_SID_QUERY
+    )
+    assert "d.name = $domain" in probe.args[0]
+    assert "wraith" not in probe.args[0].lower()
+    assert probe.kwargs["parameters"] == {"domain": "wraith.corp"}
+
+
+def test_a_resolved_domain_widens_every_query_with_the_separator(fake_connection):
+    """The SID reaches every query, and it arrives with its trailing ``-``.
+
+    The separator is appended in exactly one place. Without it the two
+    uncollected domains' prefixes match their own :Domain node (1 node each,
+    live), and nothing but AD convention keeps one domain SID from being a
+    string prefix of another.
+    """
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"], sids={"WRAITH.CORP": _WRAITH_SID}
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+
+    assert _selector(analyzer) == (
+        " WHERE (u.domain = $domain OR u.objectid STARTS WITH $domain_sid_prefix)"
+    )
+    assert {q._domain_sid_prefix for q in analyzer.queries.values()} == {f"{_WRAITH_SID}-"}
+
+
+@pytest.mark.parametrize(
+    ("sids", "why"),
+    [
+        ({}, "no :Domain node carries the name at all"),
+        ({"OTHER.CORP": _WRAITH_SID}, "the :Domain nodes are all other domains"),
+    ],
+)
+def test_an_unresolved_domain_sends_exactly_the_unwidened_selector(fake_connection, sids, why):
+    """No SID, no arm — and no parameter either.
+
+    ``core`` documents a domain with analyzable objects and no :Domain node as a
+    real collection shape (a principal recorded under a differently-cased domain
+    value). Refusing those runs would trade a scope that is too narrow for no
+    run at all, so they get master's selector and master's parameter map,
+    byte for byte.
+    """
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=list(sids), sids=sids
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+
+    assert _selector(analyzer) == " WHERE (u.domain = $domain)"
+    assert {q._domain_sid_prefix for q in analyzer.queries.values()} == {""}
+
+
+def test_a_domain_name_two_domain_nodes_claim_widens_nothing(fake_connection):
+    """Ambiguity is not a coin toss: either SID would scope the run to a domain
+    the operator did not choose, so neither is used."""
+
+    def answer(query: str, *_a, parameters=None, **_kw):
+        if query == core.BloodHoundAnalyzer._DOMAIN_SID_QUERY:
+            return [[_WRAITH_SID], ["S-1-5-21-9-9-9"]]
+        return [["WRAITH.CORP"]]
+
+    fake_connection.run_query.side_effect = answer
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+
+    assert _selector(analyzer) == " WHERE (u.domain = $domain)"
+
+
+def test_a_domain_node_with_an_empty_objectid_widens_nothing_and_reports_nothing(fake_connection):
+    """The one SILENT path through this probe, pinned at the line that makes it
+    silent: ``_domain_values`` drops falsy values, so ``""`` never reaches
+    ``_validate_domain_sid_prefix``.
+
+    A :Domain node can carry an empty ``objectid`` — reported for BloodHound.py's
+    rendering of a trust with no ``securityIdentifier`` (an MIT Kerberos realm
+    trust), where SharpHound skips the trust instead; that collector difference
+    is not measured on this forest, the handling below is. The outcome is
+    master's scope, no widening, no error and exit 0, which is correct and is
+    indistinguishable in every report from "this domain has no :Domain node".
+    Route ``""`` into the validator instead and ``"-"`` is refused: a working
+    scoped run becomes an exit 3 over a node the operator never asked about.
+    """
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"], named=["WRAITH.CORP"], sids={"WRAITH.CORP": ""}
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+
+    assert _selector(analyzer) == " WHERE (u.domain = $domain)"
+    assert analyzer.errors() == []
+    assert analyzer.attempted == []
+
+
+def test_a_failed_sid_probe_still_produces_a_run_and_names_itself(fake_connection, monkeypatch):
+    """The probe runs in ``__init__``, before any query object exists.
+
+    Letting the fault out of the constructor would cost the run its whole
+    report — every other probe fault in this class produces one — and
+    swallowing it would drop the widening in silence, which is a silent revert
+    to the scope defect the arm removes. So: master's selector, an error
+    carrying the statement's own name, and an incomplete run.
+
+    "Incomplete" is asserted in BOTH channels because they are computed in
+    different files. ``report.complete`` is ``utils/findings.py``'s property
+    and short-circuits on ``errors`` before it ever reads the metadata, so it
+    cannot see this seam; the value that SHIPS in the report is
+    ``meta['complete']``, computed in ``summary_data``. Filtering this probe
+    out of that computation leaves the whole suite green and serialises
+    ``"complete": true`` beside an ``errors[]`` naming the probe — a run
+    claiming it looked everywhere while the widening it just recorded as
+    failed was dropped.
+    """
+    from utils.neo4j import Neo4jNetworkError
+
+    def answer(query: str, *_a, parameters=None, **_kw):
+        if query == core.BloodHoundAnalyzer._DOMAIN_SID_QUERY:
+            raise Neo4jNetworkError("gone")
+        return [["WRAITH.CORP"]]
+
+    fake_connection.run_query.side_effect = answer
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+
+    assert _selector(analyzer) == " WHERE (u.domain = $domain)"
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis()
+    report = analyzer.summary_data(meta=core.RunMeta())
+    assert report.complete is False
+    assert core._SID_PROBE in analyzer.attempted
+    assert [e.query for e in analyzer.errors()] == [core._SID_PROBE]
+    assert report.meta is not None
+    assert report.meta.complete is False
+    assert report.meta.as_dict()["complete"] is False
+
+
+def test_the_sid_probe_is_not_asked_at_all_without_a_domain_filter(fake_connection):
+    """An unscoped run is byte-identical to one from before this arm existed —
+    including the statements it sends, of which this is not one."""
+    fake_connection.run_query.side_effect = _two_namespaces(collected=[], named=[])
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+
+    assert fake_connection.run_query.call_args_list == []
+    assert _selector(analyzer) == ""
+
+
+def test_a_domain_that_fails_the_allow_list_reaches_no_statement(fake_connection):
+    """The allow-list runs BEFORE the first statement that carries the value.
+
+    Master sent zero statements before validating, because the check lived in
+    ``BaseQuery.__init__`` and nothing ran ahead of it. The SID probe does run
+    ahead of it, and it is the first caller in this tree that hands the raw
+    ``--domain`` to anything — which is precisely the caller
+    ``queries/base.py`` says the allow-list is kept for ("defence in depth
+    against any future caller that quotes the raw value itself"). Not
+    exploitable as it stands, since the value travels as a Bolt parameter and
+    ``cli.py`` validates at parse time; a library caller reaches it directly.
+
+    The raise must also still LEAVE the constructor: it is what closes the
+    driver, and a rejected ``--domain`` leaking one driver per call is the
+    accumulation that ``except BaseException`` exists to prevent.
+    """
+    hostile = "WRAITH.CORP; MATCH (n) DETACH DELETE n //"
+    with pytest.raises(ValueError, match="Invalid domain filter"):
+        core.BloodHoundAnalyzer(
+            bolt_url="bolt://x", username="u", password="p", domain_filter=hostile
+        )
+
+    assert fake_connection.run_query.call_args_list == []
+    fake_connection.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "objectid",
+    ["6f0b1d31-3c9a-4a1e-9a1a-3c9a4a1e9a1a", "s-1-5-21-3702535222-3822678775-2090119576"],
+    ids=["guid", "lower-case-sid"],
+)
+def test_a_domain_node_whose_objectid_is_not_a_sid_costs_the_widening_not_the_report(
+    fake_connection, monkeypatch, objectid
+):
+    """The value the probe RETURNS is refused inside the probe's containment.
+
+    A :Domain node whose ``objectid`` is a GUID, or a lower-case SID, is a
+    graph the arm's assumption does not hold for. Rejecting it out of
+    ``__init__`` cost the run its whole report — exit 1, no analyzer, nothing
+    written — while every other probe fault in this class produces one. So the
+    rejection is contained on those same terms: master's selector, an error
+    naming the probe, an incomplete run and exit 3.
+
+    The lower-case SID is the case-SENSITIVITY pin, and it is the one this
+    method's own prose named while nothing tested it: ``re.IGNORECASE`` on
+    :data:`queries.base._DOMAIN_SID_PREFIX_RE` survives the entire suite
+    without it. Cypher's ``STARTS WITH`` is case-sensitive — measured live
+    2026-09-07, the correctly-cased WRAITH.CORP prefix matches **111 nodes**
+    and the lower-cased one **0** — so the relaxed pattern would bind an arm
+    that widens nothing, with ``complete: true``, ``errors: []`` and exit 0.
+    That is the silent narrowing this module refuses to allow, dressed as a
+    clean run; refusing the value is what makes it loud.
+    """
+    fake_connection.run_query.side_effect = _two_namespaces(
+        collected=["WRAITH.CORP"],
+        named=["WRAITH.CORP"],
+        sids={"WRAITH.CORP": objectid},
+    )
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="WRAITH.CORP"
+    )
+
+    assert _selector(analyzer) == " WHERE (u.domain = $domain)"
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis()
+    report = analyzer.summary_data(meta=core.RunMeta())
+    assert report.complete is False
+    assert [e.query for e in analyzer.errors()] == [core._SID_PROBE]
+    assert "Invalid domain SID prefix" in analyzer.errors()[0].message
+
+
+def test_a_query_whose_constructor_refuses_the_call_costs_one_query_not_the_run(
+    fake_connection, monkeypatch
+):
+    """An out-of-tree query is a published surface, and this call broke it.
+
+    A plugin whose ``__init__`` enumerates the keywords it knows about, with no
+    ``**kwargs``, cannot take ``domain_sid_prefix``. It ran on master (exit 0,
+    86 findings on the reference forest); the ``TypeError`` leaving this
+    constructor took the whole run with it (exit 1, no report at all). One
+    incompatible query is one recorded query failure — the same outcome this
+    class already gives a query it cannot instantiate — so the other 24 still
+    report and the operator is told which one, and why, in every format.
+
+    Non-critical deliberately: a critical name reaches ``_run_one`` through
+    ``critical_queries()`` no matter what, while a non-critical one only
+    reaches it because ``_plan`` reads the registry. Planned by nobody, it
+    would have vanished into an exit-0 clean run.
+    """
+    from queries._registry import all_queries as _all
+    from queries.base import BaseQuery
+
+    class Closed(BaseQuery):
+        title = "closed signature"
+
+        def __init__(self, connection, domain_filter="", debug=False, limit=None, sink=None):
+            super().__init__(connection, domain_filter, debug, limit, sink)
+
+        def execute(self) -> None:  # pragma: no cover - never constructed
+            raise AssertionError("unreachable")
+
+    registry = dict(_all())
+    registry["plug_closed"] = Closed
+    monkeypatch.setattr(core, "all_queries", lambda: registry)
+
+    fake_connection.run_query.side_effect = _two_namespaces(collected=[], named=[])
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    assert "plug_closed" not in analyzer.queries
+
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis()
+    meta = analyzer.summary_data(meta=core.RunMeta()).meta
+
+    assert meta is not None
+    assert meta.complete is False
+    assert "plug_closed" in analyzer.attempted
+    errors = [e for e in analyzer.errors() if e.query == "plug_closed"]
+    assert [e.kind for e in errors] == ["missing"]
+    assert "domain_sid_prefix" in errors[0].message
+    # The arithmetic an operator reads: one attempt, one failure, and every
+    # other query still counted as a success.
+    assert meta.queries_attempted == meta.queries_succeeded + meta.queries_failed
+
+
+def test_an_uninstantiable_query_never_quotes_the_credential(fake_connection, monkeypatch):
+    """The THIRD report-carrying error channel, on the terms of the other two.
+
+    ``_uninstantiated`` is not a log line: ``_run_one`` turns the string it
+    stores into a ``QueryError.message``, which Wave 3 routed into all five
+    formats and the transcript. The text is the QUERY's own exception, and a
+    plugin runs unsandboxed in this process against a server that can be
+    echoing the credential back, so nothing upstream has masked it — a Neo4j
+    password reached ``errors[]`` verbatim from here. Deleting the ``redact()``
+    call leaves the whole suite green, which is what this pin is for.
+    """
+    from queries._registry import all_queries as _all
+    from queries.base import BaseQuery
+    from utils.redaction import MASK, register_secret, unregister_secret
+
+    secret = "Correcthorsebatterystaple"
+
+    class Leaky(BaseQuery):
+        title = "leaky constructor"
+
+        def __init__(self, *_args, **_kwargs):
+            raise TypeError(f"cannot bind pw={secret}")
+
+        def execute(self) -> None:  # pragma: no cover - never constructed
+            raise AssertionError("unreachable")
+
+    registry = dict(_all())
+    registry["plug_leaky"] = Leaky
+    monkeypatch.setattr(core, "all_queries", lambda: registry)
+    fake_connection.run_query.side_effect = _two_namespaces(collected=[], named=[])
+
+    register_secret(secret)
+    try:
+        analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password=secret)
+        _stub_executes(analyzer, monkeypatch)
+        analyzer.run_analysis()
+    finally:
+        unregister_secret(secret)
+
+    (recorded,) = [e for e in analyzer.errors() if e.query == "plug_leaky"]
+    assert secret not in recorded.message
+    assert MASK in recorded.message
+
+
+class _ClosedSignature(BaseQuery):
+    """Enumerates the keywords it knows about, so it cannot take a new one."""
+
+    def __init__(self, connection, domain_filter="", debug=False, limit=None, sink=None):
+        super().__init__(connection, domain_filter, debug, limit, sink)
+
+    def execute(self) -> None:  # pragma: no cover - never constructed
+        raise AssertionError("unreachable")
+
+
+class _DecoratedClosed(_ClosedSignature):
+    """The same, behind a decorator that copies the wrapped signature."""
+
+    @functools.wraps(_ClosedSignature.__init__)  # type: ignore[misc]
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+
+class _BadSuper(BaseQuery):
+    """Its fault, our frame: the ``TypeError`` is raised inside base.py."""
+
+    def __init__(self, connection, *_args, **_kwargs):
+        super().__init__(connection, tier0_sids=5)  # type: ignore[arg-type]
+
+    def execute(self) -> None:  # pragma: no cover - never constructed
+        raise AssertionError("unreachable")
+
+
+def _explodes(exc: BaseException) -> type[BaseQuery]:
+    class Explodes(BaseQuery):
+        def __init__(self, *_args, **_kwargs):
+            raise exc
+
+        def execute(self) -> None:  # pragma: no cover - never constructed
+            raise AssertionError("unreachable")
+
+    return Explodes
+
+
+def _with_plugin(fake_connection, monkeypatch, cls) -> "core.BloodHoundAnalyzer":
+    """An analyzer built over the real registry plus one plugin."""
+    from queries._registry import all_queries as _all
+
+    registry = dict(_all())
+    registry["plug"] = cls
+    monkeypatch.setattr(core, "all_queries", lambda: registry)
+    fake_connection.run_query.side_effect = _two_namespaces(collected=[], named=[])
+    return core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        _ClosedSignature,
+        _DecoratedClosed,
+        # Two ids, not four: the arm catches ``Exception``, so one in-hierarchy
+        # type and one that is not a subclass of the others is the whole of what
+        # varies. ``MemoryError`` is kept as the second because it is the one
+        # that is not a ``ValueError``/``LookupError`` relative.
+        _explodes(TypeError("plugin body exploded")),
+        _explodes(MemoryError()),
+        _BadSuper,
+    ],
+    ids=["closed", "decorated", "type-error", "memory", "bad-super"],
+)
+def test_no_query_constructor_can_kill_the_run(fake_connection, monkeypatch, cls):
+    """Whatever a plugin's ``__init__`` raises, it costs that query and no other.
+
+    ``except TypeError`` asked the wrong question. It contains a constructor
+    that cannot BIND the call and lets through one that binds and then raises,
+    so a plugin whose body raised ``ValueError`` or ``KeyError`` took the whole
+    run with it — exit 1, no report at all — while the shape one line away was
+    contained. Neither is more the caller's fault than the other: the keywords
+    are identical for all 30 queries, so ``_ArgumentProbe`` settles them once
+    before the loop and everything reaching the loop is the query's own doing.
+
+    ``bad-super`` is why the exception's TYPE, and the frame it was raised in,
+    are both the wrong thing to ask about: a plugin forwarding a bad value to
+    ``super().__init__`` raises from ``queries/base.py``, our file, though the
+    fault is entirely its own. ``decorated`` is the other half — a decorator
+    makes a closed signature bind and then fail one frame deeper.
+    """
+    analyzer = _with_plugin(fake_connection, monkeypatch, cls)
+    assert "plug" not in analyzer.queries
+
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis()
+    meta = analyzer.summary_data(meta=core.RunMeta()).meta
+
+    assert meta is not None
+    assert meta.complete is False
+    assert [e.kind for e in analyzer.errors() if e.query == "plug"] == ["missing"]
+    assert meta.queries_attempted == meta.queries_succeeded + meta.queries_failed
+
+
+def test_an_interrupt_from_a_constructor_still_ends_the_run(fake_connection, monkeypatch):
+    """``except Exception``, never ``BaseException``: Ctrl-C must still work.
+
+    The widened catch is bounded by the exception hierarchy and nothing else,
+    so this is the line that says where the boundary is. A plugin can already
+    call ``os._exit`` (``docs/plugins.md`` says so), and containing
+    ``KeyboardInterrupt`` here would only add a way for one to ignore the
+    operator.
+    """
+    with pytest.raises(KeyboardInterrupt):
+        _with_plugin(
+            fake_connection,
+            monkeypatch,
+            _explodes(KeyboardInterrupt()),
+        )
+    fake_connection.close.assert_called_once()
+
+
+def test_our_own_per_query_arguments_are_computed_outside_the_plugin_guard():
+    """The ``except Exception`` around a constructor is for the PLUGIN's fault.
+
+    ``severity="critical" if name in critical_set else "info"`` was evaluated
+    INSIDE it, so a core.py fault computing a per-query keyword would be filed
+    against the very query it was being computed for. Measured with a
+    module-level severity table missing entries: a live run at exit 3 with 0
+    findings and 28 ``errors[]`` blaming shipped detections with
+    ``KeyError: 'adcs_escalation'`` — the defect ``_ArgumentProbe`` exists to
+    prevent, one layer along.
+
+    Asserted over the source because there is no runtime seam to reach: today's
+    expression cannot raise, and the placement is what keeps that true when it
+    changes. Everything the guard hands the plugin must already be a bound
+    name, so the only code inside the guard is the plugin's own.
+
+    The assertion walks the PLUGIN CALL — the constructor the guard exists to
+    contain — and not ``guard.body[0]``. Reading ``body[0]`` defended the
+    statement that happens to be first rather than the property: demonstrated,
+    moving a core-owned computation into the guard as the try's first statement,
+    spelled as a call with bare-``Name`` arguments, left the old pin inspecting
+    that helper instead ("computed -> [] => assert passes: True") while the real
+    constructor at ``body[-1]`` went unexamined. The suite stayed green and the
+    defect reproduced exactly: 28 shipped detections blamed for core's own
+    ``KeyError``. So the call is located by identity — the one whose keywords
+    name the per-query arguments — and every statement in the guard must be
+    either that call itself or an assignment WHOSE VALUE IS that call.
+
+    "Whose value IS", and not "which contains": requiring only that the Assign
+    contain the call somewhere left a wrapper around it lawful, and a wrapper is
+    where the core-owned computation goes. Demonstrated —
+    ``self.queries[name] = _labelled(cls(...), _SEVERITY_LABELS[severity])``
+    passed the older spelling of this assertion and reproduced the exact defect
+    it exists to prevent: a live run at exit 3, 0 queries built and 28 shipped
+    detections blamed for core's own ``KeyError: 'critical'``.
+    """
+    tree = ast.parse(textwrap.dedent(inspect.getsource(core.BloodHoundAnalyzer.__init__)))
+    (loop,) = [node for node in ast.walk(tree) if isinstance(node, ast.For)]
+    guard = loop.body[-1]
+    assert isinstance(guard, ast.Try)
+
+    # The plugin call, found by what it IS rather than by where it sits: the
+    # call that is handed the per-query keywords.
+    plugin_calls = [
+        node
+        for node in ast.walk(guard)
+        if isinstance(node, ast.Call)
+        and {kw.arg for kw in node.keywords} >= {"query_name", "severity"}
+    ]
+    assert len(plugin_calls) == 1, ast.unparse(guard)
+    call = plugin_calls[0]
+
+    handed = call.args + [keyword.value for keyword in call.keywords]
+    computed = [ast.unparse(a) for a in handed if not isinstance(a, (ast.Name, ast.Attribute))]
+    assert computed == [], f"core computes {computed} inside the plugin's guard"
+
+    # ...and nothing ELSE may be computed in there either. A core-owned
+    # expression anywhere in the guard is filed against the plugin whatever
+    # statement it hides in, which is exactly how the old spelling was defeated.
+    for statement in guard.body:
+        if isinstance(statement, ast.Expr) and statement.value is call:
+            continue
+        assert isinstance(statement, ast.Assign), ast.unparse(statement)
+        assert statement.value is call, ast.unparse(statement)
+
+
+@pytest.mark.parametrize("attribute", ["title", "failures"])
+def test_a_query_attribute_that_raises_costs_one_query_not_the_report(
+    fake_connection, monkeypatch, attribute
+):
+    """``_run_one`` read ``query.title`` and ``len(query.failures)`` ABOVE its
+    own ``try``, and both are the query's attributes — plugin code.
+
+    Measured live, once per attribute: exit 1, ZERO report files and all 29
+    healthy detections lost, against exit 3, ten files and 29 detections
+    reported now. ``errors()`` reads ``failures`` a SECOND time on the way into
+    every reporter, so containing only the first read still lost the whole
+    report — both reads are pinned here through ``summary_data``.
+    """
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    doomed = analyzer._plan(heavy=False)[0]
+
+    def boom(_self):
+        raise RuntimeError(f"{attribute} exploded")
+
+    monkeypatch.setattr(type(analyzer.queries[doomed]), attribute, property(boom), raising=False)
+
+    analyzer.run_analysis(heavy=False)
+
+    assert doomed in analyzer.attempted
+    assert any(e.query == doomed and "exploded" in e.message for e in analyzer.errors())
+    assert analyzer.summary_data().complete is False
+
+
+def test_an_exception_that_cannot_be_printed_still_leaves_a_report(fake_connection, monkeypatch):
+    """The message every reporter carries is built from the plugin's exception,
+    so ``str(exc)`` is plugin code as much as the raise was.
+
+    Measured live: a plugin raising one whose ``__str__`` itself raises took the
+    run down from inside the handler written to contain it — exit 1, no report
+    file at all, against exit 3 and ten files now.
+    """
+
+    class UnprintableError(Exception):
+        def __str__(self):
+            raise RuntimeError("__str__ exploded")
+
+    analyzer = _with_plugin(fake_connection, monkeypatch, _explodes(UnprintableError()))
+    _stub_executes(analyzer, monkeypatch)
+    analyzer.run_analysis()
+
+    assert [(e.kind, e.message) for e in analyzer.errors() if e.query == "plug"] == [
+        ("missing", "UnprintableError: <unprintable>")
+    ]
+    assert analyzer.summary_data().complete is False
+
+
+def test_a_caller_type_error_is_not_laundered_into_uninstantiated_queries(fake_connection):
+    """OUR bug must stay fatal, and it is ``_ArgumentProbe`` that keeps it so.
+
+    ``api.analyze(..., tier0_sids=5)`` is a caller error in a keyword all 30
+    queries share. Widening the catch WITHOUT the probe records it 30 times as
+    "query could not be instantiated" and writes a 0-finding report at exit 3;
+    the run then dies later at an unrelated line with a message naming neither
+    the keyword nor the value. Proving the shared keywords once, before the
+    loop, is what turns that back into one traceback pointing at the line in
+    ``queries/base.py`` that actually refused the value.
+    """
+    with pytest.raises(TypeError) as excinfo:
+        core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p", tier0_sids=5)  # type: ignore[arg-type]
+
+    innermost = excinfo.tb
+    while innermost.tb_next is not None:
+        innermost = innermost.tb_next
+    assert innermost.tb_frame.f_code.co_filename == base.__file__
+    fake_connection.close.assert_called_once()
+
+
+def test_a_caller_value_error_still_leaves_the_constructor(fake_connection):
+    """The counterweight, and the reason the widening is safe at all.
+
+    ``limit=0`` silences every section while announcing "truncated at 0 rows",
+    so it must never become 30 recorded query failures either. Widening the
+    catch on its own laundered both this and the ``TypeError`` above; the probe
+    is what separates "the caller handed us a bad value" from "this one query
+    cannot be built".
+    """
+    with pytest.raises(ValueError, match="limit must be a positive int"):
+        core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p", limit=0)
+
+    fake_connection.close.assert_called_once()
+
+
+def test_every_probe_statement_is_what_the_run_needs_it_to_be():
+    """These strings are executed on every filtered run and asserted nowhere;
+    six separate edits to them survived the whole suite.
 
     * a label on ``(n)`` narrows the probe to a different node set than the one
       ``queries/base.py``'s ``<node>.domain`` filter selects from, which is
@@ -1093,17 +1759,43 @@ def test_both_probe_statements_are_what_the_run_needs_them_to_be():
     * ``d.name`` is the only column of the second statement that ``--domain``
       can ever be spelled as.
 
+    The SID probe is the third, and its whole clause is pinned because each
+    half of it has a measured live consequence and none of the three survives
+    a reader's glance at the statement alone:
+
+    * ``WHERE d.name = $domain`` and NOTHING beside it. Grown an
+      ``OR toUpper(d.name) = toUpper($domain)`` arm, ``-d wraith.corp`` — a
+      stub-only domain — collects WRAITH.CORP's SID, and the run prints **59
+      findings, 2 of them critical** under ``domain_filter_state:
+      stub_only``, the banner that says these totals describe an empty scope;
+    * ``MATCH (d:Domain)``, not ``MATCH (d)``. Equivalent on this forest and an
+      all-node scan besides, but any graph holding a non-:Domain node named
+      after a domain scopes the run off that node's ``objectid``;
+    * ``RETURN d.objectid``, the only column that is a SID. Returning
+      ``d.name`` made every scoped run on a collected domain die in the
+      constructor — ``ValueError: Invalid domain SID prefix … 'WRAITH.CORP-'``,
+      exit 1, no report — before this wave contained that rejection.
+
     Structural, because ``DISTINCT`` and the label are the *server's* semantics
     and nothing in this process can observe them. The column each statement
-    returns is pinned behaviourally by the test below.
+    returns is pinned behaviourally by the test below as well.
     """
     collected = core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY
     named = core.BloodHoundAnalyzer._DOMAIN_NAME_QUERY
+    sid = core.BloodHoundAnalyzer._DOMAIN_SID_QUERY
 
     assert collected.startswith("MATCH (n) ")
     assert "RETURN DISTINCT n.domain" in collected
     assert named.startswith("MATCH (d:Domain) ")
     assert "RETURN d.name" in named
+
+    # Split rather than searched: an added disjunct lands inside the head and a
+    # changed projection inside the tail, so exact equality on the two halves
+    # is what refuses both. ``in`` would accept either.
+    head, separator, returned = sid.partition(" RETURN ")
+    assert separator, sid
+    assert head == "MATCH (d:Domain) WHERE d.name = $domain"
+    assert returned == "d.objectid"
 
 
 def test_each_probe_reads_the_column_its_own_statement_returns(fake_connection):
@@ -1120,9 +1812,9 @@ def test_each_probe_reads_the_column_its_own_statement_returns(fake_connection):
         returned = statement.split("RETURN ", 1)[1].split(" ORDER BY", 1)[0]
         return returned.removeprefix("DISTINCT ")
 
-    def only(match: str):
+    def only(match: str, value: str = "WRAITH.CORP"):
         def answer(query: str, *_a, **_kw):
-            return [{alias(query): "WRAITH.CORP"}] if query == match else []
+            return [{alias(query): value}] if query == match else []
 
         return answer
 
@@ -1140,6 +1832,18 @@ def test_each_probe_reads_the_column_its_own_statement_returns(fake_connection):
     fake_connection.run_query.side_effect = only(core.BloodHoundAnalyzer._DOMAIN_NAME_QUERY)
     assert analyzer().check_domain_scope() == findings.SCOPE_UNCOLLECTED
 
+    # The fourth probe reads a SID, and its own join is the one with no second
+    # chance: the widening arm is armed off the value this column carries, so a
+    # statement returning ``d.name`` while the key stays ``d.objectid`` hands
+    # ``_domain_name`` a mapping it cannot index, the whole row is stringified
+    # into the prefix, and the run silently keeps master's narrow selector.
+    fake_connection.run_query.side_effect = only(
+        core.BloodHoundAnalyzer._DOMAIN_SID_QUERY, _WRAITH_SID
+    )
+    assert _selector(analyzer()) == (
+        " WHERE (u.domain = $domain OR u.objectid STARTS WITH $domain_sid_prefix)"
+    )
+
 
 def test_the_probe_names_a_statement_no_registered_query_answers_for():
     """``_SCOPE_PROBE``'s value is the join key between ``attempted``,
@@ -1153,6 +1857,13 @@ def test_the_probe_names_a_statement_no_registered_query_answers_for():
 
     assert core._SCOPE_PROBE not in all_queries()
     assert core._SCOPE_PROBE != core._STATS_QUERY
+    # The SID probe is a second such identity and needs the same three
+    # separations. ``_SID_PROBE = "stats"`` survived the whole suite; and the
+    # two probes must differ from EACH OTHER, or the run's two containable
+    # faults become one row an operator cannot attribute to a statement.
+    assert core._SID_PROBE not in all_queries()
+    assert core._SID_PROBE != core._STATS_QUERY
+    assert core._SID_PROBE != core._SCOPE_PROBE
 
 
 def test_the_probe_error_message_is_redacted_before_any_report_carries_it(fake_connection):
@@ -1160,6 +1871,12 @@ def test_the_probe_error_message_is_redacted_before_any_report_carries_it(fake_c
     built from the *exception*, and it travels into ``errors[]`` and from there
     into all five formats and the transcript. A Neo4j password is legal under
     the ``--domain`` allow-list, so the server can be echoing it back.
+
+    Both containable probes, asserted BY NAME. Written as ``errors()[0]`` it
+    pinned whichever probe happened to record first, and wave L3b's SID probe
+    took that index in ``__init__``: deleting the scope probe's ``redact()``
+    then left the whole suite green (5492 passed, exit 0) with the credential
+    reaching all six on-disk formats.
     """
     from utils.redaction import MASK, register_secret, unregister_secret
 
@@ -1174,9 +1891,11 @@ def test_the_probe_error_message_is_redacted_before_any_report_carries_it(fake_c
     finally:
         unregister_secret(secret)
 
-    message = analyzer.errors()[0].message
-    assert secret not in message
-    assert MASK in message
+    messages = {e.query: e.message for e in analyzer.errors()}
+    assert set(messages) == {core._SID_PROBE, core._SCOPE_PROBE}
+    for query, message in messages.items():
+        assert secret not in message, query
+        assert MASK in message, query
 
 
 def test_the_probe_reads_mapping_shaped_driver_rows(fake_connection, capsys):
@@ -1194,6 +1913,8 @@ def test_the_probe_reads_mapping_shaped_driver_rows(fake_connection, capsys):
             core.BloodHoundAnalyzer._COLLECTED_DOMAIN_QUERY,
         ):
             return [{"n.domain": "WRAITH.CORP"}]
+        if query == core.BloodHoundAnalyzer._DOMAIN_SID_QUERY:
+            return [{"d.objectid": "S-1-5-21-1-2-3"}]
         return [{"d.name": "WRAITH.CORP"}]
 
     fake_connection.run_query.side_effect = answer
@@ -1296,6 +2017,49 @@ def test_a_connection_error_from_outside_run_query_is_still_recorded(fake_connec
 
     assert analyzer.queries[doomed].failures == []  # base recorded nothing...
     assert [(e.query, e.kind) for e in analyzer.errors()] == [(doomed, "network")]
+
+
+def test_the_generic_arms_traceback_is_redacted_before_any_handler_sees_it(
+    fake_connection, monkeypatch
+):
+    """``logger.exception`` leaves the traceback to the HANDLER's formatter.
+
+    This tool attaches ``RedactingFormatter``, which redacts ``exc_info``; a
+    LIBRARY caller attaches whatever it likes, and ``api.analyze`` registers the
+    credential for exactly such a caller. Measured through ``api.analyze()``
+    against the reference database with a caller-installed plain
+    ``logging.Formatter``: 1 cleartext occurrence per run before this and 0
+    after, every one the traceback's final line.
+
+    The traceback itself still has to arrive — closing the leak by dropping it
+    would take the frames an operator triages on with it — so both halves are
+    asserted here.
+    """
+    secret = "Sup3rSecret-Passw0rd!"
+    sink = io.StringIO()
+    plain = logging.StreamHandler(sink)
+    plain.setFormatter(logging.Formatter("%(message)s"))
+    register_secret(secret)
+    core.logger.addHandler(plain)
+    try:
+        analyzer = _analyzer()
+        _stub_executes(analyzer, monkeypatch)
+        doomed = next(iter(analyzer.queries))
+        monkeypatch.setattr(
+            analyzer.queries[doomed],
+            "execute",
+            MagicMock(side_effect=ValueError(f"plugin blew up with {secret}")),
+        )
+
+        analyzer._run_one(doomed)
+    finally:
+        core.logger.removeHandler(plain)
+        clear_secrets()
+
+    emitted = sink.getvalue()
+    assert secret not in emitted
+    assert "Traceback (most recent call last)" in emitted
+    assert f"ValueError: plugin blew up with {MASK}" in emitted
 
 
 def test_the_seam_does_not_double_record_what_base_already_wrote(fake_connection, monkeypatch):
@@ -2202,3 +2966,781 @@ def test_the_run_meta_names_every_query_the_run_reached_including_stats(
     by_id = {r["id"]: r for r in doc["runs"][0]["tool"]["driver"]["rules"]}
     assert by_id["stats"]["properties"]["attempted"] is True
     assert by_id["stats"]["properties"]["failed"] is False
+
+
+# ---------------------------------------------------------------------------
+# The containment class: every plugin attribute core reads, read inside a guard.
+#
+# A plugin property that raises used to cost the run its ENTIRE report — exit 1,
+# zero files, every healthy detection lost. Round 4 fixed three routes by hand;
+# an AST sweep then found five more, and all five were measured live to destroy
+# the whole report. Patching instances is a treadmill, so the sweep below is the
+# control: it is what makes a SIXTH unable to ship.
+# ---------------------------------------------------------------------------
+
+_LOAD_GUARD_CATCHES = frozenset({"Exception", "BaseException"})
+
+
+def _plugin_surface() -> frozenset[str]:
+    """Every attribute name a plugin controls on a ``BaseQuery``.
+
+    The public ``dir()`` (methods a subclass may override) union the attributes
+    ``BaseQuery.__init__`` assigns (which a subclass may shadow with a
+    property). Computed from the real class, so it cannot drift from it.
+    """
+    public = {name for name in dir(BaseQuery) if not name.startswith("_")}
+    tree = ast.parse(pathlib.Path(base.__file__).read_text())
+    assigned = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.FunctionDef) and node.name == "__init__"):
+            continue
+        for inner in ast.walk(node):
+            targets = (
+                inner.targets
+                if isinstance(inner, ast.Assign)
+                else [inner.target]
+                if isinstance(inner, ast.AnnAssign)
+                else []
+            )
+            for target in targets:
+                if (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
+                ):
+                    assigned.add(target.attr)
+    return frozenset(public | assigned)
+
+
+def _query_bound_names(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """RULE-N: what this module's own code binds to a query OBJECT.
+
+    ``for x in self.queries.values()``, ``for name, x in self.queries.items()``,
+    the same two as comprehension generators, ``x = self.queries[...]`` /
+    ``.get(...)``, and a parameter annotated ``BaseQuery``.
+
+    Returns ``(local names, ``self`` attributes)``. The second half exists
+    because a CACHED query was invisible to the whole sweep, not merely
+    mis-marked: ``_core_owned`` walked ``self._stats_query.truncated`` to its
+    root ``Name``, saw ``self`` and exempted it, so RULE-A skipped the read and
+    RULE-N never bound the name. Demonstrated against this file with
+    ``self._stats_query = self.queries.get(_STATS_QUERY)`` followed by
+    ``if self._stats_query is not None and self._stats_query.truncated:`` — the
+    read count stayed at its pinned value, the read was absent from the dump
+    entirely, both pins passed, and the live probe said REPORT LOST.
+    """
+    names: set[str] = set()
+    attrs: set[str] = set()
+
+    def over_queries(iterable: ast.expr) -> str:
+        if (
+            isinstance(iterable, ast.Call)
+            and isinstance(iterable.func, ast.Attribute)
+            and iterable.func.attr in {"values", "items"}
+            and isinstance(iterable.func.value, ast.Attribute)
+            and iterable.func.value.attr == "queries"
+        ):
+            return iterable.func.attr
+        return ""
+
+    def bind(target: ast.expr, iterable: ast.expr) -> None:
+        kind = over_queries(iterable)
+        if kind == "values" and isinstance(target, ast.Name):
+            names.add(target.id)
+        elif kind == "items" and isinstance(target, ast.Tuple) and len(target.elts) == 2:
+            if isinstance(target.elts[1], ast.Name):
+                names.add(target.elts[1].id)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.For):
+            bind(node.target, node.iter)
+        elif isinstance(node, ast.comprehension):
+            bind(node.target, node.iter)
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+            from_registry = (
+                isinstance(value, ast.Subscript)
+                and isinstance(value.value, ast.Attribute)
+                and value.value.attr == "queries"
+            ) or (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Attribute)
+                and value.func.attr == "get"
+                and isinstance(value.func.value, ast.Attribute)
+                and value.func.value.attr == "queries"
+            )
+            if from_registry:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+                elif (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
+                ):
+                    attrs.add(target.attr)
+        elif isinstance(node, ast.FunctionDef):
+            for arg in [*node.args.args, *node.args.kwonlyargs]:
+                if isinstance(arg.annotation, ast.Name) and arg.annotation.id == "BaseQuery":
+                    names.add(arg.arg)
+    return names, attrs
+
+
+def _self_query_attribute(node: ast.expr, query_attrs: set[str]) -> bool:
+    """True for ``self.<x>`` where ``<x>`` was bound from the query registry."""
+    return (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+        and node.attr in query_attrs
+    )
+
+
+def _core_owned(node: ast.expr, query_attrs: set[str]) -> bool:
+    """True when an object expression is core's own state, not a plugin.
+
+    ``self...`` is core's own state EXCEPT where the attribute holds a query:
+    caching one on ``self`` does not make it ours. Exempting every
+    ``self``-rooted expression is what made ``self._stats_query.truncated``
+    invisible — see :func:`_query_bound_names`.
+    """
+    while isinstance(node, ast.Attribute):
+        if _self_query_attribute(node, query_attrs):
+            return False
+        node = node.value
+    return isinstance(node, ast.Name) and node.id in {"self", "BaseQuery"}
+
+
+def _handler_contains(handler: ast.ExceptHandler) -> bool:
+    """True when this handler catches broadly AND actually contains the fault.
+
+    A handler whose body ends in a bare ``raise`` is not containment: the fault
+    leaves anyway, so nothing in the ``try`` above it is guarded. Demonstrated
+    on this class's own constructor, whose
+    ``except BaseException: self.connection.close(); raise`` re-raises after
+    closing the driver — moving
+    ``self._titles = {n: q.title for n, q in self.queries.items()}`` into that
+    ``try`` made the old sweep answer "guarded=True" for a read that costs the
+    run everything, while the live probe said RUN LOST AT CONSTRUCTION.
+    """
+    caught = handler.type
+    broad = (
+        caught is None
+        or (isinstance(caught, ast.Name) and caught.id in _LOAD_GUARD_CATCHES)
+        or (
+            isinstance(caught, ast.Tuple)
+            and any(
+                isinstance(elt, ast.Name) and elt.id in _LOAD_GUARD_CATCHES for elt in caught.elts
+            )
+        )
+    )
+    if not broad or not handler.body:
+        return False
+    last = handler.body[-1]
+    return not (isinstance(last, ast.Raise) and last.exc is None)
+
+
+def _guarded_nodes(tree: ast.AST) -> set[int]:
+    """Every node lexically inside the BODY of a try that CONTAINS ``Exception``.
+
+    The body, never a handler: a handler is not covered by its own ``try``, and
+    that is exactly how the ``except Neo4jConnectionError`` arm's second read of
+    ``query.failures`` escaped — measured live, exit 1 and zero report files.
+    And a try whose only broad handler re-raises is no guard at all; see
+    :func:`_handler_contains`.
+    """
+    guarded: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        if any(_handler_contains(handler) for handler in node.handlers):
+            for statement in node.body:
+                for inner in ast.walk(statement):
+                    guarded.add(id(inner))
+    return guarded
+
+
+def _plugin_attribute_reads() -> list[tuple[int, str, bool]]:
+    """``(line, attribute, guarded)`` for every plugin-attribute read in core.py.
+
+    RULE-N (the object expression is inferred to be a query) UNION RULE-A (the
+    attribute name is on ``BaseQuery``'s plugin surface and the object is not
+    core's own state), plus the ``_plugin_read`` branch below, which is guarded
+    by construction. Re-measured on this tree over ``core.py``, ``main.py``,
+    ``api.py``, ``cli.py``, ``utils/terminal_summary.py`` and
+    ``utils/findings.py``: inside core the two rules agree on the same 4 DIRECT
+    reads and the remaining 5 arrive through ``_plugin_read``, for the 9 the
+    anchor pins; outside core RULE-N flags 0 and RULE-A flags 20, every one of
+    them noise (``args.limit``, ``r.severity``, ``report.errors``). So the
+    union is used, SCOPED TO core.py — ``population`` is on no rule but RULE-N
+    (it is not on ``BaseQuery``'s surface, verified against the real class), and
+    RULE-A is the net for a name RULE-N's inference does not follow.
+    """
+    surface = _plugin_surface()
+    tree = ast.parse(pathlib.Path(core.__file__).read_text())
+    qnames, qattrs = _query_bound_names(tree)
+    guarded = _guarded_nodes(tree)
+
+    def is_query_expr(node: ast.expr) -> bool:
+        if isinstance(node, ast.Name) and node.id in qnames:
+            return True
+        if _self_query_attribute(node, qattrs):
+            return True
+        return (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "queries"
+        )
+
+    reads: list[tuple[int, str, bool]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            core_owned = _core_owned(node.value, qattrs)
+            if is_query_expr(node.value) or (node.attr in surface and not core_owned):
+                reads.append((node.lineno, node.attr, id(node) in guarded))
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        # ``getattr(<query>, "<attr>", ...)``
+        if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2:
+            obj, attr = node.args[0], node.args[1]
+            if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
+                if is_query_expr(obj) or (attr.value in surface and not _core_owned(obj, qattrs)):
+                    reads.append((node.lineno, attr.value, id(node) in guarded))
+        # ``self._plugin_read(name, <query>, "<attr>", ...)`` -- guarded BY
+        # CONSTRUCTION; it is the reader the whole class is being funnelled into.
+        if isinstance(func, ast.Attribute) and func.attr == "_plugin_read" and len(node.args) >= 3:
+            attr = node.args[2]
+            if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
+                reads.append((node.lineno, attr.value, True))
+    return reads
+
+
+def test_every_plugin_attribute_the_sweep_can_see_is_read_inside_a_guard():
+    """The control that replaces the treadmill, for the reads it can see.
+
+    Named for what it measures and not for a totality no AST rule has: it sees
+    a LITERAL attribute name on an expression it can infer to be a query.
+    ``getattr(query, <computed name>)`` and an attribute reached through an
+    object RULE-N does not bind are outside it — measured, a ``_row_counters()``
+    reading three attributes through a computed name shipped with the anchor
+    below still reading exactly 9 and the suite green, and cost the run exit 1
+    and ZERO report files live where the pristine tree gives exit 0 and 31.
+    ``.gauntlet/memory/baseline.md`` carries that as a do-not-regress entry.
+
+    Run against ``master`` (``ca0b7ba``) with the tightened helpers below, the
+    sweep finds **9 reads and 8 UNGUARDED** — the number is stated as measured,
+    because an earlier telling of this docstring said "5" and the diff in fact
+    fixes three more than it claimed. All eight, at master's line numbers:
+
+    * ``524`` ``query.title`` and ``526`` ``len(query.failures)``, both read
+      ABOVE ``_run_one``'s own ``try``;
+    * ``546`` ``query.failures[before:]``, re-read inside the
+      ``except Neo4jConnectionError`` HANDLER, which its own ``try`` does not
+      cover;
+    * ``628`` ``query.failures`` in ``errors()``, on the way into every
+      reporter;
+    * ``656`` ``finding_count``, ``676`` ``population``, ``690``
+      ``any(q.truncated ...)`` and ``708`` ``db_rows`` — the four
+      ``summary_data`` reads, which run AFTER the sweep has finished and are
+      therefore the worst shape in the file.
+
+    Five of the eight were reproduced live against the reference database with
+    a hostile plugin, one per attribute; every one gave exit 1 and ZERO report
+    files — a run that finished looking clean and then destroyed its own
+    report. After: 9 reads, 0 unguarded, and each gives a full report at exit 3
+    naming the plugin.
+    """
+    unguarded = [
+        f"core.py:{line} reads {attr!r} outside a guard"
+        for line, attr, guarded in _plugin_attribute_reads()
+        if not guarded
+    ]
+    assert unguarded == []
+
+
+def test_the_sweep_above_cannot_pass_by_finding_nothing():
+    """The ANCHOR. A sweep that finds nothing passes vacuously.
+
+    Without this, renaming ``self.queries`` or spelling an attribute through a
+    module constant empties the read set and the guard test above goes green
+    over an unguarded read. With it, the mutant that hides one read behind
+    ``getattr(q, _TRUNCATED)`` is killed: the constant is not an
+    ``ast.Constant``, the read leaves the set, and the required names are no
+    longer all present.
+    """
+    reads = _plugin_attribute_reads()
+
+    # EXACT, not a floor. A floor one below the real count absorbs the loss of
+    # a read, which is how the sweep was defeated with an ordinary refactor:
+    # extracting ``population`` into ``_extract_population(source: Any)`` took
+    # the count 9 -> 8 — the parameter is not annotated ``BaseQuery`` so RULE-N
+    # does not bind it, and ``population`` is not on ``BaseQuery``'s surface so
+    # RULE-A cannot see it either — the ``>= 8`` floor absorbed it, both pins
+    # stayed green and the live probe said REPORT LOST. An equality makes any
+    # read leaving the set a failure, and the count is a deliberate decision to
+    # re-state whenever core gains or loses a plugin read.
+    assert len(reads) == 9, sorted(reads)
+    # ...and ``population`` is named here for the same reason: it is the one
+    # attribute in the set that RULE-A cannot reach on its own.
+    assert {
+        "title",
+        "failures",
+        "execute",
+        "truncated",
+        "finding_count",
+        "db_rows",
+        "population",
+    } <= {attr for _line, attr, _guarded in reads}
+
+
+@pytest.mark.parametrize("attribute", ["truncated", "finding_count", "db_rows"])
+def test_a_raising_summary_attribute_costs_one_query_not_the_report(
+    fake_connection, monkeypatch, attribute
+):
+    """``summary_data`` reads three plugin attributes AFTER the run has finished.
+
+    That is what makes them the worst shape in the file: ``run_analysis``
+    completes with ``errors() == 0``, the run looks CLEAN, and the report is
+    then destroyed on the way out — ``main.py`` calls ``summary_data`` inside no
+    ``try``. Measured live, one hostile plugin per attribute: exit 1 and ZERO
+    report files each, against exit 3 with a full 32-file report set now.
+
+    The fault must also be RECORDED, not merely survived. A first version that
+    only logged gave exit 0 with a full report and the plugin's fault invisible
+    — the silent seam this codebase exists to refuse.
+    """
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    doomed = analyzer._plan(heavy=False)[0]
+
+    def boom(_self):
+        raise RuntimeError(f"{attribute} exploded")
+
+    monkeypatch.setattr(
+        type(analyzer.queries[doomed]),
+        attribute,
+        property(boom, lambda _s, _v: None),
+        raising=False,
+    )
+
+    analyzer.run_analysis(heavy=False)
+    summary = analyzer.summary_data(meta=findings.RunMeta())
+
+    assert summary.complete is False
+    assert any(
+        e.query == doomed and e.kind == "attribute" and attribute in e.message
+        for e in analyzer.errors()
+    )
+    assert doomed in analyzer.attempted
+
+
+def test_one_broken_attribute_is_one_error_however_often_it_is_read():
+    """``summary_data`` is called more than once per run (``api.analyze``,
+    ``--tui``), and each call re-reads every attribute.
+
+    Without the ``(name, attribute)`` de-duplication one broken property files
+    an error per call, and ``queries_failed`` climbs on every render of the same
+    report.
+    """
+    analyzer = core.BloodHoundAnalyzer.__new__(core.BloodHoundAnalyzer)
+    analyzer.attempted = []
+    analyzer._run_errors = []
+    analyzer._attribute_failures = set()
+
+    class Boom:
+        @property
+        def db_rows(self):
+            raise RuntimeError("exploded")
+
+    for _ in range(3):
+        assert analyzer._plugin_read("plug", Boom(), "db_rows", 0, int) == 0
+
+    assert [e.kind for e in analyzer._run_errors] == ["attribute"]
+    assert analyzer.attempted == ["plug"]
+
+
+def test_a_missing_attribute_is_not_a_fault():
+    """``AttributeError`` keeps ``getattr(query, attr, default)``'s answer.
+
+    Every duck-typed or ``spec``-limited double in this suite would otherwise
+    start filing errors the moment the guarded reader landed, which would make
+    the guard look like a regression instead of a containment.
+    """
+    analyzer = core.BloodHoundAnalyzer.__new__(core.BloodHoundAnalyzer)
+    analyzer.attempted = []
+    analyzer._run_errors = []
+    analyzer._attribute_failures = set()
+
+    assert analyzer._plugin_read("plug", object(), "db_rows", 7, int) == 7
+    assert analyzer._run_errors == []
+
+
+def test_a_coercion_the_plugin_controls_is_inside_the_guard():
+    """``int(getattr(...))`` had the guard on the wrong side.
+
+    ``__int__``/``__bool__``/``dict()`` run the plugin's code just as the
+    attribute read does, so a value that reads fine and coerces explosively was
+    still a whole-report loss.
+    """
+    analyzer = core.BloodHoundAnalyzer.__new__(core.BloodHoundAnalyzer)
+    analyzer.attempted = []
+    analyzer._run_errors = []
+    analyzer._attribute_failures = set()
+
+    class HostileInt:
+        def __int__(self):
+            raise RuntimeError("__int__ exploded")
+
+    class Holder:
+        db_rows = HostileInt()
+
+    assert analyzer._plugin_read("plug", Holder(), "db_rows", 0, int) == 0
+    assert [e.kind for e in analyzer._run_errors] == ["attribute"]
+
+
+def test_a_connection_failure_handler_cannot_be_killed_by_the_query_it_is_filing(
+    fake_connection, monkeypatch
+):
+    """``core``'s ``except Neo4jConnectionError`` arm re-reads ``query.failures``
+    — and a HANDLER is not covered by its own ``try``.
+
+    So the read that escaped was the second one, inside the arm written to
+    contain the first. Measured live with a plugin whose ``failures`` raises on
+    that read: exit 1 and ZERO report files, against exit 3 with a full report
+    now.
+    """
+    from utils.neo4j import Neo4jNetworkError
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    doomed = analyzer._plan(heavy=False)[0]
+    query = analyzer.queries[doomed]
+    reads = {"n": 0}
+
+    def failures(_self):
+        reads["n"] += 1
+        if reads["n"] > 1:  # readable once, for ``before = len(query.failures)``
+            raise RuntimeError("failures exploded")
+        return []
+
+    monkeypatch.setattr(
+        type(query), "failures", property(failures, lambda _s, _v: None), raising=False
+    )
+    monkeypatch.setattr(
+        query, "execute", MagicMock(side_effect=Neo4jNetworkError("connection lost"))
+    )
+
+    analyzer.run_analysis(heavy=False)
+
+    assert analyzer.summary_data(meta=findings.RunMeta()).complete is False
+    assert any(e.query == doomed for e in analyzer.errors())
+
+
+def test_an_execute_time_exception_that_cannot_be_printed_still_leaves_a_report(
+    fake_connection, monkeypatch
+):
+    """``_run_one``'s generic ``except Exception`` arm, which no test reached.
+
+    The existing unprintable-exception pin exercises the ``__init__`` path, so
+    reverting ``message=_describe(exc)`` here to
+    ``redact(f"{type(exc).__name__}: {exc}")`` left the whole suite green while
+    a plugin whose ``execute()`` raises an exception with an exploding
+    ``__str__`` took the run down from inside the handler written to contain it.
+    """
+
+    class UnprintableError(Exception):
+        def __str__(self):
+            raise RuntimeError("__str__ exploded")
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    doomed = analyzer._plan(heavy=False)[0]
+    monkeypatch.setattr(
+        analyzer.queries[doomed], "execute", MagicMock(side_effect=UnprintableError())
+    )
+
+    analyzer.run_analysis(heavy=False)
+
+    assert [(e.kind, e.message) for e in analyzer.errors() if e.query == doomed] == [
+        ("unknown", "UnprintableError: <unprintable>")
+    ]
+    assert analyzer.summary_data(meta=findings.RunMeta()).complete is False
+
+
+def test_a_run_without_a_stats_query_reports_no_population(fake_connection, monkeypatch):
+    """An absent ``stats`` is not a plugin fault, so it must file no error.
+
+    ``_population`` returns ``{}`` before it reaches the guarded reader: a run
+    where ``stats`` was skipped, failed or never reached leaves no population,
+    and an empty block is the honest answer — a block of zeroes would be a
+    measurement.
+    """
+    analyzer = _analyzer()
+    analyzer.queries.pop("stats", None)
+
+    assert analyzer._population() == {}
+    assert analyzer.errors() == []
+
+
+# ===========================================================================
+# The PLUGIN-CONTROLLED ``kind`` label, read inside handlers nothing contains
+# ===========================================================================
+
+
+class _BoolBoom:
+    """A value whose TRUTH TEST raises — the half ``or`` runs."""
+
+    def __bool__(self):
+        raise RuntimeError("__bool__ exploded")
+
+
+class _StrBoom:
+    """A value whose RENDERING raises — the half ``str()`` runs."""
+
+    def __str__(self):
+        raise RuntimeError("__str__ exploded")
+
+
+def _hostile_kind_error(shape):
+    """An ordinary plugin exception carrying a hostile ``kind``, one per shape.
+
+    ``getattr(exc, "kind", "")`` defaults only on ``AttributeError``, so each of
+    these escaped the handler it was read in — and every one of the four sites
+    that read it sits INSIDE an ``except`` block, which its own ``try`` does not
+    cover. Measured live with the ``property`` shape, re-run 2026-09-07 against
+    the reference database with ``--plugins``: exit 1 and ZERO report files,
+    against exit 3 and 11 files for a control whose ``kind`` raises
+    ``AttributeError`` — and 11 files at exit 3 once ``core._kind`` contains it.
+    """
+    if shape == "property":
+
+        class RaisingKindError(Exception):
+            @property
+            def kind(self):
+                raise KeyError("kind exploded")
+
+        return RaisingKindError("detail")
+
+    if shape == "bool":
+
+        class BoolKindError(Exception):
+            kind = _BoolBoom()
+
+        return BoolKindError("detail")
+
+    class StrKindError(Exception):
+        kind = _StrBoom()
+
+    return StrKindError("detail")
+
+
+@pytest.mark.parametrize("shape", ["property", "bool", "str"])
+def test_a_hostile_kind_costs_one_query_not_the_report(fake_connection, monkeypatch, shape):
+    """``_run_one``'s generic arm classifies with a PLUGIN attribute.
+
+    Three shapes, all ordinary and all fatal before ``_kind``: a ``kind``
+    property that raises anything but ``AttributeError``, a ``kind`` whose
+    ``__bool__`` raises (that is what ``or`` runs) and one whose ``__str__``
+    raises (that is what ``str()`` runs). Each escaped ``_run_one``, then
+    ``_run_guarded`` — which catches only ``Neo4jAuthError`` — and then
+    ``run_analysis``, so the run ended with no report at all.
+    """
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    doomed = analyzer._plan(heavy=False)[0]
+    hostile = _hostile_kind_error(shape)
+    monkeypatch.setattr(analyzer.queries[doomed], "execute", MagicMock(side_effect=hostile))
+
+    analyzer.run_analysis(heavy=False)
+
+    rows = [(e.kind, e.message) for e in analyzer.errors() if e.query == doomed]
+    assert rows == [("unknown", f"{type(hostile).__name__}: detail")]
+    assert analyzer.summary_data(meta=findings.RunMeta()).complete is False
+
+
+def test_a_hostile_kind_on_a_connection_failure_is_contained_too(fake_connection, monkeypatch):
+    """The same label is read in the ``except Neo4jConnectionError`` arm.
+
+    Raised from ``execute()`` rather than through ``run_query`` so the fault
+    reaches THIS arm and nothing else has written the failure down first.
+    """
+    from utils.neo4j import Neo4jNetworkError
+
+    class HostileKindNetworkError(Neo4jNetworkError):
+        # ``kind`` is a writeable class attribute on every ``utils.neo4j`` error,
+        # which is exactly why shadowing it with a raising property is reachable
+        # from a plugin, and why mypy objects to the shape.
+        @property
+        def kind(self):  # type: ignore[override]
+            raise KeyError("kind exploded")
+
+    analyzer = _analyzer()
+    _stub_executes(analyzer, monkeypatch)
+    doomed = analyzer._plan(heavy=False)[0]
+    monkeypatch.setattr(
+        analyzer.queries[doomed], "execute", MagicMock(side_effect=HostileKindNetworkError("gone"))
+    )
+
+    analyzer.run_analysis(heavy=False)
+
+    assert [(e.kind, e.message) for e in analyzer.errors() if e.query == doomed] == [
+        ("unknown", "HostileKindNetworkError: gone")
+    ]
+
+
+def test_a_hostile_kind_from_a_probe_costs_the_widening_not_the_run(fake_connection, monkeypatch):
+    """The other two sites are in ``__init__``'s SID probe and the scope probe.
+
+    A classification that escapes there leaves the constructor, so the caller
+    never receives an analyzer and there is no report to lose findings from —
+    the worst of the four.
+    """
+    monkeypatch.setattr(
+        core.BloodHoundAnalyzer,
+        "_domain_values",
+        MagicMock(side_effect=_hostile_kind_error("property")),
+    )
+
+    analyzer = core.BloodHoundAnalyzer(
+        bolt_url="bolt://x", username="u", password="p", domain_filter="corp.local"
+    )
+
+    assert (core._SID_PROBE, "unknown") in [(e.query, e.kind) for e in analyzer.errors()]
+
+
+# ===========================================================================
+# ``summary_data`` reads EVERY query's ``truncated``, not just the first True
+# ===========================================================================
+
+
+def test_a_later_truncated_read_is_not_skipped_by_an_earlier_true(fake_connection, monkeypatch):
+    """``any()`` SHORT-CIRCUITS, and that made a false clean toggle on ``-n``.
+
+    The read sits inside ``_plugin_read``'s guard, so the AST sweep certifies
+    it; the guard is simply never REACHED once an earlier query has answered
+    ``True``. Measured live with one plugin whose ``truncated`` raises, re-run
+    2026-09-07 against the reference database: with ``--no-limit`` the fault was
+    filed and the run exited 3 incomplete, while ``-n 1`` — where a shipped
+    query truncates first — gave exit 0 with ``errors=[]`` and
+    ``complete=True`` over the identical graph and the identical plugin. Both
+    spellings now exit 3 and carry the fault.
+    """
+    analyzer = _analyzer()
+    names = list(analyzer.queries)
+    early, doomed = names[0], names[-1]
+
+    def boom(_self):
+        raise RuntimeError("truncated exploded")
+
+    monkeypatch.setattr(
+        type(analyzer.queries[early]), "truncated", property(lambda _s: True), raising=False
+    )
+    monkeypatch.setattr(
+        type(analyzer.queries[doomed]),
+        "truncated",
+        property(boom, lambda _s, _v: None),
+        raising=False,
+    )
+
+    summary = analyzer.summary_data(meta=findings.RunMeta())
+
+    assert summary.meta is not None
+    assert summary.meta.truncated is True
+    assert summary.complete is False
+    assert any(
+        e.query == doomed and e.kind == "attribute" and "truncated" in e.message
+        for e in analyzer.errors()
+    )
+
+
+# ===========================================================================
+# The two halves of the ``_describe`` lockstep, pinned on BOTH sides
+# ===========================================================================
+
+
+def test_the_connection_arm_compares_the_string_base_actually_recorded(
+    fake_connection, monkeypatch
+):
+    """``queries/base.py`` records ``describe_exception(exc)``; this arm compares
+    against it to decide whether the fault is already written down.
+
+    ``queries/base.py``'s side of that coupling is pinned; core's was not, and
+    reverting ``raw = _describe(exc)`` to master's bare
+    ``f"{type(exc).__name__}: {exc}"`` is a pure, honest behaviour change that
+    survived the entire suite. It only diverges once a secret is REGISTERED —
+    the producer redacts and the bare f-string does not — and live it filed the
+    same connection fault TWICE, ``kinds=['network', 'network']`` against 1.
+    """
+    from utils.neo4j import Neo4jNetworkError
+    from utils.redaction import register_secret, unregister_secret
+
+    secret = "Sup3rSecret-Passw0rd!"
+    register_secret(secret)
+    try:
+        analyzer = _analyzer()
+        _stub_executes(analyzer, monkeypatch)
+        doomed = next(iter(analyzer.queries))
+        _fail_query(analyzer, doomed, Neo4jNetworkError(f"lost {secret}"), monkeypatch)
+
+        analyzer._run_one(doomed)
+
+        recorded = [(e.query, e.kind, e.message) for e in analyzer.errors()]
+    finally:
+        unregister_secret(secret)
+
+    assert recorded == [(doomed, "network", "Neo4jNetworkError: lost ***")]
+
+
+# ===========================================================================
+# Containment is per ENTRY: a hostile tuple must not delete its neighbours
+# ===========================================================================
+
+
+def test_a_hostile_failure_entry_costs_its_own_row_not_the_whole_list(fake_connection, monkeypatch):
+    """One ``try`` around the whole comprehension replaced the query's ENTIRE
+    failure list with a single synthetic ``unknown``.
+
+    Measured with a plugin appending a hostile tuple AND a well-formed one:
+    only the synthetic error survived, and the well-formed reason — the one an
+    operator triages on — was lost. Far better than master, which died inside
+    the reporter, but lossy; containment must cost the entry that caused it and
+    nothing else.
+    """
+
+    class HostileEntry:
+        def __iter__(self):
+            raise RuntimeError("entry exploded")
+
+    analyzer = _analyzer()
+    name = next(iter(analyzer.queries))
+    monkeypatch.setattr(
+        analyzer.queries[name], "failures", [HostileEntry(), ("statement", "a real reason")]
+    )
+
+    rows = [(e.kind, e.message) for e in analyzer.errors() if e.query == name]
+
+    assert ("statement", "a real reason") in rows
+    assert [k for k, _m in rows].count("unknown") == 1
+    assert len(rows) == 2
+
+
+def test_a_failures_attribute_that_raises_is_still_one_synthetic_row(fake_connection, monkeypatch):
+    """The counterweight: the OUTER arm still covers the attribute read itself,
+    which is the read ``_run_one``'s guard does not cover and which cost the
+    whole report — exit 1, zero files."""
+
+    def boom(_self):
+        raise RuntimeError("failures exploded")
+
+    analyzer = _analyzer()
+    name = next(iter(analyzer.queries))
+    monkeypatch.setattr(
+        type(analyzer.queries[name]),
+        "failures",
+        property(boom, lambda _s, _v: None),
+        raising=False,
+    )
+
+    assert [(e.kind, e.message) for e in analyzer.errors() if e.query == name] == [
+        ("unknown", "RuntimeError: failures exploded")
+    ]

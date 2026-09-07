@@ -41,6 +41,7 @@ __all__ = [
     "MASK",
     "RedactingFormatter",
     "clear_secrets",
+    "describe_exception",
     "has_ambiguous_userinfo",
     "maskable",
     "redact",
@@ -145,6 +146,39 @@ def redact(text: str) -> str:
     for secret in secrets:
         cleaned = cleaned.replace(secret, MASK)
     return cleaned
+
+
+def describe_exception(exc: BaseException) -> str:
+    """``Type: detail``, redacted — for an exception nothing about is trusted.
+
+    The one renderer that turns a plugin's exception into text. Every message a
+    failed query reaches a report or a log line through is built from an
+    exception a plugin chose, and that is hostile input exactly like its rows
+    are, so BOTH halves of ``f"{type(exc).__name__}: {exc}"`` are guarded here:
+
+    * ``__str__`` may raise. Measured live: a plugin raising such an exception
+      killed the run from inside the handler written to contain it — exit 1, no
+      report file at all, all 29 healthy detections lost.
+    * ``type(exc).__name__`` may raise too, or return a non-string, because a
+      metaclass is plugin code as well. It used to sit OUTSIDE the guard;
+      measured, a metaclass whose ``__name__`` raises escaped the helper as a
+      ``RuntimeError`` and cost the run every report file.
+
+    It lives here rather than in ``core`` so ``queries.base`` and
+    ``utils.row_processor`` can render an exception without importing ``core``,
+    and so the ``redact()`` below is the single site all of them share.
+    """
+    try:
+        label = type(exc).__name__
+        if not isinstance(label, str):
+            label = "Exception"
+    except Exception:
+        label = "Exception"
+    try:
+        detail = str(exc)
+    except Exception:
+        detail = "<unprintable>"
+    return redact(f"{label}: {detail}")
 
 
 def _split_url(url: str, *, anywhere: bool = False) -> tuple[str, str, str] | None:
@@ -281,9 +315,67 @@ class RedactingFormatter(logging.Formatter):
     "utils.***", blinding the artefact read during incident triage.
     """
 
+    @staticmethod
+    def _safe_str(value: object) -> str:
+        """``str(value)``, or a label, for a value whose ``__str__`` may raise."""
+        try:
+            return str(value)
+        except Exception:
+            try:
+                label = type(value).__name__
+                if not isinstance(label, str):
+                    label = "object"
+            except Exception:
+                label = "object"
+            return f"<unprintable {label}>"
+
+    @classmethod
+    def _rendered(cls, record: logging.LogRecord) -> str:
+        """``record.getMessage()``, made incapable of raising.
+
+        The belt behind :func:`describe_exception`. ``getMessage()`` calls
+        ``str()`` on the message and ``%``-formats the arguments, so ANY of them
+        being a plugin object with a raising ``__str__`` makes it raise — and it
+        raises *before* this formatter runs, so ``logging.Handler.emit`` catches
+        it and ``handleError`` writes the traceback plus
+        ``Arguments: <repr(args)>`` straight to stderr, past every redaction
+        this module performs. Measured: a raw exception argument gave 0 bytes
+        through the handler and 1 434 bytes of stderr carrying the credential in
+        cleartext, with the ``Arguments:`` line present.
+
+        It covers records this tool never wrote — a driver logging its own
+        exception — which is why the belt is here and not only at the call
+        sites. It is NOT sufficient alone: measured, a library caller with a
+        plain (non-redacting) handler still leaked 10 cleartext occurrences with
+        this hardened and the producer un-fixed, so the producers are fixed too.
+
+        Rendering is byte-identical to ``getMessage()`` for every record shape
+        that does not raise — the fallbacks below run only after it has.
+        """
+        try:
+            return record.getMessage()
+        except Exception:
+            pass
+        message = cls._safe_str(record.msg)
+        args = record.args
+        if isinstance(args, dict):
+            mapping = {key: cls._safe_str(value) for key, value in args.items()}
+            try:
+                return message % mapping
+            except Exception:
+                return " ".join([message, *mapping.values()])
+        values = args if isinstance(args, tuple) else () if args is None else (args,)
+        flat = [cls._safe_str(value) for value in values]
+        if flat:
+            try:
+                return message % tuple(flat)
+            except Exception:
+                pass
+        return " ".join([message, *flat])
+
     def format(self, record: logging.LogRecord) -> str:
         clone = logging.makeLogRecord(record.__dict__)
-        clone.msg = redact(record.getMessage())
+        clone.msg = redact(self._rendered(record))
         clone.args = None
         if record.exc_text:
             clone.exc_text = redact(record.exc_text)

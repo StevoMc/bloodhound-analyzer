@@ -382,13 +382,29 @@ class Neo4jConnection:
                     # Never commit, under either outcome.
                     tx.rollback()
         except Neo4jError as e:
+            # Masked, never handed to logging raw. ``e.code`` is an unrendered
+            # attribute of the caught exception -- the shape
+            # ``tests/test_credential_boundary.py`` sweeps for, and the one that
+            # puts server text past every redaction this tool performs. Masked
+            # for the same reason ``str(e)`` below is: nothing about a
+            # third-party message is trusted.
             if e.code in _WRITE_REFUSED_CODES:
-                logger.info(f"Server refused the read-only probe write [{e.code}]")
+                logger.info(
+                    "Server refused the read-only probe write [%s]",
+                    _mask(str(e.code), self._secrets),
+                )
                 return
+            # Rendered AFTER the close, not once above the branch. ``str(e.code)``
+            # is third-party code and may raise; bound above, that raise ran
+            # BEFORE ``driver.close()`` and left ``__init__`` with the driver
+            # still open -- and a constructor that raises hands the caller no
+            # object, so nothing can ever close it. Measured: closed 0 times
+            # bound above, 1 time here, which is what master already did.
             driver.close()
+            code = _mask(str(e.code), self._secrets)
             raise Neo4jReadOnlyError(
                 f"Refusing to query Neo4j at {safe_url}: the read-only probe was "
-                f"rejected with the unexpected code [{e.code}]: "
+                f"rejected with the unexpected code [{code}]: "
                 f"{_mask(str(e), self._secrets)}"
             ) from e
         except Exception as e:
@@ -522,8 +538,12 @@ class Neo4jConnection:
             # returns, so the rejection is recorded for the caller instead of
             # living only in a log the report never sees.
             detail = _mask(str(e), self._secrets)
-            self.last_statement_error = ("statement", f"{type(e).__name__} [{e.code}]: {detail}")
-            logger.error(f"Neo4j error [{e.code}]: {detail}\nQuery: {query[:100]}...")
+            # ``code`` masked and rendered beside ``detail``, and for the same
+            # reason: it reached a log line as a raw attribute of the caught
+            # exception, which is what the credential-boundary sweep refuses.
+            code = _mask(str(e.code), self._secrets)
+            self.last_statement_error = ("statement", f"{type(e).__name__} [{code}]: {detail}")
+            logger.error("Neo4j error [%s]: %s\nQuery: %s...", code, detail, query[:100])
             return []
         except Exception as e:
             # The door every fault with no class of its own comes through:
