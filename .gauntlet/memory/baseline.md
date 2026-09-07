@@ -2042,7 +2042,17 @@ such a test logs through the very logger it attached the filter to. This is why 
    it is false, and it is false *safely*. (The wider adversarial alphabet including `*` also produces
    apparent "leaks" — those are secrets built from mask characters, where masking one occurrence
    synthesises the secret's own spelling next to it. An artefact, not a credential surviving.)
-9. **Plugin loggers are NOT covered and cannot be.** `--plugins`/`--plugin-dir` import arbitrary
+9. **`_withheld()`'s `safe.exc_info = None` is LOAD-BEARING and UNPINNED.** Found by the merge
+   gate's own mutation sweep, not by the build. Deleting that one line leaves the live exception
+   attached to the withheld record, and a caller's plain handler then renders the traceback:
+   MEASURED with a synthetic secret, **36 bytes / 0 cleartext occurrences** shipped versus **247
+   bytes / 1 occurrence** with the line removed — and **all 23** `tests/test_credential_boundary.py`
+   tests still pass. The fail-closed path is reached only when the scrub itself raises (a non-`str`
+   `stack_info` is the one known trigger, residual 6), so this is defence-in-depth behind an
+   already-unreachable arm — but the "fails closed" claim is pinned for *raising*, not for *what the
+   withheld record still carries*. A later wave adding that pin is welcome; do not delete the line
+   meanwhile.
+10. **Plugin loggers are NOT covered and cannot be.** `--plugins`/`--plugin-dir` import arbitrary
    Python that may log under any name, so no enumeration reaches them; measured, a plugin logging
    under `some_plugin.deep.child` leaks in all four fields. The remedy is in `api.py` and
    `docs/plugins.md`: attach the filter to **the emitting logger** — which measures 0 — not to a
