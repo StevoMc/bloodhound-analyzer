@@ -1281,3 +1281,165 @@ def test_help_and_version_still_exit_zero():
         with pytest.raises(SystemExit) as excinfo:
             cli.parse_args([flag])
         assert excinfo.value.code == 0, flag
+
+
+# ---------------------------------------------------------------------------
+# CLI UX pass (R3, R5, R7, R8, R9)
+# ---------------------------------------------------------------------------
+
+
+def test_a_credential_bearing_bolt_url_is_refused_for_the_reason_it_is_wrong(monkeypatch):
+    """R3: the port was parsed BEFORE the ambiguity check, so a URL carrying a
+    password with a '/' in it was refused with "port must be an integer between
+    0 and 65535" — a sentence about a number that was never the problem. The
+    operator is sent to fix the port and the credential stays in their shell
+    history. Both orderings refuse the URL; only the wording differs, and the
+    ambiguity check echoes no part of the value.
+    """
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(["-b", "bolt://neo4j:Summer/2026!@dc01:99999"])
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_the_ambiguous_userinfo_message_wins_over_the_port_message(capsys, monkeypatch):
+    """The half above cannot see WHICH refusal fired — both exit 64. This reads
+    the message argparse actually printed."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    with pytest.raises(SystemExit):
+        cli.parse_args(["-b", "bolt://neo4j:Summer/2026!@dc01:99999"])
+    err = capsys.readouterr().err
+    assert "'@' after the host is ambiguous" in err
+    assert "port must be an integer" not in err
+    # The refusal quotes no part of the URL, credential included.
+    assert "Summer/2026!" not in err
+
+
+def test_a_bad_port_still_says_so_when_there_is_no_ambiguity(capsys, monkeypatch):
+    """The other side of the swap: an unambiguous URL with a broken port must
+    still get the port message, or R3 traded one wrong sentence for another."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    with pytest.raises(SystemExit):
+        cli.parse_args(["-b", "bolt://dc01:99999"])
+    assert "port must be an integer between 0 and 65535" in capsys.readouterr().err
+
+
+def test_two_top_level_actions_are_refused_by_name(capsys):
+    """R5: the ``Actions`` group's own description calls them mutually
+    exclusive and nothing enforced it — ``--list-queries --show-config`` ran the
+    listing and dropped the config with no word about it, and
+    ``--tui R --diff A B`` ran whichever ``_offline_runner`` reached first.
+    """
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(["--list-queries", "--show-config"])
+    assert excinfo.value.code == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "--list-queries" in err and "--show-config" in err
+    assert "run one at a time" in err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-l", "--list-queries"],
+        ["--show-config", "--diff", "a.json", "b.json"],
+        ["--tui", "r.json", "--export", "owned", "r.json"],
+        ["-l", "--tui", "r.json"],
+    ],
+)
+def test_every_pair_of_actions_is_refused(argv):
+    """One pair proves the guard exists; the parametrisation proves the table
+    behind it is the whole ``Actions`` group and not one hard-coded couple."""
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(argv)
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_one_action_alone_is_still_accepted():
+    """The guard must refuse a SECOND action, not the first one."""
+    args = cli.parse_args(["--list-queries"])
+    assert args.list_queries is True
+
+
+def test_only_a_typed_action_counts_toward_the_exclusion():
+    """R5, the half a bare "two are refused" pin cannot see.
+
+    An action that reached the namespace from anywhere but the command line was
+    not a choice the operator made, and refusing it would be this parser
+    blaming a config file for a flag — the reasoning
+    ``_reject_reports_on_terminal_actions`` already rests on.
+    """
+    from utils.config import SOURCE_CLI
+
+    parser = cli._build_parser(env={})
+    args = cli.parse_args(["--list-queries"])
+    args.show_config = True
+
+    assert args.config_sources.get("show_config") != SOURCE_CLI
+    cli._reject_multiple_actions(args, parser)  # not typed: not a conflict
+
+    args.config_sources = {**args.config_sources, "show_config": SOURCE_CLI}
+    with pytest.raises(SystemExit):
+        cli._reject_multiple_actions(args, parser)
+
+
+def test_format_json_prints_its_deprecation_where_the_operator_can_see_it(capsys, monkeypatch):
+    """R7: the ``DeprecationWarning`` is invisible under Python's default
+    filters, so the one person never told was the operator who typed the flag —
+    265,661 bytes of JSON on stdout and not a word anywhere. On STDERR, never
+    stdout: stdout IS the payload and a notice on it is a parse error.
+    """
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    with pytest.warns(DeprecationWarning):
+        cli.parse_args(["--format", "json"])
+    captured = capsys.readouterr()
+    assert "--format json is deprecated" in captured.err
+    assert "--json" in captured.err
+    assert captured.out == ""
+
+
+def test_json_is_the_documented_spelling_and_carries_no_deprecation(capsys, monkeypatch):
+    """R7: ``--json`` is the same payload under the name the tool documents, so
+    it must not scold the operator for using it."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    args = cli.parse_args(["--json"])
+    assert args.format == "json"
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out == ""
+
+
+def test_no_color_is_the_conventional_spelling_of_color_never(monkeypatch):
+    """R8: measured as ``exit 64: unrecognized arguments: --no-color``."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    assert cli.parse_args(["--no-color"]).color == "never"
+    # A kill switch that loses to the flag it abbreviates is not a kill switch.
+    assert cli.parse_args(["--color", "always", "--no-color"]).color == "never"
+    # And it changes nothing when it is not given.
+    assert cli.parse_args(["--color", "always"]).color == "always"
+
+
+def test_verbose_is_the_conventional_spelling_of_debug(monkeypatch):
+    """R8: measured as ``exit 64: unrecognized arguments: --verbose``. An alias
+    on the SAME action, so ``args.debug`` keeps its dest and every consumer."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    assert cli.parse_args(["--verbose"]).debug is True
+    assert cli.parse_args(["-v"]).debug is True
+    assert cli.parse_args([]).debug is False
+
+
+def test_output_dir_dash_is_refused_rather_than_created(capsys, monkeypatch, tmp_path):
+    """R9: ``-o -`` means stdout to every tool an operator has ever used. bhqc
+    took it as a directory NAME, created ``./-`` in the working directory, wrote
+    six report files into it and said nothing.
+    """
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(["-r", "json", "-o", "-"])
+    assert excinfo.value.code == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "-o - is not stdout" in err
+    assert "--json" in err
+    # The refusal has to happen before anything touches the filesystem.
+    assert not (tmp_path / "-").exists()

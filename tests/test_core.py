@@ -1980,14 +1980,28 @@ def test_list_domains_skips_a_row_with_an_empty_name(fake_connection, capsys):
 
 
 def test_print_summary_ranks_criticals_first(fake_connection, monkeypatch, capsys):
+    """The roll-up leads with the critical tier.
+
+    The counts are pushed through the SINK, not by setting ``finding_count``
+    alone: the roll-up rows are bucketed by each finding's own severity now
+    (so they sum to the totals line four lines below them), and a bare
+    ``finding_count`` is a count of findings that do not exist — a shape no
+    run produces. Measured over the reference database's 289-finding run and
+    its 28 query rows: ``count`` equals the sum of the five tier columns on
+    every one of them.
+    """
     analyzer = _analyzer()
     _stub_executes(analyzer, monkeypatch)
     from queries import critical_queries
 
     crit = critical_queries()[0]
     info = next(n for n in analyzer.queries if n not in set(critical_queries()) and n != "stats")
-    analyzer.queries[crit].finding_count = 2
-    analyzer.queries[info].finding_count = 9
+    for query, severity, count in ((crit, "critical", 2), (info, "info", 9)):
+        analyzer.queries[query].finding_count = count
+        for i in range(count):
+            analyzer.sink.record(
+                findings.Finding(query=query, severity=severity, title=f"{query}-{i}")
+            )
 
     analyzer.print_summary()
 

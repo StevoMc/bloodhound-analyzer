@@ -104,15 +104,25 @@ Key flags:
 - `--list-queries`      List the registry (plugins included, under `--plugins`), then exit; offline
 - `-V/--version`        Print the version and exit
 - `--color {auto,always,never}` Colour policy for the terminal (`auto` honours `NO_COLOR` and a non-TTY stdout)
-- `--debug`             Verbose logging, including the Cypher of a refused or failed statement
+- `--no-color`          The conventional spelling of `--color never`, and it wins over `--color`
+- `-v/--debug/--verbose` Verbose logging, including the Cypher of a refused or failed statement
+- `--json`              Write the whole report as JSON on stdout and nothing else (implies `--quiet`). `-r/--report json` writes the same payload to a file
 - `--connect-timeout S` Neo4j connect timeout (default 10s)
 - `--query-timeout S`   Per-query timeout, enforced by the server (default: unbounded). A timed-out query is that query's failure and the run exits `3` rather than hanging
 
 One flag is deliberately hidden from `--help` and named here only so no real
 flag goes undocumented: **`--format {plain,json}` is deprecated**. `--format
-json` implies `--quiet` and prints the pre-`--report` stdout JSON payload; it
-emits a `DeprecationWarning` and its name collides confusingly with `--report`.
-Use `--report json --quiet`.
+json` implies `--quiet` and prints the pre-`--report` stdout JSON payload; its
+name collides confusingly with `--report`. It now prints a deprecation notice
+on **stderr** — the `DeprecationWarning` it also raises is invisible under
+Python's default filters, so the one person never told was the operator who
+typed the flag. Use `--json` for the same output, or `--report json` for a file.
+
+The six top-level actions — `-l/--list-domains`, `--list-queries`,
+`--show-config`, `--diff`, `--tui`, `--export` — are mutually exclusive: two of
+them together is a usage error naming both, not a silent pick of one. And `-o -`
+is refused rather than taken as a directory literally named `-`; a report on
+stdout is `--json`.
 
 ### Tier-0 and owned overrides
 

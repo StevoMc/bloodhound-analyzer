@@ -14,6 +14,7 @@ from utils.findings import (
     SCOPE_MATCHED,
     SCOPE_UNFILTERED,
     SEVERITY_ORDER,
+    QuerySummaryRow,
     ReportSummary,
     delta_warning_prose,
     scope_prose,
@@ -47,12 +48,20 @@ _GRADE_COLORS: dict[str, str] = {
 
 
 def print_risk(report: ReportSummary) -> None:
-    """Lead the findings roll-up with the run's grade, when one was computed.
+    """State the run's grade, when one was computed.
 
-    Printed BELOW the scope/error block and above the tier rows: a grade is a
-    statement about findings, and a run that could not see the graph has to say
-    so first. Nothing is printed when ``risk`` is None — an absent measurement
-    must not render as an A.
+    Two call sites, and they land in different places. Inside
+    :func:`print_summary` this sits below the scope/error block and above the
+    tier rows — a grade is a statement about findings, and a run that could not
+    see the graph has to say so first. On a real run that call prints NOTHING:
+    the analyzer renders its Summary from a report built before ``main`` scores
+    it, so ``risk`` is still None there. The line an operator actually reads
+    comes from ``main._finalize_run``, which has the scored report and prints it
+    BELOW the totals rather than above the tier rows — the same place, and for
+    the same reason, as the ``Duration:`` line beside it.
+
+    Nothing is printed when ``risk`` is None — an absent measurement must not
+    render as an A.
     """
     risk = report.risk
     if risk is None:
@@ -247,28 +256,62 @@ def _print_scope_and_errors(
         print()
 
 
+def _tier_count(row: QuerySummaryRow, tier: str) -> int:
+    """How many of one query's findings reached ``tier``.
+
+    Spelled out rather than fetched with ``getattr(row, tier)``: the tier names
+    and the field names agreeing is a fact about this table, not a rule the
+    dataclass enforces, and ``--strict`` reads a ``getattr`` result as ``Any``.
+    """
+    return {
+        "critical": row.critical,
+        "high": row.high,
+        "medium": row.medium,
+        "low": row.low,
+        "info": row.info,
+    }[tier]
+
+
 def _print_tier_rows(report: ReportSummary, threshold: int) -> int:
     """Print each severity tier's rows, Critical -> Informational.
 
+    A row is bucketed by the severity of the FINDINGS in it, and shows how many
+    of them reached that tier — never by the query's single headline severity
+    and its whole-query count. Those two tallies contradicted each other on one
+    screen: measured on a 289-finding run against the reference database, the
+    per-query rows summed to 31/90/55/83/30 while the totals line four lines
+    below them said 30/82/24/113/40 — five mismatched tiers. A 408-finding
+    heavy run led with ``CRITICAL acl_analysis 119 finding(s)`` when 1 of those
+    119 was critical and 63 were informational. A mixed-severity query now
+    appears once per tier it actually recorded in, so the rows sum to the
+    totals by construction.
+
     Rows in a tier ranked below ``threshold`` (a :data:`SEVERITY_ORDER`
     index) are counted into the returned ``hidden`` total instead of being
-    printed — a display-only filter that never touches ``report`` itself.
+    printed — a display-only filter that never touches ``report`` itself, and
+    one that now hides exactly the findings it names.
     """
     hidden = 0
     for rank, tier in enumerate(SEVERITY_ORDER):
-        # ``r.count`` gates the terminal table only: the count-0 rows the
+        # The per-tier count gates the terminal table only: the count-0 rows the
         # report formats render (for the duration/db_rows telemetry) would
         # here be twenty lines of "0 finding(s)" burying the real ones.
-        tier_rows = [r for r in report.queries if r.severity == tier and r.count > 0]
+        # Re-sorted per tier because ``report.queries`` is ordered by each
+        # row's headline severity, which is no longer the tier it prints under.
+        counted = [(r, _tier_count(r, tier)) for r in report.queries]
+        tier_rows = sorted(
+            (pair for pair in counted if pair[1] > 0),
+            key=lambda pair: (-pair[1], pair[0].query),
+        )
         if not tier_rows:
             continue
         if rank > threshold:
-            hidden += sum(r.count for r in tier_rows)
+            hidden += sum(n for _, n in tier_rows)
             continue
         color = getattr(C, _TIER_COLORS[tier])
         label = tier.upper()
-        for row in tier_rows:
-            print(f"  {color}{label:<8}{C.RESET}  {row.query:<28} {row.count:>4} finding(s)")
+        for row, n in tier_rows:
+            print(f"  {color}{label:<8}{C.RESET}  {row.query:<28} {n:>4} finding(s)")
     return hidden
 
 

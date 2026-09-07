@@ -26,7 +26,12 @@ from typing import Any
 from queries._registry import register_query
 from queries.base import BaseQuery
 from utils.colors import C
-from utils.formatting import admincount_owned_flags, flag_is_set, print_status_row
+from utils.formatting import (
+    admincount_owned_flags,
+    display_text,
+    flag_is_set,
+    print_status_row,
+)
 
 
 @register_query("constrained_delegation")
@@ -92,7 +97,11 @@ class ConstrainedDelegationQuery(BaseQuery):
                 targets = [str(t) for t in allowedtodelegate]
             else:
                 targets = [str(allowedtodelegate)]
-            suffix = f" -> {C.PURPLE}{', '.join(targets)}{C.RESET}"
+            # Each target scrubbed BEFORE the join, never the joined string
+            # after: a trailing escape introducer otherwise eats the separator
+            # and merges two principal names into one.
+            shown = ", ".join(display_text(t) for t in targets)
+            suffix = f" -> {C.PURPLE}{shown}{C.RESET}"
         # The delegation targets are the whole finding: without them a report
         # says an account is configured for constrained delegation but not what
         # it can impersonate. ``suffix`` is screen-only, so they are handed to

@@ -2058,3 +2058,80 @@ such a test logs through the very logger it attached the filter to. This is why 
    `docs/plugins.md`: attach the filter to **the emitting logger** — which measures 0 — not to a
    parent and not by calling `install_redacting_filter()`, both of which were measured leaving all
    four occurrences in cleartext, by the mechanism at the head of this section.
+
+
+## R-C — terminal escape scrubbing (`display_text`): the sites this pass did NOT close
+
+The pass put `utils.formatting.display_text`
+(`_mark_invisible(flatten_line_breaks(strip_ansi(str(value))))`) on the field positions in
+`utils/formatting.py`'s row helpers plus the hand-built display sites in `queries/` and `core.py`.
+Two of those hand-built sites were found by an AST sweep AFTER the builder's own enumeration had
+declared the set complete — `queries/acl_analysis.py`'s
+`_print_edge` (the heavy run's headline query, 119 findings; its docstring claimed byte-for-byte
+parity with the helper that HAD been scrubbed) and `queries/unconstrained_delegation.py`'s
+`_render_computer` (on the DEFAULT unscoped run, reached through the local `os_chunk` rather than
+through the `print`). Both are closed, and
+`tests/test_project_gates.py::test_no_printed_line_renders_an_ad_field_without_display_text` plus
+`::test_the_set_of_scrubbed_terminal_fields_is_exactly_the_recorded_one` now hold the set at an
+exact 25 entries so it cannot silently regrow OR shrink. Six mutants — each of the two reverts, all
+three `_print_edge` fields at once, a deleted `print_title` scrub and a downgraded `print_critical`
+scrub — were all killed.
+
+Corrected while here: the pass's evidence said "every other code point returned unchanged". Measured
+over all `0x110000`, that is true of the inner `_mark_invisible` (2,218 marked, 1,111,894 unchanged)
+and NOT of the composed `display_text`, which **DELETES 57** code points (the C0/C1 controls and DEL
+that are not line boundaries, ESC among them — and `strip_ansi` takes the whole CSI sequence, not
+just its introducer), **folds 9 to a single space**, marks the same **2,218** and leaves
+**1,111,828** alone. That behaviour is correct and byte-identical to every file reporter, and the raw
+value still reaches the sink and `report.json`; the sentence was true of the wrong function. The
+correction now carries its measurement inside
+`tests/test_formatting_capture.py::test_exactly_the_invisible_code_points_are_marked_and_none_is_lost`
+rather than standing as a second unchecked claim.
+
+### RECORD — residuals, measured, deliberately not fixed
+
+1. **`utils.formatting.print_debug` (the `--debug` Cypher echo) is redacted but NOT
+   control-character scrubbed.** Measured: `print_debug` on a statement carrying
+   `ESC[2J ESC]0;GAP-PWNED BEL CR [!] CRITICAL - forged` writes it to **stderr verbatim** — 4 ESC on
+   the line, two of them bhqc's own `C.ITALIC`/`C.RESET`, plus the payload's CR and BEL. `redact()`
+   masks credentials and passes control characters straight through (measured directly). It is
+   **stderr, not the transcript**, so it never reaches `report.transcript.txt`, and D9 keeps AD-derived
+   text out of a built-in's statement — so the theoretical exposure is a **plugin's** statement, which
+   is exactly the case the statement lint exists for. Not closed here because scrubbing it would also
+   have to keep `redact()`'s masking intact and that is a second decision, not a wrap.
+2. **`queries/stats.py:153` prints stat-failure reason strings unscrubbed** — no `display_text` on
+   the `", ".join(unreadable)`. Structurally true, and the exposure is **narrower than it reads**:
+   measured, the only shipped producer is `_read_int`, which returns `"missing"` or
+   `f"unreadable {type(value).__name__}"` — bhqc's own vocabulary plus a Python/driver class name,
+   never the cell's value (fed the hostile payload it answered `unreadable str`). `_STAT_FAILURE` is
+   appended at exactly one site, `queries/stats.py:255`. The reachable case is a **subclass or plugin**
+   appending its own `("stats", …)` failure. Recorded rather than wrapped so the note says what was
+   measured and not what the shape suggests.
+3. **`utils/terminal_summary.py:255` prints `err.message` unscrubbed on the INCOMPLETE RUN block.**
+   Measured: `QueryError.__post_init__` runs `redact()` over `message`, and redact preserves every
+   control character — the hostile payload came back with its **2 ESC, 1 CR and 1 BEL intact**. A
+   driver or server error string can embed graph data (a rejected statement is quoted back), so this
+   is a real path from the graph to the screen. **Pre-existing on master**; the field is an attribute
+   read (`err.message`), which is outside what the new AST sweep can see — that blind spot is stated
+   in the sweep's own docstring.
+4. **`print_status_row`'s `suffix` is unscrubbed BY DESIGN and nothing enforces that its callers stay
+   safe.** Its three callers colour the suffix themselves, so scrubbing the assembled string would
+   strip exactly that colour. All three verified safe, for three different reasons — `dcsync` wraps
+   the domain in `display_text`; `constrained_delegation` scrubs each delegation target BEFORE the
+   join (after the join a trailing escape introducer eats the separator and merges two principal
+   names into one); `domain_admins` interpolates `describe_lastlogon`'s output, which is
+   `NEVER`/`UNKNOWN` or a computed age. That verification is now pinned by
+   `tests/test_project_gates.py::test_the_deliberately_unscrubbed_suffix_has_only_safe_callers`, which
+   also fails if a FOURTH caller appears. It does NOT constrain a **plugin**, which can pass an
+   arbitrary suffix: measured, `print_status_row(..., suffix=<hostile>)` emits the payload verbatim
+   (4 ESC / 1 CR / 1 BEL on the row).
+5. **The R6 pins drive `_TeeStdout` as a LIBRARY caller and would survive a routing regression.**
+   They bind the real class the CLI installs — `main._TeeStdout is utils.hardening._TeeStdout` is
+   **True** (measured; `main.py:50` is a re-export) — so they are not testing a stub. But every one of
+   them constructs `main._TeeStdout(primary, capture)` directly, and the CLI actually acquires its
+   stream from `utils.hardening._make_stdout_redirect`, called once at `main.py:920`. Deleting that
+   call would leave CLI stdout unwrapped with **every `_TeeStdout` pin still green**.
+   **Follow-up (not done here): a `main.main()`-level pipe pin** — drive the real entry point and
+   assert the process's `sys.stdout` is the tee — would close it permanently. `tests/test_api.py:92`
+   names dropping the `_make_stdout_redirect` context as a mutation target on the API path; the CLI
+   path has no equivalent.

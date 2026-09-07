@@ -64,7 +64,11 @@ from utils.redaction import (
 from utils.redaction import sanitize_url as _sanitize_bolt_url
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 from utils.risk import score as risk_score
-from utils.terminal_summary import print_stale_suppressions
+from utils.terminal_summary import (
+    print_delta_and_suppressions,
+    print_risk,
+    print_stale_suppressions,
+)
 from utils.tui.model import TuiError, load_model
 from utils.tui.view import run as run_tui
 
@@ -780,8 +784,19 @@ def _finalize_run(
     if not cfg.quiet:
         # Same gate as the duration line, for a harder reason: under
         # ``--format json`` stdout IS the report, and a banner on it is a
-        # parse error. Here rather than in the Summary because ``gate`` is
-        # attached to the report on the line above.
+        # parse error. Here rather than in the Summary because ``gate`` and the
+        # analysis blocks are attached to the report on the line above.
+        #
+        # THREE banners the operator had never seen. ``print_summary`` calls the
+        # first two already — but it renders ``analyzer.summary_data()``, a
+        # report built before this line, whose ``risk`` and ``delta`` are still
+        # None, so both returned without printing. The grade (measured F,
+        # 94/100), the baseline delta (40 new) and the suppression count (5)
+        # were computed, written into report.md/json/html, and never shown.
+        # Every word of the prose already existed; only the report they read
+        # was wrong.
+        print_risk(report)
+        print_delta_and_suppressions(report)
         print_stale_suppressions(report)
 
     if cfg.legacy_json and not cfg.want_reports:

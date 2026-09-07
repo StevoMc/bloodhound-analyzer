@@ -121,15 +121,36 @@ class _TeeStdout(io.TextIOBase):
                 continue
             except Exception as exc:
                 failure = failure or exc
+        if scrubbed.endswith("\n"):
+            # A piped run showed a dead terminal: stdout is block-buffered when
+            # it is not a TTY, so ``bhqc -oA scan | tee scan.log`` and every CI
+            # job sat on an empty screen until 8 KiB had accumulated. Measured
+            # against the reference database on a scoped run: 8,226 bytes
+            # delivered in ONE chunk at t=0.281s of a 0.316s run — the whole
+            # scan, at the end, as if nothing had happened until it was over.
+            # Flushed here rather than by reconfiguring ``sys.stdout``: this is
+            # the seam every run already writes through, it costs one syscall
+            # per LINE rather than per write, and it leaves a TTY (already line
+            # buffered) doing exactly what it did. Interleaving of stdout and
+            # stderr on a redirected run becomes correct as a side effect.
+            #
+            # ``flush`` swallows everything, and that is right here for the same
+            # reason it is right at teardown: ``write`` above has already
+            # delivered these bytes to the stream, so a flush fault cannot be a
+            # finding the screen lost. A broken pipe is re-raised by the next
+            # ``write`` as the OSError it always was.
+            self.flush()
         if failure is not None:
             raise failure
         return len(data)
 
     def flush(self) -> None:
-        # Still blanket, unlike ``write``: nothing in the run calls this, so it
-        # is reached only from ``IOBase.close()``/``__del__`` at teardown, where
-        # the terminal may already be closed and a ``ValueError`` would be noise
-        # over output that ``write`` has already delivered or already lost.
+        # Still blanket, unlike ``write``. Two callers, and the suppression is
+        # owed to both: ``IOBase.close()``/``__del__`` at teardown, where the
+        # terminal may already be closed and a ``ValueError`` would be noise;
+        # and ``write``'s per-line flush above, where the bytes have already
+        # been handed to the stream. In neither case can a fault here be a
+        # finding the screen lost.
         for s in (self._primary, self._secondary):
             if s is not None:
                 with contextlib.suppress(Exception):

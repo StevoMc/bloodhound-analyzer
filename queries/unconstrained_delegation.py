@@ -28,6 +28,7 @@ from utils.colors import C
 from utils.formatting import (
     admincount_owned_flags,
     capture_finding,
+    display_text,
     flag_is_set,
     format_flags,
     print_finding,
@@ -262,11 +263,19 @@ class UnconstrainedDelegationQuery(BaseQuery):
         flags = ["OWNED"] if flag_is_set(owned) else None
         os_chunk = ""
         if operatingsystem:
-            os_text = f"[{operatingsystem}]" if os_brackets else operatingsystem
+            # Scrubbed at the source, before the brackets and the colour go on:
+            # ``display_text`` over the assembled chunk would strip ``os_color``
+            # with it, and this row is bespoke precisely because no ``print_*``
+            # helper renders an OS between the name and the flags — so the
+            # scrub the helpers do for free has to be spelled out here.
+            shown_os = display_text(operatingsystem)
+            os_text = f"[{shown_os}]" if os_brackets else shown_os
             os_chunk = f" {os_color}{os_text}{C.RESET}"
+        # ``suffix`` is this query's own ``" [expected]"`` literal, not row text.
         trailing = f" {C.GRAY}{suffix}{C.RESET}" if suffix else ""
         print(
-            f"[+] Unconstrained computer ({label}) \t: {name_color}{name}{C.RESET}"
+            f"[+] Unconstrained computer ({label}) \t: "
+            f"{name_color}{display_text(name)}{C.RESET}"
             f"{os_chunk}{format_flags(flags)}{trailing}"
         )
         # Capture into the structured sink through the formatting-layer bridge

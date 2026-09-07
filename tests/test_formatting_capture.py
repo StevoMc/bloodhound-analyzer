@@ -415,3 +415,220 @@ def test_the_debug_echo_is_redacted_now_that_it_bypasses_the_stdout_tee(capsys) 
     # Still a usable diagnostic: only the credential is gone.
     assert "MATCH (u:User) WHERE u.name = " in err
     assert "bolt://neo4j:" in err
+
+
+# ---------------------------------------------------------------------------
+# R-C: the terminal was the one artefact channel with no escape scrubber
+# ---------------------------------------------------------------------------
+
+#: Every shape the audit drove at the emitters, in one AD object name. Each is
+#: reachable in a ``name``, a ``description`` or an SPN, and each does something
+#: to a terminal: clear the screen, rewrite the window title, return the cursor
+#: to overwrite the line just printed, delete the character behind it, open a
+#: CSI with the 8-bit introducer, reverse the reading order of what follows,
+#: isolate a run so the surrounding text reorders around it, and hide a byte in
+#: the Tag block.
+_HOSTILE = (
+    "\x1b[2J"  # erase display
+    "\x1b]0;pwned\x07"  # OSC window-title rewrite, BEL-terminated
+    "\rSVC01"  # carriage return: overwrite the line already printed
+    "\x7f"  # DEL
+    "\x9b"  # 8-bit CSI
+    "‮gnp.exe"  # RIGHT-TO-LEFT OVERRIDE: renders as "exe.png"
+    "⁦⁩"  # LRI / PDI: first-strong isolate
+    "\U000e0041"  # Tag block
+)
+
+
+def _emit_all(text, *, color):
+    """Drive every emitter with ``text`` in every field; return stdout + sink.
+
+    ``color`` is set explicitly rather than inherited: the whole point of R-C is
+    that the tool's OWN escapes survive while the field's do not, and a test
+    that cannot say which mode it ran in cannot tell those two apart.
+    """
+    import utils.colors as colors_module
+    from utils.formatting import print_no_findings, print_relationship_row, print_status_row
+
+    sink = FindingSink()
+    stub = _StubQuery(sink)
+    token = set_active_query(stub)
+    buffer = io.StringIO()
+    colors_module.configure(color, stream=None)
+    try:
+        with contextlib.redirect_stdout(buffer):
+            print_critical(text, source=text, target=text, flags=[text])
+            print_finding(text, text, status=text, flags=[text])
+            print_status_row(text, text, enabled=True, flags=[text])
+            print_relationship_row(text, text, text, text, source_flags=[text])
+            print_no_findings(text)
+    finally:
+        reset_active_query(token)
+        # Back to the import-time default the rest of the suite runs under.
+        colors_module.configure("always", stream=None)
+    return buffer.getvalue(), sink.all()
+
+
+def test_no_escape_or_carriage_return_reaches_the_terminal_from_an_ad_name():
+    """R-C: ``utils/hardening.py`` scrubbed the stream for CREDENTIALS only —
+    no control characters — so an attacker-controlled principal name could clear
+    the operator's screen and forge a ``[!] CRITICAL`` line under it. Every file
+    reporter has stripped this since round 1; the terminal never did.
+
+    Run with colour OFF so that every escape in the output would have to have
+    come from the field. The colour-on half is the next test.
+    """
+    out, _ = _emit_all(_HOSTILE, color="never")
+
+    for control in ("\x1b", "\r", "\x07", "\x7f", "\x9b"):
+        assert control not in out, repr(control)
+    # The row is still printed, and still names the principal: scrubbing a field
+    # is not dropping the finding. 17 = every field of all five emitters.
+    assert out.count("SVC01") == 17
+    assert "gnp.exe" in out
+
+
+def test_the_bidi_controls_are_marked_on_screen_rather_than_left_to_reorder_it():
+    """``U+202E`` reached rendered output raw, so an AD object named
+    ``<RLO>gnp.exe`` displayed as ``exe.png`` — a forged filename in a security
+    report. Marked, and never deleted: this project's memory records a Unicode
+    fold that cost 15,312 detections.
+    """
+    out, _ = _emit_all(_HOSTILE, color="never")
+    assert "‮" not in out
+    assert out.count("<U+202E>") == 17
+    assert "<U+2066>" in out and "<U+2069>" in out
+    assert "<U+E0041>" in out
+
+
+def test_colour_still_reaches_the_terminal_through_the_scrub():
+    """The reason the fix is in the EMITTERS and not in ``_TeeStdout``: colour
+    escapes are written through that same tee, so stripping there would take
+    every colour with them. Here the field is scrubbed and the colour wrapped
+    around it afterwards — so with colour ON the output still has escapes, and
+    every one of them is the tool's own.
+    """
+    import re
+
+    from utils.colors import C
+
+    out, _ = _emit_all(_HOSTILE, color="always")
+
+    assert C.GREEN and C.GREEN in out and C.RESET in out
+    own = {v for v in vars(C).values() if isinstance(v, str) and v.startswith("\x1b")}
+    assert own, "colour was not actually enabled"
+    assert set(re.findall(r"\x1b\[[0-9;]*m", out)) <= own
+    # And nothing the field carried survived alongside them.
+    for control in ("\r", "\x07", "\x7f", "\x9b", "‮"):
+        assert control not in out, repr(control)
+
+
+def test_the_sink_keeps_the_raw_bytes_the_screen_refuses_to_render():
+    """lost=0. The display layer marks; the evidence does not.
+
+    The sink is what every reporter reads, so report.json carries the bytes the
+    directory actually holds — the only copy an investigator can compare against
+    what SharpHound collected.
+    """
+    _, recorded = _emit_all(_HOSTILE, color="never")
+    assert recorded, "the emitters recorded nothing"
+    raw_fields = [f.source for f in recorded] + [f.target for f in recorded if f.target]
+    assert len(raw_fields) >= 5
+    for value in raw_fields:
+        assert value == _HOSTILE
+
+
+def test_report_json_round_trips_the_raw_name_the_terminal_marked(tmp_path):
+    """The other end of lost=0, read off the artefact rather than off the sink."""
+    import json
+
+    from utils.findings import Finding, ReportContext, ReportSummary
+    from utils.reporters.json_reporter import JsonReporter
+
+    report = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(),
+        findings=(Finding(query="acl_analysis", severity="critical", title="t", source=_HOSTILE),),
+    )
+    JsonReporter().write(report, ReportContext(out_dir=tmp_path))
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+
+    assert payload["findings"][0]["source"] == _HOSTILE
+
+
+def test_exactly_the_invisible_code_points_are_marked_and_none_is_lost():
+    """Swept over all 0x110000, so the marked set is closed and not a guess.
+
+    2,220 Unicode format/separator code points survive ``strip_ansi`` — the ten
+    bidi controls among them. Two of those (U+2028/U+2029) are line boundaries
+    that ``flatten_line_breaks`` already owns, leaving 2,218: the format
+    characters (Cf) and the lone surrogates (Cs).
+
+    lost=0 is asserted STRUCTURALLY: every marked code point is still named, in
+    hex, by the string that replaced it — nothing is deleted, only respelled.
+    And nothing else moves: every other code point in the plane is returned
+    unchanged, which is what stops this from becoming the Unicode fold that cost
+    this project 15,312 detections.
+
+    "Every other code point unchanged" is true of ``_mark_invisible``, the inner
+    helper measured above — and NOT of the composed ``display_text``, which
+    inherits ``strip_ansi``/``flatten_line_breaks`` from the file reporters. The
+    correction is measured below rather than argued: over the same 0x110000,
+    ``display_text`` DELETES 57 (the C0/C1 controls and DEL that are not line
+    boundaries, ESC among them), folds 9 to a single space, marks the same
+    2,218, and leaves 1,111,828 alone. That is correct and is byte-for-byte what
+    every file reporter already does; the raw value still reaches the sink and
+    ``report.json``, which is where lost=0 is asserted (see
+    ``test_report_json_round_trips_the_raw_name_the_terminal_marked``). The
+    sentence was true of the wrong function, and an unmeasured claim is the
+    defect class this project has spent six waves on.
+    """
+    import unicodedata
+
+    from utils.formatting import _mark_invisible, display_text
+
+    marked, untouched = set(), 0
+    for cp in range(0x110000):
+        ch = chr(cp)
+        out = _mark_invisible(ch)
+        if out == ch:
+            untouched += 1
+            continue
+        marked.add(cp)
+        assert out == f"<U+{cp:04X}>", (cp, out)
+
+    expected = {cp for cp in range(0x110000) if unicodedata.category(chr(cp)) in {"Cf", "Cs"}}
+    assert marked == expected
+    assert len(marked) == 2218
+    assert untouched == 0x110000 - 2218
+    # All ten bidi controls, named rather than inferred from the category sweep.
+    for cp in (0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2069):
+        assert cp in marked, hex(cp)
+    # An ordinary name, and a non-breaking space inside one, are NOT marked.
+    assert _mark_invisible("SVC01.CORP LOCAL") == "SVC01.CORP LOCAL"
+
+    # The composed scrubber, over the same plane, so the docstring's correction
+    # above is a measurement and not a second unchecked sentence.
+    tally = {"deleted": 0, "spaced": 0, "marked": 0, "unchanged": 0}
+    for cp in range(0x110000):
+        ch = chr(cp)
+        out = display_text(ch)
+        if out == ch:
+            tally["unchanged"] += 1
+        elif out == "":
+            tally["deleted"] += 1
+        elif out == " ":
+            tally["spaced"] += 1
+        else:
+            assert out == f"<U+{cp:04X}>", (cp, out)
+            tally["marked"] += 1
+    assert tally == {"deleted": 57, "spaced": 9, "marked": 2218, "unchanged": 1111828}
+    assert sum(tally.values()) == 0x110000
+    # ESC is DELETED, not marked, and ``strip_ansi`` takes the whole sequence
+    # with it — the per-code-point tally above cannot show that, because a CSI
+    # sequence is not one code point. This is the difference an operator sees,
+    # and it is deliberate: colour is written AROUND the scrubbed field, so the
+    # field itself may not carry an escape of its own.
+    assert display_text("\x1b[2J") == ""
+    assert display_text("SVC01\x1b[2J.CORP") == "SVC01.CORP"
