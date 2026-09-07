@@ -1007,6 +1007,18 @@ class ReportSummary:
             1 for f in self.findings if f.fingerprint in self.suppressed and f.fingerprint in gated
         )
 
+    @property
+    def stale_suppressions(self) -> int:
+        """Listed fingerprints that no finding in this run carries.
+
+        Counted over the listed fingerprints, not derived as
+        ``listed - suppressed``: :attr:`suppressed_total` counts *findings*,
+        and two findings sharing a fingerprint would make that subtraction
+        under-report the drift.
+        """
+        present = {f.fingerprint for f in self.findings}
+        return sum(1 for fingerprint in self.suppressed if fingerprint not in present)
+
     def suppression_counts(self) -> dict[str, int]:
         """The three numbers every format renders for ``--suppress``.
 

@@ -758,6 +758,36 @@ def test_a_suppressed_new_finding_counts_as_suppressed_not_as_new():
     assert main._exit_code_for(_args(fail_on="critical", fail_on_new=True), report) == 0
 
 
+def test_a_listed_fingerprint_this_run_has_no_finding_for_is_stale():
+    f = _finding("critical")
+    report = _summary((f,), suppressed=frozenset({f.fingerprint, _fp("a"), _fp("b")}))
+    assert report.stale_suppressions == 2
+    # The published counts are untouched: the drift is told to the operator
+    # running the scan, not added as a fourth number to every format.
+    assert report.suppression_counts() == {"suppressed": 1, "new_suppressed": 0, "listed": 3}
+
+
+def test_nothing_is_stale_when_every_listed_fingerprint_matched():
+    f = _finding("critical")
+    assert _summary((f,), suppressed=frozenset({f.fingerprint})).stale_suppressions == 0
+
+
+def test_the_stale_count_is_not_listed_minus_suppressed():
+    """The subtraction a reader of the published counts would do, and why it lies.
+
+    ``detail`` is not in the fingerprint basis, so these two findings are one
+    identity. ``listed - suppressed`` is ``2 - 2 = 0`` here while one listed
+    fingerprint still matched nothing, so the count has to be taken over the
+    listed fingerprints rather than derived from the finding tally.
+    """
+    twin, sibling = _finding("critical", detail="first"), _finding("critical", detail="second")
+    assert twin.fingerprint == sibling.fingerprint
+    report = _summary((twin, sibling), suppressed=frozenset({twin.fingerprint, _fp("a")}))
+    counts = report.suppression_counts()
+    assert counts["listed"] - counts["suppressed"] == 0
+    assert report.stale_suppressions == 1
+
+
 def test_gate_totals_without_narrowing_are_exactly_the_severity_totals():
     """The default path must be untouched, including for a summary with no findings."""
     report = ReportSummary(critical_total=3, info_total=7, queries=(), findings=())
@@ -1477,6 +1507,96 @@ def test_the_terminal_summary_states_the_delta_and_the_suppressions(
     assert "Baseline: 2 new" in strip_ansi(out)
     assert "1 fixed" in strip_ansi(out)
     assert "1 finding(s) suppressed" in strip_ansi(out)
+
+
+def _stale_line(report: ReportSummary, capsys: pytest.CaptureFixture[str]) -> str:
+    """What ``print_stale_suppressions`` put on the terminal, ANSI stripped."""
+    from utils.terminal_summary import print_stale_suppressions
+
+    print_stale_suppressions(report)
+    return strip_ansi(capsys.readouterr().out)
+
+
+def test_the_drift_note_is_silent_when_no_listed_fingerprint_is_stale(
+    capsys: pytest.CaptureFixture[str],
+):
+    """N=0 prints nothing at all: "0 matched nothing" on every clean run is noise."""
+    f = _finding("critical")
+    assert _stale_line(_summary((f,), suppressed=frozenset({f.fingerprint})), capsys) == ""
+
+
+def test_the_drift_note_states_one_stale_listed_fingerprint(
+    capsys: pytest.CaptureFixture[str],
+):
+    f = _finding("critical")
+    report = _summary((f,), suppressed=frozenset({f.fingerprint, _fp("a")}))
+    assert "1 listed fingerprint(s) matched nothing in this run" in _stale_line(report, capsys)
+
+
+def test_the_drift_note_counts_every_stale_listed_fingerprint(
+    capsys: pytest.CaptureFixture[str],
+):
+    f = _finding("critical")
+    report = _summary((f,), suppressed=frozenset({f.fingerprint, _fp("a"), _fp("b"), _fp("c")}))
+    assert "3 listed fingerprint(s) matched nothing in this run" in _stale_line(report, capsys)
+
+
+def test_the_drift_note_counts_a_whole_file_against_a_run_that_found_nothing(
+    capsys: pytest.CaptureFixture[str],
+):
+    """Zero findings makes every listed fingerprint stale, and that is the case
+    an operator is likeliest to misread as "suppression working"."""
+    report = ReportSummary(
+        critical_total=0,
+        info_total=0,
+        queries=(),
+        findings=(),
+        meta=RunMeta(),
+        suppressed=frozenset({_fp("a"), _fp("b")}),
+    )
+    assert "2 listed fingerprint(s) matched nothing in this run" in _stale_line(report, capsys)
+
+
+def test_the_drift_note_does_not_claim_a_fix_on_an_incomplete_run(
+    capsys: pytest.CaptureFixture[str],
+):
+    """The wording obeys FIXED_WITHHELD_NOTE's rule, not just the delta does.
+
+    Measured with ``--row-cap 1``: 16 of 29 queries failed, exit 3,
+    ``complete=false`` — and the note still led with "fixed since" for 15
+    fingerprints. A query that never ran cannot have produced the finding, so
+    its absence is evidence of nothing, and naming a remediation the run did
+    not check for is the worst output this feature could produce.
+    """
+    f = _finding("critical")
+    report = _summary(
+        (f,),
+        meta=RunMeta(complete=False),
+        suppressed=frozenset({f.fingerprint, _fp("a")}),
+    )
+    line = _stale_line(report, capsys)
+    assert "1 listed fingerprint(s) matched nothing in this run" in line
+    assert "fixed since" not in line
+    assert "never checked by this incomplete run, mistyped, or from another scope" in line
+
+
+def test_the_drift_note_on_a_complete_run_still_names_a_fix_first(
+    capsys: pytest.CaptureFixture[str],
+):
+    """The other half: a run that DID check everything must keep its wording.
+
+    Without this, withholding the fix claim unconditionally — never mentioning
+    incompleteness on a run that completed either — would read as a pass.
+    """
+    f = _finding("critical")
+    report = _summary(
+        (f,),
+        meta=RunMeta(complete=True),
+        suppressed=frozenset({f.fingerprint, _fp("a")}),
+    )
+    line = _stale_line(report, capsys)
+    assert line.endswith("— fixed since, mistyped, or from another scope\n")
+    assert "incomplete" not in line
 
 
 def test_the_terminal_summary_states_the_delta_even_with_no_findings(

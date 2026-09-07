@@ -58,6 +58,7 @@ from utils.redaction import RedactingFormatter, redact, register_secret, unregis
 from utils.redaction import sanitize_url as _sanitize_bolt_url
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 from utils.risk import score as risk_score
+from utils.terminal_summary import print_stale_suppressions
 from utils.tui.model import TuiError, load_model
 from utils.tui.view import run as run_tui
 
@@ -750,7 +751,7 @@ def _finalize_run(
     started_at: float,
     gate: _GateInputs,
 ) -> int:
-    """Emit the duration line, any legacy JSON and report files, and the code.
+    """Emit the duration line, the drift note, any legacy JSON and report files, and the code.
 
     Runs after the capture context has closed, so the duration line prints to
     the real terminal just as before, and the transcript is redacted at this one
@@ -766,6 +767,12 @@ def _finalize_run(
         # disappears under --quiet exactly like they do.
         print(f"  {C.GRAY}Duration: {meta.duration_seconds:.3f}s{C.RESET}")
     report = _apply_analysis_blocks(_apply_gate_inputs(analyzer.summary_data(meta=meta), gate))
+    if not cfg.quiet:
+        # Same gate as the duration line, for a harder reason: under
+        # ``--format json`` stdout IS the report, and a banner on it is a
+        # parse error. Here rather than in the Summary because ``gate`` is
+        # attached to the report on the line above.
+        print_stale_suppressions(report)
 
     if cfg.legacy_json and not cfg.want_reports:
         _emit_legacy_json(report)

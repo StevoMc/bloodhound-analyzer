@@ -774,7 +774,10 @@ flagged `suppressed` — the gate is narrowed, the evidence is not. A suppressed
 finding that is also new reads as `suppressed (new)`: the operator already
 ruled on it. Every format also states how many fingerprints the file listed, so
 a stale suppression file that no longer matches anything is visible rather than
-silent.
+silent. The end-of-run Summary names that drift outright — `N listed
+fingerprint(s) matched nothing in this run` — printed only when some listed
+fingerprint is stale, and informational: it changes no finding, no count and no
+exit code.
 
 A baseline and a suppression file are **untrusted input**: a baseline is
 generated from a graph an attacker populates and is usually committed to a
