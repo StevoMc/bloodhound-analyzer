@@ -209,11 +209,15 @@ details.query-block[open] > summary > header::before { transform: rotate(90deg);
 
 .findings-nav ul { list-style: none; margin: 0; padding: 0; }
 .findings-nav li { border-bottom: 1px solid var(--border); }
-.findings-nav a {
+.findings-nav a,
+.findings-nav .findings-nav-empty {
   display: flex; gap: .5rem; align-items: center;
   padding: .4rem .75rem; text-decoration: none; color: inherit;
 }
 .findings-nav a:hover { background: var(--bg-alt); }
+/* Zero-finding query: listed for information, not linked — there is no
+   section for it to point at. */
+.findings-nav-empty { color: var(--fg-muted); }
 
 /* -- Meta card -------------------------------------------------------- */
 .meta-card { padding: 1rem 1.1rem 1.1rem; }

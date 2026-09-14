@@ -39,6 +39,7 @@ from utils.findings import (
     SUPERSEDED_HEADING,
     BaselineEntry,
     Finding,
+    QuerySummaryRow,
     ReportContext,
     ReportSummary,
     delta_warning_prose,
@@ -909,6 +910,28 @@ def _meta_section(report: ReportSummary) -> str:
     )
 
 
+def _sectioned_queries(report: ReportSummary) -> frozenset[str]:
+    """Query names with a rendered ``_findings_section`` panel — i.e. an
+    ``id='q-{query}'`` anchor that actually exists in the document.
+
+    ``report.queries`` is built with ``include_empty=True`` (``core.py``) so
+    an attempted query that found nothing still gets a
+    :class:`QuerySummaryRow` — deliberately, so the report can say "this
+    query ran and found nothing" instead of staying silent about it. But
+    ``_findings_section`` only opens a panel, and its anchor, for a query
+    that has at least one finding. A ``href='#q-{query}'`` for a query
+    outside this set has nothing on the page to land on.
+    """
+    return frozenset(f.query for f in report.findings)
+
+
+def _summary_query_cell(r: QuerySummaryRow, sectioned: frozenset[str]) -> str:
+    cell = f"<code>{_esc(r.query)}</code>"
+    if r.query in sectioned:
+        cell = f"<a href='#q-{_esc(r.query)}'>{cell}</a>"
+    return f"<td data-label='Query' data-sort='{_esc(r.query)}'>{cell}</td>"
+
+
 def _summary_section(report: ReportSummary) -> str:
     if not report.queries:
         return (
@@ -916,6 +939,7 @@ def _summary_section(report: ReportSummary) -> str:
             "<div class='empty body'>No findings recorded.</div></section>"
         )
     top = max((r.count for r in report.queries), default=1) or 1
+    sectioned = _sectioned_queries(report)
     rows: list[str] = []
     for r in report.queries:
         pct = round(100 * r.count / top)
@@ -930,8 +954,7 @@ def _summary_section(report: ReportSummary) -> str:
             f"<td data-label='Severity' data-sort='{_esc(r.severity)}'>"
             f"<span class='sev {_sev_class(r.severity)}'>{_esc(r.severity)}</span>"
             "</td>"
-            f"<td data-label='Query' data-sort='{_esc(r.query)}'>"
-            f"<a href='#q-{_esc(r.query)}'><code>{_esc(r.query)}</code></a></td>"
+            f"{_summary_query_cell(r, sectioned)}"
             f"{tier_cells}"
             f"<td class='num' data-label='Total' data-sort='{r.count}'>"
             f"<strong>{r.count}</strong></td>"
@@ -1006,6 +1029,20 @@ def _row_objectids(f: Finding) -> tuple[str, str]:
     return source_objectid(f), _objectid(extra.get("target_objectid"))
 
 
+def _findings_nav_item(row: QuerySummaryRow, sectioned: frozenset[str]) -> str:
+    label = (
+        f"<code>{_esc(row.query)}</code> "
+        f"<span class='sev {_sev_class(row.severity)}'>{_esc(row.severity)}</span> "
+        f"<span class='num'>{row.count}</span>"
+    )
+    if row.query in sectioned:
+        return f"<li><a href='#q-{_esc(row.query)}'>{label}</a></li>"
+    # No section rendered for this query (it found nothing) — still listed,
+    # since a zero-finding query is information the reader would otherwise
+    # never see, but not linked: there is no anchor to send them to.
+    return f"<li><span class='findings-nav-empty'>{label}</span></li>"
+
+
 def _findings_nav(report: ReportSummary) -> str:
     """Link every per-query findings section, in render order.
 
@@ -1019,16 +1056,12 @@ def _findings_nav(report: ReportSummary) -> str:
     """
     if not report.queries:
         return ""
-    items = "".join(
-        f"<li><a href='#q-{_esc(row.query)}'><code>{_esc(row.query)}</code> "
-        f"<span class='sev {_sev_class(row.severity)}'>{_esc(row.severity)}</span> "
-        f"<span class='num'>{row.count}</span></a></li>"
-        for row in report.queries
-    )
+    sectioned = _sectioned_queries(report)
+    nav_items = "".join(_findings_nav_item(row, sectioned) for row in report.queries)
     return (
         "<nav aria-label='Findings' class='panel findings-nav'>"
         "<header><h2>Findings by query</h2></header>"
-        f"<ul class='body'>{items}</ul></nav>"
+        f"<ul class='body'>{nav_items}</ul></nav>"
     )
 
 
