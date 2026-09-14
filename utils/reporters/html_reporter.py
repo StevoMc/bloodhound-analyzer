@@ -486,10 +486,12 @@ def _chains_section(report: ReportSummary) -> str:
     note_class = "banner bad" if chains.partial else "muted-small"
     return (
         "<section class='panel' aria-labelledby='chains-h'>"
+        "<details class='panel-block' open><summary>"
         f"<header><h2 id='chains-h'>Attack paths</h2><span class='spacer'></span>"
         f"<small class='muted-small'>{len(chains.chains)}</small></header>"
+        "</summary>"
         f"<div class='body'><p class='{note_class}'>{_esc(chain_prose(chains))}</p>"
-        f"<ol class='chains'>{ladders}</ol>{more}</div></section>"
+        f"<ol class='chains'>{ladders}</ol>{more}</div></details></section>"
     )
 
 
@@ -516,15 +518,17 @@ def _principals_section(report: ReportSummary) -> str:
     )
     return (
         "<section class='panel' aria-labelledby='principals-h'>"
+        "<details class='panel-block' open><summary>"
         "<header><h2 id='principals-h'>Fix first</h2><span class='spacer'></span>"
         f"<small class='muted-small'>{len(principals)}</small></header>"
+        "</summary>"
         "<div class='table-wrap body'><table class='findings'>"
         "<caption>Principals ranked by findings and chains</caption>"
         "<thead><tr><th scope='col'>Severity</th><th scope='col'>Principal</th>"
         "<th scope='col'>objectid</th><th scope='col' class='num'>Findings</th>"
         "<th scope='col' class='num'>Chains</th><th scope='col'>Reaches Tier-0</th>"
         "<th scope='col'>Queries</th></tr></thead>"
-        f"<tbody>{rows}</tbody></table>{more}</div></section>"
+        f"<tbody>{rows}</tbody></table>{more}</div></details></section>"
     )
 
 
@@ -613,9 +617,11 @@ def _remediation_section(report: ReportSummary) -> str:
     )
     return (
         "<section class='panel' aria-labelledby='remediation-h'>"
+        "<details class='panel-block' open><summary>"
         "<header><h2 id='remediation-h'>Remediation</h2><span class='spacer'></span>"
         f"<small class='muted-small'>{len(report.remediation)}</small></header>"
-        f"<div class='body'>{blocks}</div></section>"
+        "</summary>"
+        f"<div class='body'>{blocks}</div></details></section>"
     )
 
 

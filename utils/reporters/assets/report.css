@@ -191,21 +191,29 @@ h1 { font-size: 1.6rem; margin: 1.5rem 0 .25rem; }
   border-radius: var(--radius); margin: 1.25rem 0;
   box-shadow: var(--shadow); overflow: hidden;
 }
-.panel > header {
+/* Descendant, not child: a query-block or panel-block details element nests
+   the header and body one level deeper (details > summary > header /
+   details > div.body), and there is never more than one of either per panel
+   for it to over-match. */
+.panel header {
   padding: .8rem 1rem; border-bottom: 1px solid var(--border);
   display: flex; align-items: center; gap: .75rem; flex-wrap: wrap;
 }
-.panel > header h2,
-.panel > header h3 { margin: 0; font-size: 1.05rem; }
-.panel > header .spacer { flex: 1; }
-.panel > .body { padding: .25rem 0; }
-details.query-block > summary { list-style: none; cursor: pointer; }
-details.query-block > summary::-webkit-details-marker { display: none; }
-details.query-block > summary > header::before {
+.panel header h2,
+.panel header h3 { margin: 0; font-size: 1.05rem; }
+.panel header .spacer { flex: 1; }
+.panel .body { padding: .25rem 0; }
+details.query-block > summary,
+details.panel-block > summary { list-style: none; cursor: pointer; }
+details.query-block > summary::-webkit-details-marker,
+details.panel-block > summary::-webkit-details-marker { display: none; }
+details.query-block > summary > header::before,
+details.panel-block > summary > header::before {
   content: "\25B8"; display: inline-block; width: 1rem;
   color: var(--fg-muted); transition: transform .15s ease;
 }
-details.query-block[open] > summary > header::before { transform: rotate(90deg); }
+details.query-block[open] > summary > header::before,
+details.panel-block[open] > summary > header::before { transform: rotate(90deg); }
 
 .findings-nav ul { list-style: none; margin: 0; padding: 0; }
 .findings-nav li { border-bottom: 1px solid var(--border); }
