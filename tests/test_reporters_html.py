@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import importlib.resources
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
@@ -32,6 +33,8 @@ from utils import findings
 from utils.findings import Finding, QueryError, QuerySummaryRow, ReportSummary, RunMeta
 from utils.reporters import HtmlReporter
 from utils.reporters.base import strip_ansi
+
+ASSETS = importlib.resources.files("utils.reporters").joinpath("assets")
 
 
 def _html_for(summary: ReportSummary, tmp_path: Path) -> str:
@@ -628,3 +631,74 @@ def test_html_finding_key_separator_cannot_be_forged_by_a_field(tmp_path: Path):
     key = row["data-finding-key"]
     assert key.count("\x1f") == 4
     assert key.split("\x1f") == ["q", "critical", "TITLEcriticalFORGED", "SRC", "TGT"]
+
+
+# ---------------------------------------------------------------------------
+# Wave A, Task 1 — WCAG AA-normal contrast for severity pills and pressed
+# chips, in both the light and dark palettes.
+# ---------------------------------------------------------------------------
+
+
+def _relative_luminance(hex_colour: str) -> float:
+    """WCAG 2.x relative luminance for #rgb or #rrggbb."""
+    raw = hex_colour.lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(c * 2 for c in raw)
+    r, g, b = (int(raw[i : i + 2], 16) / 255 for i in (0, 2, 4))
+
+    def channel(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+
+
+def _contrast(fg: str, bg: str) -> float:
+    a, b = _relative_luminance(fg), _relative_luminance(bg)
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+
+def _tokens(css: str, opener: str) -> dict[str, str]:
+    """Custom properties from ONE block. --med is defined three times; a
+    whole-file scan keeps the last and would measure the wrong palette."""
+    start = css.index(opener)
+    return dict(
+        re.findall(r"--([a-z0-9-]+):\s*(#[0-9a-fA-F]{3,6});", css[start : css.index("\n}", start)])
+    )
+
+
+@pytest.mark.parametrize("opener", [":root {", ':root[data-theme="dark"]'])
+def test_every_severity_pill_clears_wcag_aa_normal(opener: str) -> None:
+    """Severity is the one signal read at a glance and it is hue-only, so the
+    pair must clear 4.5:1 rather than rely on position. Measured before this
+    wave, light: medium 4.46, low 4.36, info 4.04."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    tokens = _tokens(css, opener)
+    assert tokens, f"no tokens parsed from {opener!r}; the probe is broken"
+
+    failures = [
+        f"--{sev} on --{sev}-bg = {_contrast(tokens[sev], tokens[f'{sev}-bg']):.2f}"
+        for sev in ("crit", "high", "med", "low", "info")
+        if _contrast(tokens[sev], tokens[f"{sev}-bg"]) < 4.5
+    ]
+    assert not failures, f"{opener} below AA-normal: {failures}"
+
+
+@pytest.mark.parametrize("opener", [":root {", ':root[data-theme="dark"]'])
+def test_every_pressed_chip_clears_wcag_aa_normal(opener: str) -> None:
+    """A pressed chip states the active filter. Measured before this wave:
+    light .chip.med 4.27 / .chip.low 4.22, and dark .chip.high 1.94 — white
+    on a light dark-theme token."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    tokens = _tokens(css, opener)
+    scope = css if opener == ":root {" else css[css.index(opener) :]
+
+    failures = []
+    for chip in ("crit", "high", "med", "low", "info"):
+        rule = re.search(
+            rf"\.chip\.{chip}\[aria-pressed=\"true\"\][^}}]*color:\s*(#[0-9a-fA-F]{{3,6}})", scope
+        )
+        assert rule, f".chip.{chip}[aria-pressed] has no colour declaration in {opener}"
+        ratio = _contrast(rule.group(1), tokens[chip])
+        if ratio < 4.5:
+            failures.append(f".chip.{chip} {rule.group(1)} on --{chip} = {ratio:.2f}")
+    assert not failures, f"{opener} below AA-normal: {failures}"
