@@ -854,3 +854,27 @@ def test_the_findings_nav_links_every_query_section(
     for row in analysed.queries:
         assert f"href='#q-{row.query}'" in nav, f"{row.query} is not in the nav"
         assert f"id='q-{row.query}'" in text, f"{row.query} has no anchor to land on"
+
+
+def test_no_q_href_points_at_a_missing_id(analysed: ReportSummary, tmp_path: Path) -> None:
+    """``report.queries`` legitimately carries a zero-finding row — ``core.py``
+    builds it with ``include_empty=True`` precisely so an attempted query that
+    found nothing still gets a row — but ``_findings_section`` only emits an
+    ``id='q-{query}'`` anchor for a query that has at least one finding. Both
+    ``_findings_nav`` and ``_summary_section`` used to link every row in
+    ``report.queries`` unconditionally, so a real scan's empty-result query
+    produced a ``href='#q-…'`` with nothing on the page for it to land on.
+
+    Pinned as a whole-document property, not a single call site: the fixture
+    below adds a query row with no matching finding, and this asserts no
+    ``href='#q-…'`` anywhere in the rendered document is missing its ``id``."""
+    report = dataclasses.replace(
+        analysed,
+        queries=(*analysed.queries, QuerySummaryRow("empty_query", "info", 0)),
+    )
+    text = _write(HtmlReporter, report, tmp_path)
+    hrefs = {m.group(1) for m in re.finditer(r"href='#(q-[^']*)'", text)}
+    assert hrefs, "the fixture renders no '#q-' hrefs; the pin would be vacuous"
+    ids = {m.group(1) for m in re.finditer(r"id='(q-[^']*)'", text)}
+    dead = hrefs - ids
+    assert not dead, f"dead anchor(s), nothing on the page to land on: {dead}"
