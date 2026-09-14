@@ -254,6 +254,14 @@ details.query-block[open] > summary > header::before { transform: rotate(90deg);
   border-color: var(--crit); background: var(--crit-bg); color: var(--fg);
 }
 .run-status.bad strong { color: var(--crit); }
+.banner.bad {
+  background: var(--crit-bg); color: var(--crit);
+  border-left: 3px solid var(--crit);
+}
+.chains { margin: 0; padding-left: 1.25rem; }
+.chains li { margin: .35rem 0; line-height: 1.5; }
+.run-scope, .run-delta { color: var(--fg-muted); font-size: .9rem; }
+.no-match { color: var(--fg-muted); font-style: italic; padding: .75rem; }
 .run-errors { margin: .55rem 0 0; padding-left: 1.2rem; }
 .run-errors li { margin: .2rem 0; }
 .hero-stat {

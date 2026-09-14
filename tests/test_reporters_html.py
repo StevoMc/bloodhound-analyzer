@@ -480,7 +480,11 @@ def test_html_scope_banner_escapes_the_filter_value(tmp_path: Path):
     _write_every_format(_scoped_summary(hostile, state=findings.SCOPE_UNKNOWN), tmp_path)
 
     html = (tmp_path / "report.html").read_text(encoding="utf-8")
-    banner = html[html.index("run-scope") : html.index("</section>", html.index("run-scope"))]
+    banner = html[
+        html.index("class='run-status run-scope") : html.index(
+            "</section>", html.index("class='run-status run-scope")
+        )
+    ]
     assert "<script>" not in banner
     assert "&lt;script&gt;alert(1)&lt;/script&gt;&amp;&quot;x" in banner
 
@@ -702,3 +706,16 @@ def test_every_pressed_chip_clears_wcag_aa_normal(opener: str) -> None:
         if ratio < 4.5:
             failures.append(f".chip.{chip} {rule.group(1)} on --{chip} = {ratio:.2f}")
     assert not failures, f"{opener} below AA-normal: {failures}"
+
+
+def test_every_class_the_reporter_emits_has_a_matching_css_rule() -> None:
+    """A class emitted with no rule renders as body text. The three
+    "analysis was INCOMPLETE" warnings did exactly that: the reporter set
+    class='banner bad' and the stylesheet defined only .banner."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    missing = [
+        selector
+        for selector in (".banner.bad", ".chains", ".run-scope", ".run-delta", ".no-match")
+        if selector not in css
+    ]
+    assert not missing, f"emitted but never styled: {missing}"
