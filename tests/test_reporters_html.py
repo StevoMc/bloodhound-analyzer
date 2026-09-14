@@ -1137,3 +1137,29 @@ def test_mobile_card_layout_cannot_shadow_print_at_a_narrow_page_width() -> None
     # unconditioned on width.
     print_block = _media_block(css, "@media print")
     assert "thead { display: table-header-group; }" in print_block
+
+
+def test_print_resets_the_fixed_table_layout() -> None:
+    """Task 6's table-layout: fixed plus its 142ch <colgroup> was tuned and
+    verified at 1280px screen, where .table-wrap's overflow-x: auto lets a
+    reader scroll past what does not fit. Chromium prints at a flat 765 CSS
+    px regardless of paper size (Letter/A4/A5/4in all measured identical) —
+    38% narrower — so on a live 408-finding scan the findings table laid out
+    at 1174.6px inside a 723px page: Detail started past the clip edge and
+    Extra collapsed to 0px, and both headers were entirely absent from the
+    printed PDF. Fixed layout cannot shrink a column below its declared
+    <col> width; only resetting back to auto layout (and unclamping the
+    cells that were told to ellipsis/nowrap) can."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    assert "table.findings { table-layout: auto; }" in block, (
+        "print never resets table-layout: fixed back to auto"
+    )
+    assert re.search(r"table\.findings\s+col\s*\{[^}]*width:\s*auto", block), (
+        "print never resets the <colgroup>'s inline ch widths"
+    )
+    findings_td = re.search(r"table\.findings\s+td\s*\{([^}]*)\}", block)
+    assert findings_td, "print never resets table.findings td at all"
+    assert "white-space: normal" in findings_td.group(1), (
+        "print keeps the desktop nowrap, so a cell still clips instead of wrapping"
+    )

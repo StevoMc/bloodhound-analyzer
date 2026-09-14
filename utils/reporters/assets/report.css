@@ -507,6 +507,25 @@ th.sortable:focus-visible { outline-offset: -2px; }
   thead { display: table-header-group; }
   tr { break-inside: avoid; }
   body { background: #fff; color: #000; }
+  /* Task 6's table-layout: fixed plus its 142ch column group was tuned and
+     verified at 1280px screen, where .table-wrap's overflow-x: auto lets a
+     reader scroll. Chromium lays print out at a flat 765 CSS px regardless of
+     paper size (confirmed identical at Letter/A4/A5/4in) — 38% narrower than
+     those widths assume — so the findings table measured 1174.6px inside a
+     723px page: Detail started past the clip edge and Extra collapsed to
+     0px. Reverting to auto layout plus wrapping is the same completeness-
+     over-density trade the mobile block already made for narrow screens;
+     the col widths are overridden with !important because a non-important
+     stylesheet rule cannot beat their inline style otherwise. Verified live
+     on a 408-finding scan: all 8 columns recovered, truncation marks 762 ->
+     3, page count 26 -> 66 (accepted — a reader can skip a page, never
+     recover a column that was never printed). */
+  table.findings { table-layout: auto; }
+  table.findings col { width: auto !important; }
+  table.findings td {
+    overflow: visible; text-overflow: clip; white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 /* -- Risk hero --------------------------------------------------------- */
