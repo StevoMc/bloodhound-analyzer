@@ -158,6 +158,31 @@ def _panel(text: str, marker: str) -> str:
     return text[start : end if end != -1 else len(text)]
 
 
+def _without_style(text: str) -> str:
+    """The whole document, minus its inlined ``<style>`` block.
+
+    A fourth incident of the same convention documented above: a genuine CSS
+    comment written during this task's own review round
+    (``<details class='panel-block' open>``, to explain the nesting) made
+    ``text.count("<details")`` over the whole file diverge from what the
+    rendered markup actually contains. That specific literal happens to add
+    identically to both sides of the ``opened == count("<details")``
+    assertion below — every match of an "opened" literal is, by
+    construction, also a match of ``"<details"`` at the same position, so no
+    stylesheet text can inflate ``opened`` without inflating the raw count
+    by the same amount, and a genuinely closed ``<details>`` cannot be
+    masked this way. What stylesheet text *can* do is cause a false
+    **failure** — a bare, unmatched ``"<details"`` fragment (no accompanying
+    full literal) was exactly the earlier incident in this file
+    (``8 == 5``). Either way the count has no business depending on
+    ``<style>`` content at all, so it is excluded before either side of the
+    assertion is computed.
+    """
+    start = text.index("<style>")
+    end = text.index("</style>", start) + len("</style>")
+    return text[:start] + text[end:]
+
+
 # ---------------------------------------------------------------------------
 # D4 (i) — neither shipped script may invoke a parser
 # ---------------------------------------------------------------------------
@@ -410,12 +435,12 @@ def test_every_details_ships_open(analysed: ReportSummary, tmp_path: Path) -> No
     """A collapsed section is invisible to find-in-page, to print, and to a
     reader with JavaScript disabled. Shipping open makes collapsing the
     reader's choice and never the document's default."""
-    text = _write(HtmlReporter, analysed, tmp_path)
-    assert text.count("<details") >= 4, "the collapsible panels are not <details>"
-    opened = text.count("<details class='query-block' open>") + text.count(
+    markup = _without_style(_write(HtmlReporter, analysed, tmp_path))
+    assert markup.count("<details") >= 4, "the collapsible panels are not <details>"
+    opened = markup.count("<details class='query-block' open>") + markup.count(
         "<details class='panel-block' open>"
     )
-    assert text.count("<details") == opened, "a <details> ships closed"
+    assert markup.count("<details") == opened, "a <details> ships closed"
 
 
 def test_the_graph_lives_in_the_view_whose_tables_it_filters(
