@@ -14,17 +14,22 @@
   --crit-bg: #fdecee;
   --high: #b64a06;
   --high-bg: #fcece0;
-  --med: #8a6d0a;
+  --med: #6f570a;
   --med-bg: #fbf4dc;
-  --low: #1f7a8c;
+  --low: #17606e;
   --low-bg: #e3f3f6;
-  --info: #1f6feb;
+  --info: #1a5fd0;
   --info-bg: #e7f0ff;
   --code-bg: #f1f3f5;
   --shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 16px rgba(0,0,0,.04);
   --radius: 8px;
   --content-max: 1400px;
 }
+:root .chip.crit[aria-pressed="true"],
+:root .chip.high[aria-pressed="true"],
+:root .chip.med[aria-pressed="true"],
+:root .chip.low[aria-pressed="true"],
+:root .chip.info[aria-pressed="true"] { color: #fff; }
 @media (prefers-color-scheme: dark) {
   :root[data-theme="auto"] {
     --bg: #0d1117;
@@ -49,6 +54,11 @@
     --code-bg: #1c2128;
     --shadow: 0 1px 2px rgba(0,0,0,.5), 0 4px 16px rgba(0,0,0,.4);
   }
+  :root[data-theme="auto"] .chip.crit[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.high[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.med[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.low[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.info[aria-pressed="true"] { color: #000; }
 }
 :root[data-theme="dark"] {
   --bg: #0d1117;
@@ -73,6 +83,11 @@
   --code-bg: #1c2128;
   --shadow: 0 1px 2px rgba(0,0,0,.5), 0 4px 16px rgba(0,0,0,.4);
 }
+:root[data-theme="dark"] .chip.crit[aria-pressed="true"],
+:root[data-theme="dark"] .chip.high[aria-pressed="true"],
+:root[data-theme="dark"] .chip.med[aria-pressed="true"],
+:root[data-theme="dark"] .chip.low[aria-pressed="true"],
+:root[data-theme="dark"] .chip.info[aria-pressed="true"] { color: #000; }
 :root[data-width="full"] { --content-max: 100%; }
 
 * { box-sizing: border-box; }
@@ -143,8 +158,8 @@ header.top .inner {
 }
 .chip.crit[aria-pressed="true"] { background: var(--crit); border-color: var(--crit); color: #fff; }
 .chip.high[aria-pressed="true"] { background: var(--high); border-color: var(--high); color: #fff; }
-.chip.med[aria-pressed="true"]  { background: var(--med);  border-color: var(--med);  color: #000; }
-.chip.low[aria-pressed="true"]  { background: var(--low);  border-color: var(--low);  color: #000; }
+.chip.med[aria-pressed="true"]  { background: var(--med);  border-color: var(--med);  color: #fff; }
+.chip.low[aria-pressed="true"]  { background: var(--low);  border-color: var(--low);  color: #fff; }
 .chip.info[aria-pressed="true"] { background: var(--info); border-color: var(--info); color: #fff; }
 
 /* -- Hero / totals ------------------------------------------------------ */
