@@ -415,6 +415,18 @@ def test_no_root_attribute_hides_content_from_a_no_js_reader(
     )
     assert "data-view" not in text
 
+    # data-theme='auto' and data-width='compact' ARE stamped server-side, so
+    # "not in text" above is not passing over an element that carries
+    # nothing at all. report.css:34 scopes the entire dark-mode palette to
+    # :root[data-theme="auto"] — report.js re-stamps this from localStorage
+    # for a JS-enabled reader, but a no-JS reader on a dark OS depends on
+    # this attribute being present in the server-rendered markup alone. This
+    # was previously unpinned: the attribute was removed from the <html>
+    # open tag by a prior reviewer and the full suite still passed.
+    open_tag = text[text.index("<html") : text.index(">", text.index("<html")) + 1]
+    assert "data-theme='auto'" in open_tag
+    assert "data-width='compact'" in open_tag
+
 
 def test_the_shared_panels_carry_their_own_landmark(
     analysed: ReportSummary, tmp_path: Path
