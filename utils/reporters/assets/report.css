@@ -308,6 +308,16 @@ details.panel-block[open] > summary > header::before { transform: rotate(90deg);
 table {
   width: 100%; border-collapse: collapse; font-size: .92rem;
 }
+/* table-layout: auto let a single wide cell (the Extra JSON blob, measured at
+   699px) set the row height for every column — rows measured 250-614px tall,
+   60-80% empty. Fixed layout plus the explicit column group each finding
+   table now carries takes a row from 195px to 32px. Not applied to
+   table.summary-table: its ten columns include five generated tier columns
+   whose widths are not known at author time. */
+table.findings { table-layout: fixed; }
+table.findings td {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 th, td {
   padding: .55rem .75rem; text-align: left; vertical-align: top;
   border-bottom: 1px solid var(--border);
@@ -362,7 +372,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 
 .extra {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: .82em; white-space: pre-wrap; max-width: 32rem;
+  font-size: .82em; max-width: 32rem;
   color: var(--fg-muted);
 }
 
