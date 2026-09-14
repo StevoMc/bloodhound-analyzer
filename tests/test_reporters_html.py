@@ -1002,3 +1002,138 @@ def test_every_table_keeps_col_count_in_sync_with_th_count(
     # the entry-section tables, or the "both states" claim above is untested.
     assert "Baseline" in _write(HtmlReporter, with_baseline, tmp_path)
     assert "Fixed since the baseline" in _write(HtmlReporter, with_baseline, tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Wave A, Task 8 — The print block: colour tokens reset (not just bg/fg),
+# break-inside moved from the (now multi-page) panel to tr, thead repeats,
+# and the static graph legend survives .chip's display:none.
+# ---------------------------------------------------------------------------
+
+
+def _media_block(css: str, opener: str) -> str:
+    """The full, brace-balanced ``@media ... { ... }`` block. A bare
+    ``css.index("\\n}")`` stops at the FIRST closing brace, which is now the
+    print block's own nested ``:root { ... }`` token reset — that silently
+    truncates the slice before every rule that follows it (the chip, thead,
+    tr and body rules), so a test built on that slice could pass while
+    checking almost nothing."""
+    start = css.index(opener)
+    depth = 0
+    for i, ch in enumerate(css[start:], start):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return css[start : i + 1]
+    raise AssertionError(f"unbalanced braces scanning from {opener!r}")
+
+
+def test_print_does_not_inherit_the_dark_palette() -> None:
+    """@media print forces body to black-on-white but used to reset no
+    token, so printing from the dark theme painted dark severity colours
+    onto paper. And break-inside:avoid on a panel that is now a multi-page
+    table (Task 6) is an instruction the layout engine cannot honour."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    assert "--fg:" in block and "--bg:" in block, "print resets no colour token"
+    assert "section.panel { break-inside: avoid" not in block
+    assert ".panel { break-inside: avoid" not in block, "break-inside must move to tr"
+    assert re.search(r"(?<![.\w])tr\s*\{[^}]*break-inside:\s*avoid", block), (
+        "tr must carry break-inside: avoid"
+    )
+
+
+def test_print_resets_the_severity_tokens_too() -> None:
+    """The neutral bg/fg/border reset alone is not sufficient:
+    .run-status.bad sets ``background: var(--crit-bg); color: var(--fg)``.
+    Reset only --fg and leave the dark theme's --crit-bg (#2a1416, near
+    black) in place, and printing from the dark theme renders black text on
+    a near-black chip. Every severity token must reset alongside the
+    neutral ones, not just the two the obvious fix names."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    missing = [
+        token
+        for sev in ("crit", "high", "med", "low", "info")
+        for token in (f"--{sev}:", f"--{sev}-bg:")
+        if token not in block
+    ]
+    assert not missing, f"print block never resets: {missing}"
+
+
+def test_print_severity_palette_clears_wcag_aa_normal() -> None:
+    """Reusing raw dark-theme hex values in the print reset would satisfy
+    the previous test's presence check while still failing legibility — the
+    actual acceptance bar is 4.5:1 contrast, on white specifically, not just
+    "some value was assigned"."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    root_start = block.index(":root {")
+    root_block = block[root_start : block.index("\n}", root_start) + 2]
+    # Declarations here carry !important (see the next test) — the value
+    # regex has to tolerate that suffix or it parses zero tokens and the
+    # "assert tokens" line below is the only thing that would ever fire.
+    tokens = dict(
+        re.findall(r"--([a-z0-9-]+):\s*(#[0-9a-fA-F]{3,6})\s*(?:!important)?;", root_block)
+    )
+    assert tokens, "no tokens parsed from the print :root reset; the probe is broken"
+    failures = [
+        f"--{sev} on --{sev}-bg = {_contrast(tokens[sev], tokens[f'{sev}-bg']):.2f}"
+        for sev in ("crit", "high", "med", "low", "info")
+        if _contrast(tokens[sev], tokens[f"{sev}-bg"]) < 4.5
+    ]
+    assert not failures, f"print severity palette below AA-normal: {failures}"
+    assert _contrast(tokens["fg"], tokens["bg"]) >= 4.5, "body text below AA-normal on white"
+
+
+def test_print_root_reset_uses_important_to_beat_the_dark_theme_selector() -> None:
+    """:root[data-theme="dark"] lives outside every media query with
+    specificity (0,2,0): a pseudo-class plus an attribute selector. A bare
+    ``:root {}`` inside ``@media print`` is only (0,1,0) and LOSES that
+    fight regardless of source order — CSS breaks specificity ties before
+    it ever looks at where a rule sits. Confirmed live (chromium
+    --print-to-pdf with ``bha-theme`` seeded to ``dark`` in localStorage,
+    the same key report.js's theme toggle uses): every panel, card and
+    chip still printed on #161b22 until !important was added to each
+    declaration here — editing the ``data-theme`` HTML attribute by hand
+    does not reproduce this, because report.js overwrites it from
+    localStorage (defaulting to 'auto') on load, silently re-masking the
+    bug."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    root_start = block.index(":root {")
+    root_block = block[root_start : block.index("\n}", root_start) + 2]
+    declarations = re.findall(r"--[a-z0-9-]+:\s*#[0-9a-fA-F]{3,6}\s*(!important)?;", root_block)
+    assert declarations, "no declarations parsed; the probe is broken"
+    assert all(declarations), "every print :root token reset must carry !important"
+
+
+def test_print_keeps_the_static_graph_legend_but_hides_filter_chips() -> None:
+    """:399 used to hide .chip unconditionally, taking the static graph
+    legend (.chip.static) down with the interactive filter chips. The
+    legend must survive; the filters must not."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    assert re.search(r"\.chip\s*\{[^}]*display:\s*none", block) is None, (
+        "a bare .chip rule would hide .chip.static (the legend) too"
+    )
+    assert ".chip:not(.static) { display: none !important; }" in block
+
+
+def test_mobile_card_layout_cannot_shadow_print_at_a_narrow_page_width() -> None:
+    """table.findings thead { display: none } in the below-720px mobile card
+    layout has higher specificity (0,1,2) than the print block's bare
+    ``thead { display: table-header-group }`` (0,0,1). A printed page can
+    render narrower than 720px (US Letter minus margins is close), so if
+    both media queries match at once the mobile rule would still win and
+    silently keep column headers hidden on every continuation page. Scoping
+    the mobile block to `screen` keeps it out of the print cascade."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    assert css.count("@media screen and (max-width: 720px)") == 1
+    assert "table.findings thead { display: none; }" in css
+    # And the print block's own header-repeat rule must still be present,
+    # unconditioned on width.
+    print_block = _media_block(css, "@media print")
+    assert "thead { display: table-header-group; }" in print_block
