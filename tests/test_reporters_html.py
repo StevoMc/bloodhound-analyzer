@@ -878,3 +878,44 @@ def test_no_q_href_points_at_a_missing_id(analysed: ReportSummary, tmp_path: Pat
     ids = {m.group(1) for m in re.finditer(r"id='(q-[^']*)'", text)}
     dead = hrefs - ids
     assert not dead, f"dead anchor(s), nothing on the page to land on: {dead}"
+
+
+# ---------------------------------------------------------------------------
+# Wave A, Task 6 — Density: table-layout: fixed, an explicit <colgroup> and an
+# ellipsised cell's new title= sink.
+# ---------------------------------------------------------------------------
+
+
+def test_findings_tables_are_fixed_layout_with_a_colgroup(
+    analysed: ReportSummary, tmp_path: Path
+) -> None:
+    """table-layout:auto lets one 699px Extra blob set the row height — rows
+    measured 250-614px, 60-80% empty. Fixed layout plus an explicit colgroup
+    is what takes a row from 195px to 32px."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    assert "table-layout: fixed" in css
+    text = _write(HtmlReporter, analysed, tmp_path)
+    assert text.count("<table") > 0, "the fixture renders no tables; the pin would be vacuous"
+    assert text.count("<colgroup>") == text.count("<table")
+
+
+def test_an_ellipsised_cell_escapes_the_value_it_carries(tmp_path: Path) -> None:
+    """The title attribute is a NEW attacker-reachable sink created by this
+    wave: it carries the untruncated AD string so the value stays
+    recoverable on hover."""
+    # ``query`` must be a slug the remediation catalogue actually carries —
+    # ``_analysed`` builds ``report.remediation`` by keying ``REMEDIATIONS``
+    # on every distinct query name, so a query of "q" (as the brief's
+    # snippet had it) raises ``KeyError`` before the reporter ever runs.
+    hostile = (
+        Finding(
+            query="laps",
+            severity="info",
+            title="t",
+            source="A'><script>alert(1)</script>",
+            target="B",
+        ),
+    )
+    text = _write(HtmlReporter, _analysed(hostile), tmp_path)
+    assert "<script>alert(1)</script>" not in text
+    assert "&lt;script&gt;" in text

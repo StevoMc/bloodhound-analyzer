@@ -411,10 +411,10 @@ def _entry_section(slug: str, heading: str, entries: tuple[BaselineEntry, ...]) 
     rows = "".join(
         f"<tr><td data-label='Severity'>"
         f"<span class='sev {_sev_class(e.severity)}'>{_esc(e.severity)}</span></td>"
-        f"<td data-label='Query'><code>{_esc(e.query)}</code></td>"
-        f"<td data-label='Title'>{_esc(e.title)}</td>"
-        f"<td data-label='Source'><code>{_esc(e.source)}</code></td>"
-        f"<td data-label='Target'>{_esc(e.target)}</td></tr>"
+        f"<td data-label='Query' title='{_esc(e.query)}'><code>{_esc(e.query)}</code></td>"
+        f"<td data-label='Title' title='{_esc(e.title)}'>{_esc(e.title)}</td>"
+        f"<td data-label='Source' title='{_esc(e.source)}'><code>{_esc(e.source)}</code></td>"
+        f"<td data-label='Target' title='{_esc(e.target)}'>{_esc(e.target)}</td></tr>"
         for e in entries[:DELTA_FIXED_PREVIEW]
     )
     more = (
@@ -428,6 +428,13 @@ def _entry_section(slug: str, heading: str, entries: tuple[BaselineEntry, ...]) 
         f"<span class='spacer'></span><small class='muted-small'>{len(entries)}</small></header>"
         "<div class='table-wrap body'><table class='findings'>"
         f"<caption>{heading}</caption>"
+        "<colgroup>"
+        "<col style='width:10ch'>"
+        "<col style='width:16ch'>"
+        "<col style='width:28ch'>"
+        "<col style='width:22ch'>"
+        "<col>"
+        "</colgroup>"
         "<thead><tr><th scope='col'>Severity</th><th scope='col'>Query</th>"
         "<th scope='col'>Title</th><th scope='col'>Source</th>"
         "<th scope='col'>Target</th></tr></thead>"
@@ -503,12 +510,13 @@ def _principals_section(report: ReportSummary) -> str:
     rows = "".join(
         "<tr><td data-label='Severity'>"
         f"<span class='sev {_sev_class(p.max_severity)}'>{_esc(p.max_severity)}</span></td>"
-        f"<td data-label='Principal'>{_esc(p.name)}</td>"
-        f"<td data-label='objectid'><code>{_esc(p.objectid)}</code></td>"
+        f"<td data-label='Principal' title='{_esc(p.name)}'>{_esc(p.name)}</td>"
+        f"<td data-label='objectid' title='{_esc(p.objectid)}'><code>{_esc(p.objectid)}</code></td>"
         f"<td class='num' data-label='Findings'>{p.findings}</td>"
         f"<td class='num' data-label='Chains'>{p.chains}</td>"
         f"<td data-label='Tier-0'>{'yes' if p.reaches_tier0 else 'no'}</td>"
-        f"<td data-label='Queries'>{_esc(join_stripped(p.queries))}</td></tr>"
+        f"<td data-label='Queries' title='{_esc(join_stripped(p.queries))}'>"
+        f"{_esc(join_stripped(p.queries))}</td></tr>"
         for p in principals[:PRINCIPAL_PREVIEW]
     )
     more = (
@@ -524,6 +532,15 @@ def _principals_section(report: ReportSummary) -> str:
         "</summary>"
         "<div class='table-wrap body'><table class='findings'>"
         "<caption>Principals ranked by findings and chains</caption>"
+        "<colgroup>"
+        "<col style='width:10ch'>"
+        "<col style='width:22ch'>"
+        "<col style='width:22ch'>"
+        "<col style='width:8ch'>"
+        "<col style='width:8ch'>"
+        "<col style='width:12ch'>"
+        "<col>"
+        "</colgroup>"
         "<thead><tr><th scope='col'>Severity</th><th scope='col'>Principal</th>"
         "<th scope='col'>objectid</th><th scope='col' class='num'>Findings</th>"
         "<th scope='col' class='num'>Chains</th><th scope='col'>Reaches Tier-0</th>"
@@ -539,8 +556,8 @@ def _reach_rows(nodes: tuple[ReachNode, ...]) -> str:
     below, and the filter and Copy-JSON machinery must not count them twice.
     """
     return "".join(
-        f"<tr><td data-label='Principal'>{_esc(n.name)}</td>"
-        f"<td data-label='objectid'><code>{_esc(n.objectid)}</code></td>"
+        f"<tr><td data-label='Principal' title='{_esc(n.name)}'>{_esc(n.name)}</td>"
+        f"<td data-label='objectid' title='{_esc(n.objectid)}'><code>{_esc(n.objectid)}</code></td>"
         f"<td class='num' data-label='Routes crossing'>{n.bounded_betweenness:.2f}</td>"
         f"<td class='num' data-label='Reaches'>{n.reaches}</td>"
         f"<td class='num' data-label='Tier-0 reached'>{n.reaches_tier0}</td>"
@@ -556,6 +573,14 @@ def _reach_table(caption: str, nodes: tuple[ReachNode, ...]) -> str:
     return (
         f"<h3>{caption}</h3><div class='table-wrap'><table class='findings'>"
         f"<caption>{_esc(caption)}</caption>"
+        "<colgroup>"
+        "<col style='width:20ch'>"
+        "<col>"
+        "<col style='width:14ch'>"
+        "<col style='width:10ch'>"
+        "<col style='width:12ch'>"
+        "<col style='width:10ch'>"
+        "</colgroup>"
         "<thead><tr><th scope='col'>Principal</th><th scope='col'>objectid</th>"
         "<th scope='col' class='num'>Routes crossing</th>"
         "<th scope='col' class='num'>Reaches</th>"
@@ -683,8 +708,8 @@ def _exposed_section(report: ReportSummary) -> str:
     if not exposed:
         return ""
     rows = "".join(
-        f"<tr><td data-label='Asset'>{_esc(t.name)}</td>"
-        f"<td data-label='objectid'><code>{_esc(t.objectid)}</code></td>"
+        f"<tr><td data-label='Asset' title='{_esc(t.name)}'>{_esc(t.name)}</td>"
+        f"<td data-label='objectid' title='{_esc(t.objectid)}'><code>{_esc(t.objectid)}</code></td>"
         f"<td class='num' data-label='Paths'>{t.chains}</td>"
         f"<td class='num' data-label='Distinct starts'>{t.sources}</td></tr>"
         for t in exposed
@@ -695,6 +720,12 @@ def _exposed_section(report: ReportSummary) -> str:
         f"<span class='spacer'></span><small class='muted-small'>{len(exposed)}</small></header>"
         "<div class='table-wrap body'><table class='findings'>"
         "<caption>Tier-0 assets ranked by inbound attack paths</caption>"
+        "<colgroup>"
+        "<col style='width:22ch'>"
+        "<col>"
+        "<col style='width:14ch'>"
+        "<col style='width:16ch'>"
+        "</colgroup>"
         "<thead><tr><th scope='col'>Asset</th><th scope='col'>objectid</th>"
         "<th scope='col' class='num'>Paths ending here</th>"
         "<th scope='col' class='num'>Distinct starting principals</th></tr></thead>"
@@ -982,6 +1013,12 @@ def _summary_section(report: ReportSummary) -> str:
         f"<th scope='col' class='sortable num'>{label.split(' ')[0]}</th>"
         for _tier, _short, label in _TIER_CARDS
     )
+    # No table-layout: fixed here (see report.css) — the tier columns are
+    # generated and their count is not known at author time — so the <col>
+    # widths below are only auto-layout hints, sized to match tier_headers
+    # rather than hard-coded, and the table still gets exactly one <colgroup>
+    # like every other table in this document.
+    tier_cols = "<col>" * len(_TIER_CARDS)
     return (
         "<section class='panel' data-view-only='analyst' aria-labelledby='summary-h'>"
         "<header><h2 id='summary-h'>Summary</h2>"
@@ -991,6 +1028,15 @@ def _summary_section(report: ReportSummary) -> str:
         "<div class='table-wrap body'>"
         "<table class='sortable summary-table'>"
         "<caption>Per-query finding counts by severity</caption>"
+        "<colgroup>"
+        "<col style='width:10ch'>"
+        "<col style='width:18ch'>"
+        f"{tier_cols}"
+        "<col style='width:8ch'>"
+        "<col style='width:10ch'>"
+        "<col style='width:9ch'>"
+        "<col>"
+        "</colgroup>"
         "<thead><tr>"
         "<th scope='col' class='sortable'>Severity</th>"
         "<th scope='col' class='sortable'>Query</th>"
@@ -1079,6 +1125,11 @@ def _findings_section(report: ReportSummary) -> str:
     # it, so a report without --baseline/--suppress renders exactly as in v4.
     show_state = report.delta is not None or bool(report.suppressed)
     state_header = "<th scope='col' class='sortable'>Baseline</th>" if show_state else ""
+    # Computed from the SAME condition, right beside state_header: if the two
+    # ever desynchronise, every column after Baseline shifts relative to its
+    # header — a silent data-misalignment defect worse than the density
+    # problem this colgroup exists to fix.
+    state_col = "<col style='width:12ch'>" if show_state else ""
     parts: list[str] = []
     # Same first-seen grouping as group_by_query, carrying each finding's
     # position in ``findings`` — the index the "Copy JSON" button needs to map
@@ -1122,17 +1173,18 @@ def _findings_section(report: ReportSummary) -> str:
                 f"<span class='sev {_sev_class(f.severity)}'>"
                 f"{_esc(f.severity)}</span></td>"
                 f"{state_cell}"
-                f"<td data-label='Title' data-sort='{_esc(f.title)}'>"
+                f"<td data-label='Title' data-sort='{_esc(f.title)}' title='{_esc(f.title)}'>"
                 f"{_esc(f.title)}</td>"
-                f"<td data-label='Source' data-sort='{_esc(f.source)}'>"
+                f"<td data-label='Source' data-sort='{_esc(f.source)}' title='{_esc(f.source)}'>"
                 f"<code>{_esc(f.source)}</code></td>"
-                f"<td data-label='Target' data-sort='{_esc(f.target)}'>"
+                f"<td data-label='Target' data-sort='{_esc(f.target)}' title='{_esc(f.target)}'>"
                 f"{target_cell}</td>"
-                f"<td data-label='Domain' data-sort='{_esc(f.domain)}'>"
+                f"<td data-label='Domain' data-sort='{_esc(f.domain)}' title='{_esc(f.domain)}'>"
                 f"{_esc(f.domain)}</td>"
                 f"<td data-label='Flags'>{_flag_badges(f.flags)}</td>"
-                f"<td data-label='Detail'>{_esc(f.detail)}</td>"
-                f"<td data-label='Extra'>{_extra_cell(f.extra)}</td>"
+                f"<td data-label='Detail' title='{_esc(f.detail)}'>{_esc(f.detail)}</td>"
+                f"<td data-label='Extra' title='{_esc(_extra_json(f.extra))}'>"
+                f"{_extra_cell(f.extra)}</td>"
                 "</tr>"
             )
         body = "\n".join(rows)
@@ -1151,6 +1203,17 @@ def _findings_section(report: ReportSummary) -> str:
             "<div class='table-wrap body'>"
             "<table class='sortable findings'>"
             f"<caption>Findings for {_esc(query)}</caption>"
+            "<colgroup>"
+            "<col style='width:10ch'>"
+            f"{state_col}"
+            "<col style='width:32ch'>"
+            "<col style='width:28ch'>"
+            "<col style='width:28ch'>"
+            "<col style='width:14ch'>"
+            "<col style='width:10ch'>"
+            "<col style='width:20ch'>"
+            "<col>"
+            "</colgroup>"
             "<thead><tr>"
             "<th scope='col' class='sortable'>Severity</th>"
             f"{state_header}"
