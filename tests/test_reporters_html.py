@@ -32,7 +32,15 @@ from tests._reporter_helpers import (
 )
 from utils import findings
 from utils.chains import stitch
-from utils.findings import Finding, QueryError, QuerySummaryRow, ReportSummary, RunMeta
+from utils.findings import (
+    BaselineEntry,
+    Delta,
+    Finding,
+    QueryError,
+    QuerySummaryRow,
+    ReportSummary,
+    RunMeta,
+)
 from utils.principals import roll_up
 from utils.reach import measure
 from utils.reporters import HtmlReporter
@@ -919,3 +927,78 @@ def test_an_ellipsised_cell_escapes_the_value_it_carries(tmp_path: Path) -> None
     text = _write(HtmlReporter, _analysed(hostile), tmp_path)
     assert "<script>alert(1)</script>" not in text
     assert "&lt;script&gt;" in text
+
+
+def test_every_table_keeps_col_count_in_sync_with_th_count(
+    analysed: ReportSummary, tmp_path: Path
+) -> None:
+    """A <colgroup> with the wrong <col> count is not caught by HTML
+    validation, and not by the whole-document
+    ``count("<colgroup>") == count("<table")`` pin either — that pin is
+    vacuous for exactly this defect. The symptom is silent: every column
+    after a short colgroup renders under the wrong header, so a reader sees
+    Source under "Target". This is not hypothetical — the brief's own Step 4
+    <colgroup> example for ``_findings_section`` listed one fewer <col> than
+    the table has columns (it omitted Detail), and nothing in the suite
+    caught it before this test existed.
+
+    Exercised against BOTH Baseline-column states: ``state_col`` is a
+    second, independent place ``show_state`` has to be read correctly, and
+    the un-augmented ``analysed`` fixture never sets ``delta``/``suppressed``,
+    so the conditional column was never rendered by any existing test. The
+    ``delta`` variant also populates ``fixed``/``superseded`` so
+    ``_entry_section`` renders its two extra tables, covering all six
+    table-open sites in one pass.
+    """
+    with_baseline = dataclasses.replace(
+        analysed,
+        delta=Delta(
+            fixed=(
+                BaselineEntry(
+                    fingerprint="fp-fixed",
+                    severity="high",
+                    query="laps",
+                    title="t",
+                    source="s",
+                    target="t2",
+                ),
+            ),
+            superseded=(
+                BaselineEntry(
+                    fingerprint="fp-superseded",
+                    severity="low",
+                    query="laps",
+                    title="t",
+                    source="s",
+                    target="t2",
+                ),
+            ),
+            baseline_path="baseline.json",
+            baseline_total=2,
+        ),
+    )
+    suppressed_only = dataclasses.replace(analysed, suppressed=frozenset({"fp-suppressed"}))
+
+    checked_any_table = False
+    for report in (analysed, with_baseline, suppressed_only):
+        text = _write(HtmlReporter, report, tmp_path)
+        for table_match in re.finditer(r"<table[^>]*>.*?</table>", text, re.DOTALL):
+            table_html = table_match.group()
+            colgroup_match = re.search(r"<colgroup>(.*?)</colgroup>", table_html, re.DOTALL)
+            assert colgroup_match, f"table has no colgroup: {table_html[:80]!r}"
+            head = table_html.split("</thead>", 1)[0]
+            col_count = colgroup_match.group(1).count("<col")
+            # "<th" alone also matches inside "<thead>" itself — every one of
+            # this wave's four prior tasks re-learned some form of "a bare
+            # substring matches somewhere it shouldn't"; \b requires a real
+            # tag boundary (a space or '>') right after "th".
+            th_count = len(re.findall(r"<th[\s>]", head))
+            assert col_count == th_count, (
+                f"{col_count} <col> vs {th_count} <th>: {table_html[:160]!r}"
+            )
+            checked_any_table = True
+    assert checked_any_table, "no table rendered in any fixture; the pin would be vacuous"
+    # The delta fixture must actually have exercised the Baseline column and
+    # the entry-section tables, or the "both states" claim above is untested.
+    assert "Baseline" in _write(HtmlReporter, with_baseline, tmp_path)
+    assert "Fixed since the baseline" in _write(HtmlReporter, with_baseline, tmp_path)

@@ -441,6 +441,20 @@ th.sortable:focus-visible { outline-offset: -2px; }
   table.findings td {
     border: none; padding: .25rem .75rem;
     display: grid; grid-template-columns: 7rem 1fr; gap: .5rem;
+    /* The desktop single-line truncation (table-layout: fixed's
+       overflow/ellipsis/nowrap trio) is not reset by display: grid alone —
+       white-space still inherits into this rule's own text content, and
+       overflow/text-overflow stay in effect. Undoing it here is required,
+       not cosmetic: hover, the desktop recovery path for a clipped value,
+       does not exist on a touch device, so an un-reset cell makes that
+       value unreachable rather than just dense. overflow-wrap is required
+       alongside white-space: normal, not redundant with it: normal only
+       wraps at existing word boundaries (spaces/hyphens), and AD data is
+       routinely one unbroken token with none — a bare objectid or a long
+       DN segment between commas — which still overflowed the 334px card
+       column with white-space: normal alone (measured). */
+    white-space: normal; overflow: visible; text-overflow: clip;
+    overflow-wrap: anywhere;
   }
   table.findings td::before {
     content: attr(data-label);
