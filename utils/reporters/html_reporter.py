@@ -748,12 +748,6 @@ def _graph_section(graph: GraphProjection) -> str:
     how much of the graph is on screen, and what to do when JavaScript is off.
     A truncation an operator can only discover by counting pixels is the same
     false assurance a silently capped finding list would be.
-
-    ``analyst``-only, and that is an interaction fix rather than a taste call:
-    a node click writes "the tables below now show only findings that name it"
-    and the tables it filters are ``section.panel.query``, which the executive
-    view hides. Rendered in the default view the graph promised a change no
-    reader could see.
     """
     if not graph.nodes:
         return ""
