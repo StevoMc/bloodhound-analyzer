@@ -17,6 +17,7 @@ from typing import cast
 
 import pytest
 
+from queries.remediation import REMEDIATIONS
 from tests._reporter_helpers import (
     _NON_FINITE_EXTRA,
     _clean_summary,
@@ -30,7 +31,10 @@ from tests._reporter_helpers import (
     _write_every_format,
 )
 from utils import findings
+from utils.chains import stitch
 from utils.findings import Finding, QueryError, QuerySummaryRow, ReportSummary, RunMeta
+from utils.principals import roll_up
+from utils.reach import measure
 from utils.reporters import HtmlReporter
 from utils.reporters.base import strip_ansi
 
@@ -719,3 +723,118 @@ def test_every_class_the_reporter_emits_has_a_matching_css_rule() -> None:
         if selector not in css
     ]
     assert not missing, f"emitted but never styled: {missing}"
+
+
+# ---------------------------------------------------------------------------
+# Wave A, Task 3 — Accessibility correctness: aria-sort must survive the
+# implicit columnheader role, a labelled region's accessible name must be the
+# query name alone (not the count sharing its heading), and every table must
+# carry a <caption>.
+# ---------------------------------------------------------------------------
+
+
+def _hop_finding(
+    source: str,
+    target: str,
+    *,
+    name: str = "READER@CORP",
+    target_name: str = "PC1@CORP",
+    relation: str = "ReadLAPSPassword",
+) -> Finding:
+    """One hop finding, enough to stitch a chain and roll up a principal."""
+    return Finding(
+        query="laps",
+        severity="info",
+        title="LAPS ACL",
+        source=name,
+        target=target_name,
+        detail=relation,
+        extra={
+            "relation": relation,
+            "hop_index": 0,
+            "path_length": 1,
+            "hop_source_objectid": source,
+            "hop_target_objectid": target,
+        },
+    )
+
+
+def _tier0_finding(
+    source: str,
+    target: str,
+    *,
+    name: str = "READER@CORP",
+    target_name: str = "DA@CORP",
+    relation: str = "GenericAll",
+) -> Finding:
+    """A Tier-0-terminating finding, so chains/principals/reach all populate."""
+    return Finding(
+        query="acl_analysis",
+        severity="critical",
+        title="ACL control",
+        source=name,
+        target=target_name,
+        detail=relation,
+        extra={
+            "relation": relation,
+            "source_objectid": source,
+            "target_objectid": target,
+            "severity_basis": "privileged_target",
+        },
+    )
+
+
+def _analysed(findings_: tuple[Finding, ...]) -> ReportSummary:
+    """A summary carrying every analysis block, as ``main`` assembles them —
+    exercises the principals/reach/exposed/summary/findings table sites at
+    once, not just the ones that render with no analysis at all."""
+    chains = stitch(findings_)
+    return ReportSummary(
+        critical_total=sum(1 for f in findings_ if f.severity == "critical"),
+        info_total=sum(1 for f in findings_ if f.severity == "info"),
+        queries=tuple(QuerySummaryRow(q, "info", 1) for q in sorted({f.query for f in findings_})),
+        findings=findings_,
+        chains=chains,
+        principals=roll_up(findings_, chains),
+        remediation={name: REMEDIATIONS[name] for name in sorted({f.query for f in findings_})},
+        reach=measure(findings_),
+    )
+
+
+@pytest.fixture
+def analysed() -> ReportSummary:
+    return _analysed((_hop_finding("S-1-A", "S-1-B"), _tier0_finding("S-1-B", "S-1-T0")))
+
+
+def _write(reporter_cls: type, report: ReportSummary, tmp_path: Path) -> str:
+    return reporter_cls().write(report, _ctx(tmp_path))[0].read_text(encoding="utf-8")
+
+
+def test_sortable_headers_keep_their_columnheader_role() -> None:
+    """aria-sort is only valid on a columnheader. Setting role='button' on
+    the same <th> overrides the implicit role and silently voids every
+    aria-sort the sorter sets — ~82 headers in a real report."""
+    source = ASSETS.joinpath("report.js").read_text(encoding="utf-8")
+    assert "setAttribute('aria-sort'" in source, "the sorter no longer sets aria-sort"
+    assert "setAttribute('role', 'button')" not in source
+
+
+def test_a_region_label_is_the_query_name_not_the_count(
+    analysed: ReportSummary, tmp_path: Path
+) -> None:
+    """The <h3> that aria-labelledby names must not contain the count span,
+    or the region's accessible name becomes
+    "missing_laps critical visible findings finding(s)"."""
+    text = _write(HtmlReporter, analysed, tmp_path)
+    heading = text[text.index("<h3 id='qh-") :]
+    heading = heading[: heading.index("</h3>")]
+    assert "section-count" not in heading
+    assert "aria-label='visible findings'" not in heading
+
+
+def test_every_table_carries_a_caption(analysed: ReportSummary, tmp_path: Path) -> None:
+    """Tables and 0 captions: a screen-reader user listing tables hears
+    nothing that distinguishes them."""
+    text = _write(HtmlReporter, analysed, tmp_path)
+    assert text.count("<table") > 0, "the fixture renders no tables; the pin would be vacuous"
+    assert text.count("<table") == text.count("<caption")

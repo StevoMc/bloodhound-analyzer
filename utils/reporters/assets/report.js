@@ -143,7 +143,6 @@
     };
     headers.forEach((th, idx) => {
       th.tabIndex = 0;
-      th.setAttribute('role', 'button');
       th.addEventListener('click', () => sortBy(th, idx));
       th.addEventListener('keydown', e => {
         if (e.key === 'Enter' || e.key === ' ') {
