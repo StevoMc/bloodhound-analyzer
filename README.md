@@ -1026,20 +1026,15 @@ so severity now decides the letter and volume decides only the number: the same
 report reads **F(94)** as-is, **D(64)** with the criticals fixed, **C(37)** with
 the highs fixed too, and **B(19)** as pure hygiene.
 
-### Executive and analyst views, and the offline attack graph
+### The offline attack graph
 
-`report.html` carries two views of the same document, switched by the **View**
-button and remembered in `localStorage` (`bha-view`):
-
-- **Executive** — the grade, a narrative paragraph templated **from counts
-  only** (no directory string is ever interpolated into generated prose), the
-  most-exposed Tier-0 assets, the attack paths, "Fix first", remediation and
-  the baseline delta.
-- **Analyst** — additionally the run metadata, the per-query summary table,
-  every finding table, and the attack graph.
-
-The document ships with **no** `data-view` attribute, so a report opened with
-JavaScript disabled matches neither hiding rule and shows every section.
+`report.html` is a single document: the grade, a narrative paragraph
+templated **from counts only** (no directory string is ever interpolated into
+generated prose), the most-exposed Tier-0 assets, the attack paths, "Fix
+first", remediation, the baseline delta, the run metadata, the per-query
+summary table, every finding table, and the attack graph all render together.
+Nothing is hidden behind a server-stamped attribute, so a report opened with
+JavaScript disabled, or sent straight to a printer, shows every section.
 
 The **attack graph** draws the same objectid edges the chain stitcher walks:
 severity by colour, a ring for a Tier-0 target, a square for an owned principal.
@@ -1048,10 +1043,9 @@ the per-hop rows of a multi-hop path, each of which is identified by its **own**
 hop endpoints, so an intermediate principal is as clickable as a path's ends.
 (One shape is not covered: a roll-up finding spanning many hops at once —
 `extra.hops`, written by ADCS escalation — is identified by its acting principal
-only, so the templates and CAs it names are drawn but not clickable.) The graph
-lives in the analyst view because that is where the tables it filters are.
-Filtering it updates the result counter and the section badges, and "Copy JSON"
-copies what is on screen.
+only, so the templates and CAs it names are drawn but not clickable.) Filtering
+it updates the result counter and the section badges, and "Copy JSON" copies
+what is on screen.
 
 The projection is computed **server-side** and bounded twice: at 400 nodes,
 keeping the most severe and then the best-connected ones, and at 2,000 edges
