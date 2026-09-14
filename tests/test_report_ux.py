@@ -406,6 +406,18 @@ def test_both_views_are_marked_and_the_findings_table_is_the_analyst_half(
         assert f"data-view-only='analyst' aria-labelledby='{shared}'" not in text
 
 
+def test_every_details_ships_open(analysed: ReportSummary, tmp_path: Path) -> None:
+    """A collapsed section is invisible to find-in-page, to print, and to a
+    reader with JavaScript disabled. Shipping open makes collapsing the
+    reader's choice and never the document's default."""
+    text = _write(HtmlReporter, analysed, tmp_path)
+    assert text.count("<details") >= 4, "the collapsible panels are not <details>"
+    opened = text.count("<details class='query-block' open>") + text.count(
+        "<details class='panel-block' open>"
+    )
+    assert text.count("<details") == opened, "a <details> ships closed"
+
+
 def test_the_graph_lives_in_the_view_whose_tables_it_filters(
     analysed: ReportSummary, tmp_path: Path
 ) -> None:
