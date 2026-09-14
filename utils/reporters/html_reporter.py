@@ -240,9 +240,6 @@ def _toolbar(report: ReportSummary) -> str:
         "<button class='btn' id='copy-json' type='button' "
         "title='Copy currently visible findings as JSON'>Copy JSON</button>"
         "<span id='result-count' class='muted-small' aria-live='polite'></span>"
-        "<button class='btn' id='view-toggle' type='button' "
-        "title='Switch between the executive summary and the full analyst view'>"
-        "View</button>"
         "<button class='btn' id='width-toggle' type='button'>Layout</button>"
         "<button class='btn' id='theme-toggle' type='button'>Theme</button>"
         "</div></div></header>"
@@ -689,7 +686,7 @@ def _narrative(report: ReportSummary) -> str:
         )
     body = "".join(f"<p>{_esc(line)}</p>" for line in lines)
     return (
-        "<section class='panel' data-view-only='exec' aria-labelledby='narrative-h'>"
+        "<section class='panel' aria-labelledby='narrative-h'>"
         "<header><h2 id='narrative-h'>What this run found</h2></header>"
         f"<div class='body narrative'>{body}</div></section>"
     )
@@ -715,7 +712,7 @@ def _exposed_section(report: ReportSummary) -> str:
         for t in exposed
     )
     return (
-        "<section class='panel' data-view-only='exec' aria-labelledby='exposed-h'>"
+        "<section class='panel' aria-labelledby='exposed-h'>"
         "<header><h2 id='exposed-h'>Most exposed Tier-0 assets</h2>"
         f"<span class='spacer'></span><small class='muted-small'>{len(exposed)}</small></header>"
         "<div class='table-wrap body'><table class='findings'>"
@@ -764,8 +761,7 @@ def _graph_section(graph: GraphProjection) -> str:
         f"<span class='chip {short} static'>{label}</span>" for short, label in _GRAPH_LEGEND
     )
     return (
-        "<section class='panel' id='graph-panel' data-view-only='analyst' "
-        "aria-labelledby='graph-h'>"
+        "<section class='panel' id='graph-panel' aria-labelledby='graph-h'>"
         "<header><h2 id='graph-h'>Attack graph</h2><span class='spacer'></span>"
         "<button class='btn' id='graph-reset' type='button'>Clear selection</button>"
         f"<small class='muted-small'>{len(graph.nodes)}</small></header>"
@@ -938,7 +934,7 @@ def _meta_section(report: ReportSummary) -> str:
         "<span class='lbl'>run time</span></span>"
     )
     return (
-        "<section class='panel' data-view-only='analyst' aria-labelledby='meta-h'>"
+        "<section class='panel' aria-labelledby='meta-h'>"
         f"<header><h2 id='meta-h'>Run metadata</h2>{hero}</header>"
         "<div class='body meta-card'><div class='clusters'>"
         f"{timing}{connection}{environment}"
@@ -972,7 +968,7 @@ def _summary_query_cell(r: QuerySummaryRow, sectioned: frozenset[str]) -> str:
 def _summary_section(report: ReportSummary) -> str:
     if not report.queries:
         return (
-            "<section class='panel' data-view-only='analyst'><header><h2>Summary</h2></header>"
+            "<section class='panel'><header><h2>Summary</h2></header>"
             "<div class='empty body'>No findings recorded.</div></section>"
         )
     top = max((r.count for r in report.queries), default=1) or 1
@@ -1020,7 +1016,7 @@ def _summary_section(report: ReportSummary) -> str:
     # like every other table in this document.
     tier_cols = "<col>" * len(_TIER_CARDS)
     return (
-        "<section class='panel' data-view-only='analyst' aria-labelledby='summary-h'>"
+        "<section class='panel' aria-labelledby='summary-h'>"
         "<header><h2 id='summary-h'>Summary</h2>"
         "<span class='spacer'></span>"
         "<small class='muted-small'>Click a column header to sort</small>"
@@ -1189,7 +1185,7 @@ def _findings_section(report: ReportSummary) -> str:
             )
         body = "\n".join(rows)
         parts.append(
-            f"<section class='panel query' data-view-only='analyst' id='q-{_esc(query)}' "
+            f"<section class='panel query' id='q-{_esc(query)}' "
             f"data-query='{_esc(query)}' role='region' "
             f"aria-labelledby='qh-{_esc(query)}'>"
             "<details class='query-block' open>"

@@ -470,13 +470,6 @@ th.sortable:focus-visible { outline-offset: -2px; }
   body { background: #fff; color: #000; }
 }
 
-/* -- Executive / analyst view switch ----------------------------------- */
-/* No rule matches until report.js stamps data-view on <html>, so a report
-   opened with JavaScript disabled shows every section rather than half of
-   one view. */
-:root[data-view="exec"] [data-view-only="analyst"],
-:root[data-view="analyst"] [data-view-only="exec"] { display: none !important; }
-
 /* -- Risk hero --------------------------------------------------------- */
 .risk-hero {
   display: flex; align-items: center; gap: 1rem; margin: .75rem 0 1rem;
