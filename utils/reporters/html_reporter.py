@@ -1006,6 +1006,32 @@ def _row_objectids(f: Finding) -> tuple[str, str]:
     return source_objectid(f), _objectid(extra.get("target_objectid"))
 
 
+def _findings_nav(report: ReportSummary) -> str:
+    """Link every per-query findings section, in render order.
+
+    This replaces what the executive view supplied by hiding things: a short
+    map of the document. It is content, so it survives with JavaScript
+    disabled and is reachable by landmark navigation.
+
+    ``row.query`` is a query name from this repository's own catalogue, never
+    a directory value — but it is escaped anyway, because a plugin supplies
+    its own registry name and plugins are hostile input.
+    """
+    if not report.queries:
+        return ""
+    items = "".join(
+        f"<li><a href='#q-{_esc(row.query)}'><code>{_esc(row.query)}</code> "
+        f"<span class='sev {_sev_class(row.severity)}'>{_esc(row.severity)}</span> "
+        f"<span class='num'>{row.count}</span></a></li>"
+        for row in report.queries
+    )
+    return (
+        "<nav aria-label='Findings' class='panel findings-nav'>"
+        "<header><h2>Findings by query</h2></header>"
+        f"<ul class='body'>{items}</ul></nav>"
+    )
+
+
 def _findings_section(report: ReportSummary) -> str:
     findings = report.findings
     if not findings:
@@ -1180,6 +1206,7 @@ def _render(report: ReportSummary) -> str:
         f"{_chains_section(report)}"
         f"{_principals_section(report)}"
         f"{_reach_section(report)}"
+        f"{_findings_nav(report)}"
         f"{_findings_section(report)}"
         f"{_remediation_section(report)}"
         "</main>"

@@ -611,7 +611,7 @@ def test_html_report_still_contains_the_css_and_js(tmp_path: Path):
     elements."""
     html = _html_for(_one_finding_summary(Finding(query="q", severity="info", title="t")), tmp_path)
     assert "<style>\n:root {" in html
-    assert "section.panel {" in html
+    assert ".panel {" in html
     assert "<script>\n(() => {" in html
     assert "readHash();\n  wrappedApply();\n})();\n</script>" in html
 
@@ -838,3 +838,19 @@ def test_every_table_carries_a_caption(analysed: ReportSummary, tmp_path: Path) 
     text = _write(HtmlReporter, analysed, tmp_path)
     assert text.count("<table") > 0, "the fixture renders no tables; the pin would be vacuous"
     assert text.count("<table") == text.count("<caption")
+
+
+def test_the_findings_nav_links_every_query_section(
+    analysed: ReportSummary, tmp_path: Path
+) -> None:
+    """The executive view's actual value was a short list of what was found.
+    Delivered as a landmark nav it survives with JavaScript disabled and is
+    reachable by landmark navigation — which the view switch never was."""
+    text = _write(HtmlReporter, analysed, tmp_path)
+    nav = text[text.index("<nav aria-label='Findings'") :]
+    nav = nav[: nav.index("</nav>") + len("</nav>")]
+
+    assert analysed.queries, "the fixture has no queries; the pin would be vacuous"
+    for row in analysed.queries:
+        assert f"href='#q-{row.query}'" in nav, f"{row.query} is not in the nav"
+        assert f"id='q-{row.query}'" in text, f"{row.query} has no anchor to land on"
