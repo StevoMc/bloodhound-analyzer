@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from utils.findings import (
+    SCOPE_MATCHED,
     SCOPE_STUB_ONLY,
     SCOPE_UNCOLLECTED,
     SCOPE_UNKNOWN,
@@ -32,6 +33,7 @@ from utils.findings import (
     Finding,
     ReportSummary,
     RunMeta,
+    scope_prose,
 )
 from utils.reporters.pdf import engine
 from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
@@ -56,6 +58,21 @@ def _analysed(fs: Iterable[Finding], meta: RunMeta | None = None) -> ReportSumma
     return ReportSummary.from_counts(rows, findings, meta=meta)
 
 
+#: The 17 registered detections ``_clean_meta`` says this run reached, the
+#: fixtures' own two queries first. Named, not merely counted: Task 11's
+#: coverage panel and Appendix B both derive "did this check run" from
+#: ``RunMeta.attempted``, and a metadata record that claims 17 attempts while
+#: naming none renders a page that contradicts itself — 17 checks ran beside
+#: 28 of 30 never reached. A real run always carries the names (wave F), so a
+#: fixture that omits them is fabricating an execution record no run produces.
+def _attempted_names(n: int = 17) -> tuple[str, ...]:
+    from queries._registry import all_queries
+
+    first = ("acl_analysis", "missing_laps")
+    rest = [name for name in all_queries() if name not in first]
+    return (*first, *rest[: n - len(first)])
+
+
 def _clean_meta(**kw: object) -> RunMeta:
     base: dict[str, object] = {
         "queries_attempted": 17,
@@ -63,6 +80,7 @@ def _clean_meta(**kw: object) -> RunMeta:
         "queries_failed": 0,
         "complete": True,
         "started_at": "2026-09-15T08:31:07Z",
+        "attempted": _attempted_names(),
     }
     base.update(kw)
     return RunMeta(**base)  # type: ignore[arg-type]
@@ -122,6 +140,22 @@ def _text(
         argv += ["-l", str(last)]
     argv += [str(pdf), "-"]
     return subprocess.run(argv, capture_output=True, text=True, check=True).stdout
+
+
+def _pages_containing(pdf: Path, marker: str) -> list[int]:
+    """1-based page numbers whose extracted text contains ``marker``.
+
+    Where a section STARTS cannot be read off ``page_counts`` any more:
+    Task 11 put Appendix B after Appendix A, so ``total - appendix_pages`` is
+    front matter plus Appendix B, not front matter. The question the front
+    matter's hard cap asks — "is the executive summary exactly one page, and
+    does the evidence sample start on page 3" — is a question about pages, so
+    it is answered by looking at the pages.
+    """
+    out = subprocess.run(
+        ["pdftotext", str(pdf), "-"], capture_output=True, text=True, check=True
+    ).stdout
+    return [i + 1 for i, page in enumerate(out.split("\f")) if marker in page]
 
 
 def _pages(pdf: Path) -> int:
@@ -450,14 +484,17 @@ def test_the_zero_findings_document_is_a_first_class_layout(tmp_path: Path) -> N
     words why it has no tables."""
     _need_tools()
     pdf = _render(_analysed((), _clean_meta()), tmp_path, "zero")
-    assert _pages(pdf) == 3
-    front = _text(pdf, 2, 2)
+    assert _pages_containing(pdf, "Executive summary") == [2], "one executive page, hard cap"
+    front = " ".join(_text(pdf, 2, 2).split())
     assert (
         "No check in this assessment found a way for an ordinary user account "
-        "to reach full control of any domain in scope." in " ".join(front.split())
+        "to reach full control of any domain in scope." in front
     )
-    assert "17 checks ran." in " ".join(front.split())
-    assert "report.json" in front
+    # Spec §5.7's two follow-on sentences, which Task 9 could only substitute
+    # for and drop because Appendix B did not exist yet.
+    assert "17 checks ran." in front
+    assert "Appendix B lists every one of them, including the ones that recorded nothing" in front
+    assert "the list of what this assessment does not check at all is in the same appendix" in front
     for word in ("Critical", "High", "Medium", "Low", "Informational"):
         assert word in front, word
     # The degenerate "Total 0 0" row the severity table otherwise collapses to.
@@ -939,7 +976,304 @@ def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Pa
     )
     pdf = tmp_path / f"letter-{case}.pdf"
     pdf.write_bytes(engine.compile_pdf(payload))
-    assert "Executive summary" in _text(pdf, 2, 2)
-    assert "Appendix A" in _text(pdf, 3, 3)
-    total, appendix = engine.page_counts(payload)
-    assert total - appendix == 2, "the cover and exactly one executive page"
+    assert _pages_containing(pdf, "Executive summary") == [2], "one executive page, hard cap"
+    assert _pages_containing(pdf, "Bounded evidence sample")[0] == 3, "front matter is 2 pages"
+
+
+# ---------------------------------------------------------------------------
+# Task 11: the page may never misrepresent coverage.
+#
+# The defect, measured on the live instance: report.pdf was byte-identical
+# between a run whose ``--domain`` was mistyped — every query ran, every query
+# succeeded, against an empty slice, nothing ever reached — and a run against
+# a domain that is genuinely clean.
+# ---------------------------------------------------------------------------
+
+#: The live numbers, for a fixture that is the measured shape rather than a
+#: made-up one. Unfiltered heavy run, 2026-09-15: ``users_all`` 99,
+#: ``computers_all`` 34. The same run with ``--domain ghost.corp.local``
+#: records every population key as 0, ``domain_filter_state`` ``unknown``,
+#: and still reports 30 of 30 checks attempted and succeeded with no errors.
+_REAL_POPULATION = {"users_all": 99, "computers_all": 34, "users_enabled": 74}
+
+
+def _never_reached(state: str) -> ReportSummary:
+    """Every check ran and succeeded, against a slice that holds nothing."""
+    return _analysed(
+        (),
+        _clean_meta(
+            domain_filter="ghost.corp.local",
+            domain_filter_state=state,
+            population=dict.fromkeys(_REAL_POPULATION, 0),
+        ),
+    )
+
+
+def _genuinely_clean() -> ReportSummary:
+    """Every check ran and succeeded, against a real, collected domain that
+    happens to have nothing wrong with it."""
+    return _analysed(
+        (),
+        _clean_meta(
+            domain_filter="corp.local",
+            domain_filter_state=SCOPE_MATCHED,
+            population=_REAL_POPULATION,
+        ),
+    )
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize("state", [SCOPE_UNKNOWN, SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED])
+def test_a_never_reached_scope_and_a_genuinely_clean_one_do_not_render_the_same_page(
+    state: str, tmp_path: Path
+) -> None:
+    """THE pin this task exists for.
+
+    Both runs report 17 of 17 checks attempted, 17 succeeded, 0 failed,
+    ``complete=True``, no errors and zero findings. Every number the execution
+    record carries is identical. What separates them is the scope probe's
+    measurement and the collected population — and until this task the page
+    carried neither below the headline.
+
+    Asserted on EXTRACTED TEXT, never on bytes: a byte comparison passes on
+    any incidental difference (a timestamp, a font subset, a one-character
+    domain name) and would prove nothing about what a reader sees. Each
+    assertion below names a specific sentence and asserts it is absent from
+    the other document, so a regression that deletes one distinction cannot
+    hide behind another that survives.
+    """
+    _need_tools()
+    reached = " ".join(_text(_render(_never_reached(state), tmp_path, f"nr-{state}"), 1, 2).split())
+    clean = " ".join(_text(_render(_genuinely_clean(), tmp_path, "clean"), 1, 2).split())
+    assert reached != clean
+
+    # (1) The verdict headline — Task 9's ladder.
+    assert "This assessment did not examine ghost.corp.local." in reached
+    assert "did not examine" not in clean
+    assert "No check in this assessment found a way for an ordinary user account" in clean
+    assert "No check in this assessment found" not in reached
+
+    # (2) The scope row's state word, in full, from the one shared vocabulary.
+    assert scope_prose(state, "ghost.corp.local")[0] in reached
+    assert scope_prose(state, "ghost.corp.local")[0] not in clean
+
+    # (3) The collected population — the measurement that actually separates
+    # the two runs, and the one the live defect had nowhere on the page.
+    assert "Collected in that scope: 0 users and 0 computers." in reached
+    assert "Collected in that scope: 99 users and 34 computers." in clean
+
+    # (4) Spec §5.7(f)'s boxed line, verbatim, and only where its zero is.
+    assert (
+        "A count of zero for those domains is not a clean result "
+        "— it is an absence of data." in reached
+    )
+    assert "A count of zero" not in clean
+
+
+@pytest.mark.typst
+def test_the_not_checked_column_never_renders_a_zero(tmp_path: Path) -> None:
+    """§5.7: the third column "is never empty and never zero, because out of
+    catalogue is always populated". Read off the rendered page, over the most
+    coverage-favourable document this fixture set can build."""
+    _need_tools()
+    from utils.reporters.pdf.payload import OUT_OF_CATALOGUE
+
+    names = _attempted_names(len(_clean_meta().attempted))
+    summary = _analysed((), _clean_meta(attempted=names))
+    front = " ".join(_text(_render(summary, tmp_path, "notchecked"), 2, 2).split())
+    assert "NOT CHECKED" in front
+    assert f"{len(OUT_OF_CATALOGUE)} are out of catalogue" in front
+    assert "0 did not deliver" in front
+    # The column figure itself, beside its caption in the column-order
+    # extraction, is the out-of-catalogue count plus what did not run.
+    assert " 0 NOT CHECKED" not in front
+
+
+@pytest.mark.typst
+def test_the_third_columns_reasons_are_printed_and_point_at_appendix_b(
+    tmp_path: Path,
+) -> None:
+    """A number with no breakdown is not a disclosure. Each reason is named,
+    counted and given somewhere the reader can follow it."""
+    _need_tools()
+    names = _attempted_names(5)
+    summary = dataclasses.replace(
+        _loaded_summary(),
+        meta=_clean_meta(
+            attempted=names,
+            queries_attempted=5,
+            queries_succeeded=3,
+            queries_failed=2,
+            complete=False,
+        ),
+    )
+    front = " ".join(_text(_render(summary, tmp_path, "reasons"), 2, 2).split())
+    assert "The third column, by reason." in front
+    assert "did not run — checks this tool ships that this assessment did not reach" in front
+    assert "2 did not deliver — checks that ran and could not complete." in front
+    assert "Appendix B names them." in front
+    assert "are out of catalogue — classes of Active Directory weakness" in front
+    assert "Appendix B lists every one of them." in front
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        (
+            {"queries_succeeded": 9, "queries_failed": 8, "complete": False},
+            "8 checks did not deliver a result",
+        ),
+        (
+            {"truncated": True},
+            "the database returned more rows for one check than this run was allowed to read",
+        ),
+    ],
+)
+def test_an_incomplete_run_is_stamped_where_the_numbers_are(
+    overrides: dict, expected: str, tmp_path: Path
+) -> None:
+    """Deliverable 3. The verdict headline is on one page and is never seen
+    again; this is the marker on the pages that carry the numbers a failed
+    check or a row cap is missing from, plus the running header, which is the
+    only placement that survives a single page being photocopied alone."""
+    _need_tools()
+    summary = dataclasses.replace(_loaded_summary(), meta=_clean_meta(**overrides))
+    pdf = _render(summary, tmp_path, "incomplete")
+    front = " ".join(_text(pdf, 2, 2).split())
+    assert "This run is incomplete." in front
+    assert expected in front
+    assert "The counts above are a floor, not a total" in front
+    # The appendix opener carries it too: a reader who turns straight to the
+    # evidence tables never saw the executive page.
+    appendix = " ".join(_text(pdf, 3, 3).split())
+    assert "This run is incomplete" in appendix
+    # And the running header, on every page after the cover.
+    assert "INCOMPLETE RUN" in _text(pdf, 2, 2).upper()
+    assert "INCOMPLETE RUN" in _text(pdf, 3, 3).upper()
+    assert "INCOMPLETE" not in _text(pdf, 1, 1).upper(), "never on the cover"
+
+
+@pytest.mark.typst
+def test_a_complete_run_carries_no_incompleteness_stamp(tmp_path: Path) -> None:
+    """The other side of the fork. A stamp that appears when nothing went
+    wrong is one every reader learns to ignore."""
+    _need_tools()
+    text = _text(_render(_loaded_summary(), tmp_path, "complete"))
+    assert "This run is incomplete" not in text
+    assert "INCOMPLETE RUN" not in text.upper()
+
+
+# ---------------------------------------------------------------------------
+# Task 11 deliverable 5 / spec §5.6: Appendix B — checks attempted, and the
+# fixed list of what this tool does not check at all. In scope only because
+# it needs no new query: ``RunMeta.attempted`` and ``summary.queries`` between
+# them already record which checks ran.
+# ---------------------------------------------------------------------------
+
+
+def _appendix_b(pdf: Path) -> str:
+    """Everything from Appendix B's heading to the end of the document."""
+    flat = _text(pdf, layout=True)
+    marker = "Checks attempted"
+    assert flat.count(marker) == 1, "the heading must be unambiguous for this slice"
+    return " ".join(flat[flat.index(marker) :].split())
+
+
+@pytest.mark.typst
+def test_appendix_b_lists_every_registered_check_and_what_became_of_it(
+    tmp_path: Path,
+) -> None:
+    """Spec §5.6: every registered detection, one row, never bounded. A table
+    that listed only the checks that found something could not answer "did you
+    look at this?", which is the only question it exists for."""
+    _need_tools()
+    from queries._registry import all_queries
+
+    registered = all_queries()
+    names = _attempted_names(17)
+    summary = dataclasses.replace(_loaded_summary(), meta=_clean_meta(attempted=names))
+    region = _appendix_b(_render(summary, tmp_path, "appendixb"))
+    assert f"This tool ships {len(registered)} checks." in region
+    for name in registered:
+        assert name in region, name
+    # The three states this fixture produces, each read off the rendered page.
+    assert "acl_analysis ACL Analysis (Heavy - Groups and Users) 15 recorded" in region
+    assert "Nothing recorded" in region
+    assert "Not run" in region
+
+
+@pytest.mark.typst
+def test_appendix_b_names_a_check_that_did_not_deliver_by_kind_never_by_message(
+    tmp_path: Path,
+) -> None:
+    """``QueryError.kind`` is a closed vocabulary a client can read.
+    ``QueryError.message`` quotes flags and can carry a host or a path, all of
+    which §5.7 bans from this document outright."""
+    _need_tools()
+    from utils.findings import QueryError
+
+    summary = dataclasses.replace(
+        _loaded_summary(),
+        meta=_clean_meta(queries_succeeded=16, queries_failed=1, complete=False),
+        errors=(
+            QueryError(
+                query="rbcd", kind="statement", message="--row-cap 5 rejected by bolt://dc01:7687"
+            ),
+        ),
+    )
+    pdf = _render(summary, tmp_path, "appendixb-failed")
+    assert "rbcd Resource-Based Constrained Delegation (RBCD) Did not deliver (statement)" in (
+        _appendix_b(pdf)
+    )
+    text = _text(pdf)
+    assert "bolt://" not in text and "row-cap" not in text
+
+
+@pytest.mark.typst
+def test_appendix_b_prints_the_out_of_catalogue_list_in_full(tmp_path: Path) -> None:
+    """The list is what makes the coverage panel's third column non-zero, so
+    a reader following that number has to arrive at every entry of it — not a
+    sample, and not a count."""
+    _need_tools()
+    from utils.reporters.pdf.payload import OUT_OF_CATALOGUE
+
+    region = _appendix_b(_render(_loaded_summary(), tmp_path, "catalogue"))
+    assert "What this assessment does not check at all" in region
+    assert "This list is fixed." in region
+    for entry in OUT_OF_CATALOGUE:
+        # Hyphenation is off and the extraction is re-joined on whitespace,
+        # so an entry survives a line wrap intact.
+        assert " ".join(entry.split()) in region, entry
+
+
+@pytest.mark.typst
+def test_appendix_b_is_never_bounded_by_the_appendix_page_budget(tmp_path: Path) -> None:
+    """``--pdf-appendix-pages`` budgets Appendix A's EVIDENCE SAMPLE.
+    Appendix B is a fixed-size reference table that must not be able to shrink
+    the sample, so it sits outside the budget markers: squeezing the budget to
+    one page cuts the sample and leaves every check row standing."""
+    _need_tools()
+    from utils.findings import ReportContext
+    from utils.reporters.pdf import PdfReporter
+    from utils.reporters.pdf.payload import OUT_OF_CATALOGUE
+
+    findings = [
+        Finding(
+            query=f"q{i}",
+            severity="critical",
+            title=f"finding title {i}",
+            source=f"SRC{i}-{j}@CORP.LOCAL",
+            target=f"TGT{i}-{j}@CORP.LOCAL",
+        )
+        for i in range(20)
+        for j in range(20)
+    ]
+    (pdf,) = PdfReporter().write(
+        _analysed(findings, _clean_meta()),
+        ReportContext(out_dir=tmp_path, pdf_client="Acme GmbH", pdf_appendix_pages=1),
+    )
+    region = _appendix_b(pdf)
+    for entry in OUT_OF_CATALOGUE:
+        assert " ".join(entry.split()) in region, entry
+    assert "This tool ships" in region
