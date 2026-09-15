@@ -183,7 +183,10 @@ def build_payload(
     "info") to the maximum number of findings printed per ``(query,
     severity)`` block; a tier absent from ``caps`` prints none of that
     tier's findings (all withheld). ``client`` is the client name shown on
-    the document, always required and always emitted as-is. ``meta`` is the
+    the document, always required, and capped through :func:`_cap_field`
+    exactly like every ``meta`` value: it is CLI-supplied, hostile in the
+    same sense an AD field is, and it renders on the cover — page 1 of the
+    document. ``meta`` is the
     optional document-metadata bag (classification, document status,
     assessor, ...) — see the module docstring for the rule that an absent
     key stays absent, never defaulted.
@@ -226,7 +229,7 @@ def build_payload(
         doc = {k: _cap_field(v) for k, v in meta.items()}
 
     payload: dict[str, Any] = {
-        "client": client,
+        "client": _cap_field(client),
         "doc": doc,
         "ledger": ledger,
         "findings": printed_findings,
