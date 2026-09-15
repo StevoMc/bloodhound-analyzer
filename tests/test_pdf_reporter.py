@@ -21,7 +21,7 @@ import pytest
 
 from utils.findings import Finding, ReportContext, ReportSummary
 from utils.reporters import pdf as pdf_module
-from utils.reporters.pdf import PdfReporter
+from utils.reporters.pdf import PdfReporter, engine
 from utils.reporters.pdf.payload import DEFAULT_CAPS
 from utils.reporters.pdf.payload import build_payload as _real_build_payload
 from utils.reporters.writer import ReportWriter
@@ -86,7 +86,12 @@ def _spy_on_build_payload(monkeypatch: pytest.MonkeyPatch) -> dict:
     def _spy(*args: object, **kwargs: object) -> str:
         captured.update(kwargs)
         captured["calls"] += 1
-        return _real_build_payload(*args, **kwargs)  # type: ignore[arg-type]
+        # The payload itself, not only the kwargs: Appendix B means the
+        # document's page count is no longer Appendix A's, so a test that
+        # wants the appendix's own number has to ask ``page_counts`` for it.
+        payload = _real_build_payload(*args, **kwargs)  # type: ignore[arg-type]
+        captured["payload"] = payload
+        return payload
 
     monkeypatch.setattr(pdf_module, "build_payload", _spy)
     return captured
@@ -227,12 +232,18 @@ def test_the_budget_is_spent_on_the_appendix_and_not_on_the_front_matter(
 ) -> None:
     """The pin that fails on the old whole-document arithmetic.
 
-    Measured: 20 ``critical`` blocks of 20 findings each compile to 11
-    physical pages at :data:`DEFAULT_CAPS`, of which 2 are front matter (the
-    cover and the executive page) and 9 are Appendix A. With the budget set
-    to exactly 9, the appendix fits and nothing may shrink — while the
-    document does NOT fit, so the old arithmetic shrinks the caps and the
-    operator silently gets fewer appendix pages than they asked for.
+    Measured: 20 ``critical`` blocks of 20 findings each compile to 13
+    physical pages at :data:`DEFAULT_CAPS` — 2 of front matter (the cover and
+    the executive page), 9 of Appendix A, and 2 of Task 11's unbounded
+    Appendix B. With the budget set to exactly 9, the appendix fits and
+    nothing may shrink — while the document does NOT fit, so the old
+    arithmetic shrinks the caps and the operator silently gets fewer appendix
+    pages than they asked for.
+
+    Appendix B makes the gap between the two arithmetics WIDER, not narrower:
+    it is unbounded by design, so measuring the document would spend the
+    operator's evidence budget on a fixed-size reference table as well as on
+    the front matter.
     """
     captured = _spy_on_build_payload(monkeypatch)
     ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme", pdf_appendix_pages=9)
@@ -240,4 +251,5 @@ def test_the_budget_is_spent_on_the_appendix_and_not_on_the_front_matter(
     assert captured["caps"] == DEFAULT_CAPS
     assert captured["calls"] == 1, "the budget fits: no shrink iteration may run"
     if _PDFINFO:
-        assert _pdf_pages(paths[0]) == 11, "2 pages of front matter plus a 9-page appendix"
+        assert _pdf_pages(paths[0]) == 13, "2 front matter + 9 Appendix A + 2 Appendix B"
+        assert engine.page_counts(captured["payload"])[1] == 9, "the budget's own number"

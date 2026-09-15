@@ -258,15 +258,18 @@ def test_page_counts_matches_pdfinfo_on_the_real_template(tmp_path: Path) -> Non
 
     Both halves of the pair are pinned. The document total is compared
     against ``pdfinfo`` directly; the appendix count has no external oracle,
-    so it is pinned against the same total minus the front matter, which this
-    template fixes at two pages (cover + executive summary) and
-    ``tests/test_pdf_document.py`` pins independently. Appendix A is the last
-    section today, so the two must agree exactly — a third section added
-    after it would break this, and should.
+    so it is pinned against the pages Appendix A actually occupies — from
+    the fixed two-page front matter to the page Appendix B opens on.
+
+    Task 11 added that third section, and this test broke exactly as its own
+    previous wording predicted it should: ``total - front matter`` is no
+    longer Appendix A, because an unbounded checks table now follows it. The
+    oracle is stronger for the change rather than weaker — it reads where the
+    section ENDS off the document instead of assuming it ends last.
     """
     pdfinfo = shutil.which("pdfinfo")
-    if not pdfinfo:
-        pytest.skip("pdfinfo not installed")
+    if not pdfinfo or not shutil.which("pdftotext"):
+        pytest.skip("pdfinfo/pdftotext not installed")
     for n in (0, 10, 100):
         payload = _n_findings_payload(n)
         pdf_path = tmp_path / f"report-{n}.pdf"
@@ -278,8 +281,18 @@ def test_page_counts_matches_pdfinfo_on_the_real_template(tmp_path: Path) -> Non
         pdfinfo_pages = int(pages_line.split(":", 1)[1].strip())
         total, appendix = engine.page_counts(payload)
         assert total == pdfinfo_pages, n
-        assert appendix == pdfinfo_pages - _FRONT_MATTER_PAGES, n
+        # Where Appendix B opens, read off the rendered document. "Checks
+        # attempted" is its heading and appears nowhere else — the executive
+        # page points at "Appendix B" by name but never by this phrase.
+        text = subprocess.run(
+            ["pdftotext", str(pdf_path), "-"], capture_output=True, text=True, check=True
+        ).stdout
+        (b_start,) = [
+            i + 1 for i, page in enumerate(text.split("\f")) if "Checks attempted" in page
+        ]
+        assert appendix == b_start - 1 - _FRONT_MATTER_PAGES, n
         assert appendix < total, n
+        assert b_start <= total, n
 
 
 # A minimal fixture reproducing the exact off-by-one the brief measured: a

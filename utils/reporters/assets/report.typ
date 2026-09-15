@@ -32,6 +32,9 @@
 #let RUN_DATE = DATA.at("run_date", default: "")
 #let EVIDENCE = DATA.at("evidence_file", default: "")
 #let CHECKS = DATA.at("checks_file", default: "")
+#let CHECK_ROWS = DATA.at("checks", default: ())
+#let OUT_OF_CATALOGUE = DATA.at("out_of_catalogue", default: ())
+#let INCOMPLETE = DATA.at("incomplete", default: (:))
 
 #let int_of(value) = if type(value) == int { value } else { 0 }
 #let str_of(key, bag) = render(bag.at(key, default: ""))
@@ -39,6 +42,9 @@
 #let tier_count(tier, key) = int_of(LEDGER.at(tier, default: (:)).at(key, default: 0))
 #let coverage_count(key) = int_of(COVERAGE.at(key, default: 0))
 #let verdict_count(key) = int_of(VERDICT.at(key, default: 0))
+#let coverage_flag(key) = COVERAGE.at(key, default: false) == true
+#let incomplete_count(key) = int_of(INCOMPLETE.at(key, default: 0))
+#let RUN_INCOMPLETE = INCOMPLETE.at("any", default: false) == true
 
 #let plural(n, one, many) = if int_of(n) == 1 { one } else { many }
 
@@ -122,12 +128,21 @@
 #set page(
   paper: PAPER,
   margin: 2.2cm,
+  // The incompleteness indicator's most persistent leg (spec 5.7). The verdict
+  // headline is on one page and is never seen again; a reader who turns
+  // straight to the counts or to an appendix table has to be told there as
+  // well. A running header carries it onto every page after the cover, which
+  // is the only placement that survives a page being photocopied alone.
   header: context if here().page() > 1 {
     set text(size: 7.5pt, fill: luma(35%))
     grid(
       columns: (1fr, auto),
       align(left, CLIENT),
-      align(right, if CLASSIFICATION != "" { smallcaps(CLASSIFICATION) }),
+      align(right, {
+        if RUN_INCOMPLETE { smallcaps(strong("Incomplete run")) }
+        if RUN_INCOMPLETE and CLASSIFICATION != "" [ #sym.dot.c ]
+        if CLASSIFICATION != "" { smallcaps(CLASSIFICATION) }
+      }),
     )
     line(length: 100%, stroke: 0.4pt + luma(70%))
   },
@@ -261,11 +276,20 @@
 
 // The bounded negative is followed IMMEDIATELY by the sentence that bounds
 // it: how many checks ran, and where they are listed.
+// Spec 5.7's zero-page sentences. Task 9 substituted report.json for
+// "Appendix B lists them" and dropped the third sentence entirely, because
+// neither Appendix B nor a list of what is not checked existed and a false
+// cross-reference in a client deliverable is worse than a substituted one.
+// Both exist now, so both are printed. "in the same appendix", not the
+// spec's "on the same page": 30 check rows and the out-of-catalogue list do
+// not fit one page, and the spec's own wording assumed the list lived on
+// page 1.
 #if ARM == "posture" and ZERO [
   #v(5pt)
   #num(verdict_count("attempted"))
-  #plural(verdict_count("attempted"), "check", "checks") ran. #raw(CHECKS)
-  lists every one of them, including the ones that recorded nothing.
+  #plural(verdict_count("attempted"), "check", "checks") ran. Appendix B lists
+  every one of them, including the ones that recorded nothing, and the list of
+  what this assessment does not check at all is in the same appendix.
 ]
 
 // Arm 1's qualifier. It states WHAT WAS MEASURED, never an absolute negative
@@ -346,6 +370,56 @@
   ]
 ]
 
+// The incompleteness indicator, beside the numbers the incompleteness affects.
+// Spec 5.7 puts a failed check, a query timeout and a row cap where a reader
+// cannot miss them; Task 9's ladder owns the headline, and this is the marker
+// on the page carrying the counts. Ruled, so it reads as a stamp rather than
+// as another sentence of body text.
+#let incompleteness_note() = {
+  let failed = incomplete_count("failed")
+  let capped = INCOMPLETE.at("capped", default: false) == true
+  let reasons = ()
+  if failed > 0 {
+    reasons.push(
+      num(failed) + " " + plural(failed, "check", "checks") + " did not deliver a result",
+    )
+  }
+  if capped {
+    reasons.push("the database returned more rows for one check than this run was allowed to read")
+  }
+  if reasons.len() == 0 { reasons.push("this assessment did not finish every check it planned") }
+  [
+    *This run is incomplete.* #reasons.join("; ").
+    The counts above are a floor, not a total: there are findings this
+    assessment could not reach, and this document cannot say how many.
+  ]
+}
+
+#if RUN_INCOMPLETE [
+  #v(4pt)
+  #block(
+    width: 100%,
+    inset: (x: 7pt, y: 5pt),
+    stroke: (left: 2pt + luma(20%)),
+    text(size: 8.5pt, incompleteness_note()),
+  )
+]
+
+// The document's own bound, stated where the "Not listed" column is read.
+// It is not a coverage failure -- the checks ran and recorded all of it --
+// so it is a separate sentence from the incompleteness stamp above, and it
+// never enters the NOT CHECKED column.
+#if incomplete_count("bounded") > 0 [
+  #v(3pt)
+  #text(size: 8.5pt)[
+    The #plural(incomplete_count("bounded"), "finding", "findings") in the
+    "Not listed" column #plural(incomplete_count("bounded"), "was", "were")
+    recorded in full and #plural(incomplete_count("bounded"), "is", "are") not
+    printed here: Appendix A is a bounded sample, and #raw(EVIDENCE) holds
+    every one of them.
+  ]
+]
+
 == Coverage
 
 // A table, not a grid of blocks: the three columns must be the same shape in
@@ -383,22 +457,96 @@
   ),
   coverage_cell(
     "NOT CHECKED",
-    coverage_count("failed"),
-    "Checks attempted that did not deliver.",
+    coverage_count("not_checked"),
+    "Weaknesses this assessment did not look at.",
   ),
 )
 
+// Spec 5.7(e): the third column is broken out by reason, and it is never
+// empty and never zero, because "out of catalogue" is always populated. All
+// three reasons below are counts of THINGS NOT LOOKED AT. A row cap and this
+// document's own appendix bound are deliberately not among them -- they say
+// the record is partial, not absent -- and are stated above instead.
+//
+// Built as STRINGS in code mode, never as markup blocks: an ``#if`` inside
+// markup contributes the whitespace around its body, which rendered as
+// "did not reach ; the deeper checks ... them ." on the page.
+#let em = "\u{2014}"
+
+#let not_run_reason() = {
+  let n = coverage_count("not_run")
+  let why = if n == 0 {
+    ""
+  } else if coverage_flag("restricted") {
+    "; this run was restricted to a subset of the checks"
+  } else if not coverage_flag("deep") {
+    "; the deeper checks run only when the tool is asked for them"
+  } else {
+    ""
+  }
+  (
+    num(n) + " did not run " + em + " " + plural(n, "a check", "checks")
+      + " this tool ships that this assessment did not reach" + why + "."
+  )
+}
+
+#let failed_reason() = {
+  let n = coverage_count("failed")
+  (
+    num(n) + " did not deliver " + em + " " + plural(n, "a check", "checks")
+      + " that ran and could not complete. Appendix B names "
+      + plural(n, "it", "them") + "."
+  )
+}
+
+#let catalogue_reason() = (
+  num(coverage_count("out_of_catalogue")) + " are out of catalogue " + em
+    + " classes of Active Directory weakness this tool has no check for at all. "
+    + "Appendix B lists every one of them."
+)
+
 #v(4pt)
-#text(size: 8.5pt)[
-  The third column counts only checks this tool attempted and failed to
-  complete. Everything this tool does not check at all is not counted
-  anywhere on this page. #raw(CHECKS) lists every check that was attempted.
-]
+#block(width: 100%, {
+  set text(size: 8pt)
+  [*The third column, by reason.*]
+  list(
+    tight: true,
+    spacing: 0.35em,
+    [#not_run_reason()],
+    [#failed_reason()],
+    [#catalogue_reason()],
+  )
+  let plugins = coverage_count("plugins")
+  if plugins > 0 {
+    text(
+      size: 8pt,
+      "This run also executed " + num(plugins) + " " + plural(plugins, "check", "checks")
+        + " this tool does not ship. Nothing in this document vouches for what "
+        + plural(plugins, "it does", "they do") + ".",
+    )
+  }
+})
 
 == Scope
 
+// Spec 5.7(f). ONE row, for the run's own scope: no per-domain user or
+// computer count is recorded anywhere in a run, and inventing a forest-wide
+// table needs a counting query this document is not allowed to add.
+//
+// The collected counts are the measurement that separates a mistyped
+// --domain from a genuinely clean one. Both runs report every check
+// succeeded and nothing found; only the population tells them apart, and it
+// is domain-filtered, so the mistyped run records 0 users and 0 computers
+// where the real one records its estate.
 #let scope_domain = str_of("domain", SCOPE)
 #let scope_word = str_of("state_word", SCOPE)
+#let scope_note = str_of("note", SCOPE)
+
+// Spec 5.7(f)'s line, verbatim, and it is a caption for a ZERO: payload.py
+// routes it to the arm where the counts were recorded AND are zero. Printed
+// over an unrecorded or a non-zero count it would caption a number that is
+// not on the page, which is the fault Task 9's arm-1 box was corrected for.
+#let ABSENCE_LINE = "A count of zero for those domains is not a clean result — it is an absence of data."
 
 #block(width: 100%, inset: (y: 2pt))[
   #if scope_domain == "" [
@@ -406,6 +554,28 @@
   ] else [
     Requested scope: #raw(scope_domain). Measured state: #smallcaps(scope_word).
   ]
+  \
+  #if SCOPE.at("population_recorded", default: false) == true [
+    Collected in that scope: #num(SCOPE.at("users", default: 0))
+    #plural(SCOPE.at("users", default: 0), "user", "users") and
+    #num(SCOPE.at("computers", default: 0))
+    #plural(SCOPE.at("computers", default: 0), "computer", "computers").
+  ] else [
+    Collected users and computers in that scope: not recorded.
+  ]
+]
+
+#if scope_note != "" [
+  #v(3pt)
+  #block(width: 100%, inset: (x: 7pt, y: 5pt), stroke: 0.8pt + luma(20%), text(size: 9pt, {
+    if scope_note == "absent" {
+      ABSENCE_LINE
+    } else if scope_note == "unrecorded" {
+      "The collected object counts for this scope were not recorded, so this page carries no measurement of how much data these checks had to work with."
+    } else {
+      "These counts were collected under a scope this assessment could not confirm, so they are not a measurement of the domain named above."
+    }
+  }))
 ]
 
 == What this assessment is, and is not
@@ -444,6 +614,23 @@
 #context appendix_start.update(here().page())
 
 = Appendix A --- Bounded evidence sample
+
+// The incompleteness indicator's second leg. A reader who turns straight to
+// the evidence tables never saw the executive page, and these tables are the
+// numbers a failed check or a row cap is missing FROM.
+#if RUN_INCOMPLETE [
+  #block(
+    width: 100%,
+    inset: (x: 7pt, y: 5pt),
+    stroke: (left: 2pt + luma(20%)),
+    text(size: 8.5pt)[
+      *This run is incomplete*, so the tables below are not the whole of what
+      this assessment would have found. Appendix B names every check that did
+      not deliver.
+    ],
+  )
+  v(4pt)
+]
 
 Every finding *type* this assessment recorded appears below. Types are never
 truncated, sampled or rolled into "and others" --- only the *instances* within
@@ -609,6 +796,80 @@ enumeration is a sample.
 ]
 
 #context appendix_end.update(here().page())
+
+// ===========================================================================
+// Appendix B --- Checks attempted (spec 5.6), and the list of what this tool
+// does not check at all (spec 5.7(e)'s "out of catalogue").
+//
+// NEVER BOUNDED. A table that listed only the checks that found something
+// could not answer "did you look at this?", which is the only question it
+// exists for -- and the coverage panel's third column points here for its
+// two largest reasons.
+//
+// Placed AFTER ``appendix_end`` on purpose: ``--pdf-appendix-pages`` is a
+// budget for Appendix A's evidence sample, and letting an unbounded section
+// spend that budget would shrink the sample to make room for a fixed-size
+// table.
+//
+// Every row is derived, nothing here is prose: the check names and titles
+// come from the query registry, the state from the run's own record of which
+// identities it reached, and the failure kind from the recorded error. The
+// kind only -- an error MESSAGE can carry a host or a path.
+// ===========================================================================
+
+#pagebreak()
+
+= Appendix B --- Checks attempted
+
+This tool ships #num(coverage_count("registered")) checks. Every one of them
+is listed below with what this assessment did with it, whether it recorded
+anything or not: a list of only the checks that found something cannot answer
+"did you look at this?". #raw(CHECKS) carries the same list in machine-readable
+form.
+
+#let check_state(row) = {
+  let state = row.at("state", default: "")
+  let count = int_of(row.at("count", default: 0))
+  let kind = str_of("kind", row)
+  if state == "found" {
+    [#num(count) recorded]
+  } else if state == "clean" {
+    [Nothing recorded]
+  } else if state == "failed" {
+    [Did not deliver#if kind != "" [ (#kind)]]
+  } else {
+    [*Not run*]
+  }
+}
+
+#block(width: 100%, {
+  set text(size: 8.5pt, number-width: "tabular")
+  table(
+    columns: (auto, 1fr, auto),
+    align: (left + top, left + top, right + top),
+    inset: (x: 4pt, y: 2.5pt),
+    stroke: (x, y) => if y == 0 { (bottom: 0.5pt + luma(20%)) } else { none },
+    table.header([*Check*], [*What it looks for*], [*Result*]),
+    ..CHECK_ROWS.map(row => (
+      [#raw(str_of("name", row))],
+      [#str_of("title", row)],
+      check_state(row),
+    )).flatten(),
+  )
+})
+
+== What this assessment does not check at all
+
+This list is fixed. It is the same in every report this tool produces, it is
+not narrowed for any engagement, and it is the reason the third column of the
+coverage panel can never read zero. Each entry is a class of weakness no check
+above looks for, so nothing in this document --- and nothing in the files
+beside it --- says anything about it in either direction.
+
+#block(width: 100%, {
+  set text(size: 8.5pt)
+  list(tight: false, spacing: 0.5em, ..OUT_OF_CATALOGUE.map(item => [#render(item)]))
+})
 
 // Task 8's page-budget marker, widened by Task 9. ``here().page()`` is the
 // PHYSICAL page number at this point in the document -- unlike
