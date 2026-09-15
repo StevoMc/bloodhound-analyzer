@@ -143,16 +143,27 @@ def _text(
     return subprocess.run(argv, capture_output=True, text=True, check=True).stdout
 
 
-def _coverage_figure(pdf: Path, caption: str, *, rightmost: bool) -> int:
+#: The coverage panel's three columns, left to right, by caption. Indexed
+#: rather than named "leftmost/rightmost" because the MIDDLE one — the "we
+#: found things" figure — was the one nobody could ask for, and was therefore
+#: the one asserted by nothing: repointing it at ``coverage_count("clean")``
+#: rendered 7/7/24 instead of 7/23/24 with every PDF test green.
+_COVERAGE_COLUMNS = (
+    "checked, recorded nothing",
+    "checked, recorded something",
+    "NOT CHECKED",
+)
+
+
+def _coverage_figure(pdf: Path, caption: str) -> int:
     """The FIGURE the coverage panel prints above ``caption``.
 
     Read from the ``-layout`` extraction, where each cell's figure sits on
     the line directly above its caption. Two shapes have to work: the loaded
     page puts all three figures on one line ("27  1  25") beside all three
     captions, and the zero page — whose panel is deliberately set much larger
-    — puts each figure on a line of its own. Taking the first or last token
-    of that line resolves both, because NOT CHECKED is the rightmost column
-    and "checked, recorded nothing" the leftmost.
+    — puts each figure on a line of its own. Both resolve here: three tokens
+    are indexed by the caption's column, one token is the figure itself.
 
     Asserted on the figure and never on the caption: the default column-order
     extraction emits all three figures and then all three captions, so "0" and
@@ -160,11 +171,13 @@ def _coverage_figure(pdf: Path, caption: str, *, rightmost: bool) -> int:
     that adjacency left the third column reverted to the bare ``failed``
     count, rendering 0, and reported GREEN.
     """
+    column = _COVERAGE_COLUMNS.index(caption)
     lines = _text(pdf, 2, 2, layout=True).splitlines()
     index = next(i for i, line in enumerate(lines) if caption in line)
     tokens = lines[index - 1].replace(",", "").split()
     assert tokens and all(t.isdigit() for t in tokens), tokens
-    return int(tokens[-1] if rightmost else tokens[0])
+    assert len(tokens) in (1, len(_COVERAGE_COLUMNS)), tokens
+    return int(tokens[0] if len(tokens) == 1 else tokens[column])
 
 
 def _scope_region(pdf: Path) -> str:
@@ -208,6 +221,26 @@ def _pages(pdf: Path) -> int:
     out = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True, check=True).stdout
     (line,) = (row for row in out.splitlines() if row.startswith("Pages:"))
     return int(line.split(":", 1)[1].strip())
+
+
+def _counts_region(pdf: Path) -> str:
+    """The executive page's "Findings by severity" panel only — its heading
+    to the next one.
+
+    The exact inverse of the trap :func:`_reconciliation_region` documents,
+    and the half that F2's fix left open: the two tables print an IDENTICAL
+    ``Total | 19 | 14 | 5`` row, so anchoring the reconciliation assertion to
+    its own region fixed the direction that was measured and left this one
+    asserted by nothing at all. Measured — repointing this panel's Total row
+    at ``ledger_total("printed")`` ships a document reading ``Total 14 14 5``
+    here and ``Total 19 14 5`` four pages later, contradicting itself on its
+    own face, with all 183 PDF tests green.
+    """
+    page = _text(pdf, 2, 2, layout=True)
+    for marker in ("Findings by severity", "Coverage"):
+        assert page.count(marker) == 1, f"{marker} must be unambiguous for this slice"
+    start = page.index("Findings by severity")
+    return " ".join(page[start : page.index("Coverage", start)].split())
 
 
 def _reconciliation_region(pdf: Path) -> str:
@@ -572,11 +605,47 @@ def test_on_the_zero_page_the_coverage_panel_is_the_largest_block(tmp_path: Path
 @pytest.mark.typst
 def test_a_loaded_document_still_prints_the_totals_row(tmp_path: Path) -> None:
     """The other side of the zero branch: with findings, the totals row is
-    present, so the branch is a real fork and not a deletion."""
+    present, so the branch is a real fork and not a deletion.
+
+    And it prints the LEDGER's three totals. "Total" alone is a caption, and
+    a caption is satisfied by any row that carries it — which is how the one
+    test on this row came to assert nothing about a single number on it.
+    """
     _need_tools()
-    front = _text(_render(_loaded_summary(), tmp_path), 2, 2)
+    summary = _loaded_summary()
+    pdf = _render(summary, tmp_path)
+    front = _text(pdf, 2, 2)
     assert "Total" in front
     assert "Five zeros" not in front
+
+    ledger = json.loads(build_payload(summary, caps=DEFAULT_CAPS, client="Acme GmbH"))["ledger"]
+    row = f"Total {ledger['total']} {ledger['printed']} {ledger['withheld']}"
+    assert row in _counts_region(pdf), (row, _counts_region(pdf))
+    # Derived from the payload, never hardcoded — but a triple of equal
+    # numbers would make the assertion above true under any permutation, so
+    # pin that this fixture cannot degenerate into one.
+    assert len({ledger["total"], ledger["printed"], ledger["withheld"]}) == 3, ledger
+
+
+@pytest.mark.typst
+def test_the_two_totals_rows_in_one_document_state_the_same_three_numbers(
+    tmp_path: Path,
+) -> None:
+    """R7, read off the page: the executive panel and the reconciliation
+    table are two records of ONE fact, and the whole reason the reconciliation
+    invariant exists is that a document printing both can contradict itself
+    on its own face.
+
+    Each is read from its own region, so neither can satisfy the other's
+    assertion — the symmetric pair, pinned on both sides.
+    """
+    _need_tools()
+    pdf = _render(_loaded_summary(), tmp_path)
+    executive = _counts_region(pdf)
+    reconciliation = _reconciliation_region(pdf)
+    (exec_row,) = re.findall(r"Total (\d+) (\d+) (\d+)", executive)
+    (recon_row,) = re.findall(r"Total (\d+) (\d+) (\d+)", reconciliation)
+    assert exec_row == recon_row, (exec_row, recon_row)
 
 
 # ---------------------------------------------------------------------------
@@ -1179,10 +1248,39 @@ def test_the_not_checked_column_never_renders_a_zero(tmp_path: Path) -> None:
     # The FIGURE, not the caption. Nothing this run did went wrong — no check
     # failed — so a third column that counted only failures would read 0, and
     # that is precisely the state measured live before this task.
-    not_checked = _coverage_figure(pdf, "NOT CHECKED", rightmost=True)
+    not_checked = _coverage_figure(pdf, "NOT CHECKED")
     assert not_checked > 0
     assert not_checked >= len(OUT_OF_CATALOGUE)
-    assert _coverage_figure(pdf, "checked, recorded nothing", rightmost=False) == 17
+    assert _coverage_figure(pdf, "checked, recorded nothing") == 17
+
+
+@pytest.mark.typst
+def test_every_coverage_column_prints_the_count_the_payload_carries(
+    tmp_path: Path,
+) -> None:
+    """All three columns, each from its own cell, against the payload.
+
+    The middle one — "checked, recorded something" — was the figure nobody
+    asserted: ``_coverage_figure`` could read the first and the third, and
+    two tests did, so repointing the middle cell at ``coverage_count("clean")``
+    rendered a page understating what the assessment found (7/7/24 live,
+    instead of 7/23/24) with every test green. A panel is three numbers; a
+    pin on two of them is a pin on two of them.
+    """
+    _need_tools()
+    summary = _loaded_summary()
+    pdf = _render(summary, tmp_path, "coverage")
+    coverage = json.loads(build_payload(summary, caps=DEFAULT_CAPS, client="Acme GmbH"))["coverage"]
+    expected = {
+        "checked, recorded nothing": coverage["clean"],
+        "checked, recorded something": coverage["found"],
+        "NOT CHECKED": coverage["not_checked"],
+    }
+    # Distinct, or any cell could stand in for any other and the three
+    # assertions below would hold under a permutation of the whole panel.
+    assert len(set(expected.values())) == len(expected), expected
+    for caption, value in expected.items():
+        assert _coverage_figure(pdf, caption) == value, caption
 
 
 @pytest.mark.typst
