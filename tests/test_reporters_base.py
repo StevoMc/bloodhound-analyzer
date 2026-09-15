@@ -1564,7 +1564,11 @@ _PDF_SURVIVES_CONTIGUOUS_BY_NAME: dict[str, bool] = {
     "cjk": False,
     "hangul": False,
     "rtl-arabic": False,
-    "combining-mark": False,
+    # Flipped True by Task 9: the stub template rendered every field through
+    # typst's ``repr()``, which spelled a combining mark as an escape; the
+    # real document shows the string, so e + U+0301 now survives extraction
+    # contiguously. Measured, not assumed — 2 of 2 copies.
+    "combining-mark": True,
     "emoji-astral": False,
     "astral-cjk-ext-b": False,
 }

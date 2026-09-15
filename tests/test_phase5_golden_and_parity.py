@@ -624,32 +624,72 @@ def _sarif_identities(out_dir: Path) -> list[_Identity]:
     return out
 
 
-#: One ``key: "value"`` pair per line, in the fixed order
-#: ``utils.reporters.pdf.payload._finding_view`` builds its dict in.
-_PDF_FINDING_RE = re.compile(
-    r'severity: "(?P<severity>(?:[^"\\]|\\.)*)",\s*'
-    r'query: "(?P<query>(?:[^"\\]|\\.)*)",\s*'
-    r'title: "(?P<title>(?:[^"\\]|\\.)*)",\s*'
-    r'source: "(?P<source>(?:[^"\\]|\\.)*)",\s*'
-    r'target: "(?P<target>(?:[^"\\]|\\.)*)",'
+#: The appendix caption, which is where the compiled document states a
+#: block's ``(title, query, severity)``. The severity is spelled as the tier
+#: WORD there, so it is mapped back below.
+_PDF_CAPTION_RE = re.compile(
+    r"Table A-\d+ \u2014 (?P<title>.+?) \((?P<query>[^,()]+), (?P<severity>[A-Za-z]+)\)\."
 )
+_PDF_TIER_WORDS = {
+    "Critical": "critical",
+    "High": "high",
+    "Medium": "medium",
+    "Low": "low",
+    "Informational": "info",
+}
+_PDF_TERMINAL_ROW = ("Showing ", "All ")
 
 
 def _pdf_identities(pdf_path: Path) -> list[_Identity]:
     """The same 5-tuple, read out of the compiled client PDF via pdftotext.
 
-    ``report.typ`` (Task 1's stub template) renders each printed finding as
-    typst's own ``repr()`` of the seven-field whitelist dict
-    :func:`utils.reporters.pdf.payload._finding_view` builds, one
-    ``key: "value"`` pair per line -- so, unlike SARIF, all five fields this
-    test compares are independently recoverable from the rendered page, and
-    are held to the exact same 5-tuple as csv/json/html/md/txt.
+    Task 9 replaced the stub template (which rendered each finding as typst's
+    ``repr()`` of the whitelist dict, one ``key: "value"`` pair per line) with
+    the real document, so the five fields are now recovered from Appendix A's
+    instance tables: ``(title, query, severity)`` from each table's caption,
+    ``source``/``target`` from its rows.
+
+    Read with ``-layout``, which preserves the table's column positions; the
+    header row then gives the x offset of each column, so a row is sliced
+    rather than split on whitespace (a target may legitimately be empty, and
+    splitting would silently shift ``domain`` into it).
     """
-    text = _pdf_text(pdf_path)
-    return [
-        (m["query"], m["severity"], m["title"], m["source"], m["target"])
-        for m in _PDF_FINDING_RE.finditer(text)
-    ]
+    text = subprocess.run(
+        ["pdftotext", "-layout", str(pdf_path), "-"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    lines = text.splitlines()
+    found: list[_Identity] = []
+    index = 0
+    while index < len(lines):
+        caption = _PDF_CAPTION_RE.search(lines[index])
+        index += 1
+        if caption is None:
+            continue
+        while index < len(lines) and "Source" not in lines[index]:
+            index += 1
+        header = lines[index]
+        source_at, target_at, domain_at = (header.index(c) for c in ("Source", "Target", "Domain"))
+        index += 1
+        while index < len(lines):
+            row = lines[index]
+            if not row.strip() or row.strip().startswith(_PDF_TERMINAL_ROW):
+                break
+            source = row[source_at:target_at].strip()
+            if source:
+                found.append(
+                    (
+                        caption["query"],
+                        _PDF_TIER_WORDS[caption["severity"]],
+                        caption["title"],
+                        source,
+                        row[target_at:domain_at].strip(),
+                    )
+                )
+            index += 1
+    return found
 
 
 def test_all_reporters_agree_on_finding_identities_and_counts(

@@ -1,0 +1,453 @@
+"""Tests for the rendered client document (``utils/reporters/assets/report.typ``).
+
+Task 9 of the p1-client-pdf plan. Everything here is asserted against the
+document a reader actually holds — compiled, then extracted with
+``pdftotext`` — not against the template source, because the template is not
+the only thing that reaches the page: payload data does too.
+
+``pdftotext`` and ``pdfinfo`` are external OS binaries and are never assumed
+present; the ``typst`` marker is a bare label with no skip logic of its own,
+so each check that needs a real compile gates itself the way
+``tests/test_credential_boundary.py`` does.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import re
+import shutil
+import subprocess
+from collections import Counter
+from collections.abc import Iterable
+from pathlib import Path
+
+import pytest
+
+from utils.findings import (
+    SCOPE_STUB_ONLY,
+    Finding,
+    ReportSummary,
+    RunMeta,
+)
+from utils.reporters.pdf import engine
+from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
+
+_PDFTOTEXT = shutil.which("pdftotext")
+_PDFINFO = shutil.which("pdfinfo")
+
+_TEMPLATE = Path(engine.__file__).resolve().parent.parent / "assets" / "report.typ"
+
+
+# ---------------------------------------------------------------------------
+# Fixtures. Trap #15: a ``ReportSummary`` built by calling the constructor
+# fabricates ordering, per-tier totals and grouping, so every claim below
+# about a count, an order or a block goes through ``from_counts``.
+# ---------------------------------------------------------------------------
+
+
+def _analysed(fs: Iterable[Finding], meta: RunMeta | None = None) -> ReportSummary:
+    findings = tuple(fs)
+    counts = Counter(f.query for f in findings)
+    rows = [(query, "info", n) for query, n in counts.items()]
+    return ReportSummary.from_counts(rows, findings, meta=meta)
+
+
+def _clean_meta(**kw: object) -> RunMeta:
+    base: dict[str, object] = {
+        "queries_attempted": 17,
+        "queries_succeeded": 17,
+        "queries_failed": 0,
+        "complete": True,
+        "started_at": "2026-09-15T08:31:07Z",
+    }
+    base.update(kw)
+    return RunMeta(**base)  # type: ignore[arg-type]
+
+
+def _loaded_summary() -> ReportSummary:
+    """One bounded block (15 criticals, cap 10) and one complete block (4
+    highs), so both halves of the three-times rule are exercised for real."""
+    fs = [
+        Finding(
+            query="acl_analysis",
+            severity="critical",
+            title="Overbroad control",
+            source=f"SVC{i}@CORP.LOCAL",
+            target=f"SRV{i}.CORP.LOCAL",
+            domain="CORP.LOCAL",
+            detail="grants GenericAll over a privileged object",
+        )
+        for i in range(15)
+    ]
+    fs += [
+        Finding(
+            query="missing_laps",
+            severity="high",
+            title="No LAPS password",
+            source=f"WS{i}.CORP.LOCAL",
+            domain="CORP.LOCAL",
+            detail="no ms-Mcs-AdmPwd attribute",
+        )
+        for i in range(4)
+    ]
+    return _analysed(fs, _clean_meta())
+
+
+_DOC_META = {"classification": "CONFIDENTIAL", "doc_status": "DRAFT", "assessor": "Jane Roe"}
+
+
+def _render(summary: ReportSummary, tmp_path: Path, name: str = "report") -> Path:
+    payload = build_payload(summary, caps=DEFAULT_CAPS, client="Acme GmbH", meta=_DOC_META)
+    target = tmp_path / f"{name}.pdf"
+    target.write_bytes(engine.compile_pdf(payload))
+    return target
+
+
+def _text(
+    pdf: Path, first: int | None = None, last: int | None = None, *, layout: bool = False
+) -> str:
+    """Extracted page text. ``layout=True`` keeps table ROWS together;
+    without it ``pdftotext`` emits a table column by column, which reads a
+    reconciliation row as six unrelated numbers."""
+    argv = ["pdftotext"]
+    if layout:
+        argv.append("-layout")
+    if first is not None:
+        argv += ["-f", str(first)]
+    if last is not None:
+        argv += ["-l", str(last)]
+    argv += [str(pdf), "-"]
+    return subprocess.run(argv, capture_output=True, text=True, check=True).stdout
+
+
+def _pages(pdf: Path) -> int:
+    out = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True, check=True).stdout
+    (line,) = (row for row in out.splitlines() if row.startswith("Pages:"))
+    return int(line.split(":", 1)[1].strip())
+
+
+def _need_tools() -> None:
+    if _PDFTOTEXT is None or _PDFINFO is None:
+        pytest.skip("pdftotext/pdfinfo not installed; the rendered-document leg is unchecked")
+
+
+# ---------------------------------------------------------------------------
+# Structural pins over the template source. These need no compiler.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "#set document(date: none)",
+        "#set text(hyphenate: false)",
+        '#let DATA = json(bytes(sys.inputs.at("payload")))',
+        "<pgcount>",
+    ],
+)
+def test_the_four_load_bearing_lines_survive_the_rewrite(line: str) -> None:
+    """``date: none`` is the determinism anchor, ``hyphenate: false`` stops an
+    English pattern breaking an identifier, ``bytes()`` is mandatory (a
+    ``str`` is read as a file path), and ``<pgcount>`` is what the page budget
+    queries. The document body was replaced wholesale; these were not."""
+    assert line in _TEMPLATE.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("construct", ["eval(", "#read(", "read(", 'sys.inputs.at("payload")'])
+def test_the_template_stays_data_inert(construct: str) -> None:
+    """Payload values are a parsed JSON *value*, never re-entered as source.
+    ``eval`` and ``read`` must not appear at all, and ``sys.inputs`` must be
+    touched exactly once — the single channel the engine's security contract
+    is written around."""
+    source = _TEMPLATE.read_text(encoding="utf-8")
+    expected = 1 if construct.startswith("sys.inputs") else 0
+    assert source.count(construct) == expected, construct
+
+
+def test_exactly_one_dashed_rule_exists_in_the_whole_document() -> None:
+    """Spec §5.8: the terminal row is preceded by a 1 pt dashed rule spanning
+    all columns — "a pattern break no other rule in the document uses", so a
+    truncated table is identifiable from a bad photocopy of one page. A
+    second dashed rule anywhere would destroy that signal."""
+    source = _TEMPLATE.read_text(encoding="utf-8")
+    assert source.count('dash: "dashed"') == 1
+    assert source.count("dash:") == 1
+
+
+# ---------------------------------------------------------------------------
+# R5: page 1's banned list, enforced over the RENDERED text.
+# ---------------------------------------------------------------------------
+
+#: Spec §5.7's four banned words and phrases, plus ``grade``. The spec bans a
+#: *bare* letter grade; this document carries no grade at all, which is the
+#: only way a bare one provably cannot leak onto the page, so the stronger
+#: form is what gets swept.
+_BANNED_WORDS = ("secure", "healthy", "clean bill of health", "no issues", "grade")
+
+#: The non-word half of the same list: a green tick, a percentage without its
+#: denominator (this document prints no percentage at all), a URL of any kind,
+#: a command line, and an absolute local path.
+_BANNED_PATTERNS = (
+    ("green tick", re.compile(r"[\u2713\u2714\u2611\u2705]")),
+    ("percentage", re.compile(r"%")),
+    ("url", re.compile(r"\w+://")),
+    ("command line", re.compile(r"(?<![-\w])--\w")),
+    (
+        "absolute path",
+        re.compile(r"(?:^|[\s\"'(])(?:/(?:home|tmp|etc|var|usr|opt|root)/|[A-Z]:\\)"),
+    ),
+)
+
+
+def _banned_hits(text: str) -> list[str]:
+    """Every banned item ``text`` contains.
+
+    Words are matched on WORD BOUNDARIES, never as substrings: a substring
+    sweep for "secure" hits "insecure" and "Security" and is then either
+    vacuous (because it is deleted) or permanently red. Proven non-vacuous by
+    :func:`test_the_banned_sweep_catches_what_it_is_for`.
+    """
+    hits = [w for w in _BANNED_WORDS if re.search(rf"\b{re.escape(w)}\b", text, re.IGNORECASE)]
+    hits += [name for name, pattern in _BANNED_PATTERNS if pattern.search(text)]
+    return hits
+
+
+def test_the_banned_sweep_catches_what_it_is_for() -> None:
+    """The sweep is planted red here, on a synthetic page, so that a green
+    result on the real document means something. Every item is caught, and
+    the two word-boundary near-misses this repo has already paid for are
+    not."""
+    for word in _BANNED_WORDS:
+        assert _banned_hits(f"The directory is {word} today.") == [word], word
+    assert "green tick" in _banned_hits("Result \u2713")
+    assert "percentage" in _banned_hits("94% of accounts")
+    assert "url" in _banned_hits("bolt://dc01.corp.local:7687")
+    assert "command line" in _banned_hits("run with --domain corp.local")
+    assert "absolute path" in _banned_hits('wrote "/home/kali/out/report.pdf"')
+    assert "absolute path" in _banned_hits("wrote C:\\Users\\out")
+    # The trap: a substring sweep is red forever on ordinary English.
+    assert _banned_hits("An insecure delegation weakens Security posture.") == []
+    assert _banned_hits("Downgraded to a lower tier.") == []
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize(
+    "case",
+    ["posture", "zero", "partial", "non_result"],
+)
+def test_no_banned_item_reaches_the_rendered_front_matter(case: str, tmp_path: Path) -> None:
+    """Swept over the rendered text of the cover AND the executive page, for
+    every arm of the verdict ladder — the template is not the only thing that
+    reaches those pages, payload data does too."""
+    _need_tools()
+    summaries = {
+        "posture": _loaded_summary(),
+        "zero": _analysed((), _clean_meta()),
+        "partial": dataclasses.replace(
+            _loaded_summary(),
+            meta=_clean_meta(queries_succeeded=9, queries_failed=8, complete=False),
+        ),
+        "non_result": dataclasses.replace(
+            _loaded_summary(),
+            meta=_clean_meta(domain_filter="ghost.corp", domain_filter_state=SCOPE_STUB_ONLY),
+        ),
+    }
+    pdf = _render(summaries[case], tmp_path, case)
+    assert _banned_hits(_text(pdf, 1, 2)) == [], case
+
+
+@pytest.mark.typst
+def test_the_run_environment_never_reaches_the_rendered_document(tmp_path: Path) -> None:
+    """The other half of the same ban: a hostname, a Bolt URL, a local path
+    or an argv element. ``RunMeta`` carries all five and ``build_payload``
+    copies none of them.
+
+    Asserted at BOTH levels, and the second level is not redundant: mutation
+    testing showed that adding ``meta.host`` to the payload leaves the
+    rendered document unchanged — the template simply does not print an
+    unknown key — so a rendered-text sweep alone reports a payload leak as
+    green and only goes red once some later template edit renders it. The
+    payload assertion is what makes the leak visible on the day it lands.
+    """
+    _need_tools()
+    summary = dataclasses.replace(
+        _loaded_summary(),
+        meta=_clean_meta(
+            host="dc01.corp.local",
+            bolt_url="bolt://10.0.0.5:7687",
+            argv=("bhqc", "--bolt", "bolt://10.0.0.5:7687"),
+            config="/home/kali/.bhqc/config.toml",
+            tier0="/home/kali/tier0.txt",
+        ),
+    )
+    leaks = ("dc01.corp.local", "10.0.0.5", "bolt://", "/home/kali", "bhqc")
+    payload = build_payload(summary, caps=DEFAULT_CAPS, client="Acme GmbH", meta=_DOC_META)
+    for leak in leaks:
+        assert leak not in payload, f"{leak} reached the payload"
+    text = _text(_render(summary, tmp_path))
+    for leak in leaks:
+        assert leak not in text, f"{leak} reached the rendered document"
+
+
+# ---------------------------------------------------------------------------
+# R6: the zero-findings branch, pinned by what it must CONTAIN.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.typst
+def test_the_zero_findings_document_is_a_first_class_layout(tmp_path: Path) -> None:
+    """Not "it compiles", and not the one-rule-then-blank-page artefact the
+    prototype produced: the bounded negative, the sentence that bounds it,
+    five zeros with their five tier words, and an appendix that says in
+    words why it has no tables."""
+    _need_tools()
+    pdf = _render(_analysed((), _clean_meta()), tmp_path, "zero")
+    assert _pages(pdf) == 3
+    front = _text(pdf, 2, 2)
+    assert (
+        "No check in this assessment found a way for an ordinary user account "
+        "to reach full control of any domain in scope." in " ".join(front.split())
+    )
+    assert "17 checks ran." in " ".join(front.split())
+    assert "report.json" in front
+    for word in ("Critical", "High", "Medium", "Low", "Informational"):
+        assert word in front, word
+    # The degenerate "Total 0 0" row the severity table otherwise collapses to.
+    assert "Total" not in front
+    appendix = " ".join(_text(pdf, 3, 3).split())
+    assert "no instance tables" in appendix
+    assert len(appendix.split()) > 40, "a heading and a blank page is the artefact, not the fix"
+
+
+@pytest.mark.typst
+def test_a_loaded_document_still_prints_the_totals_row(tmp_path: Path) -> None:
+    """The other side of the zero branch: with findings, the totals row is
+    present, so the branch is a real fork and not a deletion."""
+    _need_tools()
+    front = _text(_render(_loaded_summary(), tmp_path), 2, 2)
+    assert "Total" in front
+    assert "Five zeros" not in front
+
+
+# ---------------------------------------------------------------------------
+# R4's sentences, and the hard page cap on the executive summary.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.typst
+def test_the_front_matter_is_a_cover_page_and_exactly_one_executive_page(
+    tmp_path: Path,
+) -> None:
+    """Spec §5.6 gives the executive summary one page, hard cap. Also the
+    premise the appendix page budget rests on: front matter of two pages is
+    what makes document pages and appendix pages different numbers."""
+    _need_tools()
+    pdf = _render(_loaded_summary(), tmp_path)
+    cover = _text(pdf, 1, 1)
+    assert "Active Directory Security Assessment" in cover
+    assert "Acme GmbH" in cover
+    # Spec §5.6: no risk score, no finding counts, no severity colour.
+    for banned in ("Critical", "High", "Medium", "findings", "Findings"):
+        assert banned not in cover, banned
+    assert "Executive summary" in _text(pdf, 2, 2)
+    assert "Appendix A" in _text(pdf, 3, 3)
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("non_result", "This assessment did not examine ghost.corp."),
+        ("partial", "PARTIAL: 8 of 17 checks did not deliver"),
+        ("no_record", "PARTIAL: this assessment kept no record of which checks ran"),
+        ("posture", "This assessment found 15 critical findings"),
+    ],
+)
+def test_each_verdict_arm_renders_its_own_sentence(
+    case: str, expected: str, tmp_path: Path
+) -> None:
+    _need_tools()
+    loaded = _loaded_summary()
+    summaries = {
+        "non_result": dataclasses.replace(
+            loaded,
+            meta=_clean_meta(domain_filter="ghost.corp", domain_filter_state=SCOPE_STUB_ONLY),
+        ),
+        "partial": dataclasses.replace(
+            loaded, meta=_clean_meta(queries_succeeded=9, queries_failed=8, complete=False)
+        ),
+        "no_record": dataclasses.replace(loaded, meta=None),
+        "posture": loaded,
+    }
+    front = " ".join(_text(_render(summaries[case], tmp_path, case), 2, 2).split())
+    assert expected in front
+
+
+@pytest.mark.typst
+def test_a_non_result_says_a_zero_count_is_not_a_clean_result(tmp_path: Path) -> None:
+    """Arm 1: nothing else on the page may present a posture. The counts are
+    still printed — they are facts — but the page states in its own words
+    that they describe an absence of data."""
+    _need_tools()
+    summary = dataclasses.replace(
+        _analysed((), _clean_meta()),
+        meta=_clean_meta(domain_filter="ghost.corp", domain_filter_state=SCOPE_STUB_ONLY),
+    )
+    front = " ".join(_text(_render(summary, tmp_path, "nonresult"), 2, 2).split())
+    assert "is not a clean result --- it is an absence of data" in front.replace("—", "---")
+    assert "No check in this assessment found a way" not in front
+
+
+# ---------------------------------------------------------------------------
+# R8: the appendix's three-times rule. R9: the reconciliation table.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.typst
+def test_a_bounded_table_states_its_bound_three_times(tmp_path: Path) -> None:
+    """Caption above, margin column beside the first row, terminal row inside
+    the table body — because a page can be photocopied, cropped or extracted
+    alone."""
+    _need_tools()
+    pdf = _render(_loaded_summary(), tmp_path)
+    text = " ".join(_text(pdf).split())
+    # (1) caption, above the table
+    assert "Overbroad control (acl_analysis, Critical). Showing 10 of 15 instances." in text
+    # (2) margin column, beside the first row and nowhere else. Read from
+    # the COLUMN-order extraction: ``pdftotext`` without ``-layout`` emits a
+    # table column by column, which is what puts the margin cell's two lines
+    # next to each other and nothing else between them.
+    assert text.count("10 of 15 Sample") == 1
+    # (3) terminal row, inside the table body
+    assert (
+        "Showing 10 of 15 instances. The remaining 5 are not listed in this document. "
+        "Complete set: findings.csv, rows filtered on query = acl_analysis and "
+        "severity = critical (15 rows)." in text
+    )
+
+
+@pytest.mark.typst
+def test_a_complete_table_gets_a_terminal_row_too(tmp_path: Path) -> None:
+    """Spec §5.8: a notice that only appears when something is missing is
+    indistinguishable from an emitter that forgot to write one."""
+    _need_tools()
+    pdf = _render(_loaded_summary(), tmp_path)
+    text = " ".join(_text(pdf).split())
+    assert "No LAPS password (missing_laps, High). All 4 instances are listed." in text
+    # Caption AND terminal row: the notice is in the table body too.
+    assert text.count("All 4 instances are listed.") == 2
+    # The margin column keeps its shape on a complete table too.
+    assert text.count("4 of 4 Complete") == 1
+
+
+@pytest.mark.typst
+def test_the_reconciliation_table_closes_the_appendix_and_reconciles(tmp_path: Path) -> None:
+    """R9: one row per ``(query, severity)`` block, with three column totals.
+    ``printed + omitted == total`` for every row and for the totals — the
+    invariant that stops the document contradicting itself on its own face."""
+    _need_tools()
+    flat = " ".join(_text(_render(_loaded_summary(), tmp_path), layout=True).split())
+    assert "Reconciliation" in flat
+    assert "acl_analysis Overbroad control Critical 15 10 5" in flat
+    assert "missing_laps No LAPS password High 4 4 0" in flat
+    assert "Total 19 14 5" in flat

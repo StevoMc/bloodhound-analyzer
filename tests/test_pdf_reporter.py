@@ -171,9 +171,9 @@ def test_the_budget_does_not_engage_when_the_appendix_is_already_under_it(
 def test_the_budget_engages_and_shrinks_caps_uniformly_when_the_appendix_is_over_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """20 ``critical`` blocks of 20 findings each measures 34 physical pages
+    """40 ``critical`` blocks of 20 findings each measures 20 physical pages
     at :data:`DEFAULT_CAPS` (critical cap 10) — over the 14-page default —
-    and 7 pages once critical's cap has been halved twice (10 -> 5 -> 2).
+    and 13 pages once critical's cap has been halved once (10 -> 5).
     Every tier halves on its OWN starting value each step ("uniformly across
     all types of the same tier" — a tier's one N already governs every type
     in it, by construction of ``caps: Mapping[str, int]``); the fixture is
@@ -183,8 +183,8 @@ def test_the_budget_engages_and_shrinks_caps_uniformly_when_the_appendix_is_over
     query's own arithmetic."""
     captured = _spy_on_build_payload(monkeypatch)
     ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme")
-    paths = PdfReporter().write(_many_blocks_summary(20, 20), ctx)
-    assert captured["caps"] == {"critical": 2, "high": 2, "medium": 1, "low": 1, "info": 1}
+    paths = PdfReporter().write(_many_blocks_summary(40, 20), ctx)
+    assert captured["caps"] == {"critical": 5, "high": 5, "medium": 2, "low": 1, "info": 1}
     for tier, n in captured["caps"].items():
         assert n < DEFAULT_CAPS[tier]
     if _PDFINFO:
@@ -199,6 +199,6 @@ def test_a_tight_budget_shrinks_caps_down_to_the_floor_of_one(
     could produce rather than nothing."""
     captured = _spy_on_build_payload(monkeypatch)
     ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme", pdf_appendix_pages=1)
-    paths = PdfReporter().write(_many_blocks_summary(20, 20), ctx)
+    paths = PdfReporter().write(_many_blocks_summary(40, 20), ctx)
     assert captured["caps"] == {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
     assert paths[0].exists()
