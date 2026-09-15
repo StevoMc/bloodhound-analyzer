@@ -116,6 +116,35 @@ MAX_ROW_CAP = 1_000_000_000
 #: and ``queries`` cannot import back through ``cli``.
 PDF_PAPER_CHOICES: tuple[str, ...] = ("letter", "a4")
 
+#: Formats ``pdf`` implies. The client PDF's reconciliation ledger cites
+#: ``findings.csv`` as the complete evidence set and cross-references
+#: ``report.json`` — files a run that writes only the PDF never produces.
+#: Defined here, imported by ``cli``, for the same reason ``PDF_PAPER_CHOICES``
+#: is: enforcement has to happen in BOTH places. ``cli._expand_report_formats``
+#: covers a typed ``-r pdf`` (and ``-r pdf`` combined with ``all``/``-oA``, which
+#: never carries ``pdf`` itself); this module's own :func:`imply_pdf_evidence`
+#: call in :func:`_coerce` covers a config-installed ``report`` list, which
+#: bypasses argparse ``choices`` (see ``_REPORT_CHOICES`` above) and can reach a
+#: caller of :func:`load_config` directly, without ever going through
+#: ``cli.parse_args``.
+PDF_IMPLIED_FORMATS: tuple[str, ...] = ("csv", "json")
+
+
+def imply_pdf_evidence(formats: list[str]) -> list[str]:
+    """Add whatever of :data:`PDF_IMPLIED_FORMATS` is missing, when ``pdf`` is
+    present. Append-only and order-preserving: nothing already in ``formats``
+    moves, so this never disturbs a caller's own ordering (``PdfReporter``
+    still has to run last — that is ``utils.reporters.writer.ReportWriter``'s
+    job, not this function's).
+    """
+    if "pdf" not in formats:
+        return formats
+    result = list(formats)
+    for implied in PDF_IMPLIED_FORMATS:
+        if implied not in result:
+            result.append(implied)
+    return result
+
 
 class ConfigError(ValueError):
     """A config file was malformed, or asked for something it may not have."""
@@ -387,6 +416,8 @@ def _coerce(name: str, spec: _Key, value: object, path: str) -> object:
     checked = _CHECKERS[spec.kind](f"config key '{name}' in {_display(path)}", spec, value)
     if name == "bolt" and isinstance(checked, str):
         _check_bolt(checked)
+    if name == "report" and isinstance(checked, list):
+        checked = imply_pdf_evidence(checked)
     return checked
 
 

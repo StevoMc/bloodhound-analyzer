@@ -31,6 +31,7 @@ from utils.config import (
     Config,
     ConfigError,
     effective_sources,
+    imply_pdf_evidence,
     load_config,
     settable_keys,
 )
@@ -324,7 +325,11 @@ Configuration (strongest first):
 
 Exit codes:
   0  complete run, in scope, nothing met the --fail-on threshold
-  1  could not start (connection refused, bad credentials, unusable output dir)
+  1  could not start (connection refused, bad credentials, unusable output
+     dir) - or -r/--report pdf was explicitly requested and the PDF failed
+     to compile. Outranks 2: findings.csv/report.json are on disk (pdf
+     always implies both, and is written last), but the run produced
+     nothing that was asked for.
   2  complete run, in scope, findings met the --fail-on threshold
   3  the totals are not an answer: a query could not execute, or --domain
      matched no domain in this database - or named one this database holds no
@@ -574,7 +579,9 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         help=(
             f"write a report file. Repeatable. choices: "
             f"{{{','.join(_REPORT_CHOICES)}}} "
-            f"('all' = {'+'.join(_AUTO_EXPAND_FORMATS)}; 'pdf' is never auto-included)"
+            f"('all' = {'+'.join(_AUTO_EXPAND_FORMATS)}; 'pdf' is never auto-included, "
+            f"but requesting 'pdf' always implies 'csv'+'json': its ledger "
+            "cites findings.csv as the complete evidence set)"
         ),
     )
     out.add_argument(
@@ -888,12 +895,22 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
 
 
 def _expand_report_formats(values: list[str]) -> list[str]:
-    """Expand ``all`` shorthand and dedupe while preserving order.
+    """Expand ``all`` shorthand, dedupe while preserving order, and add
+    whatever ``pdf`` implies.
 
     ``all`` expands to ``_AUTO_EXPAND_FORMATS``, not every registered format:
     ``pdf`` requires ``--client``, so it never rides along with a bare
     ``all``. Explicit ``-r pdf`` still works — that is ``_REPORT_CHOICES``'s
     job, not this function's.
+
+    ``-r pdf`` alone used to write only the PDF, whose reconciliation ledger
+    cites ``findings.csv`` as the complete evidence set — a file that run
+    never produced. ``utils.config.imply_pdf_evidence`` adds ``csv``/``json``
+    whenever ``pdf`` is present; called here so it also covers ``pdf``
+    arriving via ``all``/``-oA`` (never, by construction) and via a typed
+    ``-r pdf`` alongside other explicit formats. A config-installed ``report``
+    list gets the same treatment independently, in ``utils.config`` itself —
+    see that function's docstring for why one enforcement point is not enough.
     """
     expanded: list[str] = []
     for fmt in values:
@@ -907,7 +924,7 @@ def _expand_report_formats(values: list[str]) -> list[str]:
         if fmt not in seen:
             seen.add(fmt)
             deduped.append(fmt)
-    return deduped
+    return imply_pdf_evidence(deduped)
 
 
 def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:

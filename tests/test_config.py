@@ -22,6 +22,7 @@ from utils.config import (
     SOURCE_ENV,
     ConfigError,
     effective_sources,
+    imply_pdf_evidence,
     load_config,
     render_config_lines,
     settable_keys,
@@ -711,6 +712,52 @@ def test_a_valid_report_list_survives_the_round_trip(monkeypatch, tmp_path):
 def test_the_all_shorthand_still_expands_from_a_config(monkeypatch, tmp_path):
     _toml(tmp_path, 'report = ["all"]\n')
     assert _parse(monkeypatch, tmp_path, []).report == list(cli._AUTO_EXPAND_FORMATS)
+
+
+# ---------------------------------------------------------------------------
+# Task 7: a config-installed ``report = ["pdf"]`` implies csv+json too.
+#
+# ``cli._expand_report_formats`` already runs over every ``args.report``,
+# config-supplied or typed (see the two tests above), so a fix living only
+# there would already cover ``cli.parse_args()``. This module carries its
+# OWN copy of the rule because a config-installed list bypasses argparse
+# ``choices`` (see ``_REPORT_CHOICES``/``test_an_unknown_report_format_is_refused``
+# above) and can reach a caller of ``load_config`` directly, without ever
+# going through ``cli.parse_args`` at all — the same "a cli-only rule is not
+# a rule" reasoning.
+# ---------------------------------------------------------------------------
+
+
+def test_imply_pdf_evidence_adds_csv_and_json():
+    assert imply_pdf_evidence(["pdf"]) == ["pdf", "csv", "json"]
+
+
+def test_imply_pdf_evidence_does_not_duplicate_an_explicit_sibling():
+    assert imply_pdf_evidence(["pdf", "csv"]) == ["pdf", "csv", "json"]
+    assert imply_pdf_evidence(["csv", "pdf"]) == ["csv", "pdf", "json"]
+
+
+def test_imply_pdf_evidence_is_a_no_op_without_pdf():
+    assert imply_pdf_evidence(["json", "sarif"]) == ["json", "sarif"]
+
+
+def test_config_report_pdf_implies_csv_and_json_at_the_config_layer(tmp_path):
+    """Proven at ``load_config`` directly, not through ``cli.parse_args``:
+    the whole point is that this enforcement point does not depend on the
+    other one."""
+    config = load_config(
+        explicit=_toml(tmp_path, 'report = ["pdf"]\n', name="c.toml"), cwd=str(tmp_path)
+    )
+    assert config.defaults["report"] == ["pdf", "csv", "json"]
+
+
+def test_config_report_pdf_implication_survives_the_cli_round_trip_too(monkeypatch, tmp_path):
+    """``client`` is config-refused (a per-engagement decision, not a
+    repository default — see ``_REFUSED``), so the round trip supplies it as
+    a typed ``--client`` beside the config-installed ``report = ["pdf"]``."""
+    _toml(tmp_path, 'report = ["pdf"]\n')
+    args = _parse(monkeypatch, tmp_path, ["--client", "Acme"])
+    assert args.report == ["pdf", "csv", "json"]
 
 
 # ---------------------------------------------------------------------------

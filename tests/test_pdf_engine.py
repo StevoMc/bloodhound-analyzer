@@ -10,6 +10,7 @@ import ast
 import hashlib
 import inspect
 import json
+from pathlib import Path
 
 import pytest
 import typst
@@ -55,6 +56,88 @@ def test_hostile_ad_content_leaves_the_template_untouched() -> None:
 def test_a_failed_compile_raises_typsterror_by_name() -> None:
     with pytest.raises(typst.TypstError):
         engine.compile_pdf("{ this is not the payload shape }")
+
+
+# ---------------------------------------------------------------------------
+# Task 7: no bare ``except RuntimeError`` between the compile call and the
+# top of the stack.
+#
+# ``typst.TypstError`` subclasses ``RuntimeError`` (measured: ``issubclass(
+# typst.TypstError, RuntimeError)`` is ``True``). A bare ``except
+# RuntimeError`` anywhere on the path from ``engine.compile_pdf``'s
+# ``typst.compile(...)`` call up to ``main.main`` would silently swallow a
+# failed compile — the caller would believe the PDF was written, when
+# nothing was.
+# ---------------------------------------------------------------------------
+
+#: Every file on that path, as repo-relative paths (not module names): the
+#: compile call itself, the reporter that invokes it, the atomic-write helper
+#: it hands the result to, the writer that orchestrates every reporter, and
+#: the entry point that catches (or fails to catch) what comes out.
+_PDF_COMPILE_CALL_CHAIN: tuple[str, ...] = (
+    "utils/reporters/pdf/engine.py",
+    "utils/reporters/pdf/__init__.py",
+    "utils/reporters/base.py",
+    "utils/reporters/writer.py",
+    "main.py",
+)
+
+
+def test_typst_typsterror_subclasses_runtimeerror() -> None:
+    """The measured premise the rest of this test class rests on. If a future
+    ``typst`` release changes this, the whole rationale for the sweep below
+    changes with it."""
+    assert issubclass(typst.TypstError, RuntimeError)
+
+
+def _except_handler_names(node: ast.expr | None) -> list[str]:
+    """The name(s) one ``except`` clause's type expression names.
+
+    Handles a bare name (``except RuntimeError``), an attribute (``except
+    module.RuntimeError``) and a tuple of either (``except (OSError,
+    RuntimeError)``) — the three shapes Python's grammar allows there.
+    """
+    if node is None:
+        return []
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, ast.Attribute):
+        return [node.attr]
+    if isinstance(node, ast.Tuple):
+        names: list[str] = []
+        for elt in node.elts:
+            names.extend(_except_handler_names(elt))
+        return names
+    return []
+
+
+def test_no_bare_except_runtimeerror_sits_between_compile_and_the_top_of_the_stack() -> None:
+    """Swept as an AST, not a string search, so a tuple form (``except
+    (OSError, RuntimeError):``) is caught exactly like a bare one, and a
+    string that merely mentions "RuntimeError" in a comment or docstring is
+    not a false positive.
+
+    A hit here does not by itself prove a swallowed compile (the handler
+    could re-raise) — but this codebase's own rule, stated in
+    ``engine.compile_pdf``'s docstring, is that ``TypstError`` must be caught
+    BY NAME. No legitimate reason for ``except RuntimeError`` to exist
+    anywhere on this path follows from that, so its mere presence is treated
+    as the defect.
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    offenders: list[str] = []
+    for rel in _PDF_COMPILE_CALL_CHAIN:
+        path = repo_root / rel
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler) and "RuntimeError" in _except_handler_names(
+                node.type
+            ):
+                offenders.append(f"{rel}:{node.lineno}")
+    assert not offenders, (
+        f"bare 'except RuntimeError' in the pdf-compile call chain (typst.TypstError "
+        f"subclasses RuntimeError, so this silently swallows a failed compile): {offenders}"
+    )
 
 
 def test_the_compilers_source_argument_is_exactly_template_bytes() -> None:
