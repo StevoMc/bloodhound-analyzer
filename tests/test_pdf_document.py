@@ -129,6 +129,22 @@ def _pages(pdf: Path) -> int:
     return int(line.split(":", 1)[1].strip())
 
 
+def _reconciliation_region(pdf: Path) -> str:
+    """Everything from Appendix A's "Reconciliation" heading to the end.
+
+    Scoped, because a whole-document extraction is not a pin: the executive
+    counts panel renders an identical ``Total | 19 | 14 | 5`` row on page 2,
+    so ``"Total 19 14 5" in whole_document`` is satisfied before the
+    reconciliation table is ever reached — measured, a totals row of
+    ``14 14 5`` (violating ``printed + omitted == total`` and contradicting
+    its own rows) shipped green.
+    """
+    flat = _text(pdf, layout=True)
+    marker = "Reconciliation"
+    assert flat.count(marker) == 1, "the heading must be unambiguous for this slice"
+    return " ".join(flat[flat.index(marker) :].split())
+
+
 def _need_tools() -> None:
     if _PDFTOTEXT is None or _PDFINFO is None:
         pytest.skip("pdftotext/pdfinfo not installed; the rendered-document leg is unchecked")
@@ -175,6 +191,51 @@ def test_exactly_one_dashed_rule_exists_in_the_whole_document() -> None:
     source = _TEMPLATE.read_text(encoding="utf-8")
     assert source.count('dash: "dashed"') == 1
     assert source.count("dash:") == 1
+
+
+#: Every chromatic colour Typst names, plus every constructor that can build
+#: one. ``luma()``, ``black``, ``white``, ``gray`` and ``silver`` are
+#: greyscale and are what the document uses.
+_CHROMATIC_COLOUR_NAMES = (
+    "navy",
+    "blue",
+    "aqua",
+    "teal",
+    "eggplant",
+    "purple",
+    "fuchsia",
+    "maroon",
+    "red",
+    "orange",
+    "yellow",
+    "olive",
+    "green",
+    "lime",
+)
+_COLOUR_CONSTRUCTORS = ("rgb(", "cmyk(", "oklab(", "oklch(", "hsl(", "hsv(", "color.")
+
+
+def test_the_document_uses_no_colour_at_all() -> None:
+    """§5.6 bans severity colour from the cover and the document has to
+    survive a monochrome printer and a photocopier — a colour that means
+    "bad" is a posture claim a meter must not make on its own.
+
+    Asserted over the template SOURCE, because ``pdftotext`` cannot see
+    colour: measured, changing ``meter()``'s fill from ``luma(20%)`` to
+    ``rgb("#cc0000")`` left all 78 PDF tests green. ``TEMPLATE_SHA256`` is no
+    substitute — it fires on any edit at all, which makes it a change
+    detector, not a semantic pin, and it is recomputed as a matter of course
+    whenever the template changes.
+    """
+    source = _TEMPLATE.read_text(encoding="utf-8")
+    hits = [c for c in _COLOUR_CONSTRUCTORS if c in source]
+    hits += [
+        name
+        for name in _CHROMATIC_COLOUR_NAMES
+        if re.search(rf"(?<![\w-])\b{name}\b(?![\w-])", source)
+    ]
+    assert hits == [], hits
+    assert "luma(" in source, "the greyscale the document actually uses"
 
 
 # ---------------------------------------------------------------------------
@@ -255,8 +316,16 @@ def test_no_banned_item_reaches_the_rendered_front_matter(case: str, tmp_path: P
             meta=_clean_meta(domain_filter="ghost.corp", domain_filter_state=SCOPE_STUB_ONLY),
         ),
     }
-    pdf = _render(summaries[case], tmp_path, case)
-    assert _banned_hits(_text(pdf, 1, 2)) == [], case
+    summary = summaries[case]
+    # Payload as well as rendered text, for the reason the env-leak pin
+    # already records: the template does not print an unknown key, so a
+    # banned value carried in ``payload["doc"]`` — an open bag later tasks
+    # add keys to — reads green until some future template edit renders it.
+    # Measured: ``meta={"paper": "/home/kali/out/report.pdf"}`` reaches the
+    # payload and the rendered sweep returns [].
+    payload = build_payload(summary, caps=DEFAULT_CAPS, client="Acme GmbH", meta=_DOC_META)
+    assert _banned_hits(payload) == [], (case, "payload")
+    assert _banned_hits(_text(_render(summary, tmp_path, case), 1, 2)) == [], (case, "rendered")
 
 
 @pytest.mark.typst
@@ -527,16 +596,87 @@ def test_a_complete_table_gets_a_terminal_row_too(tmp_path: Path) -> None:
 
 
 @pytest.mark.typst
+def test_a_block_with_no_printed_rows_still_states_its_bound_three_times(
+    tmp_path: Path,
+) -> None:
+    """R8 without exception. A cap of 0 prints no rows, and a margin cell hung
+    off row zero then silently drops the second of the three statements,
+    leaving a bare header over a terminal row.
+
+    Unreachable from the CLI today (``cli._pdf_appendix_caps`` enforces 1..100
+    on all five tiers and ``_shrink`` floors at 1) but ``build_payload``'s
+    contract explicitly blesses a tier absent from ``caps`` as "prints none of
+    that tier's findings", and ``tests/test_pdf_payload.py`` exercises it.
+    """
+    _need_tools()
+    payload = build_payload(
+        _loaded_summary(), caps={"critical": 2}, client="Acme GmbH", meta=_DOC_META
+    )
+    pdf = tmp_path / "capzero.pdf"
+    pdf.write_bytes(engine.compile_pdf(payload))
+    text = " ".join(_text(pdf).split())
+    # (1) caption and (3) terminal row
+    assert "No LAPS password (missing_laps, High). Showing 0 of 4 instances." in text
+    assert "Showing 0 of 4 instances. The remaining 4 are not listed" in text
+    # (2) the margin column, which is the statement that used to vanish
+    assert "0 of 4 Sample" in text
+
+
+@pytest.mark.typst
+def test_the_terminal_row_is_written_for_one_withheld_instance(tmp_path: Path) -> None:
+    """ "The remaining 1 are not listed in this document" is production-
+    reachable — 11 findings in a block at cap 10 — and the terminal row is the
+    sentence a client reads most often."""
+    _need_tools()
+    findings = [
+        Finding(
+            query="acl_analysis",
+            severity="critical",
+            title="Overbroad control",
+            source=f"SVC{i}@CORP.LOCAL",
+            target=f"SRV{i}.CORP.LOCAL",
+            domain="CORP.LOCAL",
+        )
+        for i in range(11)
+    ]
+    text = " ".join(_text(_render(_analysed(findings, _clean_meta()), tmp_path, "one")).split())
+    assert "The remaining 1 is not listed in this document" in text
+    assert "The remaining 1 are" not in text
+
+
+@pytest.mark.typst
+def test_a_one_instance_table_is_not_written_as_one_instances(tmp_path: Path) -> None:
+    _need_tools()
+    payload = build_payload(
+        _analysed(
+            (Finding(query="q", severity="critical", title="T", source="S@CORP"),), _clean_meta()
+        ),
+        caps={"critical": 0},
+        client="Acme GmbH",
+    )
+    pdf = tmp_path / "single.pdf"
+    pdf.write_bytes(engine.compile_pdf(payload))
+    text = " ".join(_text(pdf).split())
+    assert "Showing 0 of 1 instance." in text
+    assert "(1 row)." in text
+    assert "1 instances" not in text and "1 rows" not in text
+
+
+@pytest.mark.typst
 def test_the_reconciliation_table_closes_the_appendix_and_reconciles(tmp_path: Path) -> None:
     """R9: one row per ``(query, severity)`` block, with three column totals.
     ``printed + omitted == total`` for every row and for the totals — the
     invariant that stops the document contradicting itself on its own face."""
     _need_tools()
-    flat = " ".join(_text(_render(_loaded_summary(), tmp_path), layout=True).split())
-    assert "Reconciliation" in flat
+    flat = _reconciliation_region(_render(_loaded_summary(), tmp_path))
     assert "acl_analysis Overbroad control Critical 15 10 5" in flat
     assert "missing_laps No LAPS password High 4 4 0" in flat
+    # The totals row, read from the reconciliation table's own region — see
+    # :func:`_reconciliation_region` for why the whole document will not do.
     assert "Total 19 14 5" in flat
+    # And it reconciles with its own rows, which is the invariant the table
+    # exists to render: 15 + 4 = 19, 10 + 4 = 14, 5 + 0 = 5.
+    assert "14 14 5" not in flat
 
 
 @pytest.mark.typst

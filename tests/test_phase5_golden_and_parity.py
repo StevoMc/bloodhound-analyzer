@@ -653,6 +653,16 @@ def _pdf_identities(pdf_path: Path) -> list[_Identity]:
     header row then gives the x offset of each column, so a row is sliced
     rather than split on whitespace (a target may legitimately be empty, and
     splitting would silently shift ``domain`` into it).
+
+    **The ``title`` this recovers is the block's REPRESENTATIVE title**, not
+    the finding's own: Appendix A has no per-finding title column, and
+    ``payload["blocks"][n]["title"]`` is the first title recorded in the
+    block (see ``_block_entry``). One query can record two differently-titled
+    findings at the same tier — ``acl_analysis`` records both ``ACL`` and the
+    broad-control title at ``high`` — so a fixture shaped that way would fail
+    this parity gate for a reason that is NOT a reporter disagreement. If that
+    happens, the fixture is what needs fixing, or the appendix needs a title
+    column; it is not evidence that the PDF dropped or mangled a finding.
     """
     text = subprocess.run(
         ["pdftotext", "-layout", str(pdf_path), "-"],
