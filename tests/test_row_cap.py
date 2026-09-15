@@ -24,6 +24,7 @@ from utils.config import MAX_ROW_CAP
 from utils.findings import Finding, QueryError, QuerySummaryRow, ReportContext, ReportSummary
 from utils.neo4j import Neo4jConnection
 from utils.reporters import REPORTERS
+from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
 
 
 class _Query(BaseQuery):
@@ -239,14 +240,15 @@ def test_the_capped_failure_is_rendered_by_every_reporter(tmp_path):
     """Six formats, one fact. A cap that is visible in the terminal and absent
     from ``report.json`` is a cap the CI job cannot see.
 
-    ``report.pdf`` is excluded: it is built by
-    ``utils.reporters.pdf.payload.build_payload``, which reads only
-    ``ReportSummary.findings`` — never ``.errors``/``.meta``/``.complete`` —
-    by design (it is a bounded client deliverable, not a raw dump of run
-    diagnostics), so a row-cap notice cannot reach it in its current form.
-    Whether the client PDF should also surface run-incompleteness is a real,
-    open question for whoever owns that payload's design next; it is not
-    settled by this test.
+    ``report.pdf`` is excluded from the loop below (it writes binary, not
+    text ``read_text`` can decode) but NOT silently: see
+    ``test_the_capped_failure_reaches_no_pdf_reporter_today`` right below,
+    which pins the true current state — the client PDF carries no row-cap
+    disclosure at all — as an explicit, enforced-known gap rather than a
+    bare skip. Fix round 1 left this exclusion as a comment-only ``continue``
+    with no assertion backing it; review flagged that as unenforced. See
+    that test's docstring for why, and for the open design question this
+    doesn't settle.
     """
     report = _capped_report()
     seen: dict[str, bool] = {}
@@ -264,6 +266,29 @@ def test_the_capped_failure_is_rendered_by_every_reporter(tmp_path):
     sarif = tmp_path / "sarif" / "report.sarif"
     doc = json.loads(sarif.read_text(encoding="utf-8"))
     assert doc["runs"][0]["invocations"][0]["executionSuccessful"] is False
+
+
+def test_the_capped_failure_reaches_no_pdf_reporter_today():
+    """Turns the gap ``test_the_capped_failure_is_rendered_by_every_reporter``
+    excludes ``pdf`` for into an ENFORCED-known negative, not a
+    comment-known one. ``utils.reporters.pdf.payload.build_payload`` reads only
+    ``ReportSummary.findings`` — never ``.errors``/``.meta``/``.complete`` —
+    by design (it is a bounded client deliverable, not a raw dump of run
+    diagnostics), so today's true state is that a row-cap notice cannot
+    reach the client PDF in any form: not the word "row-cap", not
+    ``ROW_CAP_FAILURE_KIND``, nowhere in the payload the compiler renders.
+
+    This assertion is the enforcement: a change to ``build_payload`` that
+    starts threading ``.errors``/``.complete`` through — closing the gap —
+    fails THIS test the moment it does, rather than leaving the exclusion
+    above to silently keep passing. Whether the client PDF *should* surface
+    run-incompleteness is a real, open design question for whoever owns
+    that payload next; this test only pins what is true today, not what
+    ought to be true.
+    """
+    payload = build_payload(_capped_report(), caps=DEFAULT_CAPS, client="Acme")
+    assert "row-cap" not in payload
+    assert ROW_CAP_FAILURE_KIND not in payload
 
 
 # ---------------------------------------------------------------------------

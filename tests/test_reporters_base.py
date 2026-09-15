@@ -13,7 +13,9 @@ import dataclasses
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import threading
 from collections.abc import Mapping
@@ -1489,6 +1491,69 @@ _PRINTING_CORPUS = [
     ("astral-cjk-ext-b", "\U00020bb7"),
 ]
 
+_PDFTOTEXT = shutil.which("pdftotext")
+
+
+def _pdf_text(path: Path) -> str:
+    """The text ``pdftotext`` extracts from a compiled PDF's page(s)."""
+    return subprocess.run(
+        ["pdftotext", str(path), "-"], capture_output=True, text=True, check=True
+    ).stdout
+
+
+#: Whether each named corpus sample currently survives ``pdftotext``
+#: extraction from a real compiled ``report.pdf`` byte-for-byte contiguous —
+#: measured directly against a real compile, not assumed. False for seven of
+#: thirteen, for three distinct and unrelated reasons:
+#:
+#: * ``report.typ`` (Task 1's stub template) renders each finding via
+#:   ``repr()`` on the whole dict, and typst's own ``repr()`` spells a
+#:   handful of non-widening code points — U+00A0 NBSP, a standalone U+0301
+#:   combining acute — as a literal ``\\u{XX}`` escape rather than the raw
+#:   character. The code point is not lost, only spelled differently — the
+#:   same shape ``dumps_strict``'s ASCII ``\\u00e4`` escape is (see this
+#:   test's own docstring) — but there is no JSON re-parse step for a
+#:   rendered PDF page to undo it with.
+#: * typst wraps an RTL run in U+202B/U+202C direction-isolate marks when it
+#:   sits inside an LTR paragraph. The Arabic text itself renders completely
+#:   intact — verified by reading it out of the extracted text — the marks
+#:   just break a literal ``"KEEPA" + sample + "KEEPB"`` contiguous match.
+#: * CJK, Hangul, the astral emoji and the astral CJK-Ext-B ideograph
+#:   genuinely lose a character on the page: Libertinus Serif (the only font
+#:   this template uses, with ``ignore_system_fonts=True`` in
+#:   ``utils/reporters/pdf/engine.py``) has no glyph for them and typst drops
+#:   the character rather than substituting a fallback. This is real,
+#:   current data loss in the client-facing PDF and an open defect — closing
+#:   it is a font/template question outside this test's job.
+#:
+#: This is an ENFORCED-known gap, not a silently-missing one: True means the
+#: assertion below is real regression protection for that sample; False
+#: means it asserts the defect is STILL PRESENT, so a font/template change
+#: that fixes one of these samples fails this test until the entry (and the
+#: bullet above) is updated, rather than going unnoticed.
+_PDF_SURVIVES_CONTIGUOUS_BY_NAME: dict[str, bool] = {
+    "nbsp-just-past-the-class": False,
+    "latin1-supplement": True,
+    "latin1-eszett": True,
+    "latin1-romance": True,
+    "latin-extended-a": True,
+    "greek": True,
+    "cyrillic": True,
+    "cjk": False,
+    "hangul": False,
+    "rtl-arabic": False,
+    "combining-mark": False,
+    "emoji-astral": False,
+    "astral-cjk-ext-b": False,
+}
+assert set(_PDF_SURVIVES_CONTIGUOUS_BY_NAME) == {name for name, _ in _PRINTING_CORPUS}
+#: Re-keyed by sample string (not name) so the parametrized test below can
+#: look an entry up from ``sample`` alone, without threading a second
+#: parameter through every existing call site.
+_PDF_SURVIVES_CONTIGUOUS: dict[str, bool] = {
+    sample: _PDF_SURVIVES_CONTIGUOUS_BY_NAME[name] for name, sample in _PRINTING_CORPUS
+}
+
 
 @pytest.mark.parametrize(
     "sample", [s for _, s in _PRINTING_CORPUS], ids=[i for i, _ in _PRINTING_CORPUS]
@@ -1510,14 +1575,20 @@ def test_no_reporter_deletes_a_printing_character_from_any_artifact(tmp_path: Pa
     have passed a report whose visible table said ``Domnen-Admins``.
 
     ``report.pdf`` is written by the loop below (so a crash in the reporter
-    itself would still fail this test) but excluded from the file sweep: it
-    is compiled binary, not valid UTF-8, and typst stream-compresses page
-    content by default, so even a marker string present in the JSON payload
-    handed to the compiler is not a substring of the resulting bytes —
-    measured directly against a real compile. Reading PDF text back out
-    needs a text-extraction tool (``pdftotext``), which is the live,
-    ``@pytest.mark.typst``-gated check this project uses elsewhere, not a
-    raw-bytes ``in`` search.
+    itself would still fail this test) but excluded from the raw-bytes file
+    sweep: it is compiled binary, not valid UTF-8, and typst stream-
+    compresses page content by default, so even a marker string present in
+    the JSON payload handed to the compiler is not a substring of the
+    resulting bytes — measured directly against a real compile.
+
+    It gets its own check below instead, via ``pdftotext`` (guarded on the
+    binary's presence so this test degrades to a skip, not an error, when it
+    is absent) — fix round 1 claimed this project already had a
+    ``pdftotext``-gated check elsewhere; it did not, and that claim is
+    corrected here rather than repeated. Unlike the six raw-bytes formats
+    above, PDF is not currently asserted to preserve every sample: see
+    ``_PDF_SURVIVES_CONTIGUOUS_BY_NAME`` for which samples do today and
+    why the other seven don't.
     """
     finding = Finding(
         query="q",
@@ -1553,6 +1624,20 @@ def test_no_reporter_deletes_a_printing_character_from_any_artifact(tmp_path: Pa
             [hex(ord(c)) for c in sample],
         )
     assert len(checked) >= 5, checked
+
+    if _PDFTOTEXT is None:
+        pytest.skip("pdftotext not installed")
+    pdf_paths = list(tmp_path.rglob("*.pdf"))
+    assert len(pdf_paths) == 1, pdf_paths
+    pdf_text = _pdf_text(pdf_paths[0])
+    pdf_intact = pdf_text.count(f"KEEPA{sample}KEEPB")
+    pdf_survives = pdf_intact == pdf_text.count("KEEPA")
+    assert pdf_survives == _PDF_SURVIVES_CONTIGUOUS[sample], (
+        "report.pdf",
+        f"{pdf_intact} of {pdf_text.count('KEEPA')} copies survived pdftotext extraction",
+        [hex(ord(c)) for c in sample],
+        "flip the matching _PDF_SURVIVES_CONTIGUOUS_BY_NAME entry if this changed on purpose",
+    )
 
 
 def test_dumps_strict_refuses_only_what_utf8_cannot_hold():
