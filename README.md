@@ -86,7 +86,7 @@ Key flags:
 - `-H/--heavy`          Enable expensive queries (ACL graphs, etc.)
 - `--limit N` / `--no-limit`   Per-section row cap (default 50)
 - `--report {txt,csv,md,json,html,sarif,pdf,all}` (repeatable) Write report files; `all` expands to the six non-`pdf` formats (`pdf` requires `--client` and is never auto-included — request it explicitly with `-r pdf`). Requesting `pdf` always implies `csv`+`json`, in whatever order they end up written: its reconciliation ledger cites `findings.csv` as the complete evidence set and cross-references `report.json`, so `-r pdf` alone still writes all three, and `pdf` itself is always the last file written so the other two already exist by the time its ledger is generated. `pdf` is the one format that needs the optional `pdf` extra: requesting it on an install without `typst` is refused at start-up, naming the extra, exit `1` — before anything connects
-- `--client NAME`       The client name shown on the client PDF. **Required whenever `pdf` is requested** (`-r pdf`, alone or repeated alongside other `-r` values — never through a bare `-r all`/`-oA`, which never auto-include `pdf`); a run that never asks for `pdf` may leave it unset. `-r pdf` without `--client` is a usage error (exit `64`), not a PDF with a blank cover page
+- `--client NAME`       The client name shown on the client PDF. **Required whenever `pdf` is requested** (`-r pdf`, alone or repeated alongside other `-r` values — never through a bare `-r all`/`-oA`, which never auto-include `pdf`); a run that never asks for `pdf` may leave it unset. `-r pdf` without `--client` is a usage error (exit `64`), not a PDF with a blank cover page. It follows that **`pdf` cannot be requested from a config file**: `report = ["pdf"]` there is honoured (and still implies `csv`+`json`), but a config file may not supply `--client` — document identity and marking are per-run by design, so a committed `.bhqc.toml` cannot carry one engagement's client name into the next — so every run under such a config exits `64` until `--client` is given on the command line
 - `--classification LABEL` A classification marking (e.g. `CONFIDENTIAL`) for the client PDF's cover page. **Never defaults**: an unmarked document is the caller's choice, not a default this tool stamps on for you
 - `--doc-status STATUS` A document status (e.g. `DRAFT`) for the client PDF's cover page. Unset unless given, same as `--classification`
 - `--assessor NAME`     The assessor's name for the client PDF's cover page. Unset unless given, same as `--classification`
@@ -262,7 +262,7 @@ from that run.
 That makes a capped run a **partial** run. bhqc asks for `N + 1` rows, drops the
 extra, and records a `capped` failure — its own failure kind, never the display
 cap's `truncated` — which makes `complete: false` and the process exit `3`, with
-the reason named in the terminal and in all six report formats (SARIF carries it
+the reason named in the terminal and in every report format (SARIF carries it
 as `invocations[0].executionSuccessful: false` plus a
 `toolExecutionNotifications` entry). Use it to bound memory on a very large
 collection, not to make a scan finish faster with a clean exit code.

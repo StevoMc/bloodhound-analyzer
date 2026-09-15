@@ -95,7 +95,22 @@ def _fit_appendix_budget(
     while page_counts(payload)[1] > max_pages:
         shrunk = _shrink(caps)
         if shrunk == caps:
-            break  # every tier already at the floor of 1 — nothing left to cut
+            # Every tier already at the floor of 1 and the appendix is STILL
+            # over budget. It ships anyway — the alternative is dropping a
+            # finding type, which this appendix never does — but it says so:
+            # one more payload, with ``budget_met=False``, so the opener
+            # states the overshoot instead of leaving a reader to infer from
+            # a stated reduction that the budget was met. Costs one extra
+            # compile, only on the run that overshoots.
+            payload = build_payload(
+                report,
+                caps=caps,
+                client=client,
+                meta=meta,
+                requested_caps=requested,
+                budget_met=False,
+            )
+            return compile_pdf(payload)
         caps = shrunk
         payload = build_payload(
             report, caps=caps, client=client, meta=meta, requested_caps=requested

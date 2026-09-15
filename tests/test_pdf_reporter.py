@@ -215,6 +215,42 @@ def test_a_tight_budget_shrinks_caps_down_to_the_floor_of_one(
     paths = PdfReporter().write(_many_blocks_summary(40, 20), ctx)
     assert captured["caps"] == {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
     assert paths[0].exists()
+    # ...and it SAYS it could not fit, rather than leaving a reader to infer
+    # from a stated reduction that the budget was met.
+    assert captured["budget_met"] is False
+
+
+@pytest.mark.typst
+def test_an_appendix_that_could_not_fit_its_budget_says_so_on_the_opener(
+    tmp_path: Path,
+) -> None:
+    """The overshoot, read off the rendered page — and its complement, so the
+    sentence cannot simply be always-on.
+
+    Live at ``--pdf-appendix-pages 2``: the caps halved to 1:1:1:1:1, the
+    printed sample fell from 111 of 408 to 30, and Appendix A still came out
+    at 5 pages — 150% over budget, with the opener stating the reduction and
+    nothing else. Documented behaviour, no false statement, and still a
+    reader's reasonable inference left wrong.
+    """
+    if not (_PDFTOTEXT and engine.typst_is_installed()):
+        pytest.skip("pdftotext not installed")
+    sentence = "This appendix is still longer than the page budget it was given."
+    summary = _many_blocks_summary(40, 20)
+
+    over = tmp_path / "over"
+    over.mkdir()
+    PdfReporter().write(
+        summary, ReportContext(out_dir=over, pdf_client="Acme", pdf_appendix_pages=1)
+    )
+    assert sentence in _flat_text(over / "report.pdf")
+
+    fits = tmp_path / "fits"
+    fits.mkdir()
+    PdfReporter().write(
+        summary, ReportContext(out_dir=fits, pdf_client="Acme", pdf_appendix_pages=500)
+    )
+    assert sentence not in _flat_text(fits / "report.pdf")
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +301,13 @@ def test_the_budget_is_spent_on_the_appendix_and_not_on_the_front_matter(
 _ARTEFACT_NAME = re.compile(r"\b[\w-]+\.(?:csv|json|txt|md|html|sarif|pdf)\b")
 
 _PDFTOTEXT = shutil.which("pdftotext")
+
+
+def _flat_text(pdf: Path) -> str:
+    out = subprocess.run(
+        ["pdftotext", str(pdf), "-"], capture_output=True, text=True, check=True
+    ).stdout
+    return " ".join(out.split())
 
 
 def _named_files(pdf: Path) -> set[str]:

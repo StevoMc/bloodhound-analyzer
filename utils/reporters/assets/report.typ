@@ -27,6 +27,7 @@
 #let LEDGER = DATA.at("ledger", default: (:))
 #let CAPS = DATA.at("caps", default: (:))
 #let CAPS_REQUESTED = DATA.at("caps_requested", default: CAPS)
+#let BUDGET_MET = DATA.at("caps_budget_met", default: true) == true
 #let BLOCKS = DATA.at("blocks", default: ())
 #let FINDINGS = DATA.at("findings", default: ())
 #let RUN_DATE = DATA.at("run_date", default: "")
@@ -710,6 +711,20 @@ enumeration is a sample.
     were requested, and the page budget for this appendix required a smaller
     sample. The reduction is uniform across every check of the same severity
     --- no single check was cut further than another to make room.
+  ]
+
+  // The reduction sentence alone leaves a reader to infer that the budget was
+  // then met. Measured at --pdf-appendix-pages 2: the caps fell to the floor,
+  // the printed sample fell from 111 of 408 to 30, and this appendix still ran
+  // to 5 pages. Stated on its own condition rather than inside the reduction
+  // branch: the floor can also be where the operator ASKED to be, and then
+  // there is no reduction to hang it on.
+  #if not BUDGET_MET [
+    #v(2pt)
+    This appendix is still *longer than the page budget* it was given. Every
+    bound above is already at its floor of one instance per check, and the
+    only way to shorten it further would be to drop a finding *type* --- which
+    this appendix never does.
   ]
 ]
 
