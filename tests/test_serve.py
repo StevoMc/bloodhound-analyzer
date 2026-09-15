@@ -33,7 +33,9 @@ import pytest
 
 from tests.test_export import _FORBIDDEN, _closure, _dynamic_import_hits, _module_file
 from utils import serve
+from utils.findings import Finding, QuerySummaryRow, ReportContext, ReportSummary, RunMeta
 from utils.redaction import _BHQC_LOGGERS, register_secret, unregister_secret
+from utils.reporters import REPORTERS
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -583,6 +585,39 @@ def test_content_type_comes_from_the_fixed_table(live, name, content_type):
     response = live.get(f"/{name}?t={live.token}")
 
     assert f"Content-Type: {content_type}\r\n".encode() in head(response)
+
+
+def test_content_types_cover_every_registered_reporters_suffixes(tmp_path):
+    """The table, pinned against what ``REPORTERS`` actually writes rather
+    than hand-verified once. ``.pdf`` was exactly the omission this closes:
+    ``PdfReporter`` registered with no matching entry here, so ``--serve``
+    would silently never serve ``report.pdf``. That failed CLOSED (see the
+    module docstring: "a suffix absent from this table is not served at
+    all"), which is safe, but gave a developer nothing to notice it by.
+
+    Mutation target: the next reporter that writes a new suffix with no
+    ``_CONTENT_TYPES`` entry to match fails HERE, the day it registers,
+    rather than the day an operator's browser gets a 404 for a file they can
+    see sitting on disk.
+    """
+    summary = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(QuerySummaryRow("q", "critical", 1, critical=1),),
+        findings=(
+            Finding(query="q", severity="critical", title="t", source="s", target="d", domain="D"),
+        ),
+        meta=RunMeta(tool_version="1.0.0"),
+    )
+    suffixes: set[str] = set()
+    for name, reporter in REPORTERS.items():
+        out = tmp_path / name
+        out.mkdir()
+        written = reporter().write(summary, ReportContext(out_dir=out, transcript=None))
+        suffixes.update(p.suffix for p in written)
+
+    assert suffixes, "no reporter wrote anything; this pin would pass vacuously"
+    assert suffixes == set(serve._CONTENT_TYPES)
 
 
 # ---------------------------------------------------------------------------
