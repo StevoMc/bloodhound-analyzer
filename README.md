@@ -87,6 +87,7 @@ Key flags:
 - `--assessor NAME`     The assessor's name for the client PDF's cover page. Unset unless given, same as `--classification`
 - `--pdf-paper {letter,a4}` Paper size for the client PDF. Unset unless given
 - `--pdf-appendix-n C:H:M:L:I` Max findings printed per `(query, severity)` block in the client PDF, as `critical:high:medium:low:info` (default `10:10:5:3:3`); each value must be `1..100` — `0` and `all` are refused, exit `64`
+- `--pdf-appendix-pages N` Page budget for the client PDF's findings appendix (default `14`, `1..500`). A second, independent guard on top of `--pdf-appendix-n`: if the compiled appendix would exceed it, the caps are shrunk uniformly across all types of the same severity tier — never per-type — until it fits, or until every tier is down to 1 finding
 - `--output-dir DIR`    Where to write reports (default `./bh-report-<UTC>`)
 - `-f/--force`          Allow `--output-dir` to point at a non-empty directory
 - `-oA/--output-all BASENAME` Write **all six** formats under one basename (`BASENAME.txt`, `BASENAME-summary.csv`, …). Mutually exclusive with a typed `-r`/`-o`

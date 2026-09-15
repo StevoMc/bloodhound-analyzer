@@ -49,9 +49,10 @@ further rules bound what a file can reach:
   shape ``--classification``'s own contract refuses at the flag: a committed
   file stamping every future report ``CONFIDENTIAL``, or naming a client on a
   run against a different one's database, is a legal/attribution claim nobody
-  made for *this* run. ``pdf_paper`` and ``pdf_appendix_n`` are not identity —
-  they are cosmetic/volume knobs on the same PDF, same category as ``color``/
-  ``min_severity`` above, and stay settable.
+  made for *this* run. ``pdf_paper``, ``pdf_appendix_n`` and
+  ``pdf_appendix_pages`` are not identity — they are cosmetic/volume knobs on
+  the same PDF, same category as ``color``/``min_severity`` above, and stay
+  settable.
 
 What remains cannot weaken the gate: ``fail_on``'s built-in default is
 ``never``, the weakest value there is, so a config can only ever make the gate
@@ -115,6 +116,13 @@ MAX_ROW_CAP = 1_000_000_000
 #: import only works in this direction because ``cli`` imports ``queries``,
 #: and ``queries`` cannot import back through ``cli``.
 PDF_PAPER_CHOICES: tuple[str, ...] = ("letter", "a4")
+
+#: Upper bound on ``--pdf-appendix-pages`` / ``pdf_appendix_pages``, imported
+#: by ``cli`` the same direction ``MAX_ROW_CAP`` already is. Not a measured
+#: ceiling — just large enough that nobody sane wants a bigger page budget,
+#: the same "keeps a fat-fingered value from being silently unusable" role
+#: ``MAX_ROW_CAP`` plays for ``--row-cap``.
+PDF_APPENDIX_PAGES_MAX = 500
 
 #: Formats ``pdf`` implies. The client PDF's reconciliation ledger cites
 #: ``findings.csv`` as the complete evidence set and cross-references
@@ -195,6 +203,9 @@ _ALLOWED: Mapping[str, _Key] = {
     # second copy of that validator.
     "pdf_paper": _Key(str, choices=PDF_PAPER_CHOICES),
     "pdf_appendix_n": _Key(str),
+    # A plain bounded int, unlike ``pdf_appendix_n``'s colon-separated shape,
+    # so it is validated directly here, the same way ``row_cap`` is.
+    "pdf_appendix_pages": _Key(int, positive=True, maximum=PDF_APPENDIX_PAGES_MAX),
 }
 
 # Keys that exist as flags but are deliberately unreachable from a file, each

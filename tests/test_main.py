@@ -1924,6 +1924,61 @@ def test_write_reports_threads_the_cli_pdf_flags_into_the_payload(tmp_path, monk
     assert captured["caps"] == {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
 
 
+def _many_blocks_report() -> ReportSummary:
+    """20 ``critical`` blocks of 20 findings each — measured 34 physical
+    pages at the default appendix caps, comfortably over any small
+    ``--pdf-appendix-pages`` budget."""
+    findings_list = tuple(
+        findings.Finding(
+            query=f"q{i}",
+            severity="critical",
+            title=f"finding title {i}-{j}",
+            source=f"SRC{i}-{j}@CORP.LOCAL",
+            target=f"TGT{i}-{j}@CORP.LOCAL",
+            detail="representative detail text, padded to a realistic length",
+        )
+        for i in range(20)
+        for j in range(20)
+    )
+    rows = tuple((f"q{i}", "critical", 20) for i in range(20))
+    return ReportSummary.from_counts(rows, findings_list)
+
+
+def test_write_reports_threads_pdf_appendix_pages_into_the_budget_guard(tmp_path, monkeypatch):
+    """``main._write_reports`` must pass ``args.pdf_appendix_pages`` through
+    to ``ReportWriter.write_all`` -> ``ReportContext`` -> ``PdfReporter``.
+    Observed the same way ``pdf_appendix_n`` reaching ``build_payload`` is
+    observed elsewhere: a tight budget forces the caps ``build_payload`` was
+    last called with to be smaller than the ones the CLI passed in."""
+    captured = _spy_on_build_payload(monkeypatch)
+    caps = {"critical": 10, "high": 10, "medium": 5, "low": 3, "info": 3}
+    args = _report_args(
+        tmp_path,
+        client="Acme Corp",
+        classification=None,
+        doc_status=None,
+        assessor=None,
+        pdf_paper=None,
+        pdf_appendix_n=caps,
+        pdf_appendix_pages=1,
+    )
+    main._write_reports(["pdf"], _many_blocks_report(), None, main._resolve_report_dir(args), args)
+    assert captured["caps"] != caps
+    assert captured["caps"] == {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
+
+
+def test_write_reports_pdf_appendix_pages_defaults_when_the_cli_never_set_it(tmp_path, monkeypatch):
+    """Mirrors ``test_write_reports_pdf_defaults_when_the_cli_never_set_any_pdf_flag``:
+    a hand-built ``Namespace`` without ``pdf_appendix_pages`` at all must
+    still render, using the default 14-page budget."""
+    from utils.reporters.pdf.payload import DEFAULT_CAPS
+
+    captured = _spy_on_build_payload(monkeypatch)
+    args = _report_args(tmp_path)
+    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args)
+    assert captured["caps"] == DEFAULT_CAPS
+
+
 # ---------------------------------------------------------------------------
 # Task 7: -r pdf implies csv+json, pdf writes last, and a failed compile is
 # exit 1 — outranking --fail-on.

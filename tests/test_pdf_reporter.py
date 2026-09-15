@@ -12,11 +12,14 @@ wiring; ``cli.py``'s flag parsing is pinned in ``tests/test_cli.py`` and
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
-from utils.findings import ReportContext, ReportSummary
+from utils.findings import Finding, ReportContext, ReportSummary
 from utils.reporters import pdf as pdf_module
 from utils.reporters.pdf import PdfReporter
 from utils.reporters.pdf.payload import DEFAULT_CAPS
@@ -26,6 +29,42 @@ from utils.reporters.writer import ReportWriter
 
 def _empty_summary() -> ReportSummary:
     return ReportSummary.from_counts([], [])
+
+
+#: Guarded exactly like ``tests/test_credential_boundary.py``'s own
+#: ``_PDFTOTEXT`` — an external OS binary, never assumed present.
+_PDFINFO = shutil.which("pdfinfo")
+
+
+def _pdf_pages(path: Path) -> int:
+    out = subprocess.run(["pdfinfo", str(path)], capture_output=True, text=True, check=True).stdout
+    for line in out.splitlines():
+        if line.startswith("Pages:"):
+            return int(line.split(":", 1)[1].strip())
+    raise AssertionError(f"pdfinfo output had no Pages: line: {out!r}")
+
+
+def _many_blocks_summary(
+    n_queries: int, per_query: int, severity: str = "critical"
+) -> ReportSummary:
+    """``n_queries`` distinct ``(query, severity)`` blocks, ``per_query``
+    findings each — enough diversity for :data:`DEFAULT_CAPS` to still print
+    a lot (caps bound *instances per block*, not the number of blocks)."""
+    findings = [
+        Finding(
+            query=f"q{i}",
+            severity=severity,
+            title=f"finding title {i}-{j}",
+            source=f"SRC{i}-{j}@CORP.LOCAL",
+            target=f"TGT{i}-{j}@CORP.LOCAL",
+            detail="representative detail text, padded to a realistic length",
+        )
+        for i in range(n_queries)
+        for j in range(per_query)
+    ]
+    counts = Counter(f.query for f in findings)
+    rows = [(query, severity, n) for query, n in counts.items()]
+    return ReportSummary.from_counts(rows, findings)
 
 
 def _spy_on_build_payload(monkeypatch: pytest.MonkeyPatch) -> dict:
@@ -108,3 +147,58 @@ def test_report_writer_defaults_the_pdf_kwargs_when_the_caller_gives_none(
     assert captured["client"] == ""
     assert captured["meta"] is None
     assert captured["caps"] == DEFAULT_CAPS
+
+
+# ---------------------------------------------------------------------------
+# Task 8: the Appendix A page budget (``ReportContext.pdf_appendix_pages``)
+# ---------------------------------------------------------------------------
+
+
+def test_the_budget_does_not_engage_when_the_appendix_is_already_under_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3 blocks of 5 findings each never approach :data:`DEFAULT_CAPS` (10
+    per block) — measured 3 physical pages, well under the 14-page default.
+    ``build_payload`` must be called exactly once, with the caps untouched."""
+    captured = _spy_on_build_payload(monkeypatch)
+    ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme")
+    paths = PdfReporter().write(_many_blocks_summary(3, 5), ctx)
+    assert captured["caps"] == DEFAULT_CAPS
+    if _PDFINFO:
+        assert _pdf_pages(paths[0]) <= 14
+
+
+def test_the_budget_engages_and_shrinks_caps_uniformly_when_the_appendix_is_over_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """20 ``critical`` blocks of 20 findings each measures 34 physical pages
+    at :data:`DEFAULT_CAPS` (critical cap 10) — over the 14-page default —
+    and 7 pages once critical's cap has been halved twice (10 -> 5 -> 2).
+    Every tier halves on its OWN starting value each step ("uniformly across
+    all types of the same tier" — a tier's one N already governs every type
+    in it, by construction of ``caps: Mapping[str, int]``); the fixture is
+    all-critical, so only that tier's trajectory drives the page count, but
+    every tier's cap is checked to confirm none of them grew or was skipped.
+    The file actually written must fit the budget for real, not just by the
+    query's own arithmetic."""
+    captured = _spy_on_build_payload(monkeypatch)
+    ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme")
+    paths = PdfReporter().write(_many_blocks_summary(20, 20), ctx)
+    assert captured["caps"] == {"critical": 2, "high": 2, "medium": 1, "low": 1, "info": 1}
+    for tier, n in captured["caps"].items():
+        assert n < DEFAULT_CAPS[tier]
+    if _PDFINFO:
+        assert _pdf_pages(paths[0]) <= 14
+
+
+def test_a_tight_budget_shrinks_caps_down_to_the_floor_of_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When even the floor cannot fit the budget, the control still stops —
+    it never loops forever, and it still ships the smallest document it
+    could produce rather than nothing."""
+    captured = _spy_on_build_payload(monkeypatch)
+    ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme", pdf_appendix_pages=1)
+    paths = PdfReporter().write(_many_blocks_summary(20, 20), ctx)
+    assert captured["caps"] == {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
+    assert paths[0].exists()

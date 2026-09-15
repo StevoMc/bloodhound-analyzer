@@ -420,6 +420,7 @@ def _write_reports(
         pdf_client=getattr(args, "client", None) or "",
         pdf_doc_meta=_pdf_doc_meta(args),
         pdf_appendix_caps=getattr(args, "pdf_appendix_n", None),
+        pdf_appendix_pages=getattr(args, "pdf_appendix_pages", None),
     )
     logger.info("Wrote %d report file(s) to %s", len(written), out_dir)
     for p in written:

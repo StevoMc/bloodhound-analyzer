@@ -139,6 +139,7 @@ class ReportWriter:
         pdf_client: str = "",
         pdf_doc_meta: Mapping[str, str] | None = None,
         pdf_appendix_caps: Mapping[str, int] | None = None,
+        pdf_appendix_pages: int | None = None,
     ) -> list[Path]:
         """Run each configured reporter and return all written paths.
 
@@ -147,9 +148,9 @@ class ReportWriter:
         downstream tooling can read run metadata without parsing the
         full ``report.json``.
 
-        ``pdf_client``/``pdf_doc_meta``/``pdf_appendix_caps`` (Task 6) reach
-        ``PdfReporter`` alone, through :class:`ReportContext`; every other
-        reporter ignores them.
+        ``pdf_client``/``pdf_doc_meta``/``pdf_appendix_caps`` (Task 6) and
+        ``pdf_appendix_pages`` (Task 8) reach ``PdfReporter`` alone, through
+        :class:`ReportContext`; every other reporter ignores them.
         """
         ctx = ReportContext(
             out_dir=out_dir,
@@ -158,6 +159,7 @@ class ReportWriter:
             pdf_client=pdf_client,
             pdf_doc_meta=pdf_doc_meta,
             pdf_appendix_caps=pdf_appendix_caps,
+            pdf_appendix_pages=pdf_appendix_pages,
         )
         written: list[Path] = []
         for fmt in self._formats:

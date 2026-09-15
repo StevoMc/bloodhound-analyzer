@@ -10,6 +10,8 @@ import ast
 import hashlib
 import inspect
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -186,4 +188,203 @@ def test_the_compilers_source_argument_is_exactly_template_bytes() -> None:
     assert not source_arg.args and not source_arg.keywords, (
         "template_bytes() must be called with no arguments — any argument "
         "here would be a channel for dynamic content"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Task 8: the page-budget guard's counting mechanism (``engine.page_count``),
+# and the two guards it owns.
+# ---------------------------------------------------------------------------
+
+
+def _empty_payload() -> str:
+    return json.dumps({"findings": [], "meta": {}})
+
+
+def _n_findings_payload(n: int) -> str:
+    findings = [
+        {
+            "severity": "critical",
+            "query": f"q{i % 30}",
+            "title": "t" * 20,
+            "source": "s" * 30,
+            "target": "t" * 30,
+            "domain": "CORP",
+            "detail": "d" * 50,
+        }
+        for i in range(n)
+    ]
+    return json.dumps({"findings": findings, "meta": {}})
+
+
+@pytest.mark.typst
+def test_page_count_matches_pdfinfo_on_the_real_template(tmp_path: Path) -> None:
+    """Ground truth for :func:`engine.page_count`: what ``pdfinfo`` says
+    about the SAME compiled document, on the actual production template —
+    not a synthetic fixture. Guarded: ``pdfinfo`` is an external OS binary,
+    never assumed present.
+    """
+    pdfinfo = shutil.which("pdfinfo")
+    if not pdfinfo:
+        pytest.skip("pdfinfo not installed")
+    for n in (0, 10, 100):
+        payload = _n_findings_payload(n)
+        pdf_path = tmp_path / f"report-{n}.pdf"
+        pdf_path.write_bytes(engine.compile_pdf(payload))
+        out = subprocess.run(
+            [pdfinfo, str(pdf_path)], capture_output=True, text=True, check=True
+        ).stdout
+        (pages_line,) = (line for line in out.splitlines() if line.startswith("Pages:"))
+        pdfinfo_pages = int(pages_line.split(":", 1)[1].strip())
+        assert engine.page_count(payload) == pdfinfo_pages, n
+
+
+# A minimal fixture reproducing the exact off-by-one the brief measured: a
+# cover page, then a ``counter(page).update(1)`` reset (Task 9's eventual
+# design), then more content. ``counter(page).final()`` reports the LOGICAL
+# counter — 3, here — while the document is physically 4 pages; querying
+# ``here().page()`` instead (what ``report.typ`` actually uses) reads the
+# PHYSICAL page number, immune to the reset.
+_RESET_FIXTURE = b"""\
+#set page(margin: 1cm)
+= Cover
+#pagebreak()
+#counter(page).update(1)
+Page A
+#pagebreak()
+Page B
+#pagebreak()
+Page C
+#context [#metadata(counter(page).final().first()) <naive>]
+#context [#metadata(here().page()) <physical>]
+"""
+
+
+@pytest.mark.typst
+def test_here_page_survives_a_counter_reset_where_the_logical_counter_does_not(
+    tmp_path: Path,
+) -> None:
+    """Pins the relationship against ``pdfinfo`` — including the off-by-one
+    — on a fixture with a real counter reset, and proves the pin is not
+    vacuous: the NAIVE query (``counter(page).final()``, the expression the
+    brief warns against) disagrees with ``pdfinfo`` on this exact fixture,
+    while the marker ``report.typ`` actually uses (``here().page()``) agrees.
+
+    This is the "mutate the counter reset and confirm the pin goes red"
+    proof: rather than mutate ``report.typ`` (Task 9's cover page/reset does
+    not exist there yet — out of this task's scope), this fixture PLANTS the
+    reset and compares both expressions against the same compiled PDF, so a
+    reviewer can see directly that the naive form is the one that breaks.
+    """
+    pdfinfo = shutil.which("pdfinfo")
+    if not pdfinfo:
+        pytest.skip("pdfinfo not installed")
+    pdf_path = tmp_path / "reset.pdf"
+    pdf_path.write_bytes(
+        typst.compile(_RESET_FIXTURE, output=None, ignore_system_fonts=True, format="pdf")
+    )
+    out = subprocess.run(
+        [pdfinfo, str(pdf_path)], capture_output=True, text=True, check=True
+    ).stdout
+    (pages_line,) = (line for line in out.splitlines() if line.startswith("Pages:"))
+    pdfinfo_pages = int(pages_line.split(":", 1)[1].strip())
+    assert pdfinfo_pages == 4
+
+    naive = json.loads(typst.query(_RESET_FIXTURE, "<naive>", ignore_system_fonts=True))[0]["value"]
+    physical = json.loads(typst.query(_RESET_FIXTURE, "<physical>", ignore_system_fonts=True))[0][
+        "value"
+    ]
+
+    assert naive == 3, "the logical counter after the reset — not what pdfinfo says"
+    assert naive != pdfinfo_pages, "the bug this fixture exists to reproduce"
+    assert physical == pdfinfo_pages, "here().page() — what report.typ's own marker uses"
+
+
+def test_the_query_call_sites_source_argument_is_exactly_template_bytes() -> None:
+    """Guard 1: Task 2's AST whitelist (above) covers ``typst.compile`` only,
+    for a ``typst.query`` call site that did not exist yet. This mirrors it
+    for :func:`engine.page_count`, so ``typst.query``'s template argument is
+    also provably exactly the no-argument call ``template_bytes()``.
+    """
+    source = inspect.getsource(engine.page_count)
+    tree = ast.parse(source)
+
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "query"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "typst"
+    ]
+    assert len(calls) == 1, "expected exactly one typst.query(...) call"
+    call = calls[0]
+    assert call.args, "typst.query must receive its template positionally"
+    template_arg = call.args[0]
+
+    assert isinstance(template_arg, ast.Call), (
+        f"typst.query's template argument must be a bare call to "
+        f"template_bytes(), got {type(template_arg).__name__}"
+    )
+    assert isinstance(template_arg.func, ast.Name) and template_arg.func.id == "template_bytes", (
+        "typst.query's template argument must be exactly template_bytes(), "
+        "not a call to anything else"
+    )
+    assert not template_arg.args and not template_arg.keywords, (
+        "template_bytes() must be called with no arguments — any argument "
+        "here would be a channel for dynamic content"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Guard 2: "engine.py is the only module that touches typst" was, until now,
+# asserted by two docstrings and checked by nothing. Task 7 already leaned on
+# it (re-exporting TypstError rather than adding a second ``import typst``).
+# ---------------------------------------------------------------------------
+
+#: The shipped modules (``pyproject.toml``'s wheel manifest: ``packages =
+#: ["queries", "utils"]``, ``only-include`` adds the four top-level files).
+#: Test files are deliberately excluded — ``tests/test_pdf_engine.py`` itself
+#: imports ``typst`` directly, legitimately, to assert facts about the
+#: package (``typst.TypstError``, ``typst.query``/``typst.compile`` on a
+#: hand-built fixture).
+_SHIPPED_TOP_LEVEL: tuple[str, ...] = ("api.py", "cli.py", "core.py", "main.py")
+_SHIPPED_PACKAGES: tuple[str, ...] = ("queries", "utils")
+_ALLOWED_TYPST_IMPORTER = "utils/reporters/pdf/engine.py"
+
+
+def _imports_typst(path: Path) -> bool:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(
+                alias.name == "typst" or alias.name.startswith("typst.") for alias in node.names
+            ):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "typst" or (node.module or "").startswith("typst."):
+                return True
+    return False
+
+
+def test_no_module_outside_engine_imports_typst() -> None:
+    """The invariant two docstrings assert (this module's own, and
+    ``utils/reporters/pdf/__init__.py``'s) and nothing checked — the exact
+    shape this project keeps getting burned by. Swept as an AST, not a grep,
+    so ``import typst`` in a comment or a string is not a false positive.
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates = [repo_root / name for name in _SHIPPED_TOP_LEVEL]
+    for pkg in _SHIPPED_PACKAGES:
+        candidates.extend(sorted((repo_root / pkg).rglob("*.py")))
+
+    offenders = [
+        str(path.relative_to(repo_root))
+        for path in candidates
+        if path.relative_to(repo_root).as_posix() != _ALLOWED_TYPST_IMPORTER
+        and _imports_typst(path)
+    ]
+    assert not offenders, (
+        f"only {_ALLOWED_TYPST_IMPORTER} may import typst; also found in: {offenders}"
     )
