@@ -883,6 +883,28 @@ def test_pdf_appendix_pages_default(monkeypatch):
     assert args.pdf_appendix_pages == 14
 
 
+def test_the_pdf_defaults_this_module_duplicates_still_match_the_payloads():
+    """Both constants carry a comment promising they "match"
+    ``utils.reporters.pdf.payload``'s, and nothing checked either — the same
+    "an invariant two docstrings assert and nothing enforces" shape this
+    branch went out of its way to test-enforce for the ``typst`` import.
+
+    Duplicated rather than imported on purpose: ``cli.py`` states its own
+    ``--help`` defaults without importing a reporter. That is a fine reason to
+    duplicate and no reason at all to leave the equality unchecked — a
+    re-tuned ``DEFAULT_CAPS`` would otherwise leave ``--help`` and the
+    rendered appendix disagreeing, silently.
+    """
+    from utils.reporters.pdf.payload import DEFAULT_APPENDIX_PAGES, DEFAULT_CAPS
+
+    assert cli._DEFAULT_PDF_APPENDIX_PAGES == DEFAULT_APPENDIX_PAGES
+    assert cli._pdf_appendix_caps(cli._DEFAULT_PDF_APPENDIX_N) == DEFAULT_CAPS
+    # Through the flag's own parser, so the string in --help is the one an
+    # operator typing nothing actually gets — and the tier ORDER the string
+    # encodes is part of what is being pinned.
+    assert tuple(cli._PDF_APPENDIX_TIERS) == tuple(DEFAULT_CAPS)
+
+
 def test_pdf_appendix_pages_round_trips(monkeypatch):
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["--pdf-appendix-pages", "30"])

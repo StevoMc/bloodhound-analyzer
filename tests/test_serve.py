@@ -16,6 +16,7 @@ no HTTP client will build for you.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import html
 import io
 import logging
@@ -33,7 +34,7 @@ import pytest
 
 from tests.test_export import _FORBIDDEN, _closure, _dynamic_import_hits, _module_file
 from utils import serve
-from utils.findings import Finding, QuerySummaryRow, ReportContext, ReportSummary, RunMeta
+from utils.findings import Finding, ReportContext, ReportSummary, RunMeta
 from utils.redaction import _BHQC_LOGGERS, register_secret, unregister_secret
 from utils.reporters import REPORTERS
 
@@ -600,12 +601,20 @@ def test_content_types_cover_every_registered_reporters_suffixes(tmp_path):
     rather than the day an operator's browser gets a 404 for a file they can
     see sitting on disk.
     """
-    summary = ReportSummary(
-        critical_total=1,
-        info_total=0,
-        queries=(QuerySummaryRow("q", "critical", 1, critical=1),),
-        findings=(
-            Finding(query="q", severity="critical", title="t", source="s", target="d", domain="D"),
+    # Trap #15: through ``from_counts``, never the constructor. The claim
+    # here is only about file SUFFIXES, but a hand-built summary fabricates
+    # the ordering, the per-tier totals and the grouping every reporter
+    # derives — and ``PdfReporter``, in this loop since it registered, is the
+    # reporter that reads all three. The constructor form also carried
+    # ``critical_total=1`` agreeing with nothing derived.
+    summary = dataclasses.replace(
+        ReportSummary.from_counts(
+            [("q", "critical", 1)],
+            [
+                Finding(
+                    query="q", severity="critical", title="t", source="s", target="d", domain="D"
+                )
+            ],
         ),
         meta=RunMeta(tool_version="1.0.0"),
     )

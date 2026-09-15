@@ -281,10 +281,14 @@ def _cap_field(value: str) -> str:
 def _finding_view(f: Finding) -> dict[str, str]:
     """The client-safe view of one finding.
 
-    A whitelist, not a blacklist: only these eight fields are ever copied
-    out of a :class:`Finding`, and every one of them goes through
+    A whitelist, not a blacklist: only these SEVEN fields are ever copied
+    out of a :class:`Finding` (``severity``, ``query``, ``title``, ``source``,
+    ``target``, ``domain``, ``detail``), and every one of them goes through
     :func:`_cap_field`. ``extra`` — the one field capable of carrying an
-    exploit command — is deliberately absent.
+    exploit command — is deliberately absent. The dict below has an eighth
+    key, ``tier``, and it is not a copied field: see the next paragraph. This
+    docstring is the stated basis of the no-exploit-commands guarantee, so it
+    counts what it actually copies.
 
     ``tier`` is DERIVED (``severity_tier(f.severity)``), not a second copy of
     ``severity``: the two differ for a garbled severity, and ``blocks`` is
@@ -748,6 +752,7 @@ def build_payload(
     client: str,
     meta: Mapping[str, str] | None = None,
     requested_caps: Mapping[str, int] | None = None,
+    budget_met: bool = True,
 ) -> str:
     """Build the bounded client-PDF payload as a JSON string.
 
@@ -778,10 +783,21 @@ def build_payload(
     ``caps``, which makes the template's comparison False without a second
     "was there a reduction" flag to keep in step.
 
+    ``budget_met`` is False when the shrink loop ran out of room — every tier
+    at the floor of 1 and the appendix still over ``--pdf-appendix-pages``.
+    Measured live at ``--pdf-appendix-pages 2``: caps halved to 1:1:1:1:1, the
+    printed sample fell from 111 of 408 to 30, and Appendix A still came out
+    at 5 pages, 150% over budget. The opener stated the reduction and said
+    nothing about the overshoot, so a reader would reasonably infer the budget
+    was met. Documented behaviour, no false statement — but the same class of
+    silence as a cut sample presented as a chosen one, which is what
+    ``requested_caps`` exists to close. A separate flag and not "caps are all
+    1", because the floor can also be where the operator ASKED to be.
+
     Returns a JSON string shaped ``{"client", "doc", "verdict", "scope",
-    "coverage", "run_date", "ledger", "caps", "caps_requested", "findings",
-    "blocks", "withheld", "evidence_file", "checks_file"}`` — see the module
-    docstring for what each key promises.
+    "coverage", "run_date", "ledger", "caps", "caps_requested",
+    "caps_budget_met", "findings", "blocks", "withheld", "evidence_file",
+    "checks_file"}`` — see the module docstring for what each key promises.
     """
     tiers: dict[str, dict[str, int]] = {tier: _empty_tier_ledger() for tier in SEVERITY_ORDER}
     printed_findings: list[dict[str, str]] = []
@@ -840,6 +856,7 @@ def build_payload(
             tier: (requested_caps if requested_caps is not None else caps).get(tier, 0)
             for tier in SEVERITY_ORDER
         },
+        "caps_budget_met": budget_met,
         "findings": printed_findings,
         "blocks": all_blocks,
         "withheld": withheld_blocks,

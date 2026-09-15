@@ -657,9 +657,11 @@ class QueryError:
     def __post_init__(self) -> None:
         """Mask the credential on the TYPE every reporter renders an error through.
 
-        Not at each producer: six formats read these two fields and
-        ``utils/reporters/`` holds zero ``redact()`` call sites, so one producer
-        that forgets leaks into all six. Measured live before this, with the
+        Not at each producer: every report format reads at least one of these
+        two fields — the six that predate the client PDF read both, and the
+        PDF renders ``kind`` in Appendix B's per-check rows ("Did not deliver
+        (capped)") — and ``utils/reporters/`` holds zero ``redact()`` call
+        sites, so one producer that forgets leaks into all of them. Measured live before this, with the
         real password registered: 6 of 32 report files, 21 cleartext
         occurrences, from two ``failures`` messages and two ``kind``s.
 
@@ -963,8 +965,19 @@ class ReportSummary:
         means :attr:`Delta.gated` — absent from the baseline *or* escalated
         since it, because severity is not part of the fingerprint basis.
 
-        Neither narrows the report: suppressed and unchanged findings are still
-        listed in all six formats, flagged. This is a gate, not a filter.
+        Neither narrows the report: suppressed and unchanged findings are
+        still listed in every format. This is a gate, not a filter.
+
+        FLAGGED in the six operator formats (txt/csv/md/json/html/sarif). The
+        client PDF deliberately carries no suppression marker: ``--suppress``
+        is the OPERATOR's triage state, and ``utils/reporters/pdf/`` has no
+        reference to ``suppressed``, ``is_suppressed`` or ``delta``. Nothing
+        is hidden or miscounted by that — the PDF's ledger totals every
+        finding, and reconciles against ``findings.csv``, which does carry the
+        flag — but a reader of the client document cannot tell which findings
+        the operator had already accepted. Whether a client deliverable should
+        show an internal triage state is a document-design question with its
+        own review; it is recorded here rather than answered in passing.
         """
         if not new_only and not self.suppressed:
             return self.severity_totals()

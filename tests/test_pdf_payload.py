@@ -687,6 +687,28 @@ def test_the_requested_caps_are_carried_when_they_differ(analysed: ReportSummary
     assert data["caps"] != data["caps_requested"]
 
 
+def test_the_budget_flag_defaults_to_met_and_is_carried_when_it_is_not(
+    analysed: ReportSummary,
+) -> None:
+    """The shrink loop can run out of room: every tier at the floor of 1 and
+    the appendix still over ``--pdf-appendix-pages``. Measured live at
+    ``--pdf-appendix-pages 2`` — sample 111 of 408 down to 30, appendix still
+    5 pages, 150% over. The opener stated the reduction and said nothing about
+    the overshoot.
+
+    A flag of its own, not "are the caps all 1": the floor can also be exactly
+    where the operator asked to be.
+    """
+    met = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    assert met["caps_budget_met"] is True
+    over = json.loads(
+        build_payload(analysed, caps=CAPS, client="Acme", requested_caps=CAPS, budget_met=False)
+    )
+    assert over["caps_budget_met"] is False
+    # The two are independent: no reduction here, and the budget still missed.
+    assert over["caps"] == over["caps_requested"]
+
+
 def test_the_requested_caps_are_normalised_over_every_tier(analysed: ReportSummary) -> None:
     """Same normalisation ``caps`` gets: a tier the caller left out prints
     none of that tier, and must say so as a zero rather than as a missing key
