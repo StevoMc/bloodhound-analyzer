@@ -17,6 +17,8 @@ from __future__ import annotations
 import csv
 import json
 import re
+import shutil
+import subprocess
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -31,12 +33,27 @@ from utils.findings import (
     RunMeta,
 )
 from utils.reporters import (
+    REPORTERS,
     CsvReporter,
     HtmlReporter,
     JsonReporter,
     MarkdownReporter,
     TxtReporter,
 )
+from utils.reporters.sarif_reporter import _level_for, _message_text, _principal
+
+#: See ``tests/test_reporters_base.py`` / ``tests/test_credential_boundary.py``
+#: for the same guard: ``report.pdf`` is compiled binary, so its identity leg
+#: below is read through ``pdftotext`` rather than ``read_text()``.
+_PDFTOTEXT = shutil.which("pdftotext")
+
+
+def _pdf_text(path: Path) -> str:
+    """The text ``pdftotext`` extracts from a compiled PDF's page(s)."""
+    return subprocess.run(
+        ["pdftotext", str(path), "-"], capture_output=True, text=True, check=True
+    ).stdout
+
 
 # ---------------------------------------------------------------------------
 # Fixed sample (deterministic; matches sorted-finding order)
@@ -586,18 +603,71 @@ def _txt_identities(out_dir: Path) -> list[_Identity]:
     return out
 
 
+def _sarif_identities(out_dir: Path) -> list[_Identity]:
+    """The same 5-tuple, in SARIF's own vocabulary.
+
+    SARIF has no separate ``title``/``detail`` fields (``message.text`` is
+    ``_message_text(f)``, which folds ``detail`` in when it is set) and no
+    separate ``source``/``target`` (one ``fullyQualifiedName`` is
+    ``_principal(f)``, source-or-target-or-query). A literal 5-tuple match
+    against those two merged fields would be a false equivalence rather than
+    a stronger check, so this reads them back exactly as the reporter wrote
+    them, and the caller compares against ``expected`` run through the SAME
+    two functions -- proving count parity and "nothing silently
+    dropped/duplicated", which is what SARIF *can* state.
+    """
+    payload = json.loads((out_dir / "report.sarif").read_text(encoding="utf-8"))
+    out: list[_Identity] = []
+    for r in payload["runs"][0]["results"]:
+        principal = r["locations"][0]["logicalLocations"][0]["fullyQualifiedName"]
+        out.append((r["ruleId"], r["level"], r["message"]["text"], principal, principal))
+    return out
+
+
+#: One ``key: "value"`` pair per line, in the fixed order
+#: ``utils.reporters.pdf.payload._finding_view`` builds its dict in.
+_PDF_FINDING_RE = re.compile(
+    r'severity: "(?P<severity>(?:[^"\\]|\\.)*)",\s*'
+    r'query: "(?P<query>(?:[^"\\]|\\.)*)",\s*'
+    r'title: "(?P<title>(?:[^"\\]|\\.)*)",\s*'
+    r'source: "(?P<source>(?:[^"\\]|\\.)*)",\s*'
+    r'target: "(?P<target>(?:[^"\\]|\\.)*)",'
+)
+
+
+def _pdf_identities(pdf_path: Path) -> list[_Identity]:
+    """The same 5-tuple, read out of the compiled client PDF via pdftotext.
+
+    ``report.typ`` (Task 1's stub template) renders each printed finding as
+    typst's own ``repr()`` of the seven-field whitelist dict
+    :func:`utils.reporters.pdf.payload._finding_view` builds, one
+    ``key: "value"`` pair per line -- so, unlike SARIF, all five fields this
+    test compares are independently recoverable from the rendered page, and
+    are held to the exact same 5-tuple as csv/json/html/md/txt.
+    """
+    text = _pdf_text(pdf_path)
+    return [
+        (m["query"], m["severity"], m["title"], m["source"], m["target"])
+        for m in _PDF_FINDING_RE.finditer(text)
+    ]
+
+
 def test_all_reporters_agree_on_finding_identities_and_counts(
     tmp_path: Path, fixed_summary: ReportSummary
 ) -> None:
-    """PA1: one summary, five formats, one set of finding identities.
+    """PA1: one summary, every REGISTERED format, one set of finding identities.
 
     Every reporter must emit the same ``(query, severity, title, source,
     target)`` set *and* the same row count. A reporter that silently drops,
     duplicates or mangles a finding fails here even when its own golden
     snapshot still matches.
+
+    Derived from ``REPORTERS`` rather than a hand-kept five-class tuple: this
+    test's own name claimed "all reporters" while silently leaving SARIF (and,
+    once it registered, PDF) out of the sweep entirely.
     """
     ctx = _ctx(tmp_path)
-    for reporter in (CsvReporter, JsonReporter, HtmlReporter, MarkdownReporter, TxtReporter):
+    for reporter in REPORTERS.values():
         reporter().write(fixed_summary, ctx)
 
     expected = [(f.query, f.severity, f.title, f.source, f.target) for f in fixed_summary.findings]
@@ -613,3 +683,19 @@ def test_all_reporters_agree_on_finding_identities_and_counts(
     for name, identities in extracted.items():
         assert len(identities) == len(expected), f"{name} emitted {len(identities)} rows"
         assert sorted(identities) == sorted(expected), name
+
+    sarif_identities = _sarif_identities(tmp_path)
+    expected_sarif = [
+        (f.query, _level_for(f.severity), _message_text(f), _principal(f), _principal(f))
+        for f in fixed_summary.findings
+    ]
+    assert len(sarif_identities) == len(expected_sarif), (
+        f"sarif emitted {len(sarif_identities)} rows"
+    )
+    assert sorted(sarif_identities) == sorted(expected_sarif), "sarif"
+
+    if _PDFTOTEXT is None:
+        pytest.skip("pdftotext not installed; the pdf leg of this parity check is unchecked")
+    pdf_identities = _pdf_identities(tmp_path / "report.pdf")
+    assert len(pdf_identities) == len(expected), f"pdf emitted {len(pdf_identities)} rows"
+    assert sorted(pdf_identities) == sorted(expected), "pdf"

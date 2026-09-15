@@ -1445,6 +1445,11 @@ def test_no_reporter_leaks_a_non_printing_control_into_any_artifact(tmp_path: Pa
     _write_every_format(_one_finding_summary(finding), tmp_path)
 
     for path in sorted(p for p in tmp_path.rglob("*") if p.is_file()):
+        if path.suffix == ".pdf":
+            # Compiled binary, not valid UTF-8 -- read_text() raises. Checked
+            # below instead, via pdftotext, the same split the printing-
+            # character sweep above uses for the same reason.
+            continue
         text = path.read_text(encoding="utf-8")
         if path.name == "report.html":
             # The reporter writes four U+001F itself, as the data-finding-key
@@ -1457,6 +1462,23 @@ def test_no_reporter_leaks_a_non_printing_control_into_any_artifact(tmp_path: Pa
     for word in ("KEEPA", "KEEPB", "KEEPC", "KEEPD", "KEEPE", "KEEPF", "KEEPG"):
         for name in ("report.txt", "findings.csv", "report.md", "report.html"):
             assert word in (tmp_path / name).read_text(encoding="utf-8"), (name, word)
+
+    if _PDFTOTEXT is None:
+        pytest.skip("pdftotext not installed")
+    pdf_paths = list(tmp_path.rglob("*.pdf"))
+    assert len(pdf_paths) == 1, pdf_paths
+    pdf_text = _pdf_text(pdf_paths[0])
+    # Measured: typst's own ``repr()`` spells a control character as a literal
+    # ``\u{XX}`` escape (the same mechanism documented for NBSP below), so it
+    # never reaches the extracted text raw -- and the KEEP words around it
+    # are not eaten either.
+    leaked = sorted({ch for ch in pdf_text if ch in payload})
+    assert leaked == [], ("report.pdf", [hex(ord(c)) for c in leaked])
+    # KEEPE lives in ``flags``, which ``_finding_view``'s whitelist does not
+    # copy into the client PDF at all (see ``utils.reporters.pdf.payload``) --
+    # so it is excluded here on purpose, not missed.
+    for word in ("KEEPA", "KEEPB", "KEEPC", "KEEPD", "KEEPF", "KEEPG"):
+        assert word in pdf_text, ("report.pdf", word)
 
 
 #: Printing characters an AD name may hold, none of them ``Cc``. Every one must

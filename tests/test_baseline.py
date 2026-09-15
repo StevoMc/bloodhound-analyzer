@@ -55,6 +55,7 @@ from utils.findings import (
     finding_marks,
 )
 from utils.reporters import (
+    REPORTERS,
     CsvReporter,
     HtmlReporter,
     JsonReporter,
@@ -63,6 +64,7 @@ from utils.reporters import (
     TxtReporter,
 )
 from utils.reporters.base import strip_ansi
+from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
 
 from ._reporter_helpers import _ctx, _read_csv
 
@@ -1043,14 +1045,43 @@ def test_run_diff_maps_a_bad_file_to_a_start_up_error(tmp_path: Path):
 # Reporter parity — every format states the same two facts
 # ---------------------------------------------------------------------------
 
-_ALL_REPORTERS = (
-    CsvReporter,
-    HtmlReporter,
-    JsonReporter,
-    MarkdownReporter,
-    SarifReporter,
-    TxtReporter,
-)
+#: Derived from ``REPORTERS`` rather than a hand-kept tuple, so an eighth
+#: format inherits this parity sweep automatically instead of waiting for
+#: someone to remember to list it -- this tuple used to omit ``SarifReporter``
+#: for exactly that reason. ``PdfReporter`` is excluded on purpose, not
+#: silently: every call site below reads the written files as UTF-8 text,
+#: which raises on the compiled binary, and ``build_payload`` copies only
+#: seven whitelisted ``Finding`` fields -- never ``.delta``/``.suppressed`` --
+#: so baseline state and suppression counts cannot reach the client PDF in any
+#: form today. See ``test_baseline_delta_never_reaches_the_pdf_reporter_today``
+#: right below for the enforcement that keeps this exclusion honest rather
+#: than silent, the same pattern ``tests/test_row_cap.py`` uses for the same
+#: payload.
+_ALL_REPORTERS = tuple(cls for name, cls in REPORTERS.items() if name != "pdf")
+
+
+def test_baseline_delta_never_reaches_the_pdf_reporter_today():
+    """Turns the ``pdf`` exclusion above into an ENFORCED-known negative.
+
+    ``utils.reporters.pdf.payload.build_payload`` reads only
+    ``ReportSummary.findings`` through its own whitelist -- never ``.delta``
+    or ``.suppressed`` -- so today's true state is that neither a baseline
+    delta nor a suppression count can reach the client PDF in any form: not
+    "new", not "unchanged", not "suppress". Measured directly against a real
+    compile via ``build_payload``'s own JSON output, not assumed.
+
+    This assertion is the enforcement: a change to ``build_payload`` that
+    starts threading ``.delta``/``.suppressed`` through -- closing the gap --
+    fails THIS test the moment it does, rather than leaving the
+    ``_ALL_REPORTERS`` exclusion to silently keep passing regardless. Whether
+    the client PDF *should* surface baseline/suppression state is a real, open
+    design question for whoever owns that payload next; this test only pins
+    what is true today.
+    """
+    payload = build_payload(_delta_report(), caps=DEFAULT_CAPS, client="Acme")
+    lowered = payload.lower()
+    assert "baseline" not in lowered
+    assert "suppress" not in lowered
 
 
 def _delta_report() -> ReportSummary:

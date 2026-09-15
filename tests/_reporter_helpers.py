@@ -27,7 +27,7 @@ from utils.findings import (
     ReportSummary,
     RunMeta,
 )
-from utils.reporters import CsvReporter, HtmlReporter, JsonReporter, MarkdownReporter, TxtReporter
+from utils.reporters import REPORTERS
 
 
 def _ctx(tmp_path: Path, *, transcript: str | None = None) -> ReportContext:
@@ -247,8 +247,13 @@ def _scoped_summary(domain: str, *, state: str) -> ReportSummary:
 
 
 def _write_every_format(summary: ReportSummary, out: Path) -> None:
+    """Write every registered format, derived from ``REPORTERS`` rather than a
+    hand-kept tuple, so an eighth reporter is swept the day it registers
+    instead of the day someone remembers to list it here. This is what
+    ``REPORTERS`` already omitted ``SarifReporter`` for years, silently.
+    """
     out.mkdir(parents=True, exist_ok=True)
-    for reporter in (CsvReporter, JsonReporter, HtmlReporter, MarkdownReporter, TxtReporter):
+    for reporter in REPORTERS.values():
         reporter().write(summary, _ctx(out))
 
 
