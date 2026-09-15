@@ -8,13 +8,18 @@ delegation, DCSync rights, LAPS coverage, stale accounts, weak password
 policy, Tier-0 sessions, and more).
 
 Findings are emitted to stdout (with ANSI colours) and can additionally be
-exported as **txt / md / csv / json / html / sarif** reports.
+exported as **txt / md / csv / json / html / sarif** reports, plus a
+client-facing **pdf** report from the optional `pdf` extra.
 
 ## Requirements
 
 - Python **3.12+**
 - A reachable Neo4j instance with BloodHound data (`bolt://...`)
 - [`uv`](https://docs.astral.sh/uv/) for environment & dependency management
+- **Only for `-r pdf`:** the optional `pdf` extra (`typst`). Everything else —
+  every other report format, `--version`, `--list-queries` — works without it.
+  Install it with `uv sync --extra pdf` (the `dev` group installs it too, so a
+  `uv sync` clone already has it)
 
 > Don't have `uv` yet?
 >
@@ -80,7 +85,7 @@ Key flags:
     - **A finding's `domain` column can name something that is not a scopable domain.** The recovered nodes are mostly machine-local groups with no `domain` property, so the value is derived from the principal name: `ADMINISTRATORS@EXTCA01.WRAITH.CORP` yields `domain: EXTCA01.WRAITH.CORP`, a *computer's* FQDN, and `-d EXTCA01.WRAITH.CORP` answers `unknown`. Two findings in `-d WRAITH.CORP` carry it. The category is not new — master's own `-d WRAITH.CORP` already attributes 2 findings to `PHANTOM.CORP` — but these values are, and `domain` is part of the names-regime fingerprint and a column in CSV/JSON/SARIF
 - `-H/--heavy`          Enable expensive queries (ACL graphs, etc.)
 - `--limit N` / `--no-limit`   Per-section row cap (default 50)
-- `--report {txt,csv,md,json,html,sarif,pdf,all}` (repeatable) Write report files; `all` expands to the six non-`pdf` formats (`pdf` requires `--client` and is never auto-included — request it explicitly with `-r pdf`). Requesting `pdf` always implies `csv`+`json`, in whatever order they end up written: its reconciliation ledger cites `findings.csv` as the complete evidence set and cross-references `report.json`, so `-r pdf` alone still writes all three, and `pdf` itself is always the last file written so the other two already exist by the time its ledger is generated
+- `--report {txt,csv,md,json,html,sarif,pdf,all}` (repeatable) Write report files; `all` expands to the six non-`pdf` formats (`pdf` requires `--client` and is never auto-included — request it explicitly with `-r pdf`). Requesting `pdf` always implies `csv`+`json`, in whatever order they end up written: its reconciliation ledger cites `findings.csv` as the complete evidence set and cross-references `report.json`, so `-r pdf` alone still writes all three, and `pdf` itself is always the last file written so the other two already exist by the time its ledger is generated. `pdf` is the one format that needs the optional `pdf` extra: requesting it on an install without `typst` is refused at start-up, naming the extra, exit `1` — before anything connects
 - `--client NAME`       The client name shown on the client PDF. **Required whenever `pdf` is requested** (`-r pdf`, alone or repeated alongside other `-r` values — never through a bare `-r all`/`-oA`, which never auto-include `pdf`); a run that never asks for `pdf` may leave it unset. `-r pdf` without `--client` is a usage error (exit `64`), not a PDF with a blank cover page
 - `--classification LABEL` A classification marking (e.g. `CONFIDENTIAL`) for the client PDF's cover page. **Never defaults**: an unmarked document is the caller's choice, not a default this tool stamps on for you
 - `--doc-status STATUS` A document status (e.g. `DRAFT`) for the client PDF's cover page. Unset unless given, same as `--classification`
@@ -327,7 +332,7 @@ sanitiser the reports use.
 | Code | Meaning |
 | --- | --- |
 | 0 | Complete run, in scope; nothing met the `--fail-on` threshold |
-| 1 | Could not start (connection refused, bad credentials, the server did not enforce read-only, unusable `--output-dir`) — or `-r/--report pdf` was requested and the PDF failed to compile, which **outranks `2`**: the run produced nothing that was asked for |
+| 1 | Could not start (connection refused, bad credentials, the server did not enforce read-only, unusable `--output-dir`, or `-r/--report pdf` on an install without the optional `pdf` extra) — or `-r/--report pdf` was requested and the PDF failed to compile, which **outranks `2`**: the run produced nothing that was asked for. The missing extra is `1` and not `64` for the same reason an unusable `--output-dir` is: the command line is valid — that same invocation renders a PDF wherever the extra is installed — so it is the environment that could not start, not the invocation that could not be used |
 | 2 | Complete run, in scope; findings met the `--fail-on` threshold |
 | 64 | **The command line could not be used** — an unknown flag, an invalid value, a refused combination (sysexits.h `EX_USAGE`). Its own code, outside the run band above, because a usage error is not a run: nothing connected and nothing was scanned. It used to be `2`, so a typo'd flag was indistinguishable from "findings met the gate" in the recipe below |
 | 3 | **The totals are not an answer** — a query could not execute, or `--domain` matched no domain in this database (or named one this database holds no collected objects for, or one present only as cross-domain reference stubs with no collected users or computers) so the run looked at an empty slice, or the scope could not be verified at all |
@@ -1090,6 +1095,15 @@ pipx install "git+https://github.com/kaluche/bloodhound-analyzer.git"
 
 # Or run it once, without installing anything
 uvx --from "git+https://github.com/kaluche/bloodhound-analyzer.git" bhqc --list-queries
+```
+
+Neither pulls the optional `pdf` extra, so neither can render `-r pdf` — every
+other format, and every other flag, works exactly as it does from a clone. Ask
+for the extra by name to get the client PDF as well:
+
+```bash
+pipx install "bloodhound-quickwin[pdf] @ git+https://github.com/kaluche/bloodhound-analyzer.git"
+uvx --from "bloodhound-quickwin[pdf] @ git+https://github.com/kaluche/bloodhound-analyzer.git" bhqc --help
 ```
 
 ### Container image

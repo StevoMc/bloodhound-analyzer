@@ -62,7 +62,7 @@ from utils.redaction import (
     unregister_secret,
 )
 from utils.redaction import sanitize_url as _sanitize_bolt_url
-from utils.reporters.pdf.engine import TypstError
+from utils.reporters.pdf.engine import MISSING_TYPST_HINT, TypstError, typst_is_installed
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 from utils.risk import score as risk_score
 from utils.serve import ServeError, serve_report_dir
@@ -370,6 +370,30 @@ def _resolve_report_dir(args: argparse.Namespace) -> Path:
         # goes to stderr unformatted, so no handler's formatter scrubs it later —
         # the same seam, and the same fix, as --log-file above.
         raise SystemExit(redact(str(e))) from e
+
+
+def _require_pdf_engine(args: argparse.Namespace) -> None:
+    """Refuse ``-r/--report pdf`` before the run starts when the optional
+    ``pdf`` extra is not installed.
+
+    Exit 1, the ladder's "could not start", and NOT 64: the command line is
+    valid — the identical invocation renders a PDF wherever the extra is
+    installed — so what failed is the environment, exactly as it is for an
+    unusable ``--output-dir``, which answers 1 from this same stage. 64 would
+    tell a CI consumer to fix an invocation that has nothing wrong with it.
+    Exit 1 is also already what ``-r pdf`` answers when the PDF cannot be
+    produced (the ``TypstError`` arm in :func:`main`): a compiler that is not
+    installed is the limiting case of a compile that did not deliver.
+
+    Checked here rather than at the first ``typst.compile`` for the same
+    reason as :func:`_resolve_report_dir`: the condition is knowable in the
+    first millisecond, and discovering it after a full sweep discards every
+    finding of a run that can never produce what was asked for.
+    """
+    if "pdf" in getattr(args, "report", ()) and not typst_is_installed():
+        # SystemExit(str) prints the message to stderr with no traceback and
+        # exits 1 — the same shape _resolve_report_dir uses for OutputDirError.
+        raise SystemExit(f"-r/--report pdf: {MISSING_TYPST_HINT}")
 
 
 #: The ``--classification``/``--doc-status``/``--assessor``/``--pdf-paper``
@@ -957,6 +981,11 @@ def main() -> int:
             for value in secrets:
                 register_secret(value)
             return runner(args)
+
+        # Before any credential is resolved and before anything connects: a
+        # run that cannot render the deliverable it was asked for should cost
+        # a start-up error, not a full scan.
+        _require_pdf_engine(args)
 
         # Teach every log handler both resolved credentials — the one the CLI
         # resolved and the one embedded in the bolt URL — before anything can
