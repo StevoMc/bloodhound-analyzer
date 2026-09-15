@@ -10,7 +10,6 @@ import ast
 import contextlib
 import hashlib
 import importlib
-import inspect
 import json
 import shutil
 import subprocess
@@ -175,53 +174,106 @@ def test_no_bare_except_runtimeerror_sits_between_compile_and_the_top_of_the_sta
     )
 
 
-def test_the_compilers_source_argument_is_exactly_template_bytes() -> None:
+#: Every ``typst`` attribute this module is allowed to touch, and for the two
+#: that are called, the position of the argument that becomes the compiler's
+#: SOURCE. ``TypstError`` is the re-export ``main.py`` catches by name; it is
+#: read, never called.
+_TYPST_WHITELIST: dict[str, int | None] = {"compile": 0, "query": 0, "TypstError": None}
+
+
+def _typst_attribute_uses(tree: ast.AST) -> list[tuple[ast.Attribute, ast.Call | None]]:
+    """Every ``typst.<attr>`` expression in ``tree``, paired with the call it
+    is the function of — or ``None`` when it is a bare attribute access."""
+    called = {
+        id(node.func): node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    return [
+        (node, called.get(id(node)))
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "typst"
+    ]
+
+
+def test_every_typst_use_in_the_engine_module_is_whitelisted() -> None:
     """Structural half of the security contract, as a whitelist rather than a
-    blacklist.
+    blacklist, and scoped to the MODULE rather than to named functions.
 
     The real invariant is not "no f-strings" or "no ``+`` concatenation" —
     enumerating forbidden constructs is a losing game (an earlier version of
     this test enumerated four patterns and missed ``.join()``; the space of
     ways to dynamically build a string is unbounded: ``str.replace``,
     ``functools.reduce``, a helper function that concatenates and returns,
-    and so on). The actual rule is narrower and total: the source argument
-    passed to ``typst.compile`` must be *exactly* the no-argument call
-    ``template_bytes()`` — nothing else, ever. Anything else, by
-    construction, is data reaching the compiler's source some other way.
+    and so on). The actual rule is narrower and total: anything this module
+    hands ``typst`` as a compile/query SOURCE must be *exactly* the
+    no-argument call ``template_bytes()``. Anything else, by construction, is
+    data reaching the compiler's source some other way.
 
-    This is an AST sweep of ``compile_pdf`` itself, not a string search: it
-    walks the call to ``typst.compile`` and inspects the literal shape of
-    its first (positional) argument.
+    It was scoped to ``inspect.getsource(engine.compile_pdf)`` and
+    ``engine.page_counts``, so a THIRD call site anywhere else in the file
+    was outside both sweeps. Measured: appending
+
+        def compile_preview(payload: str, extra: str) -> bytes:
+            return typst.compile(template_bytes() + extra.encode(), ...)
+
+    to ``engine.py`` passed the whole of ``make check`` at exit 0. Two
+    function names is the same losing bet against an unbounded space as four
+    forbidden constructs — so this parses the file and covers every
+    ``typst.`` expression in it, wherever it sits.
+
+    Exhaustive only because the module binds ``typst`` one way: the import
+    sweep below allows ``engine.py`` to import it, and this test additionally
+    requires that import to be the plain module form. ``from typst import
+    compile`` would put a call beyond every ``typst.``-prefixed expression
+    this walks.
     """
-    source = inspect.getsource(engine.compile_pdf)
-    tree = ast.parse(source)
+    path = Path(engine.__file__)
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "compile"
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "typst"
-    ]
-    assert len(calls) == 1, "expected exactly one typst.compile(...) call"
-    call = calls[0]
-    assert call.args, "typst.compile must receive its source positionally"
-    source_arg = call.args[0]
+    for node in ast.walk(tree):
+        assert not isinstance(node, ast.ImportFrom) or (node.module or "").split(".")[0] != (
+            "typst"
+        ), (
+            f"engine.py must import typst as a module ({path.name}:{node.lineno}): a "
+            f"`from typst import ...` binds a name this whitelist cannot see"
+        )
 
-    assert isinstance(source_arg, ast.Call), (
-        f"typst.compile's source argument must be a bare call to "
-        f"template_bytes(), got {type(source_arg).__name__}"
-    )
-    assert isinstance(source_arg.func, ast.Name) and source_arg.func.id == "template_bytes", (
-        "typst.compile's source argument must be exactly template_bytes(), "
-        "not a call to anything else"
-    )
-    assert not source_arg.args and not source_arg.keywords, (
-        "template_bytes() must be called with no arguments — any argument "
-        "here would be a channel for dynamic content"
-    )
+    uses = _typst_attribute_uses(tree)
+    seen: Counter[str] = Counter()
+    for attribute, call in uses:
+        seen[attribute.attr] += 1
+        assert attribute.attr in _TYPST_WHITELIST, (
+            f"typst.{attribute.attr} at {path.name}:{attribute.lineno} is not whitelisted; "
+            f"only {sorted(_TYPST_WHITELIST)} may be used"
+        )
+        position = _TYPST_WHITELIST[attribute.attr]
+        if position is None:
+            assert call is None, f"typst.{attribute.attr} is read, never called"
+            continue
+        assert call is not None, f"typst.{attribute.attr} must be called, not passed around"
+        assert len(call.args) > position, (
+            f"typst.{attribute.attr} must receive its source positionally"
+        )
+        source_arg = call.args[position]
+        assert isinstance(source_arg, ast.Call), (
+            f"typst.{attribute.attr}'s source argument must be a bare call to "
+            f"template_bytes(), got {type(source_arg).__name__} at {path.name}:{source_arg.lineno}"
+        )
+        assert isinstance(source_arg.func, ast.Name) and source_arg.func.id == "template_bytes", (
+            f"typst.{attribute.attr}'s source argument must be exactly template_bytes(), "
+            f"not a call to anything else"
+        )
+        assert not source_arg.args and not source_arg.keywords, (
+            "template_bytes() must be called with no arguments — any argument "
+            "here would be a channel for dynamic content"
+        )
+
+    # Non-vacuity: a sweep that found nothing would pass every assertion
+    # above. The module's two call sites and the re-export must all be here.
+    assert seen == Counter({"compile": 1, "query": 1, "TypstError": 1}), seen
 
 
 # ---------------------------------------------------------------------------
@@ -358,43 +410,6 @@ def test_here_page_survives_a_counter_reset_where_the_logical_counter_does_not(
     assert naive == 3, "the logical counter after the reset — not what pdfinfo says"
     assert naive != pdfinfo_pages, "the bug this fixture exists to reproduce"
     assert physical == pdfinfo_pages, "here().page() — what report.typ's own marker uses"
-
-
-def test_the_query_call_sites_source_argument_is_exactly_template_bytes() -> None:
-    """Guard 1: Task 2's AST whitelist (above) covers ``typst.compile`` only,
-    for a ``typst.query`` call site that did not exist yet. This mirrors it
-    for :func:`engine.page_counts`, so ``typst.query``'s template argument is
-    also provably exactly the no-argument call ``template_bytes()``.
-    """
-    source = inspect.getsource(engine.page_counts)
-    tree = ast.parse(source)
-
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "query"
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "typst"
-    ]
-    assert len(calls) == 1, "expected exactly one typst.query(...) call"
-    call = calls[0]
-    assert call.args, "typst.query must receive its template positionally"
-    template_arg = call.args[0]
-
-    assert isinstance(template_arg, ast.Call), (
-        f"typst.query's template argument must be a bare call to "
-        f"template_bytes(), got {type(template_arg).__name__}"
-    )
-    assert isinstance(template_arg.func, ast.Name) and template_arg.func.id == "template_bytes", (
-        "typst.query's template argument must be exactly template_bytes(), "
-        "not a call to anything else"
-    )
-    assert not template_arg.args and not template_arg.keywords, (
-        "template_bytes() must be called with no arguments — any argument "
-        "here would be a channel for dynamic content"
-    )
 
 
 # ---------------------------------------------------------------------------
