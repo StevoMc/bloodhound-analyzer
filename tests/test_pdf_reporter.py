@@ -35,6 +35,10 @@ def _empty_summary() -> ReportSummary:
 #: ``_PDFTOTEXT`` — an external OS binary, never assumed present.
 _PDFINFO = shutil.which("pdfinfo")
 
+#: The cover and the executive summary, which ``--pdf-appendix-pages`` does
+#: NOT budget for. Pinned independently in ``tests/test_pdf_document.py``.
+_FRONT_MATTER_PAGES = 2
+
 
 def _pdf_pages(path: Path) -> int:
     out = subprocess.run(["pdfinfo", str(path)], capture_output=True, text=True, check=True).stdout
@@ -77,10 +81,11 @@ def _spy_on_build_payload(monkeypatch: pytest.MonkeyPatch) -> dict:
     ``pdf_module``, so this does not need ``utils.reporters.pdf`` to
     explicitly re-export it.
     """
-    captured: dict = {}
+    captured: dict = {"calls": 0}
 
     def _spy(*args: object, **kwargs: object) -> str:
         captured.update(kwargs)
+        captured["calls"] += 1
         return _real_build_payload(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(pdf_module, "build_payload", _spy)
@@ -158,29 +163,31 @@ def test_the_budget_does_not_engage_when_the_appendix_is_already_under_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """3 blocks of 5 findings each never approach :data:`DEFAULT_CAPS` (10
-    per block) — measured 3 physical pages, well under the 14-page default.
-    ``build_payload`` must be called exactly once, with the caps untouched."""
+    per block) — measured 3 physical pages, of which 1 is the appendix, well
+    under the 14-page default. ``build_payload`` must be called exactly once,
+    with the caps untouched."""
     captured = _spy_on_build_payload(monkeypatch)
     ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme")
     paths = PdfReporter().write(_many_blocks_summary(3, 5), ctx)
     assert captured["caps"] == DEFAULT_CAPS
+    assert captured["calls"] == 1
     if _PDFINFO:
-        assert _pdf_pages(paths[0]) <= 14
+        assert _pdf_pages(paths[0]) - _FRONT_MATTER_PAGES <= 14
 
 
 def test_the_budget_engages_and_shrinks_caps_uniformly_when_the_appendix_is_over_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """40 ``critical`` blocks of 20 findings each measures 20 physical pages
-    at :data:`DEFAULT_CAPS` (critical cap 10) — over the 14-page default —
-    and 13 pages once critical's cap has been halved once (10 -> 5).
-    Every tier halves on its OWN starting value each step ("uniformly across
-    all types of the same tier" — a tier's one N already governs every type
-    in it, by construction of ``caps: Mapping[str, int]``); the fixture is
-    all-critical, so only that tier's trajectory drives the page count, but
-    every tier's cap is checked to confirm none of them grew or was skipped.
-    The file actually written must fit the budget for real, not just by the
-    query's own arithmetic."""
+    """40 ``critical`` blocks of 20 findings each measures an 18-page
+    appendix at :data:`DEFAULT_CAPS` (critical cap 10) — over the 14-page
+    default — and an 11-page one once critical's cap has been halved once
+    (10 -> 5). Every tier halves on its OWN starting value each step
+    ("uniformly across all types of the same tier" — a tier's one N already
+    governs every type in it, by construction of ``caps: Mapping[str,
+    int]``); the fixture is all-critical, so only that tier's trajectory
+    drives the page count, but every tier's cap is checked to confirm none of
+    them grew or was skipped. The file actually written must fit the budget
+    for real, not just by the query's own arithmetic."""
     captured = _spy_on_build_payload(monkeypatch)
     ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme")
     paths = PdfReporter().write(_many_blocks_summary(40, 20), ctx)
@@ -188,7 +195,7 @@ def test_the_budget_engages_and_shrinks_caps_uniformly_when_the_appendix_is_over
     for tier, n in captured["caps"].items():
         assert n < DEFAULT_CAPS[tier]
     if _PDFINFO:
-        assert _pdf_pages(paths[0]) <= 14
+        assert _pdf_pages(paths[0]) - _FRONT_MATTER_PAGES <= 14
 
 
 def test_a_tight_budget_shrinks_caps_down_to_the_floor_of_one(
@@ -202,3 +209,35 @@ def test_a_tight_budget_shrinks_caps_down_to_the_floor_of_one(
     paths = PdfReporter().write(_many_blocks_summary(40, 20), ctx)
     assert captured["caps"] == {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
     assert paths[0].exists()
+
+
+# ---------------------------------------------------------------------------
+# Task 9 / R2: the budget measures APPENDIX A's pages, not the document's.
+#
+# Task 8's control was correct while the document was appendix-only. Task 9
+# put a cover and an executive page in front of it, and comparing the whole
+# document against ``--pdf-appendix-pages`` then silently spends the
+# operator's appendix budget on front matter. ``cli.py``'s own help text is
+# explicit: "page budget for the client PDF's findings appendix".
+# ---------------------------------------------------------------------------
+
+
+def test_the_budget_is_spent_on_the_appendix_and_not_on_the_front_matter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pin that fails on the old whole-document arithmetic.
+
+    Measured: 20 ``critical`` blocks of 20 findings each compile to 11
+    physical pages at :data:`DEFAULT_CAPS`, of which 2 are front matter (the
+    cover and the executive page) and 9 are Appendix A. With the budget set
+    to exactly 9, the appendix fits and nothing may shrink — while the
+    document does NOT fit, so the old arithmetic shrinks the caps and the
+    operator silently gets fewer appendix pages than they asked for.
+    """
+    captured = _spy_on_build_payload(monkeypatch)
+    ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme", pdf_appendix_pages=9)
+    paths = PdfReporter().write(_many_blocks_summary(20, 20), ctx)
+    assert captured["caps"] == DEFAULT_CAPS
+    assert captured["calls"] == 1, "the budget fits: no shrink iteration may run"
+    if _PDFINFO:
+        assert _pdf_pages(paths[0]) == 11, "2 pages of front matter plus a 9-page appendix"

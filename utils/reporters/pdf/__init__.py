@@ -18,8 +18,11 @@ fields existed.
 Task 8 adds ``ReportContext.pdf_appendix_pages``: a second, independent
 guard on top of ``pdf_appendix_caps``. :func:`_fit_appendix_budget` shrinks
 the caps (never the set of finding types printed) until Task 2's engine
-(:func:`utils.reporters.pdf.engine.page_count`) reports the compiled
-document fits, or the caps cannot shrink further.
+(:func:`utils.reporters.pdf.engine.page_counts`) reports that APPENDIX A
+fits, or the caps cannot shrink further. Appendix A, not the document: Task
+9 put a cover and an executive page in front of it, and ``--pdf-appendix-
+pages`` is a budget for the appendix — ``cli.py``'s own help says so — so
+measuring the document would spend the operator's budget on front matter.
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ from pathlib import Path
 
 from utils.findings import ReportContext, ReportSummary
 from utils.reporters.base import Reporter, atomic_write_bytes
-from utils.reporters.pdf.engine import compile_pdf, page_count
+from utils.reporters.pdf.engine import compile_pdf, page_counts
 from utils.reporters.pdf.payload import DEFAULT_APPENDIX_PAGES, DEFAULT_CAPS, build_payload
 
 
@@ -48,11 +51,18 @@ def _fit_appendix_budget(
     meta: Mapping[str, str] | None,
     max_pages: int,
 ) -> bytes:
-    """Compile the payload, shrinking ``caps`` until the compiled document
-    fits ``max_pages`` physical pages, or every tier is already at the floor
-    of 1. Returns the final compiled PDF bytes.
+    """Compile the payload, shrinking ``caps`` until APPENDIX A fits
+    ``max_pages`` physical pages, or every tier is already at the floor of 1.
+    Returns the final compiled PDF bytes.
 
-    Uses :func:`page_count` — the real, compiled page count — rather than a
+    The appendix's own page count, never the document's: the cover and the
+    executive page are front matter the operator did not budget for, and
+    comparing the whole document silently delivers a smaller sample than
+    ``--pdf-appendix-pages`` asked for. ``report.typ`` records the appendix's
+    first and last physical page beside the document total under one label,
+    so this still costs exactly one query per iteration.
+
+    Uses :func:`page_counts` — the real, compiled page count — rather than a
     row-count estimate: caps already flatten instance volume, so the thing
     that actually drives page count (finding-type diversity) is a property
     of ``report`` a formula cannot see cheaply and correctly. Bounded to a
@@ -60,23 +70,23 @@ def _fit_appendix_budget(
     call, costing about one extra compile total): caps halve every step, so
     the loop is O(log2(max(caps.values()))).
 
-    ``compile_pdf`` runs BEFORE ``page_count`` on every iteration, and never
+    ``compile_pdf`` runs BEFORE ``page_counts`` on every iteration, and never
     the other way around. Measured: ``typst.query`` raises a bare
     ``RuntimeError`` on a failed compile, not ``typst.TypstError`` the way
     ``typst.compile`` does (typst 0.15.0) — an asymmetry in the ``typst``
     package itself. Querying a payload before it is known to compile would
     reintroduce exactly the swallowed-failure class Task 7 closed: the caller
     (``main.main``) catches ``TypstError`` by name, and a bare ``RuntimeError``
-    from ``page_count`` would fall through to the generic handler instead,
+    from ``page_counts`` would fall through to the generic handler instead,
     losing the dedicated "pdf could not be compiled" exit-1 path. Compiling
     first means a broken template is always caught there, before
-    ``page_count`` ever runs against it — this module still may not add an
+    ``page_counts`` ever runs against it — this module still may not add an
     ``except RuntimeError`` of its own to bridge the two (see
     ``tests/test_pdf_engine.py``'s chain sweep).
     """
     payload = build_payload(report, caps=caps, client=client, meta=meta)
     pdf = compile_pdf(payload)
-    while page_count(payload) > max_pages:
+    while page_counts(payload)[1] > max_pages:
         shrunk = _shrink(caps)
         if shrunk == caps:
             break  # every tier already at the floor of 1 — nothing left to cut

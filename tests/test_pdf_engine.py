@@ -226,6 +226,12 @@ def test_the_compilers_source_argument_is_exactly_template_bytes() -> None:
 # ---------------------------------------------------------------------------
 
 
+#: The cover and the executive summary. Spec §5.6 caps the executive
+#: summary at one page and ``tests/test_pdf_document.py`` pins both, so this
+#: is a measured constant, not an assumption.
+_FRONT_MATTER_PAGES = 2
+
+
 def _n_findings_payload(n: int) -> str:
     return _payload(
         [
@@ -244,11 +250,19 @@ def _n_findings_payload(n: int) -> str:
 
 
 @pytest.mark.typst
-def test_page_count_matches_pdfinfo_on_the_real_template(tmp_path: Path) -> None:
-    """Ground truth for :func:`engine.page_count`: what ``pdfinfo`` says
+def test_page_counts_matches_pdfinfo_on_the_real_template(tmp_path: Path) -> None:
+    """Ground truth for :func:`engine.page_counts`: what ``pdfinfo`` says
     about the SAME compiled document, on the actual production template —
     not a synthetic fixture. Guarded: ``pdfinfo`` is an external OS binary,
     never assumed present.
+
+    Both halves of the pair are pinned. The document total is compared
+    against ``pdfinfo`` directly; the appendix count has no external oracle,
+    so it is pinned against the same total minus the front matter, which this
+    template fixes at two pages (cover + executive summary) and
+    ``tests/test_pdf_document.py`` pins independently. Appendix A is the last
+    section today, so the two must agree exactly — a third section added
+    after it would break this, and should.
     """
     pdfinfo = shutil.which("pdfinfo")
     if not pdfinfo:
@@ -262,7 +276,10 @@ def test_page_count_matches_pdfinfo_on_the_real_template(tmp_path: Path) -> None
         ).stdout
         (pages_line,) = (line for line in out.splitlines() if line.startswith("Pages:"))
         pdfinfo_pages = int(pages_line.split(":", 1)[1].strip())
-        assert engine.page_count(payload) == pdfinfo_pages, n
+        total, appendix = engine.page_counts(payload)
+        assert total == pdfinfo_pages, n
+        assert appendix == pdfinfo_pages - _FRONT_MATTER_PAGES, n
+        assert appendix < total, n
 
 
 # A minimal fixture reproducing the exact off-by-one the brief measured: a
@@ -329,10 +346,10 @@ def test_here_page_survives_a_counter_reset_where_the_logical_counter_does_not(
 def test_the_query_call_sites_source_argument_is_exactly_template_bytes() -> None:
     """Guard 1: Task 2's AST whitelist (above) covers ``typst.compile`` only,
     for a ``typst.query`` call site that did not exist yet. This mirrors it
-    for :func:`engine.page_count`, so ``typst.query``'s template argument is
+    for :func:`engine.page_counts`, so ``typst.query``'s template argument is
     also provably exactly the no-argument call ``template_bytes()``.
     """
-    source = inspect.getsource(engine.page_count)
+    source = inspect.getsource(engine.page_counts)
     tree = ast.parse(source)
 
     calls = [
