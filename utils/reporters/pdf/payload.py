@@ -118,7 +118,13 @@ _FIELD_CHAR_CAP = 300
 
 #: Where the untruncated value of every field, and every withheld finding,
 #: can be found. Named consistently with ``utils.reporters.csv_reporter``,
-#: which is the rolled-up file every run writes.
+#: which writes it whenever the run HAS findings —
+#: ``csv_reporter._plan_findings`` returns nothing when there are none, so
+#: this file does not exist on a zero-findings run. It may therefore only be
+#: named where a finding is on the page: ``report.typ``'s zero branch names
+#: :data:`_CHECKS_FILE` instead, and
+#: ``tests/test_pdf_reporter.py`` checks every name the rendered document
+#: carries against what the run actually wrote to disk.
 _EVIDENCE_FILE = "findings.csv"
 
 #: Where every check this run ATTEMPTED is listed — a different question from

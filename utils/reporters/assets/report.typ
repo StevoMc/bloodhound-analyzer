@@ -773,11 +773,19 @@ enumeration is a sample.
   )
 }
 
+// EVIDENCE is deliberately NOT named here. csv_reporter._plan_findings
+// returns nothing when there are no findings, so a zero-findings run writes
+// no findings.csv at all -- and this is the branch that named it most
+// emphatically, in the deliverable where a false cross-reference is worst
+// (Task 9's C2 ruling: worse than a substituted one). CHECKS is both true
+// and the better citation here: with nothing found, "which checks ran" is
+// the question an empty appendix raises, and report.json answers it for
+// every check including the ones that came back empty.
 #if BLOCKS.len() == 0 [
   No check recorded a finding, so this appendix has no instance tables. That
   is a statement about the #num(coverage_count("attempted")) checks that ran,
   not about the directory: #raw(CHECKS) lists every check that was attempted,
-  and #raw(EVIDENCE) holds the complete --- here empty --- set of findings.
+  including every one that came back empty.
 ] else [
   #bound_statement()
 
