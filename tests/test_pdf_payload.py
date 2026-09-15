@@ -278,18 +278,59 @@ def test_arm_1_a_scope_that_did_not_match_is_a_non_result(analysed: ReportSummar
     assert verdict["domain"] == "ghost.corp"
 
 
-@pytest.mark.parametrize(
-    "state",
-    [SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED, SCOPE_UNKNOWN, SCOPE_UNVERIFIED],
-)
-def test_arm_1_covers_every_out_of_scope_state(state: str) -> None:
-    """Swept over the whole constant set, not one representative: the arm is
-    defined as ``scope_state not in {unfiltered, matched}``, and a check
-    reusing one example cannot find the state the example omits."""
+@pytest.mark.parametrize("state", [SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED, SCOPE_UNKNOWN])
+def test_arm_1_covers_every_measured_absence_state(state: str) -> None:
+    """Swept over the whole constant set, not one representative: a check
+    reusing one example cannot find the state the example omits.
+
+    These three are the states whose own ``_SCOPE_PROSE`` entry ends "...so
+    these totals describe an empty scope, **not a clean domain**" — a positive
+    MEASUREMENT OF ABSENCE. ``unverified`` is an ABSENCE OF MEASUREMENT and is
+    deliberately not here; see the test below it."""
     summary = dataclasses.replace(
         _analysed(()), meta=_meta(domain_filter="d", domain_filter_state=state)
     )
     assert _verdict_of(summary)["arm"] == "non_result"
+
+
+def test_an_unverified_scope_is_partial_and_named_so_explicitly() -> None:
+    """The corrected R4 boundary. ``unverified`` means the scope probe itself
+    could not run — ``_SCOPE_PROSE`` says "whether these totals describe the
+    domain you named is unknown", not that they do not. Measured live in this
+    repo: 18 of 18 queries succeeded with the probe alone rejected, so the
+    findings can be real and non-zero, and "This assessment did not examine X"
+    printed above 15 criticals tells a client to disregard real findings —
+    the mirror image of the false-clean defect §5.7 exists to prevent.
+
+    Named EXPLICITLY in the payload rather than left to fall through on
+    ``complete == False``: a refactor that stopped recording the probe
+    rejection in ``errors`` would then land it on arm 3, the POSTURE arm,
+    which is the worst reachable outcome. Explicit naming makes the failure
+    mode "reads PARTIAL when it might have read posture"."""
+    summary = dataclasses.replace(
+        _analysed(()),
+        meta=_meta(domain_filter="corp.local", domain_filter_state=SCOPE_UNVERIFIED),
+    )
+    verdict = _verdict_of(summary)
+    assert verdict["arm"] == "partial"
+    assert verdict["scope_unverified"] is True
+
+
+def test_an_unverified_scope_takes_partial_even_when_every_check_delivered() -> None:
+    """The load-bearing half: nothing else about this run is wrong. Without
+    the explicit arm-2 test it would reach POSTURE."""
+    summary = dataclasses.replace(
+        _analysed(()),
+        meta=_meta(
+            domain_filter="corp.local",
+            domain_filter_state=SCOPE_UNVERIFIED,
+            complete=True,
+            queries_failed=0,
+            truncated=False,
+        ),
+    )
+    assert summary.complete and summary.run_status()["queries_failed"] == 0
+    assert _verdict_of(summary)["arm"] == "partial"
 
 
 @pytest.mark.parametrize("state", [SCOPE_UNFILTERED, SCOPE_MATCHED])
@@ -298,6 +339,26 @@ def test_an_in_scope_state_never_takes_arm_1(state: str) -> None:
         _analysed(()), meta=_meta(domain_filter="d", domain_filter_state=state)
     )
     assert _verdict_of(summary)["arm"] != "non_result"
+
+
+@pytest.mark.parametrize(
+    ("state", "unverified"),
+    [
+        (SCOPE_UNFILTERED, False),
+        (SCOPE_MATCHED, False),
+        (SCOPE_UNVERIFIED, True),
+    ],
+)
+def test_scope_unverified_is_stated_on_every_arm_that_can_carry_it(
+    state: str, unverified: bool
+) -> None:
+    """The flag the template's arm-2 wording branches on. Present and correct
+    on both arm 2 and arm 3, so a future template edit cannot read a missing
+    key as False."""
+    summary = dataclasses.replace(
+        _analysed(()), meta=_meta(domain_filter="d", domain_filter_state=state)
+    )
+    assert _verdict_of(summary)["scope_unverified"] is unverified
 
 
 def test_arm_1_outranks_a_partial_run(analysed: ReportSummary) -> None:
