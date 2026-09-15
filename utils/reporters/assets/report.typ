@@ -235,6 +235,20 @@
   }
 }
 
+// I2: the RUN-level count and the CATALOGUE-level one are two different
+// questions with two different denominators, and they shared one phrase.
+// Live, with two plugins loaded and one of them raising, page 2 read
+// "PARTIAL: 1 of 31 checks did not deliver" and, four lines below,
+// "0 did not deliver --- ... Appendix B names them", while Appendix B showed
+// the row. The split itself is deliberate (see ``_coverage_view``: the panel
+// is a claim about the 30 checks this tool SHIPS; the verdict is a claim
+// about everything this run attempted, plugins and probes included) --- what
+// was wrong was printing both with the same words on the same page.
+//
+// So: anything counted over THIS RUN'S attempts says "did not finish" and
+// names its denominator ("of the 31 checks this run attempted"). "Did not
+// deliver" belongs to the catalogue and to the per-check rows in Appendix B,
+// where it is defined in place as "checks that ran and could not complete".
 #let verdict_sentence() = {
   if ARM == "non_result" {
     let dom = str_of("domain", VERDICT)
@@ -251,14 +265,14 @@
     // happened.
     if VERDICT.at("scope_unverified", default: false) {
       if missing > 0 {
-        "PARTIAL: this assessment could not confirm which part of the directory it examined, and " + num(missing) + " of " + num(verdict_count("attempted")) + " checks did not deliver."
+        "PARTIAL: this assessment could not confirm which part of the directory it examined, and " + num(missing) + " of the " + num(verdict_count("attempted")) + " checks this run attempted did not finish."
       } else {
         "PARTIAL: this assessment could not confirm which part of the directory it examined, so what these results cover is unconfirmed."
       }
     } else if verdict_count("attempted") == 0 {
       "PARTIAL: this assessment kept no record of which checks ran, so nothing on this page can be read as a statement about the directory."
     } else {
-      "PARTIAL: " + num(missing) + " of " + num(verdict_count("attempted")) + " checks did not deliver, so this assessment does not describe the whole directory."
+      "PARTIAL: " + num(missing) + " of the " + num(verdict_count("attempted")) + " checks this run attempted did not finish, so this assessment does not describe the whole directory."
     }
   } else {
     posture_sentence()
@@ -381,7 +395,7 @@
   let reasons = ()
   if failed > 0 {
     reasons.push(
-      num(failed) + " " + plural(failed, "check", "checks") + " did not deliver a result",
+      num(failed) + " " + plural(failed, "check", "checks") + " did not finish",
     )
   }
   if capped {
@@ -616,9 +630,9 @@
 
 #set text(size: 9pt)
 - It describes the directory as it was collected before this analysis ran#if RUN_DATE != "" [ on #RUN_DATE], not as it is today.
-- It reports what #num(coverage_count("ran")) automated graph
-  #plural(coverage_count("ran"), "check", "checks") this tool ships can see in
-  collected data. It is not a penetration test, a configuration review, or an
+- It reports what #num(coverage_count("delivered")) automated graph
+  #plural(coverage_count("delivered"), "check", "checks") this tool ships can
+  see in collected data. It is not a penetration test, a configuration review, or an
   audit of anything outside Active Directory.
 - Absence of a finding is evidence about these checks. It is not evidence
   about the directory.

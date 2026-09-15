@@ -664,14 +664,23 @@ def _coverage_view(summary: ReportSummary, checks: list[dict[str, Any]]) -> dict
         "found": tally(_CHECK_FOUND),
         "clean": tally(_CHECK_CLEAN),
         "registered": len(shipped),
-        # Shipped checks with a record of having run — found + clean + failed.
-        # This, never ``queries_attempted``, is what page 2's "it reports what
-        # N automated graph checks can see" may claim: ``queries_attempted``
-        # counts a plugin's check too, so a plugin document printed "30
-        # automated graph checks" beside "This tool ships 30 checks" — two
-        # different sets behind one numeral, with the plugin's work folded
-        # into what this tool's own checks claim to see.
-        "ran": len(shipped) - not_run,
+        # Shipped checks that ran AND came back with an answer — found +
+        # clean. This, and nothing else, is what page 2's "it reports what N
+        # automated graph checks this tool ships can see" may claim.
+        #
+        # Not ``queries_attempted``: that counts a plugin's check too, so a
+        # plugin document printed "30 automated graph checks" beside "This
+        # tool ships 30 checks" — two different sets behind one numeral, with
+        # the plugin's work folded into what this tool's own checks claim to
+        # see.
+        #
+        # And not found + clean + failed either, which was the fix for that
+        # and is the defect this key is named after: a check that ran and
+        # could not complete SAW NOTHING, and the same page counts it in the
+        # NOT CHECKED column. Live, at ``--row-cap 1``: 29 checks "can see"
+        # of which 16 did not deliver, four lines under a headline reading
+        # "PARTIAL: 16 of 29 checks did not finish". The honest figure is 13.
+        "delivered": tally(_CHECK_CLEAN) + tally(_CHECK_FOUND),
         "not_run": not_run,
         # How many of the unreached checks are ones the tool runs only when
         # asked for its deeper pass. Counted, not inferred from ``heavy``: the

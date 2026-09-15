@@ -572,10 +572,12 @@ def test_the_coverage_panel_splits_the_checks_three_ways(analysed: ReportSummary
         coverage["clean"] + coverage["found"] + coverage["failed"] + coverage["not_run"]
         == coverage["registered"]
     ), "the four buckets partition the catalogue"
-    # ``ran`` is the three that have a record, and is what page 2's bullet
-    # claims can see the directory — never ``attempted``, which counts a
-    # plugin's check as one of this tool's own.
-    assert coverage["ran"] == coverage["clean"] + coverage["found"] + coverage["failed"]
+    # ``delivered`` is what page 2's bullet claims can see the directory:
+    # never ``attempted`` (which counts a plugin's check as one of this
+    # tool's own) and never clean + found + failed (I4 — a check that ran and
+    # could not complete saw nothing, and the same page counts it under NOT
+    # CHECKED).
+    assert coverage["delivered"] == coverage["clean"] + coverage["found"]
     assert set(coverage) == {
         "attempted",
         "succeeded",
@@ -583,7 +585,7 @@ def test_the_coverage_panel_splits_the_checks_three_ways(analysed: ReportSummary
         "found",
         "clean",
         "registered",
-        "ran",
+        "delivered",
         "not_run",
         "not_run_deep",
         "out_of_catalogue",
@@ -791,6 +793,13 @@ def test_not_checked_is_the_sum_of_its_three_check_level_reasons(
         coverage["not_checked"]
         == coverage["not_run"] + coverage["failed"] + coverage["out_of_catalogue"]
     )
+    # I4, where it is visible: a check counted in NOT CHECKED may not also be
+    # counted among the checks page 2 says "can see". The partition test
+    # above cannot see this — its fixture has ``failed == 0``, so
+    # ``clean + found`` and ``clean + found + failed`` are the same number
+    # there and either arithmetic satisfies it.
+    assert coverage["delivered"] == coverage["clean"] + coverage["found"]
+    assert coverage["delivered"] != coverage["registered"] - coverage["not_run"]
 
 
 def test_a_registered_check_the_run_never_reached_is_counted_as_not_run(

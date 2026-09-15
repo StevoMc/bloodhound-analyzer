@@ -677,7 +677,7 @@ def test_the_front_matter_is_a_cover_page_and_exactly_one_executive_page(
     ("case", "expected"),
     [
         ("non_result", "This assessment did not examine ghost.corp."),
-        ("partial", "PARTIAL: 8 of 17 checks did not deliver"),
+        ("partial", "PARTIAL: 8 of the 17 checks this run attempted did not finish"),
         ("no_record", "PARTIAL: this assessment kept no record of which checks ran"),
         ("posture", "This assessment found 15 critical findings"),
     ],
@@ -784,7 +784,7 @@ def test_a_non_result_over_a_non_empty_ledger_asserts_no_absolute_negative(
         (
             "with_failures",
             "PARTIAL: this assessment could not confirm which part of the directory "
-            "it examined, and 8 of 17 checks did not deliver.",
+            "it examined, and 8 of the 17 checks this run attempted did not finish.",
         ),
     ],
 )
@@ -796,7 +796,7 @@ def test_an_unverified_scope_reads_partial_not_did_not_examine(
     ``unverified`` is the probe failing, not the domain being absent — this
     repo measured 18 of 18 queries succeeding with the probe alone rejected.
     The page must say the SCOPE is unconfirmed, never "did not examine", and
-    never "N checks did not deliver" on its own when every check delivered."""
+    never "N checks did not finish" on its own when every check delivered."""
     _need_tools()
     overrides: dict[str, object] = {
         "domain_filter": "corp.local",
@@ -1321,7 +1321,7 @@ def test_the_third_columns_reasons_are_printed_and_point_at_appendix_b(
     [
         (
             {"queries_succeeded": 9, "queries_failed": 8, "complete": False},
-            "8 checks did not deliver a result",
+            "8 checks did not finish",
         ),
         (
             {"truncated": True},
@@ -1801,7 +1801,7 @@ def test_every_count_the_executive_page_states_reads_as_english_at_one(
     The executive page pluralises five independent counts, and N2 was a count
     whose ``n == 1`` rendering shipped on every default run while its pin used
     a fixture of 25. These two were the remaining sites no test reached at 1:
-    one check that did not deliver, and one finding held back by the appendix
+    one check that did not finish, and one finding held back by the appendix
     bound."""
     _need_tools()
     summary = dataclasses.replace(
@@ -1816,8 +1816,8 @@ def test_every_count_the_executive_page_states_reads_as_english_at_one(
     pdf = tmp_path / "singulars.pdf"
     pdf.write_bytes(engine.compile_pdf(payload))
     front = " ".join(_text(pdf, 2, 2).split())
-    assert "1 check did not deliver a result" in front
-    assert "1 checks did not deliver" not in front
+    assert "1 check did not finish" in front
+    assert "1 checks did not finish" not in front
     # Quote-free fragment: Typst folds the template's own straight quotes into
     # typographic ones, so an assertion carrying a " can never match the page.
     assert "The finding in the" in front
@@ -1826,6 +1826,113 @@ def test_every_count_the_executive_page_states_reads_as_english_at_one(
     assert "1 did not deliver — a check that ran and could not complete. Appendix B names it." in (
         front
     )
+
+
+@pytest.mark.typst
+def test_a_check_that_did_not_deliver_is_never_counted_among_what_the_page_can_see(
+    tmp_path: Path,
+) -> None:
+    """I4. "It reports what N automated graph checks this tool ships can see"
+    counted ``clean + found + failed``, so a check that ran and could not
+    complete was claimed as SEEING and, four lines above on the same page,
+    counted in the NOT CHECKED column as not looked at.
+
+    Live at ``--row-cap 1``: 29 "can see", of which 16 did not deliver, under
+    a headline reading "PARTIAL: 16 of 29 checks did not finish". The honest
+    figure is 13.
+    """
+    _need_tools()
+    failing = _attempted_names(8)[2:]  # six real registry names, not the fixtures'
+    summary = dataclasses.replace(
+        _loaded_summary(),
+        meta=_clean_meta(
+            queries_succeeded=17 - len(failing),
+            queries_failed=len(failing),
+            complete=False,
+        ),
+        errors=tuple(QueryError(query=q, kind="statement", message="x") for q in failing),
+    )
+    pdf = _render(summary, tmp_path, "sees")
+    coverage = json.loads(build_payload(summary, caps=DEFAULT_CAPS, client="Acme GmbH"))["coverage"]
+    # Non-vacuity: with no failures the two figures coincide and the
+    # assertions below hold either way.
+    assert coverage["failed"] == len(failing) > 0, coverage
+    honest = coverage["clean"] + coverage["found"]
+    front = " ".join(_text(pdf, 2, 2).split())
+    assert f"It reports what {honest} automated graph checks this tool ships can see" in front
+    assert f"what {honest + coverage['failed']} automated graph" not in front, (
+        "a check that did not deliver saw nothing"
+    )
+    # ...and the same page counts those same checks as not looked at.
+    assert _coverage_figure(pdf, "NOT CHECKED") >= coverage["failed"]
+
+
+@pytest.mark.typst
+def test_the_run_level_and_catalogue_level_failure_counts_do_not_share_a_phrase(
+    tmp_path: Path,
+) -> None:
+    """I2. Reproduces live run G — two plugins loaded, one of them raising.
+
+    The split is deliberate: ``incomplete["failed"]`` is the RUN's
+    ``queries_failed`` and ``coverage["failed"]`` is a claim about the 30
+    checks this tool SHIPS, and a plugin is in the first and not the second.
+    What was wrong is that page 2 printed both with the identical phrase "did
+    not deliver" — "PARTIAL: 1 of 31 checks did not deliver" and "1 check did
+    not deliver a result" four lines above "0 did not deliver … Appendix B
+    names them", while Appendix B showed the row.
+
+    The pin is the phrase count, not a sentence: "did not deliver" now names
+    one scope only, so it may occur exactly once on that page however the
+    sentences around it are reworded.
+
+    The earlier plugin pin used ``queries_attempted=18, queries_succeeded=18``
+    — a plugin that never fails, a fixture chosen to exercise a code path
+    rather than to reproduce production. This one fails.
+    """
+    _need_tools()
+    from queries import _registry
+    from queries.base import BaseQuery
+
+    class _Plugin(BaseQuery):
+        title = "Out-of-tree plugin check"
+
+        def execute(self) -> None:  # pragma: no cover - never executed here
+            raise NotImplementedError
+
+    saved = (dict(_registry._REGISTRY), list(_registry._CRITICAL), list(_registry._HEAVY))
+    try:
+        _registry.register_query("vendor_extra")(_Plugin)
+        summary = dataclasses.replace(
+            _loaded_summary(),
+            meta=_clean_meta(
+                attempted=(*_attempted_names(17), "vendor_extra"),
+                queries_attempted=18,
+                queries_succeeded=17,
+                queries_failed=1,
+                complete=False,
+                plugins=("vendor_extra <- /opt/vendor/extra.py",),
+            ),
+            errors=(QueryError(query="vendor_extra", kind="unknown", message="boom"),),
+        )
+        pdf = _render(summary, tmp_path, "failplugin")
+        front = " ".join(_text(pdf, 2, 2).split())
+        appendix_b = _appendix_b(pdf)
+    finally:
+        _registry.clear_registry()
+        _registry._REGISTRY.update(saved[0])
+        _registry._CRITICAL.extend(saved[1])
+        _registry._HEAVY.extend(saved[2])
+
+    # The fixture really does reproduce run G: the failure is the plugin's, so
+    # the run counts it and the catalogue cannot.
+    assert "vendor_extra Not shipped with this tool." in appendix_b
+    assert "Did not deliver (unknown)" in appendix_b
+    assert "PARTIAL: 1 of the 18 checks this run attempted did not finish" in front
+    assert "0 did not deliver — checks that ran and could not complete." in front
+    # One scope, one phrase. Before this, the page carried three statements
+    # about one fact in the same words, two saying 1 and one saying 0.
+    assert front.count("did not deliver") == 1, front
+    assert front.count("did not finish") == 2, front
 
 
 @pytest.mark.typst
