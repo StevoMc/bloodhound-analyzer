@@ -371,6 +371,38 @@ def _resolve_report_dir(args: argparse.Namespace) -> Path:
         raise SystemExit(redact(str(e))) from e
 
 
+#: The ``--classification``/``--doc-status``/``--assessor``/``--pdf-paper``
+#: dest -> JSON key mapping for ``utils.reporters.pdf.payload.build_payload``'s
+#: ``meta``. The JSON key names the COVER-PAGE CONCEPT (``paper``, not
+#: ``pdf_paper``), matching ``classification``/``doc_status``/``assessor``,
+#: which already read that way because their dest happens to spell it.
+_PDF_DOC_META_DESTS: tuple[tuple[str, str], ...] = (
+    ("classification", "classification"),
+    ("doc_status", "doc_status"),
+    ("assessor", "assessor"),
+    ("pdf_paper", "paper"),
+)
+
+
+def _pdf_doc_meta(args: argparse.Namespace) -> dict[str, str] | None:
+    """The client-PDF cover-page fields actually supplied, or ``None``.
+
+    ``utils.reporters.pdf.payload.build_payload``'s own contract: a key
+    ``meta`` does not carry is absent from ``doc`` — never defaulted. That
+    starts here: a flag never typed leaves ``args.<dest>`` at its argparse
+    default of ``None``, and is left OUT of the dict rather than passed
+    through as ``None`` or an empty string. ``None`` (not ``{}``) when nothing
+    was given, so ``build_payload``'s own "no meta at all" behaviour applies
+    unchanged rather than this function inventing a second empty-meta path.
+    """
+    meta = {
+        json_key: value
+        for dest, json_key in _PDF_DOC_META_DESTS
+        if (value := getattr(args, dest, None)) is not None
+    }
+    return meta or None
+
+
 def _write_reports(
     formats: list[str],
     report: ReportSummary,
@@ -384,6 +416,9 @@ def _write_reports(
         out_dir,
         transcript=transcript,
         basename=getattr(args, "output_basename", None),
+        pdf_client=getattr(args, "client", None) or "",
+        pdf_doc_meta=_pdf_doc_meta(args),
+        pdf_appendix_caps=getattr(args, "pdf_appendix_n", None),
     )
     logger.info("Wrote %d report file(s) to %s", len(written), out_dir)
     for p in written:

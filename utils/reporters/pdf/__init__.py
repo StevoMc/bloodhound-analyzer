@@ -6,12 +6,14 @@
 :class:`~utils.reporters.base.Reporter` interface every other format
 implements.
 
-``--client`` and the rest of the document-metadata CLI surface are Task 6's
-job. Until that flag exists, ``write`` renders with an empty client name and
-the archive-validated :data:`~utils.reporters.pdf.payload.DEFAULT_CAPS`, so
-``-r pdf`` -- and every generic ``REPORTERS[fmt]()`` construction across the
-test suite -- produces a real, compiled PDF rather than raising for a
-missing argument.
+Task 6 wires ``--client`` and the rest of the document-metadata CLI surface
+through ``ReportContext.pdf_client`` / ``pdf_doc_meta`` / ``pdf_appendix_caps``
+(``utils.findings.ReportContext``), populated only by ``main._write_reports``.
+Every other caller -- every generic ``REPORTERS[fmt]()`` construction across
+the test suite included -- builds a plain ``ReportContext(out_dir=...)``, so
+``write`` still renders with an empty client name and the archive-validated
+:data:`~utils.reporters.pdf.payload.DEFAULT_CAPS`, exactly as before those
+fields existed.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ class PdfReporter(Reporter):
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
         target = ctx.out_dir / f"{ctx.basename or 'report'}.pdf"
-        payload = build_payload(report, caps=DEFAULT_CAPS, client="")
+        caps = ctx.pdf_appendix_caps if ctx.pdf_appendix_caps is not None else DEFAULT_CAPS
+        payload = build_payload(report, caps=caps, client=ctx.pdf_client, meta=ctx.pdf_doc_meta)
         atomic_write_bytes(target, compile_pdf(payload))
         return [target]

@@ -7,7 +7,7 @@ filesystem-validation logic that used to live inline in the CLI.
 from __future__ import annotations
 
 import datetime as _dt
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from utils.findings import ReportContext, ReportSummary
@@ -128,6 +128,9 @@ class ReportWriter:
         *,
         transcript: str | None = None,
         basename: str | None = None,
+        pdf_client: str = "",
+        pdf_doc_meta: Mapping[str, str] | None = None,
+        pdf_appendix_caps: Mapping[str, int] | None = None,
     ) -> list[Path]:
         """Run each configured reporter and return all written paths.
 
@@ -135,8 +138,19 @@ class ReportWriter:
         always written when the report carries a :class:`RunMeta` so
         downstream tooling can read run metadata without parsing the
         full ``report.json``.
+
+        ``pdf_client``/``pdf_doc_meta``/``pdf_appendix_caps`` (Task 6) reach
+        ``PdfReporter`` alone, through :class:`ReportContext`; every other
+        reporter ignores them.
         """
-        ctx = ReportContext(out_dir=out_dir, transcript=transcript, basename=basename)
+        ctx = ReportContext(
+            out_dir=out_dir,
+            transcript=transcript,
+            basename=basename,
+            pdf_client=pdf_client,
+            pdf_doc_meta=pdf_doc_meta,
+            pdf_appendix_caps=pdf_appendix_caps,
+        )
         written: list[Path] = []
         for fmt in self._formats:
             written.extend(REPORTERS[fmt]().write(report, ctx))

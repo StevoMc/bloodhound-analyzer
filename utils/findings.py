@@ -1291,3 +1291,13 @@ class ReportContext:
     # prefix by the CSV reporter. When ``None`` the legacy ``report``/
     # ``summary``/``findings/`` layout is used.
     basename: str | None = None
+    # Task 6: the client-PDF cover-page / appendix CLI surface. Read by
+    # ``PdfReporter`` only — every other reporter ignores them, so a
+    # generically-constructed ``ReportContext(out_dir=...)`` (every existing
+    # call site) still produces a real PDF with an empty client name, exactly
+    # as before this field existed. Appended after ``basename`` so every
+    # existing positional-looking keyword caller keeps meaning what it meant;
+    # ``main._write_reports`` is the only caller that ever sets them.
+    pdf_client: str = ""
+    pdf_doc_meta: Mapping[str, str] | None = None
+    pdf_appendix_caps: Mapping[str, int] | None = None

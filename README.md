@@ -81,6 +81,12 @@ Key flags:
 - `-H/--heavy`          Enable expensive queries (ACL graphs, etc.)
 - `--limit N` / `--no-limit`   Per-section row cap (default 50)
 - `--report {txt,csv,md,json,html,sarif,pdf,all}` (repeatable) Write report files; `all` expands to the six non-`pdf` formats (`pdf` requires `--client` and is never auto-included — request it explicitly with `-r pdf`)
+- `--client NAME`       The client name shown on the client PDF. **Required whenever `pdf` is requested** (`-r pdf`, alone or repeated alongside other `-r` values — never through a bare `-r all`/`-oA`, which never auto-include `pdf`); a run that never asks for `pdf` may leave it unset. `-r pdf` without `--client` is a usage error (exit `64`), not a PDF with a blank cover page
+- `--classification LABEL` A classification marking (e.g. `CONFIDENTIAL`) for the client PDF's cover page. **Never defaults**: an unmarked document is the caller's choice, not a default this tool stamps on for you
+- `--doc-status STATUS` A document status (e.g. `DRAFT`) for the client PDF's cover page. Unset unless given, same as `--classification`
+- `--assessor NAME`     The assessor's name for the client PDF's cover page. Unset unless given, same as `--classification`
+- `--pdf-paper {letter,a4}` Paper size for the client PDF. Unset unless given
+- `--pdf-appendix-n C:H:M:L:I` Max findings printed per `(query, severity)` block in the client PDF, as `critical:high:medium:low:info` (default `10:10:5:3:3`); each value must be `1..100` — `0` and `all` are refused, exit `64`
 - `--output-dir DIR`    Where to write reports (default `./bh-report-<UTC>`)
 - `-f/--force`          Allow `--output-dir` to point at a non-empty directory
 - `-oA/--output-all BASENAME` Write **all six** formats under one basename (`BASENAME.txt`, `BASENAME-summary.csv`, …). Mutually exclusive with a typed `-r`/`-o`

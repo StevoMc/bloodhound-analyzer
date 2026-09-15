@@ -711,3 +711,61 @@ def test_a_valid_report_list_survives_the_round_trip(monkeypatch, tmp_path):
 def test_the_all_shorthand_still_expands_from_a_config(monkeypatch, tmp_path):
     _toml(tmp_path, 'report = ["all"]\n')
     assert _parse(monkeypatch, tmp_path, []).report == list(cli._AUTO_EXPAND_FORMATS)
+
+
+# ---------------------------------------------------------------------------
+# Task 6: the client-PDF CLI surface
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("key", ["client", "classification", "doc_status", "assessor"])
+def test_a_document_identity_key_is_refused(tmp_path, key):
+    """``client``/``classification``/``doc_status``/``assessor`` name and mark
+    the client PDF. A shared repository default here is the same silent-default
+    shape ``--classification``'s own contract refuses at the flag: an unmarked
+    (or misattributed) document must be the caller's explicit choice for THIS
+    run, never a repository default made on every future run's behalf.
+
+    Mutation target: adding any of these to ``_ALLOWED``.
+    """
+    with pytest.raises(ConfigError, match=key):
+        load_config(explicit=_toml(tmp_path, f'{key} = "x"\n', name="c.toml"), cwd=str(tmp_path))
+
+
+def test_settable_keys_carries_the_pdf_layout_knobs_not_the_identity_fields():
+    keys = settable_keys()
+    assert "pdf_paper" in keys
+    assert "pdf_appendix_n" in keys
+    for refused in ("client", "classification", "doc_status", "assessor"):
+        assert refused not in keys
+
+
+def test_pdf_paper_and_pdf_appendix_n_survive_the_round_trip(monkeypatch, tmp_path):
+    _toml(tmp_path, 'pdf_paper = "a4"\npdf_appendix_n = "1:2:3:4:5"\n')
+    args = _parse(monkeypatch, tmp_path, [])
+    assert args.pdf_paper == "a4"
+    assert args.pdf_appendix_n == {"critical": 1, "high": 2, "medium": 3, "low": 4, "info": 5}
+
+
+def test_pdf_paper_config_choice_is_refused_here_too(tmp_path):
+    """Same class as ``test_a_choice_value_the_flag_would_reject_is_refused_here_too``:
+    a value installed through ``set_defaults`` is type-converted but never
+    ``choices``-checked by argparse itself."""
+    with pytest.raises(ConfigError, match="one of"):
+        load_config(
+            explicit=_toml(tmp_path, 'pdf_paper = "legal"\n', name="c.toml"), cwd=str(tmp_path)
+        )
+
+
+def test_pdf_appendix_n_config_value_still_goes_through_the_flags_own_validator(
+    monkeypatch, tmp_path
+):
+    """``pdf_appendix_n``'s shape (five bounded, colon-separated integers) is
+    validated once, by ``cli._pdf_appendix_caps`` — this module stores only a
+    plain string, and lets ``set_defaults`` hand it to that same validator
+    exactly as it does for a typed ``--pdf-appendix-n``."""
+    _toml(tmp_path, 'pdf_appendix_n = "0:10:5:3:3"\n')
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(["-p", "pw"])
+    assert excinfo.value.code == cli.EXIT_USAGE
