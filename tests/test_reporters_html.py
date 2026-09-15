@@ -10,12 +10,14 @@ from __future__ import annotations
 import dataclasses
 import importlib.resources
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+from queries.remediation import REMEDIATIONS
 from tests._reporter_helpers import (
     _NON_FINITE_EXTRA,
     _clean_summary,
@@ -29,9 +31,22 @@ from tests._reporter_helpers import (
     _write_every_format,
 )
 from utils import findings
-from utils.findings import Finding, QueryError, QuerySummaryRow, ReportSummary, RunMeta
+from utils.chains import stitch
+from utils.findings import (
+    BaselineEntry,
+    Delta,
+    Finding,
+    QueryError,
+    QuerySummaryRow,
+    ReportSummary,
+    RunMeta,
+)
+from utils.principals import roll_up
+from utils.reach import measure
 from utils.reporters import HtmlReporter
 from utils.reporters.base import strip_ansi
+
+ASSETS = importlib.resources.files("utils.reporters").joinpath("assets")
 
 
 def _html_for(summary: ReportSummary, tmp_path: Path) -> str:
@@ -477,7 +492,11 @@ def test_html_scope_banner_escapes_the_filter_value(tmp_path: Path):
     _write_every_format(_scoped_summary(hostile, state=findings.SCOPE_UNKNOWN), tmp_path)
 
     html = (tmp_path / "report.html").read_text(encoding="utf-8")
-    banner = html[html.index("run-scope") : html.index("</section>", html.index("run-scope"))]
+    banner = html[
+        html.index("class='run-status run-scope") : html.index(
+            "</section>", html.index("class='run-status run-scope")
+        )
+    ]
     assert "<script>" not in banner
     assert "&lt;script&gt;alert(1)&lt;/script&gt;&amp;&quot;x" in banner
 
@@ -600,7 +619,7 @@ def test_html_report_still_contains_the_css_and_js(tmp_path: Path):
     elements."""
     html = _html_for(_one_finding_summary(Finding(query="q", severity="info", title="t")), tmp_path)
     assert "<style>\n:root {" in html
-    assert "section.panel {" in html
+    assert ".panel {" in html
     assert "<script>\n(() => {" in html
     assert "readHash();\n  wrappedApply();\n})();\n</script>" in html
 
@@ -628,3 +647,519 @@ def test_html_finding_key_separator_cannot_be_forged_by_a_field(tmp_path: Path):
     key = row["data-finding-key"]
     assert key.count("\x1f") == 4
     assert key.split("\x1f") == ["q", "critical", "TITLEcriticalFORGED", "SRC", "TGT"]
+
+
+# ---------------------------------------------------------------------------
+# Wave A, Task 1 — WCAG AA-normal contrast for severity pills and pressed
+# chips, in both the light and dark palettes.
+# ---------------------------------------------------------------------------
+
+
+def _relative_luminance(hex_colour: str) -> float:
+    """WCAG 2.x relative luminance for #rgb or #rrggbb."""
+    raw = hex_colour.lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(c * 2 for c in raw)
+    r, g, b = (int(raw[i : i + 2], 16) / 255 for i in (0, 2, 4))
+
+    def channel(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+
+
+def _contrast(fg: str, bg: str) -> float:
+    a, b = _relative_luminance(fg), _relative_luminance(bg)
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+
+def _tokens(css: str, opener: str) -> dict[str, str]:
+    """Custom properties from ONE block. --med is defined three times; a
+    whole-file scan keeps the last and would measure the wrong palette."""
+    start = css.index(opener)
+    return dict(
+        re.findall(r"--([a-z0-9-]+):\s*(#[0-9a-fA-F]{3,6});", css[start : css.index("\n}", start)])
+    )
+
+
+@pytest.mark.parametrize("opener", [":root {", ':root[data-theme="dark"]'])
+def test_every_severity_pill_clears_wcag_aa_normal(opener: str) -> None:
+    """Severity is the one signal read at a glance and it is hue-only, so the
+    pair must clear 4.5:1 rather than rely on position. Measured before this
+    wave, light: medium 4.46, low 4.36, info 4.04."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    tokens = _tokens(css, opener)
+    assert tokens, f"no tokens parsed from {opener!r}; the probe is broken"
+
+    failures = [
+        f"--{sev} on --{sev}-bg = {_contrast(tokens[sev], tokens[f'{sev}-bg']):.2f}"
+        for sev in ("crit", "high", "med", "low", "info")
+        if _contrast(tokens[sev], tokens[f"{sev}-bg"]) < 4.5
+    ]
+    assert not failures, f"{opener} below AA-normal: {failures}"
+
+
+@pytest.mark.parametrize("opener", [":root {", ':root[data-theme="dark"]'])
+def test_every_pressed_chip_clears_wcag_aa_normal(opener: str) -> None:
+    """A pressed chip states the active filter. Measured before this wave:
+    light .chip.med 4.27 / .chip.low 4.22, and dark .chip.high 1.94 — white
+    on a light dark-theme token."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    tokens = _tokens(css, opener)
+    scope = css if opener == ":root {" else css[css.index(opener) :]
+
+    failures = []
+    for chip in ("crit", "high", "med", "low", "info"):
+        rule = re.search(
+            rf"\.chip\.{chip}\[aria-pressed=\"true\"\][^}}]*color:\s*(#[0-9a-fA-F]{{3,6}})", scope
+        )
+        assert rule, f".chip.{chip}[aria-pressed] has no colour declaration in {opener}"
+        ratio = _contrast(rule.group(1), tokens[chip])
+        if ratio < 4.5:
+            failures.append(f".chip.{chip} {rule.group(1)} on --{chip} = {ratio:.2f}")
+    assert not failures, f"{opener} below AA-normal: {failures}"
+
+
+def test_every_class_the_reporter_emits_has_a_matching_css_rule() -> None:
+    """A class emitted with no rule renders as body text. The three
+    "analysis was INCOMPLETE" warnings did exactly that: the reporter set
+    class='banner bad' and the stylesheet defined only .banner."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    missing = [
+        selector
+        for selector in (".banner.bad", ".chains", ".run-scope", ".run-delta", ".no-match")
+        if selector not in css
+    ]
+    assert not missing, f"emitted but never styled: {missing}"
+
+
+# ---------------------------------------------------------------------------
+# Wave A, Task 3 — Accessibility correctness: aria-sort must survive the
+# implicit columnheader role, a labelled region's accessible name must be the
+# query name alone (not the count sharing its heading), and every table must
+# carry a <caption>.
+# ---------------------------------------------------------------------------
+
+
+def _hop_finding(
+    source: str,
+    target: str,
+    *,
+    name: str = "READER@CORP",
+    target_name: str = "PC1@CORP",
+    relation: str = "ReadLAPSPassword",
+) -> Finding:
+    """One hop finding, enough to stitch a chain and roll up a principal."""
+    return Finding(
+        query="laps",
+        severity="info",
+        title="LAPS ACL",
+        source=name,
+        target=target_name,
+        detail=relation,
+        extra={
+            "relation": relation,
+            "hop_index": 0,
+            "path_length": 1,
+            "hop_source_objectid": source,
+            "hop_target_objectid": target,
+        },
+    )
+
+
+def _tier0_finding(
+    source: str,
+    target: str,
+    *,
+    name: str = "READER@CORP",
+    target_name: str = "DA@CORP",
+    relation: str = "GenericAll",
+) -> Finding:
+    """A Tier-0-terminating finding, so chains/principals/reach all populate."""
+    return Finding(
+        query="acl_analysis",
+        severity="critical",
+        title="ACL control",
+        source=name,
+        target=target_name,
+        detail=relation,
+        extra={
+            "relation": relation,
+            "source_objectid": source,
+            "target_objectid": target,
+            "severity_basis": "privileged_target",
+        },
+    )
+
+
+def _analysed(findings_: tuple[Finding, ...]) -> ReportSummary:
+    """A summary carrying every analysis block, as ``main`` assembles them —
+    exercises the principals/reach/exposed/summary/findings table sites at
+    once, not just the ones that render with no analysis at all."""
+    chains = stitch(findings_)
+    return ReportSummary(
+        critical_total=sum(1 for f in findings_ if f.severity == "critical"),
+        info_total=sum(1 for f in findings_ if f.severity == "info"),
+        queries=tuple(QuerySummaryRow(q, "info", 1) for q in sorted({f.query for f in findings_})),
+        findings=findings_,
+        chains=chains,
+        principals=roll_up(findings_, chains),
+        remediation={name: REMEDIATIONS[name] for name in sorted({f.query for f in findings_})},
+        reach=measure(findings_),
+    )
+
+
+@pytest.fixture
+def analysed() -> ReportSummary:
+    return _analysed((_hop_finding("S-1-A", "S-1-B"), _tier0_finding("S-1-B", "S-1-T0")))
+
+
+def _write(reporter_cls: type, report: ReportSummary, tmp_path: Path) -> str:
+    return reporter_cls().write(report, _ctx(tmp_path))[0].read_text(encoding="utf-8")
+
+
+def test_sortable_headers_keep_their_columnheader_role() -> None:
+    """aria-sort is only valid on a columnheader. Setting role='button' on
+    the same <th> overrides the implicit role and silently voids every
+    aria-sort the sorter sets — ~82 headers in a real report."""
+    source = ASSETS.joinpath("report.js").read_text(encoding="utf-8")
+    assert "setAttribute('aria-sort'" in source, "the sorter no longer sets aria-sort"
+    assert "setAttribute('role', 'button')" not in source
+
+
+def test_a_region_label_is_the_query_name_not_the_count(
+    analysed: ReportSummary, tmp_path: Path
+) -> None:
+    """The <h3> that aria-labelledby names must not contain the count span,
+    or the region's accessible name becomes
+    "missing_laps critical visible findings finding(s)"."""
+    text = _write(HtmlReporter, analysed, tmp_path)
+    heading = text[text.index("<h3 id='qh-") :]
+    heading = heading[: heading.index("</h3>")]
+    assert "section-count" not in heading
+    assert "aria-label='visible findings'" not in heading
+
+
+def test_every_table_carries_a_caption(analysed: ReportSummary, tmp_path: Path) -> None:
+    """Tables and 0 captions: a screen-reader user listing tables hears
+    nothing that distinguishes them."""
+    text = _write(HtmlReporter, analysed, tmp_path)
+    assert text.count("<table") > 0, "the fixture renders no tables; the pin would be vacuous"
+    assert text.count("<table") == text.count("<caption")
+
+
+def test_the_findings_nav_links_every_query_section(
+    analysed: ReportSummary, tmp_path: Path
+) -> None:
+    """The executive view's actual value was a short list of what was found.
+    Delivered as a landmark nav it survives with JavaScript disabled and is
+    reachable by landmark navigation — which the view switch never was."""
+    text = _write(HtmlReporter, analysed, tmp_path)
+    nav = text[text.index("<nav aria-label='Findings'") :]
+    nav = nav[: nav.index("</nav>") + len("</nav>")]
+
+    assert analysed.queries, "the fixture has no queries; the pin would be vacuous"
+    for row in analysed.queries:
+        assert f"href='#q-{row.query}'" in nav, f"{row.query} is not in the nav"
+        assert f"id='q-{row.query}'" in text, f"{row.query} has no anchor to land on"
+
+
+def test_no_q_href_points_at_a_missing_id(analysed: ReportSummary, tmp_path: Path) -> None:
+    """``report.queries`` legitimately carries a zero-finding row — ``core.py``
+    builds it with ``include_empty=True`` precisely so an attempted query that
+    found nothing still gets a row — but ``_findings_section`` only emits an
+    ``id='q-{query}'`` anchor for a query that has at least one finding. Both
+    ``_findings_nav`` and ``_summary_section`` used to link every row in
+    ``report.queries`` unconditionally, so a real scan's empty-result query
+    produced a ``href='#q-…'`` with nothing on the page for it to land on.
+
+    Pinned as a whole-document property, not a single call site: the fixture
+    below adds a query row with no matching finding, and this asserts no
+    ``href='#q-…'`` anywhere in the rendered document is missing its ``id``."""
+    report = dataclasses.replace(
+        analysed,
+        queries=(*analysed.queries, QuerySummaryRow("empty_query", "info", 0)),
+    )
+    text = _write(HtmlReporter, report, tmp_path)
+    hrefs = {m.group(1) for m in re.finditer(r"href='#(q-[^']*)'", text)}
+    assert hrefs, "the fixture renders no '#q-' hrefs; the pin would be vacuous"
+    ids = {m.group(1) for m in re.finditer(r"id='(q-[^']*)'", text)}
+    dead = hrefs - ids
+    assert not dead, f"dead anchor(s), nothing on the page to land on: {dead}"
+
+
+# ---------------------------------------------------------------------------
+# Wave A, Task 6 — Density: table-layout: fixed, an explicit <colgroup> and an
+# ellipsised cell's new title= sink.
+# ---------------------------------------------------------------------------
+
+
+def test_findings_tables_are_fixed_layout_with_a_colgroup(
+    analysed: ReportSummary, tmp_path: Path
+) -> None:
+    """table-layout:auto lets one 699px Extra blob set the row height — rows
+    measured 250-614px, 60-80% empty. Fixed layout plus an explicit colgroup
+    is what takes a row from 195px to 32px."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    assert "table-layout: fixed" in css
+    text = _write(HtmlReporter, analysed, tmp_path)
+    assert text.count("<table") > 0, "the fixture renders no tables; the pin would be vacuous"
+    assert text.count("<colgroup>") == text.count("<table")
+
+
+def test_an_ellipsised_cell_escapes_the_value_it_carries(tmp_path: Path) -> None:
+    """The title attribute is a NEW attacker-reachable sink created by this
+    wave: it carries the untruncated AD string so the value stays
+    recoverable on hover."""
+    # ``query`` must be a slug the remediation catalogue actually carries —
+    # ``_analysed`` builds ``report.remediation`` by keying ``REMEDIATIONS``
+    # on every distinct query name, so a query of "q" (as the brief's
+    # snippet had it) raises ``KeyError`` before the reporter ever runs.
+    hostile = (
+        Finding(
+            query="laps",
+            severity="info",
+            title="t",
+            source="A'><script>alert(1)</script>",
+            target="B",
+        ),
+    )
+    text = _write(HtmlReporter, _analysed(hostile), tmp_path)
+    assert "<script>alert(1)</script>" not in text
+    assert "&lt;script&gt;" in text
+
+
+def test_every_table_keeps_col_count_in_sync_with_th_count(
+    analysed: ReportSummary, tmp_path: Path
+) -> None:
+    """A <colgroup> with the wrong <col> count is not caught by HTML
+    validation, and not by the whole-document
+    ``count("<colgroup>") == count("<table")`` pin either — that pin is
+    vacuous for exactly this defect. The symptom is silent: every column
+    after a short colgroup renders under the wrong header, so a reader sees
+    Source under "Target". This is not hypothetical — the brief's own Step 4
+    <colgroup> example for ``_findings_section`` listed one fewer <col> than
+    the table has columns (it omitted Detail), and nothing in the suite
+    caught it before this test existed.
+
+    Exercised against BOTH Baseline-column states: ``state_col`` is a
+    second, independent place ``show_state`` has to be read correctly, and
+    the un-augmented ``analysed`` fixture never sets ``delta``/``suppressed``,
+    so the conditional column was never rendered by any existing test. The
+    ``delta`` variant also populates ``fixed``/``superseded`` so
+    ``_entry_section`` renders its two extra tables, covering all six
+    table-open sites in one pass.
+    """
+    with_baseline = dataclasses.replace(
+        analysed,
+        delta=Delta(
+            fixed=(
+                BaselineEntry(
+                    fingerprint="fp-fixed",
+                    severity="high",
+                    query="laps",
+                    title="t",
+                    source="s",
+                    target="t2",
+                ),
+            ),
+            superseded=(
+                BaselineEntry(
+                    fingerprint="fp-superseded",
+                    severity="low",
+                    query="laps",
+                    title="t",
+                    source="s",
+                    target="t2",
+                ),
+            ),
+            baseline_path="baseline.json",
+            baseline_total=2,
+        ),
+    )
+    suppressed_only = dataclasses.replace(analysed, suppressed=frozenset({"fp-suppressed"}))
+
+    checked_any_table = False
+    for report in (analysed, with_baseline, suppressed_only):
+        text = _write(HtmlReporter, report, tmp_path)
+        for table_match in re.finditer(r"<table[^>]*>.*?</table>", text, re.DOTALL):
+            table_html = table_match.group()
+            colgroup_match = re.search(r"<colgroup>(.*?)</colgroup>", table_html, re.DOTALL)
+            assert colgroup_match, f"table has no colgroup: {table_html[:80]!r}"
+            head = table_html.split("</thead>", 1)[0]
+            col_count = colgroup_match.group(1).count("<col")
+            # "<th" alone also matches inside "<thead>" itself — every one of
+            # this wave's four prior tasks re-learned some form of "a bare
+            # substring matches somewhere it shouldn't"; \b requires a real
+            # tag boundary (a space or '>') right after "th".
+            th_count = len(re.findall(r"<th[\s>]", head))
+            assert col_count == th_count, (
+                f"{col_count} <col> vs {th_count} <th>: {table_html[:160]!r}"
+            )
+            checked_any_table = True
+    assert checked_any_table, "no table rendered in any fixture; the pin would be vacuous"
+    # The delta fixture must actually have exercised the Baseline column and
+    # the entry-section tables, or the "both states" claim above is untested.
+    assert "Baseline" in _write(HtmlReporter, with_baseline, tmp_path)
+    assert "Fixed since the baseline" in _write(HtmlReporter, with_baseline, tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Wave A, Task 8 — The print block: colour tokens reset (not just bg/fg),
+# break-inside moved from the (now multi-page) panel to tr, thead repeats,
+# and the static graph legend survives .chip's display:none.
+# ---------------------------------------------------------------------------
+
+
+def _media_block(css: str, opener: str) -> str:
+    """The full, brace-balanced ``@media ... { ... }`` block. A bare
+    ``css.index("\\n}")`` stops at the FIRST closing brace, which is now the
+    print block's own nested ``:root { ... }`` token reset — that silently
+    truncates the slice before every rule that follows it (the chip, thead,
+    tr and body rules), so a test built on that slice could pass while
+    checking almost nothing."""
+    start = css.index(opener)
+    depth = 0
+    for i, ch in enumerate(css[start:], start):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return css[start : i + 1]
+    raise AssertionError(f"unbalanced braces scanning from {opener!r}")
+
+
+def test_print_does_not_inherit_the_dark_palette() -> None:
+    """@media print forces body to black-on-white but used to reset no
+    token, so printing from the dark theme painted dark severity colours
+    onto paper. And break-inside:avoid on a panel that is now a multi-page
+    table (Task 6) is an instruction the layout engine cannot honour."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    assert "--fg:" in block and "--bg:" in block, "print resets no colour token"
+    assert "section.panel { break-inside: avoid" not in block
+    assert ".panel { break-inside: avoid" not in block, "break-inside must move to tr"
+    assert re.search(r"(?<![.\w])tr\s*\{[^}]*break-inside:\s*avoid", block), (
+        "tr must carry break-inside: avoid"
+    )
+
+
+def test_print_resets_the_severity_tokens_too() -> None:
+    """The neutral bg/fg/border reset alone is not sufficient:
+    .run-status.bad sets ``background: var(--crit-bg); color: var(--fg)``.
+    Reset only --fg and leave the dark theme's --crit-bg (#2a1416, near
+    black) in place, and printing from the dark theme renders black text on
+    a near-black chip. Every severity token must reset alongside the
+    neutral ones, not just the two the obvious fix names."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    missing = [
+        token
+        for sev in ("crit", "high", "med", "low", "info")
+        for token in (f"--{sev}:", f"--{sev}-bg:")
+        if token not in block
+    ]
+    assert not missing, f"print block never resets: {missing}"
+
+
+def test_print_severity_palette_clears_wcag_aa_normal() -> None:
+    """Reusing raw dark-theme hex values in the print reset would satisfy
+    the previous test's presence check while still failing legibility — the
+    actual acceptance bar is 4.5:1 contrast, on white specifically, not just
+    "some value was assigned"."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    root_start = block.index(":root {")
+    root_block = block[root_start : block.index("\n}", root_start) + 2]
+    # Declarations here carry !important (see the next test) — the value
+    # regex has to tolerate that suffix or it parses zero tokens and the
+    # "assert tokens" line below is the only thing that would ever fire.
+    tokens = dict(
+        re.findall(r"--([a-z0-9-]+):\s*(#[0-9a-fA-F]{3,6})\s*(?:!important)?;", root_block)
+    )
+    assert tokens, "no tokens parsed from the print :root reset; the probe is broken"
+    failures = [
+        f"--{sev} on --{sev}-bg = {_contrast(tokens[sev], tokens[f'{sev}-bg']):.2f}"
+        for sev in ("crit", "high", "med", "low", "info")
+        if _contrast(tokens[sev], tokens[f"{sev}-bg"]) < 4.5
+    ]
+    assert not failures, f"print severity palette below AA-normal: {failures}"
+    assert _contrast(tokens["fg"], tokens["bg"]) >= 4.5, "body text below AA-normal on white"
+
+
+def test_print_root_reset_uses_important_to_beat_the_dark_theme_selector() -> None:
+    """:root[data-theme="dark"] lives outside every media query with
+    specificity (0,2,0): a pseudo-class plus an attribute selector. A bare
+    ``:root {}`` inside ``@media print`` is only (0,1,0) and LOSES that
+    fight regardless of source order — CSS breaks specificity ties before
+    it ever looks at where a rule sits. Confirmed live (chromium
+    --print-to-pdf with ``bha-theme`` seeded to ``dark`` in localStorage,
+    the same key report.js's theme toggle uses): every panel, card and
+    chip still printed on #161b22 until !important was added to each
+    declaration here — editing the ``data-theme`` HTML attribute by hand
+    does not reproduce this, because report.js overwrites it from
+    localStorage (defaulting to 'auto') on load, silently re-masking the
+    bug."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    root_start = block.index(":root {")
+    root_block = block[root_start : block.index("\n}", root_start) + 2]
+    declarations = re.findall(r"--[a-z0-9-]+:\s*#[0-9a-fA-F]{3,6}\s*(!important)?;", root_block)
+    assert declarations, "no declarations parsed; the probe is broken"
+    assert all(declarations), "every print :root token reset must carry !important"
+
+
+def test_print_keeps_the_static_graph_legend_but_hides_filter_chips() -> None:
+    """:399 used to hide .chip unconditionally, taking the static graph
+    legend (.chip.static) down with the interactive filter chips. The
+    legend must survive; the filters must not."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    assert re.search(r"\.chip\s*\{[^}]*display:\s*none", block) is None, (
+        "a bare .chip rule would hide .chip.static (the legend) too"
+    )
+    assert ".chip:not(.static) { display: none !important; }" in block
+
+
+def test_mobile_card_layout_cannot_shadow_print_at_a_narrow_page_width() -> None:
+    """table.findings thead { display: none } in the below-720px mobile card
+    layout has higher specificity (0,1,2) than the print block's bare
+    ``thead { display: table-header-group }`` (0,0,1). A printed page can
+    render narrower than 720px (US Letter minus margins is close), so if
+    both media queries match at once the mobile rule would still win and
+    silently keep column headers hidden on every continuation page. Scoping
+    the mobile block to `screen` keeps it out of the print cascade."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    assert css.count("@media screen and (max-width: 720px)") == 1
+    assert "table.findings thead { display: none; }" in css
+    # And the print block's own header-repeat rule must still be present,
+    # unconditioned on width.
+    print_block = _media_block(css, "@media print")
+    assert "thead { display: table-header-group; }" in print_block
+
+
+def test_print_resets_the_fixed_table_layout() -> None:
+    """Task 6's table-layout: fixed plus its 142ch <colgroup> was tuned and
+    verified at 1280px screen, where .table-wrap's overflow-x: auto lets a
+    reader scroll past what does not fit. Chromium prints at a flat 765 CSS
+    px regardless of paper size (Letter/A4/A5/4in all measured identical) —
+    38% narrower — so on a live 408-finding scan the findings table laid out
+    at 1174.6px inside a 723px page: Detail started past the clip edge and
+    Extra collapsed to 0px, and both headers were entirely absent from the
+    printed PDF. Fixed layout cannot shrink a column below its declared
+    <col> width; only resetting back to auto layout (and unclamping the
+    cells that were told to ellipsis/nowrap) can."""
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    block = _media_block(css, "@media print")
+    assert "table.findings { table-layout: auto; }" in block, (
+        "print never resets table-layout: fixed back to auto"
+    )
+    assert re.search(r"table\.findings\s+col\s*\{[^}]*width:\s*auto", block), (
+        "print never resets the <colgroup>'s inline ch widths"
+    )
+    findings_td = re.search(r"table\.findings\s+td\s*\{([^}]*)\}", block)
+    assert findings_td, "print never resets table.findings td at all"
+    assert "white-space: normal" in findings_td.group(1), (
+        "print keeps the desktop nowrap, so a cell still clips instead of wrapping"
+    )

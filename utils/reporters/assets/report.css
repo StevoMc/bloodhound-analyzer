@@ -14,17 +14,22 @@
   --crit-bg: #fdecee;
   --high: #b64a06;
   --high-bg: #fcece0;
-  --med: #8a6d0a;
+  --med: #6f570a;
   --med-bg: #fbf4dc;
-  --low: #1f7a8c;
+  --low: #17606e;
   --low-bg: #e3f3f6;
-  --info: #1f6feb;
+  --info: #1a5fd0;
   --info-bg: #e7f0ff;
   --code-bg: #f1f3f5;
   --shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 16px rgba(0,0,0,.04);
   --radius: 8px;
   --content-max: 1400px;
 }
+:root .chip.crit[aria-pressed="true"],
+:root .chip.high[aria-pressed="true"],
+:root .chip.med[aria-pressed="true"],
+:root .chip.low[aria-pressed="true"],
+:root .chip.info[aria-pressed="true"] { color: #fff; }
 @media (prefers-color-scheme: dark) {
   :root[data-theme="auto"] {
     --bg: #0d1117;
@@ -49,6 +54,11 @@
     --code-bg: #1c2128;
     --shadow: 0 1px 2px rgba(0,0,0,.5), 0 4px 16px rgba(0,0,0,.4);
   }
+  :root[data-theme="auto"] .chip.crit[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.high[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.med[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.low[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.info[aria-pressed="true"] { color: #000; }
 }
 :root[data-theme="dark"] {
   --bg: #0d1117;
@@ -73,6 +83,11 @@
   --code-bg: #1c2128;
   --shadow: 0 1px 2px rgba(0,0,0,.5), 0 4px 16px rgba(0,0,0,.4);
 }
+:root[data-theme="dark"] .chip.crit[aria-pressed="true"],
+:root[data-theme="dark"] .chip.high[aria-pressed="true"],
+:root[data-theme="dark"] .chip.med[aria-pressed="true"],
+:root[data-theme="dark"] .chip.low[aria-pressed="true"],
+:root[data-theme="dark"] .chip.info[aria-pressed="true"] { color: #000; }
 :root[data-width="full"] { --content-max: 100%; }
 
 * { box-sizing: border-box; }
@@ -143,8 +158,8 @@ header.top .inner {
 }
 .chip.crit[aria-pressed="true"] { background: var(--crit); border-color: var(--crit); color: #fff; }
 .chip.high[aria-pressed="true"] { background: var(--high); border-color: var(--high); color: #fff; }
-.chip.med[aria-pressed="true"]  { background: var(--med);  border-color: var(--med);  color: #000; }
-.chip.low[aria-pressed="true"]  { background: var(--low);  border-color: var(--low);  color: #000; }
+.chip.med[aria-pressed="true"]  { background: var(--med);  border-color: var(--med);  color: #fff; }
+.chip.low[aria-pressed="true"]  { background: var(--low);  border-color: var(--low);  color: #fff; }
 .chip.info[aria-pressed="true"] { background: var(--info); border-color: var(--info); color: #fff; }
 
 /* -- Hero / totals ------------------------------------------------------ */
@@ -169,26 +184,48 @@ h1 { font-size: 1.6rem; margin: 1.5rem 0 .25rem; }
 .totals .card.info .num { color: var(--info); }
 
 /* -- Sections ---------------------------------------------------------- */
-section.panel {
+/* Scoped to the class, not the element: the findings nav below is a <nav>,
+   not a <section>, and must get the same panel chrome. */
+.panel {
   background: var(--bg-elev); border: 1px solid var(--border);
   border-radius: var(--radius); margin: 1.25rem 0;
   box-shadow: var(--shadow); overflow: hidden;
 }
-section.panel > header {
+/* Descendant, not child: a query-block or panel-block details element nests
+   the header and body one level deeper (details > summary > header /
+   details > div.body), and there is never more than one of either per panel
+   for it to over-match. */
+.panel header {
   padding: .8rem 1rem; border-bottom: 1px solid var(--border);
   display: flex; align-items: center; gap: .75rem; flex-wrap: wrap;
 }
-section.panel > header h2,
-section.panel > header h3 { margin: 0; font-size: 1.05rem; }
-section.panel > header .spacer { flex: 1; }
-section.panel > .body { padding: .25rem 0; }
-details.query-block > summary { list-style: none; cursor: pointer; }
-details.query-block > summary::-webkit-details-marker { display: none; }
-details.query-block > summary > header::before {
+.panel header h2,
+.panel header h3 { margin: 0; font-size: 1.05rem; }
+.panel header .spacer { flex: 1; }
+.panel .body { padding: .25rem 0; }
+details.query-block > summary,
+details.panel-block > summary { list-style: none; cursor: pointer; }
+details.query-block > summary::-webkit-details-marker,
+details.panel-block > summary::-webkit-details-marker { display: none; }
+details.query-block > summary > header::before,
+details.panel-block > summary > header::before {
   content: "\25B8"; display: inline-block; width: 1rem;
   color: var(--fg-muted); transition: transform .15s ease;
 }
-details.query-block[open] > summary > header::before { transform: rotate(90deg); }
+details.query-block[open] > summary > header::before,
+details.panel-block[open] > summary > header::before { transform: rotate(90deg); }
+
+.findings-nav ul { list-style: none; margin: 0; padding: 0; }
+.findings-nav li { border-bottom: 1px solid var(--border); }
+.findings-nav a,
+.findings-nav .findings-nav-empty {
+  display: flex; gap: .5rem; align-items: center;
+  padding: .4rem .75rem; text-decoration: none; color: inherit;
+}
+.findings-nav a:hover { background: var(--bg-alt); }
+/* Zero-finding query: listed for information, not linked — there is no
+   section for it to point at. */
+.findings-nav-empty { color: var(--fg-muted); }
 
 /* -- Meta card -------------------------------------------------------- */
 .meta-card { padding: 1rem 1.1rem 1.1rem; }
@@ -239,6 +276,14 @@ details.query-block[open] > summary > header::before { transform: rotate(90deg);
   border-color: var(--crit); background: var(--crit-bg); color: var(--fg);
 }
 .run-status.bad strong { color: var(--crit); }
+.banner.bad {
+  background: var(--crit-bg); color: var(--crit);
+  border-left: 3px solid var(--crit);
+}
+.chains { margin: 0; padding-left: 1.25rem; }
+.chains li { margin: .35rem 0; line-height: 1.5; }
+.run-scope, .run-delta { color: var(--fg-muted); font-size: .9rem; }
+.no-match { color: var(--fg-muted); font-style: italic; padding: .75rem; }
 .run-errors { margin: .55rem 0 0; padding-left: 1.2rem; }
 .run-errors li { margin: .2rem 0; }
 .hero-stat {
@@ -262,6 +307,16 @@ details.query-block[open] > summary > header::before { transform: rotate(90deg);
 .table-wrap { overflow-x: auto; }
 table {
   width: 100%; border-collapse: collapse; font-size: .92rem;
+}
+/* table-layout: auto let a single wide cell (the Extra JSON blob, measured at
+   699px) set the row height for every column — rows measured 250-614px tall,
+   60-80% empty. Fixed layout plus the explicit column group each finding
+   table now carries takes a row from 195px to 32px. Not applied to
+   table.summary-table: its ten columns include five generated tier columns
+   whose widths are not known at author time. */
+table.findings { table-layout: fixed; }
+table.findings td {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 th, td {
   padding: .55rem .75rem; text-align: left; vertical-align: top;
@@ -317,7 +372,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 
 .extra {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: .82em; white-space: pre-wrap; max-width: 32rem;
+  font-size: .82em; max-width: 32rem;
   color: var(--fg-muted);
 }
 
@@ -371,7 +426,12 @@ th.sortable { cursor: pointer; }
 th.sortable:focus-visible { outline-offset: -2px; }
 
 /* -- Mobile: tables become labelled cards ------------------------------ */
-@media (max-width: 720px) {
+/* screen-only: a printed page can render narrower than 720px (Letter minus
+   margins is close), and table.findings thead { display: none } below
+   outranks the print block's bare `thead { display: table-header-group }`
+   on specificity (0,1,2 vs 0,0,1) — so without this scope, print on a narrow
+   page would silently keep column headers hidden instead of repeating them. */
+@media screen and (max-width: 720px) {
   header.top .inner { padding: .6rem .9rem; }
   .toolbar .search { min-width: 0; flex: 1 1 100%; }
   table.findings, table.findings thead, table.findings tbody,
@@ -386,6 +446,20 @@ th.sortable:focus-visible { outline-offset: -2px; }
   table.findings td {
     border: none; padding: .25rem .75rem;
     display: grid; grid-template-columns: 7rem 1fr; gap: .5rem;
+    /* The desktop single-line truncation (table-layout: fixed's
+       overflow/ellipsis/nowrap trio) is not reset by display: grid alone —
+       white-space still inherits into this rule's own text content, and
+       overflow/text-overflow stay in effect. Undoing it here is required,
+       not cosmetic: hover, the desktop recovery path for a clipped value,
+       does not exist on a touch device, so an un-reset cell makes that
+       value unreachable rather than just dense. overflow-wrap is required
+       alongside white-space: normal, not redundant with it: normal only
+       wraps at existing word boundaries (spaces/hyphens), and AD data is
+       routinely one unbroken token with none — a bare objectid or a long
+       DN segment between commas — which still overflowed the 334px card
+       column with white-space: normal alone (measured). */
+    white-space: normal; overflow: visible; text-overflow: clip;
+    overflow-wrap: anywhere;
   }
   table.findings td::before {
     content: attr(data-label);
@@ -396,17 +470,63 @@ th.sortable:focus-visible { outline-offset: -2px; }
 }
 
 @media print {
-  header.top, .toolbar, .btn, .chip { display: none !important; }
-  section.panel { break-inside: avoid; box-shadow: none; }
-  body { background: #fff; color: #000; }
-}
+  /* Reset every theme-dependent token to its light-theme (print-safe)
+     values, not just bg/fg/border: severity is carried on --crit/--high/
+     --med/--low/--info (+ their -bg pairs) too, and several rules (e.g.
+     .run-status.bad: background var(--crit-bg), color var(--fg)) combine one
+     reset token with one un-reset token. Leaving the dark theme's near-black
+     --crit-bg in place while --fg is forced to #000 prints black text on a
+     near-black chip. Values below are the already AA-audited light palette
+     from :root, not new colours.
 
-/* -- Executive / analyst view switch ----------------------------------- */
-/* No rule matches until report.js stamps data-view on <html>, so a report
-   opened with JavaScript disabled shows every section rather than half of
-   one view. */
-:root[data-view="exec"] [data-view-only="analyst"],
-:root[data-view="analyst"] [data-view-only="exec"] { display: none !important; }
+     !important on every declaration, not style: :root[data-theme="dark"]
+     (specificity 0,2,0 — a pseudo-class plus an attribute selector) sits
+     OUTSIDE any media query, so it is a candidate in print too, and it
+     outranks a bare `:root {}` here (0,1,0) regardless of source order —
+     confirmed live: the dark theme printed with every panel still on
+     #161b22 until this was added. */
+  :root {
+    --bg: #fff !important; --bg-alt: #fff !important; --bg-elev: #fff !important;
+    --fg: #000 !important; --fg-muted: #333 !important;
+    --border: #999 !important; --border-strong: #666 !important;
+    --accent: #2563eb !important; --accent-fg: #fff !important;
+    --code-bg: #f1f3f5 !important;
+    --crit: #c81d25 !important; --crit-bg: #fdecee !important;
+    --high: #b64a06 !important; --high-bg: #fcece0 !important;
+    --med: #6f570a !important; --med-bg: #fbf4dc !important;
+    --low: #17606e !important; --low-bg: #e3f3f6 !important;
+    --info: #1a5fd0 !important; --info-bg: #e7f0ff !important;
+  }
+  header.top, .toolbar, .btn { display: none !important; }
+  /* .chip alone also hid .chip.static — the graph legend, not a filter. */
+  .chip:not(.static) { display: none !important; }
+  .panel { box-shadow: none; }
+  /* A panel is now a multi-page table (Task 6): break-inside: avoid on the
+     panel itself asks the layout engine to keep a multi-page element on one
+     page, which it cannot honour. A row is the unit that must not split. */
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; }
+  body { background: #fff; color: #000; }
+  /* Task 6's table-layout: fixed plus its 142ch column group was tuned and
+     verified at 1280px screen, where .table-wrap's overflow-x: auto lets a
+     reader scroll. Chromium lays print out at a flat 765 CSS px regardless of
+     paper size (confirmed identical at Letter/A4/A5/4in) — 38% narrower than
+     those widths assume — so the findings table measured 1174.6px inside a
+     723px page: Detail started past the clip edge and Extra collapsed to
+     0px. Reverting to auto layout plus wrapping is the same completeness-
+     over-density trade the mobile block already made for narrow screens;
+     the col widths are overridden with !important because a non-important
+     stylesheet rule cannot beat their inline style otherwise. Verified live
+     on a 408-finding scan: all 8 columns recovered, truncation marks 762 ->
+     3, page count 26 -> 66 (accepted — a reader can skip a page, never
+     recover a column that was never printed). */
+  table.findings { table-layout: auto; }
+  table.findings col { width: auto !important; }
+  table.findings td {
+    overflow: visible; text-overflow: clip; white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
 
 /* -- Risk hero --------------------------------------------------------- */
 .risk-hero {

@@ -361,7 +361,9 @@ def test_the_readme_publishes_the_real_tier_bands() -> None:
 
 def test_the_readme_publishes_the_real_multipliers_and_scale() -> None:
     text = README.read_text(encoding="utf-8")
-    section = text[text.index("### Risk score and grade") : text.index("### Executive and")]
+    section = text[
+        text.index("### Risk score and grade") : text.index("### The offline attack graph")
+    ]
 
     assert f"{BREADTH_STEP} per extra distinct query" in section
     assert f"capped at **{BREADTH_CAP}**" in section
