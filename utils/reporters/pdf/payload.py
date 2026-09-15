@@ -154,6 +154,79 @@ _RANK = {tier: i for i, tier in enumerate(SEVERITY_ORDER)}
 #: (see :func:`_verdict`).
 _NON_RESULT_STATES = frozenset({SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED, SCOPE_UNKNOWN})
 
+#: What this tool has NO CHECK FOR AT ALL — spec §5.7(e)'s "out of catalogue"
+#: reason, and §5.6's "fixed hand-written list of what this tool does not check
+#: at all" in Appendix B.
+#:
+#: **Authored copy, never computed.** The query registry knows what the tool
+#: checks; nothing in this repository knows what it does not, so a derived list
+#: would be a list of zero entries dressed up as a measurement. It is a static
+#: tuple for the same reason the three executive-page bullets are fixed text:
+#: it must be identical in every report and must not be edited per engagement.
+#:
+#: **It errs LONG on purpose.** A short list understates what went unchecked,
+#: which over-claims coverage — the exact failure this page exists to prevent —
+#: and the cost of an entry that is arguably in scope is a sentence a reader
+#: skips, against a client believing a whole class of weakness was examined.
+#:
+#: Plain noun phrases, no attack-tooling names: the reader is an IT manager,
+#: not an operator. Adding to it is always safe; REMOVING an entry is a claim
+#: that the tool now covers it, and needs the detection to exist first.
+OUT_OF_CATALOGUE: tuple[str, ...] = (
+    "Password quality: whether any account's password is guessable, shared "
+    "with another account, or already in a public breach list.",
+    "Credentials left behind in logon scripts, file shares, policy "
+    "preference files or the directory's own replicated share.",
+    "Whether the weaknesses listed in this report can be reached from where "
+    "an attacker would actually stand: network segmentation, host firewalls "
+    "and remote-access paths.",
+    "Patch level of the domain controllers and of the member servers the directory depends on.",
+    "Kerberos policy beyond the accounts named in this report: ticket "
+    "lifetimes, permitted encryption types and pre-authentication settings.",
+    "The wider certificate infrastructure: template issuance requirements "
+    "other than the escalation patterns checked here, and the trust chain "
+    "the certificates hang from.",
+    "Trust relationships between domains and forests, including identifier "
+    "filtering and selective authentication.",
+    "DNS zone permissions, dynamic-update settings and stale records.",
+    "What each Group Policy object actually configures on the machines it "
+    "applies to. This assessment reads who can change policy, not what the "
+    "policy does.",
+    "Local administrator group membership on servers and workstations, other "
+    "than the local-password facts named in this report.",
+    "Security event logging: whether it is switched on, how long it is kept, "
+    "and whether anyone reads it.",
+    "Backup and recovery of the directory, including whether a recent "
+    "restorable copy exists and has ever been tested.",
+    "Replication health between domain controllers.",
+    "Physical and virtual-host access to the domain controllers.",
+    "Administrative practice: whether privileged accounts are used from "
+    "ordinary desktops, and whether separate administrative workstations "
+    "exist.",
+    "Multi-factor authentication on privileged accounts and on remote access.",
+    "Cloud identity and directory synchronisation, and anything that lives "
+    "outside the on-premises directory.",
+    "What service and application accounts actually do at run time, and which "
+    "services run under them.",
+    "Endpoint protection, application allow-listing and script-execution "
+    "policy on the machines in the directory.",
+    "Mail, web and remote-access gateways, and every route into the estate "
+    "that does not begin in the directory.",
+    "Whether any weakness in this report has already been used against this organisation.",
+    "How accounts are created, reviewed and removed when people join, move and leave.",
+    "Anything the collector did not gather: objects, attributes and "
+    "relationships absent from the collected data set are absent here too.",
+)
+
+#: Per-registered-check outcomes, in the vocabulary Appendix B prints and the
+#: coverage panel counts. ``not_run`` is the one that matters: a registered
+#: check with no record of having been reached did NOT run, and no count on
+#: this page describes what it would have found.
+_CHECK_FOUND = "found"
+_CHECK_CLEAN = "clean"
+_CHECK_FAILED = "failed"
+_CHECK_NOT_RUN = "not_run"
+
 
 def _cap_field(value: str) -> str:
     r"""Return ``value`` scrubbed of non-printing controls, then capped with a
@@ -328,7 +401,7 @@ def _verdict(summary: ReportSummary) -> dict[str, Any]:
     }
 
 
-def _scope_view(summary: ReportSummary) -> dict[str, str]:
+def _scope_view(summary: ReportSummary) -> dict[str, Any]:
     """What ``--domain`` selected, as the scope probe measured it.
 
     ``state_word`` comes from :func:`utils.findings.scope_prose`, the single
@@ -336,15 +409,150 @@ def _scope_view(summary: ReportSummary) -> dict[str, str]:
     already. Only the HEADLINE is taken, never ``scope_prose``'s detail
     sentence: that sentence quotes ``--domain {scope}``, and spec §5.7 bans
     a command line from page 1 without exception.
+
+    **ONE row, for the run's own scope, not one per domain in the forest**
+    (controller ruling). The scope probe knows the collected and analyzable
+    domain *sets*, but neither those sets nor any per-domain user or computer
+    count is recorded on ``RunMeta`` — only the single
+    ``domain_filter``/``domain_filter_state`` pair for the scope this run
+    selected. A forest-wide table needs a new counting query and new
+    ``RunMeta`` fields to carry it.
+
+    ``users``/``computers`` are ``RunMeta.population``'s ``users_all`` and
+    ``computers_all`` — the Statistics table's own counts, and the population
+    every finding count on this page is a fraction of. They are **domain
+    filtered**, which is what makes them the measurement that separates a
+    mistyped ``--domain`` from a genuinely clean one: measured live, the
+    mistyped run records every one of them as 0 while the unfiltered run
+    records 99 users and 34 computers.
+
+    ``population_recorded`` exists so an unrecorded count is never rendered
+    as ``0``. ``RunMeta.population`` is empty when the statistics check did
+    not run and the field's own docstring says empty is the honest answer
+    there, not zeroes; a zero in a scope table reads as "this domain holds
+    nothing", which is precisely the false-clean statement this page exists
+    to prevent.
+
+    ``note`` selects the boxed line beneath the row (prose in the template).
+    Three not-in-scope arms, because no single sentence is true of all three:
+
+    * ``absent`` — the counts were recorded and are zero. Spec §5.7's verbatim
+      line ("a count of zero ... is an absence of data") belongs here and
+      ONLY here: it is a caption for a zero, and printing it where the page
+      shows no zero is a caption for a number that is not there.
+    * ``unrecorded`` — no counts at all. An absence of measurement, which is a
+      different claim from an absence of objects.
+    * ``unconfirmed`` — real, non-zero counts under a scope the probe could
+      not confirm (``unverified``: measured live at 18 of 18 queries
+      succeeding with the probe alone rejected).
     """
     meta = summary.meta
     domain = meta.domain_filter if meta is not None else ""
     state = summary.scope_state
     state_word, _detail = scope_prose(state, domain)
-    return {"state": state, "state_word": state_word, "domain": _cap_field(domain)}
+    population = meta.population if meta is not None else {}
+    users = int(population.get("users_all", 0))
+    computers = int(population.get("computers_all", 0))
+    if summary.scope_matched:
+        note = ""
+    elif not population:
+        note = "unrecorded"
+    elif users == 0 and computers == 0:
+        note = "absent"
+    else:
+        note = "unconfirmed"
+    return {
+        "state": state,
+        "state_word": state_word,
+        "domain": _cap_field(domain),
+        "in_scope": summary.scope_matched,
+        "population_recorded": bool(population),
+        "users": users,
+        "computers": computers,
+        "note": note,
+    }
 
 
-def _coverage_view(summary: ReportSummary) -> dict[str, int]:
+def _out_of_catalogue() -> tuple[str, ...]:
+    """:data:`OUT_OF_CATALOGUE`, refusing to be empty.
+
+    Spec §5.7 requires the NOT CHECKED column to be *structurally* incapable
+    of reading zero, "and it is worth an assertion in the emitter, not a
+    convention". This is that assertion: emptying the list does not produce a
+    document whose third column reads zero, it produces no document at all.
+    Measured live before Task 11: the panel rendered ``7 / 23 / 0`` over a
+    complete 30-check run — a page presenting itself as having looked at
+    everything.
+    """
+    if not OUT_OF_CATALOGUE:
+        raise ValueError(
+            "the out of catalogue list is empty, which would let the NOT CHECKED "
+            "column read zero and present this assessment as complete"
+        )
+    return OUT_OF_CATALOGUE
+
+
+def _check_states(summary: ReportSummary) -> list[dict[str, Any]]:
+    """One row per REGISTERED detection: did it run, and what did it record.
+
+    Appendix B prints these rows and the coverage panel counts them, so the
+    two cannot disagree about how many checks went unrun — they are one
+    derivation read twice.
+
+    The record of "did this check run" is ``RunMeta.attempted`` (every query
+    identity the run reached, by name) union the names ``summary.queries``
+    carries a row for — zero-finding rows included since schema v4, so a check
+    that ran and recorded nothing is still a record. Never
+    ``queries_attempted``: a bare count cannot name WHICH check ran, which is
+    the question this table answers, and it also counts identities the run
+    invents for its own incompleteness that no registry holds.
+
+    A registered check with no record of having been reached is ``not_run``.
+    That is the honest reading and the conservative one: absence of a record
+    is not evidence a check ran, and treating it as one is the false-coverage
+    claim §5.7 exists to prevent.
+
+    Imported HERE, not at module scope, for the reason
+    ``utils.reporters.sarif_reporter`` already records: ``queries._registry``
+    pulls in the whole ``queries`` package, whose modules import
+    ``utils.formatting``, so an eager import makes ``utils.reporters``
+    unimportable from there.
+    """
+    from queries._registry import all_queries
+
+    reached = set(summary.meta.attempted) if summary.meta is not None else set()
+    counts = {row.query: row.count for row in summary.queries}
+    reached |= set(counts)
+    failed = {e.query: e.kind for e in summary.errors}
+    rows: list[dict[str, Any]] = []
+    for name, cls in all_queries().items():
+        count = counts.get(name, 0)
+        if name in failed:
+            state = _CHECK_FAILED
+        elif name not in reached:
+            state = _CHECK_NOT_RUN
+        else:
+            state = _CHECK_FOUND if count > 0 else _CHECK_CLEAN
+        rows.append(
+            {
+                "name": _cap_field(name),
+                # A class attribute of this repository's own code (or a
+                # plugin's), never an AD-derived value — the same basis
+                # ``sarif_reporter`` renders it on.
+                "title": _cap_field(str(getattr(cls, "title", "") or name)),
+                "state": state,
+                "count": count,
+                # ``kind`` only, never ``message``: the kind is a closed
+                # vocabulary (network/auth/protocol/statement/rows/sink/...),
+                # and a failure message can carry a host or a path, which
+                # §5.7 bans from this document outright.
+                "kind": _cap_field(failed.get(name, "")),
+            }
+        )
+    return rows
+
+
+def _coverage_view(summary: ReportSummary, checks: list[dict[str, Any]]) -> dict[str, int]:
     """The executive coverage panel's three columns: checked and clean,
     checked and found something, NOT CHECKED.
 
@@ -355,16 +563,83 @@ def _coverage_view(summary: ReportSummary) -> dict[str, int]:
     ``found > 0``. A negative column would be nonsense on the page; the
     honest reading there is that nothing is known to have been checked and
     come back clean.
+
+    **The third column (§5.7(e)) sums the three reasons that are all counts of
+    THINGS NOT LOOKED AT** — a check this tool ships that did not run, a check
+    that ran and did not deliver, and a class of weakness this tool has no
+    check for at all. A row cap and the appendix bound are deliberately NOT in
+    it: they say the record is *partial*, not absent, which is a different
+    statement in a different unit, and a column that summed both would be a
+    number no reader could interpret. They travel in ``payload["incomplete"]``
+    and are stated as their own sentences.
+
+    ``out_of_catalogue`` is what makes the column structurally non-zero — see
+    :func:`_out_of_catalogue`.
     """
     status = summary.run_status()
     succeeded = status["queries_succeeded"]
     found = sum(1 for row in summary.queries if row.count > 0)
+    meta = summary.meta
+    not_run = sum(1 for row in checks if row["state"] == _CHECK_NOT_RUN)
+    out_of_catalogue = len(_out_of_catalogue())
     return {
         "attempted": status["queries_attempted"],
         "succeeded": succeeded,
         "failed": status["queries_failed"],
         "found": found,
         "clean": max(0, succeeded - found),
+        "registered": len(checks),
+        "not_run": not_run,
+        "out_of_catalogue": out_of_catalogue,
+        "not_checked": not_run + status["queries_failed"] + out_of_catalogue,
+        # Why checks can be missing, as booleans the template turns into
+        # prose. ``--only``/``--skip`` are recorded unconditionally, and the
+        # flag names themselves may never reach this document: §5.7 bans a
+        # command line from page 1 without exception.
+        "restricted": bool(meta is not None and (meta.only or meta.skip)),
+        "deep": bool(meta is not None and meta.heavy),
+        # A run that executed out-of-tree query code produced findings this
+        # repository cannot account for, and cannot vouch for a check it did
+        # not ship.
+        "plugins": len(meta.plugins) if meta is not None else 0,
+    }
+
+
+def _incomplete_view(
+    summary: ReportSummary, ledger: Mapping[str, Any], blocks: int
+) -> dict[str, Any]:
+    """Whether this run, and this document, are complete — spec §5.7's
+    incompleteness indicator.
+
+    Task 9's verdict ladder decides the HEADLINE; this is the persistent
+    marker on the pages carrying the numbers these bits affect, because a
+    reader who turns to the counts panel or to Appendix A never sees the
+    headline again.
+
+    Three RUN bits, all independent, all folded into ``any``: a check that did
+    not deliver (a server rejection, a timeout, or a row cap — every one of
+    them lands in ``errors`` with its own kind), a statement the server
+    truncated (``RunMeta.truncated``, which is read from every query rather
+    than short-circuited), and a run the tool could not complete.
+    ``row_cap is not None`` is deliberately NOT one of them: the field's own
+    docstring says a cap that actually bit also lands in ``errors`` and takes
+    ``complete`` with it, so a cap that was merely *set* is not evidence of
+    blindness and must not raise a marker that says it is.
+
+    ``bounded`` is a DOCUMENT bit, not a run bit, and is kept out of ``any``
+    on purpose: the checks ran and recorded everything, and it is this
+    document that prints a sample. Presenting the two as one fact would tell
+    a client their scan was incomplete every time the appendix did its job.
+    """
+    status = summary.run_status()
+    failed = status["queries_failed"]
+    capped = bool(status["truncated"])
+    return {
+        "any": failed > 0 or capped or not summary.complete,
+        "failed": failed,
+        "capped": capped,
+        "bounded": int(ledger["withheld"]),
+        "bounded_checks": blocks,
     }
 
 
@@ -446,12 +721,16 @@ def build_payload(
         doc = {k: _cap_field(v) for k, v in meta.items()}
 
     run = summary.meta
+    checks = _check_states(summary)
     payload: dict[str, Any] = {
         "client": _cap_field(client),
         "doc": doc,
         "verdict": _verdict(summary),
         "scope": _scope_view(summary),
-        "coverage": _coverage_view(summary),
+        "coverage": _coverage_view(summary, checks),
+        "checks": checks,
+        "out_of_catalogue": list(_out_of_catalogue()),
+        "incomplete": _incomplete_view(summary, ledger, len(withheld_blocks)),
         # Date only: the executive page states when the directory was looked
         # at, and a wall-clock time to the second on page 1 is noise a client
         # cannot act on. Empty when the caller recorded no run metadata —
