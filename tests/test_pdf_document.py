@@ -451,3 +451,38 @@ def test_the_reconciliation_table_closes_the_appendix_and_reconciles(tmp_path: P
     assert "acl_analysis Overbroad control Critical 15 10 5" in flat
     assert "missing_laps No LAPS password High 4 4 0" in flat
     assert "Total 19 14 5" in flat
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize(
+    ("severity", "expected"),
+    [
+        ("critical", "found 1 critical finding: it lets an account"),
+        ("high", "found 1 high-severity finding: it lets an attacker"),
+        ("medium", "found 1 medium-severity finding: a weakness that shortens"),
+        ("low", "found 1 low-severity finding: a hygiene weakness that hands"),
+        ("info", "recorded 1 informational finding: an observation about"),
+    ],
+)
+def test_the_posture_sentence_is_written_for_one_finding_as_well_as_many(
+    severity: str, expected: str, tmp_path: Path
+) -> None:
+    """A client document that says "1 critical findings" has told the reader
+    something about the tool and nothing about the directory. Swept over all
+    five tiers, because each one has its own sentence and a check that reuses
+    one example cannot find the tier the example omits."""
+    _need_tools()
+    summary = _analysed(
+        (Finding(query="q", severity=severity, title="T", source="S@CORP", target="T@CORP"),),
+        _clean_meta(),
+    )
+    front = " ".join(_text(_render(summary, tmp_path, severity), 2, 2).split())
+    assert expected in front
+
+
+@pytest.mark.typst
+def test_a_single_check_run_is_not_reported_as_one_checks(tmp_path: Path) -> None:
+    _need_tools()
+    summary = _analysed((), _clean_meta(queries_attempted=1, queries_succeeded=1))
+    front = " ".join(_text(_render(summary, tmp_path, "onecheck"), 2, 2).split())
+    assert "1 check ran." in front

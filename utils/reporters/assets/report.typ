@@ -39,10 +39,10 @@
 #let coverage_count(key) = int_of(COVERAGE.at(key, default: 0))
 #let verdict_count(key) = int_of(VERDICT.at(key, default: 0))
 
-// 1412 -> "1,412". A page can be photocopied or extracted alone, and a
-// six-figure instance count without separators is not readable on its own.
 #let plural(n, one, many) = if int_of(n) == 1 { one } else { many }
 
+// 1412 -> "1,412". A page can be photocopied or extracted alone, and a
+// six-figure instance count without separators is not readable on its own.
 #let num(value) = {
   let n = int_of(value)
   let digits = str(calc.abs(n))
@@ -187,19 +187,25 @@
 
 #let posture_sentence() = {
   let t = worst_tier()
-  let n = if t == none { 0 } else { num(tier_count(t.key, "total")) }
   if t == none {
-    "No check in this assessment found a way for an ordinary user account to reach full control of any domain in scope."
-  } else if t.key == "critical" {
-    "This assessment found " + n + " critical findings: each one lets an account with no special privileges take full control of a domain in scope."
+    // Spec 5.7's bounded negative, verbatim.
+    return "No check in this assessment found a way for an ordinary user account to reach full control of any domain in scope."
+  }
+  let count = tier_count(t.key, "total")
+  // A client document that says "1 critical findings" has told the reader
+  // something about the tool and nothing about the directory.
+  let n = num(count) + " "
+  let each = plural(count, "it lets", "each one lets")
+  if t.key == "critical" {
+    "This assessment found " + n + "critical " + plural(count, "finding", "findings") + ": " + each + " an account with no special privileges take full control of a domain in scope."
   } else if t.key == "high" {
-    "This assessment found " + n + " high-severity findings: each one lets an attacker take over an account or a computer that is not their own."
+    "This assessment found " + n + "high-severity " + plural(count, "finding", "findings") + ": " + each + " an attacker take over an account or a computer that is not their own."
   } else if t.key == "medium" {
-    "This assessment found " + n + " medium-severity findings: weaknesses that shorten an attacker's route without handing over control on their own."
+    "This assessment found " + n + "medium-severity " + plural(count, "finding", "findings") + ": " + plural(count, "a weakness that shortens", "weaknesses that shorten") + " an attacker's route without handing over control alone."
   } else if t.key == "low" {
-    "This assessment found " + n + " low-severity findings: hygiene weaknesses that hand an attacker information or a small advantage."
+    "This assessment found " + n + "low-severity " + plural(count, "finding", "findings") + ": " + plural(count, "a hygiene weakness that hands", "hygiene weaknesses that hand") + " an attacker information or a small advantage."
   } else {
-    "This assessment recorded " + n + " informational findings: observations about the directory, not weaknesses in it."
+    "This assessment recorded " + n + "informational " + plural(count, "finding", "findings") + ": " + plural(count, "an observation", "observations") + " about the directory, not " + plural(count, "a weakness", "weaknesses") + " in it."
   }
 }
 
@@ -235,8 +241,9 @@
 // it: how many checks ran, and where they are listed.
 #if ARM == "posture" and ZERO [
   #v(5pt)
-  #num(verdict_count("attempted")) checks ran. #raw(CHECKS) lists every one of
-  them, including the ones that recorded nothing.
+  #num(verdict_count("attempted"))
+  #plural(verdict_count("attempted"), "check", "checks") ran. #raw(CHECKS)
+  lists every one of them, including the ones that recorded nothing.
 ]
 
 #if ARM == "non_result" [
