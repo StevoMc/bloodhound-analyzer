@@ -207,3 +207,14 @@ def test_client_is_not_foldable_into_the_doc_bag(analysed: ReportSummary) -> Non
     )
     assert data["client"] == "Acme"
     assert data["doc"]["client"] == "Evil Corp"
+
+
+def test_client_is_capped_like_every_other_rendered_field(analysed: ReportSummary) -> None:
+    """R3: ``--client`` is CLI-supplied and hostile in exactly the sense the
+    module docstring already gives for ``meta`` — and it lands on the cover
+    page, page 1 of the document. An uncapped one takes the cover with it
+    (measured for ``detail``: 2,000,000 chars = 717 pages)."""
+    data = json.loads(build_payload(analysed, caps=CAPS, client="C" * 2_000))
+    assert len(data["client"]) < 500
+    assert "more chars" in data["client"]
+    assert not data["client"].endswith("…")
