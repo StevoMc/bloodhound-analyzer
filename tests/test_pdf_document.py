@@ -1376,6 +1376,22 @@ def test_appendix_b_prints_the_out_of_catalogue_list_in_full(tmp_path: Path) -> 
     region = _appendix_b(_render(_loaded_summary(), tmp_path, "catalogue"))
     assert "What this assessment does not check at all" in region
     assert "This list is fixed." in region
+
+    # N1: the two sentences that GENERALISE over the entries have to survive
+    # the entries themselves. Nine of them now say, in their own words, what
+    # this assessment does look at nearby — so a heading claiming no check
+    # looks for any of this, and that nothing in the document says anything
+    # about it in either direction, is false about those nine. That heading
+    # was the evidence quoted for C1, and the round that fixed the entry left
+    # the framing standing. Planted red: restoring the absolute wording left
+    # every test green, because nothing asserted this text at all.
+    assert "no check above sets out to find" in region
+    assert "Several entries name, in their own words, what this assessment does look at nearby" in (
+        region
+    )
+    assert "no check above looks for" not in region
+    assert "says anything about it in either direction" not in region
+
     for entry in OUT_OF_CATALOGUE:
         # Hyphenation is off and the extraction is re-joined on whitespace,
         # so an entry survives a line wrap intact.
