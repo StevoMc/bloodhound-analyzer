@@ -135,3 +135,75 @@ def test_no_exploit_command_reaches_the_payload() -> None:
     )
     raw = build_payload(_analysed((f,)), caps=CAPS, client="Acme")
     assert "impacket-" not in raw and "bloodyAD" not in raw
+
+
+def test_blocks_covers_every_block_including_fully_printed_ones(
+    analysed: ReportSummary,
+) -> None:
+    """Fix round 1: Task 8's page budget and Task 9's appendix both need
+    every ``(query, severity)`` block, not only the ones that lost rows."""
+    data = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    blocks = {(b["query"], b["severity"]): b for b in data["blocks"]}
+    assert blocks.keys() == {
+        ("acl_analysis", "critical"),
+        ("laps", "high"),
+        ("dcsync", "info"),
+    }
+    # laps/dcsync printed in full: present in "blocks" but NOT in "withheld".
+    assert blocks[("laps", "high")] == {
+        "query": "laps",
+        "severity": "high",
+        "printed": 4,
+        "withheld": 0,
+        "total": 4,
+    }
+    withheld_keys = {(b["query"], b["severity"]) for b in data["withheld"]}
+    assert ("laps", "high") not in withheld_keys
+    assert ("acl_analysis", "critical") in withheld_keys
+
+
+def test_blocks_sum_reconciles_with_the_ledger(analysed: ReportSummary) -> None:
+    data = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    led = data["ledger"]
+    assert sum(b["printed"] for b in data["blocks"]) == led["printed"]
+    assert sum(b["withheld"] for b in data["blocks"]) == led["withheld"]
+    assert sum(b["total"] for b in data["blocks"]) == led["total"]
+    for tier in ("critical", "high", "medium", "low", "info"):
+        tier_blocks = [b for b in data["blocks"] if b["severity"] == tier]
+        assert sum(b["printed"] for b in tier_blocks) == led[tier]["printed"]
+        assert sum(b["withheld"] for b in tier_blocks) == led[tier]["withheld"]
+        assert sum(b["total"] for b in tier_blocks) == led[tier]["total"]
+
+
+def test_doc_is_empty_when_no_meta_is_supplied(analysed: ReportSummary) -> None:
+    data = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    assert data["doc"] == {}
+
+
+def test_classification_never_defaults(analysed: ReportSummary) -> None:
+    """A key ``meta`` does not supply must stay absent from ``doc`` — never
+    filled in with a default. An unmarked document is the caller's choice."""
+    data = json.loads(build_payload(analysed, caps=CAPS, client="Acme", meta={"assessor": "Bob"}))
+    assert data["doc"] == {"assessor": "Bob"}
+    assert "classification" not in data["doc"]
+
+
+def test_doc_meta_passes_through_and_is_capped_like_any_other_field(
+    analysed: ReportSummary,
+) -> None:
+    meta = {"classification": "CONFIDENTIAL", "doc_status": "DRAFT", "assessor": "X" * 2_000}
+    data = json.loads(build_payload(analysed, caps=CAPS, client="Acme", meta=meta))
+    assert data["doc"]["classification"] == "CONFIDENTIAL"
+    assert data["doc"]["doc_status"] == "DRAFT"
+    assert len(data["doc"]["assessor"]) < 500
+    assert "more chars" in data["doc"]["assessor"]
+
+
+def test_client_is_not_foldable_into_the_doc_bag(analysed: ReportSummary) -> None:
+    """``client`` stays required and separate: a ``meta`` entry of the same
+    name must not be able to stand in for it or override it."""
+    data = json.loads(
+        build_payload(analysed, caps=CAPS, client="Acme", meta={"client": "Evil Corp"})
+    )
+    assert data["client"] == "Acme"
+    assert data["doc"]["client"] == "Evil Corp"
