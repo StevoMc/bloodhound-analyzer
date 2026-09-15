@@ -62,6 +62,7 @@ from utils.redaction import (
     unregister_secret,
 )
 from utils.redaction import sanitize_url as _sanitize_bolt_url
+from utils.reporters.pdf.engine import TypstError
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 from utils.risk import score as risk_score
 from utils.serve import ServeError, serve_report_dir
@@ -1017,6 +1018,28 @@ def main() -> int:
         return _EXIT_INTERRUPTED
     except SystemExit:
         raise
+    except TypstError as e:
+        # Caught BY NAME, ahead of the generic handler below: typst.TypstError
+        # subclasses RuntimeError, so a bare ``except RuntimeError`` anywhere
+        # up this stack would silently swallow a failed compile and the
+        # caller would believe the PDF was written. ``pdf`` is never
+        # auto-included by ``all``/``-oA`` (cli._AUTO_EXPAND_FORMATS), so this
+        # can only fire when ``-r/--report pdf`` was explicitly requested.
+        # Exit 1, outranking whatever --fail-on would have answered: the run
+        # produced nothing that was asked for. findings.csv and report.json
+        # are on disk regardless — ``pdf`` implies both and is always written
+        # last (cli._expand_report_formats, utils.reporters.writer.ReportWriter).
+        # Imported from ``utils.reporters.pdf.engine`` (a re-export) rather
+        # than ``import typst`` directly, so ``engine`` stays the only module
+        # in the codebase that touches the ``typst`` package.
+        logger.error("PDF compile failed\n%s", redact(str(e)))
+        print(
+            f"\n{C.RED}[!] --report pdf could not be compiled: the run "
+            f"produced nothing that was asked for. Run with --debug for "
+            f"details.{C.RESET}",
+            file=sys.stderr,
+        )
+        return 1
     except Exception:
         # The traceback is rendered and redacted HERE rather than left to the
         # handler, for the same reason as ``core``'s generic arm: ``exc_info`` is

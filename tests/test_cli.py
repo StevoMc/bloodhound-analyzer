@@ -705,6 +705,30 @@ def test_pdf_is_offered_but_never_auto_expanded() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Task 7: -r pdf implies csv+json (its ledger cites findings.csv/report.json)
+# ---------------------------------------------------------------------------
+
+
+def test_expand_report_formats_pdf_alone_implies_csv_and_json() -> None:
+    """``-r pdf`` alone used to write only the PDF, whose ledger cites
+    ``findings.csv`` — a file that run never produced."""
+    assert cli._expand_report_formats(["pdf"]) == ["pdf", "csv", "json"]
+
+
+def test_expand_report_formats_pdf_does_not_duplicate_an_explicit_sibling() -> None:
+    """Whichever of csv/json is already explicit keeps its own position;
+    only the missing one is appended."""
+    assert cli._expand_report_formats(["pdf", "csv"]) == ["pdf", "csv", "json"]
+    assert cli._expand_report_formats(["csv", "pdf"]) == ["csv", "pdf", "json"]
+    assert cli._expand_report_formats(["pdf", "csv", "json"]) == ["pdf", "csv", "json"]
+
+
+def test_expand_report_formats_without_pdf_never_gains_the_implied_formats() -> None:
+    """The implication is keyed on ``pdf``'s presence, not applied unconditionally."""
+    assert cli._expand_report_formats(["md", "sarif"]) == ["md", "sarif"]
+
+
+# ---------------------------------------------------------------------------
 # Task 6: the client-PDF CLI surface
 # ---------------------------------------------------------------------------
 
@@ -731,11 +755,23 @@ def test_report_pdf_combined_with_all_still_requires_client(monkeypatch):
 
 
 def test_report_pdf_with_client_succeeds(monkeypatch):
+    """``-r pdf`` alone still implies ``csv``+``json`` (Task 7): the PDF's
+    ledger cites ``findings.csv`` as the complete evidence set and
+    cross-references ``report.json``, files a bare ``-r pdf`` never used to
+    produce."""
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["-r", "pdf", "--client", "Acme"])
     args = cli.parse_args()
-    assert args.report == ["pdf"]
+    assert args.report == ["pdf", "csv", "json"]
     assert args.client == "Acme"
+
+
+def test_report_csv_then_pdf_still_implies_json(monkeypatch):
+    """The implication applies whichever order ``-r`` was repeated in."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "csv", "-r", "pdf", "--client", "Acme"])
+    args = cli.parse_args()
+    assert args.report == ["csv", "pdf", "json"]
 
 
 def test_report_all_never_requires_client(monkeypatch):
@@ -1037,7 +1073,7 @@ def test_an_empty_password_file_is_a_cli_error(tmp_path):
 # is rendered by every ``--help`` in this file and nothing asserted its content.
 _EXIT_CODE_PHRASES = {
     "0": ["nothing met the --fail-on threshold"],
-    "1": ["could not start"],
+    "1": ["could not start", "pdf failed to compile", "outranks 2"],
     "2": ["findings met the --fail-on threshold"],
     "3": [
         "a query could not execute",
@@ -1100,6 +1136,9 @@ def test_help_documents_every_exit_code_main_can_return(monkeypatch, capsys):
     assert "incomplete" in _normalise(documented[str(main._EXIT_INTERRUPTED)])
     # And 64 must keep saying that nothing ran, which is what makes it not 2.
     assert "nothing was scanned" in _normalise(documented[str(cli.EXIT_USAGE)])
+    # And 1 must keep saying that a failed pdf compile leaves the sibling
+    # evidence files on disk — the whole reason -r pdf implies csv+json.
+    assert "findings.csv/report.json are on disk" in _normalise(documented["1"])
 
 
 # Every claim the epilog makes about behaviour, byte for byte. The exit-code
@@ -1139,7 +1178,11 @@ Configuration (strongest first):
 
 Exit codes:
   0  complete run, in scope, nothing met the --fail-on threshold
-  1  could not start (connection refused, bad credentials, unusable output dir)
+  1  could not start (connection refused, bad credentials, unusable output
+     dir) - or -r/--report pdf was explicitly requested and the PDF failed
+     to compile. Outranks 2: findings.csv/report.json are on disk (pdf
+     always implies both, and is written last), but the run produced
+     nothing that was asked for.
   2  complete run, in scope, findings met the --fail-on threshold
   3  the totals are not an answer: a query could not execute, or --domain
      matched no domain in this database - or named one this database holds no

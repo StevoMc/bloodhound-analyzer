@@ -1924,6 +1924,166 @@ def test_write_reports_threads_the_cli_pdf_flags_into_the_payload(tmp_path, monk
     assert captured["caps"] == {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
 
 
+# ---------------------------------------------------------------------------
+# Task 7: -r pdf implies csv+json, pdf writes last, and a failed compile is
+# exit 1 — outranking --fail-on.
+# ---------------------------------------------------------------------------
+
+
+def _one_critical_finding_report(meta):
+    """A report carrying exactly one real finding, critical severity — enough
+    for ``findings.csv``/``findings/<query>.csv`` to actually be written
+    (``_report()``'s ``findings=()`` never triggers that) and for
+    ``--fail-on critical`` to trip."""
+    return ReportSummary(
+        critical_total=1,
+        high_total=0,
+        info_total=0,
+        queries=(findings.QuerySummaryRow("acl_analysis", "critical", 1),),
+        findings=_analysable_findings()[1:],
+        meta=meta,
+    )
+
+
+def test_write_reports_pdf_alone_also_writes_the_implied_evidence_files(tmp_path):
+    """The ledger's claim depends on this holding at the FILE SYSTEM, not
+    just in ``args.report``: ``cli._expand_report_formats`` is what actually
+    turns ``-r pdf`` into ``["pdf", "csv", "json"]`` before it ever reaches
+    ``ReportWriter``."""
+    args = _report_args(
+        tmp_path,
+        client="Acme",
+        classification=None,
+        doc_status=None,
+        assessor=None,
+        pdf_paper=None,
+        pdf_appendix_n=None,
+    )
+    formats = cli._expand_report_formats(["pdf"])
+    out_dir = main._resolve_report_dir(args)
+    main._write_reports(formats, _one_critical_finding_report(None), None, out_dir, args)
+    assert (out_dir / "findings.csv").exists()
+    assert (out_dir / "report.json").exists()
+    assert (out_dir / "report.pdf").exists()
+
+
+@pytest.mark.parametrize("report_flags", [["-r", "pdf", "-r", "csv"], ["-r", "csv", "-r", "pdf"]])
+def test_main_writes_the_pdf_last_whichever_order_was_typed(
+    monkeypatch, tmp_path, stub_analyzer, report_flags
+):
+    """``-r pdf -r csv`` and ``-r csv -r pdf`` are both expressible; the PDF's
+    ledger cites its siblings, so it must be the LAST file on disk either way."""
+    stub_analyzer.summary_data.side_effect = _one_critical_finding_report
+    out_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bhqc",
+            "-p",
+            _SECRET,
+            *report_flags,
+            "--client",
+            "Acme",
+            "-o",
+            str(out_dir),
+            "--quiet",
+        ],
+    )
+    assert main.main() == 0
+    csv_mtime = (out_dir / "findings.csv").stat().st_mtime_ns
+    json_mtime = (out_dir / "report.json").stat().st_mtime_ns
+    pdf_mtime = (out_dir / "report.pdf").stat().st_mtime_ns
+    assert pdf_mtime >= csv_mtime, "report.pdf must be written no earlier than findings.csv"
+    assert pdf_mtime >= json_mtime, "report.pdf must be written no earlier than report.json"
+
+
+def test_main_exits_one_when_an_explicitly_requested_pdf_fails_to_compile(
+    monkeypatch, tmp_path, stub_analyzer
+):
+    """Forces a REAL ``typst.TypstError`` with a deliberately broken template
+    — the clean way, not a mocked exception — and confirms exit 1 outranks
+    what ``--fail-on critical`` would otherwise have answered (2: a critical
+    finding is present). ``findings.csv``/``report.json`` are still on disk —
+    ``pdf`` implies both and writes last — but ``report.pdf`` never lands."""
+    from utils.reporters.pdf import engine as pdf_engine
+
+    monkeypatch.setattr(pdf_engine, "template_bytes", lambda: b"#this is not valid typst {{{")
+    stub_analyzer.summary_data.side_effect = _one_critical_finding_report
+    out_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bhqc",
+            "-p",
+            _SECRET,
+            "-r",
+            "pdf",
+            "--client",
+            "Acme",
+            "-o",
+            str(out_dir),
+            "--fail-on",
+            "critical",
+            "--quiet",
+        ],
+    )
+    assert main.main() == 1
+    assert (out_dir / "findings.csv").exists()
+    assert (out_dir / "report.json").exists()
+    assert not (out_dir / "report.pdf").exists()
+
+
+def test_main_pdf_compile_failure_message_names_what_happened(
+    monkeypatch, tmp_path, capsys, stub_analyzer
+):
+    from utils.reporters.pdf import engine as pdf_engine
+
+    monkeypatch.setattr(pdf_engine, "template_bytes", lambda: b"#this is not valid typst {{{")
+    stub_analyzer.summary_data.side_effect = _one_critical_finding_report
+    out_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bhqc", "-p", _SECRET, "-r", "pdf", "--client", "Acme", "-o", str(out_dir), "--quiet"],
+    )
+    assert main.main() == 1
+    err = capsys.readouterr().err
+    assert "could not be compiled" in err
+    assert "nothing that was asked for" in err
+
+
+def test_main_still_exits_two_on_findings_when_pdf_compiles_successfully(
+    monkeypatch, tmp_path, stub_analyzer
+):
+    """The exit-1 override is conditioned on a FAILED compile, not on ``pdf``
+    merely being requested: a successful ``-r pdf`` run must still answer the
+    ordinary ``--fail-on`` ladder untouched."""
+    stub_analyzer.summary_data.side_effect = _one_critical_finding_report
+    out_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bhqc",
+            "-p",
+            _SECRET,
+            "-r",
+            "pdf",
+            "--client",
+            "Acme",
+            "-o",
+            str(out_dir),
+            "--fail-on",
+            "critical",
+            "--quiet",
+        ],
+    )
+    assert main.main() == 2
+    assert (out_dir / "report.pdf").exists()
+
+
 def test_main_end_to_end_writes_reports_without_the_secret(monkeypatch, tmp_path, stub_analyzer):
     """--report txt exercises the tee branch and the on-disk transcript."""
     monkeypatch.setattr(

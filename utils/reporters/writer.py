@@ -120,6 +120,14 @@ class ReportWriter:
         unknown = [f for f in self._formats if f not in REPORTERS]
         if unknown:
             raise ValueError(f"Unknown report format(s): {unknown}")
+        # ``PdfReporter``'s ledger cites sibling files (``findings.csv``,
+        # ``report.json``) as the complete evidence set, so they must already
+        # exist when it renders. Reporters otherwise run in the caller's own
+        # order (``-r pdf -r csv`` and ``-r csv -r pdf`` are both expressible),
+        # so ``pdf`` is moved to the end here rather than trusted to arrive
+        # last — the one reorder this writer ever applies.
+        if "pdf" in self._formats:
+            self._formats = [f for f in self._formats if f != "pdf"] + ["pdf"]
 
     def write_all(
         self,
