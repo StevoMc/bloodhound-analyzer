@@ -14,16 +14,76 @@ the test suite included -- builds a plain ``ReportContext(out_dir=...)``, so
 ``write`` still renders with an empty client name and the archive-validated
 :data:`~utils.reporters.pdf.payload.DEFAULT_CAPS`, exactly as before those
 fields existed.
+
+Task 8 adds ``ReportContext.pdf_appendix_pages``: a second, independent
+guard on top of ``pdf_appendix_caps``. :func:`_fit_appendix_budget` shrinks
+the caps (never the set of finding types printed) until Task 2's engine
+(:func:`utils.reporters.pdf.engine.page_count`) reports the compiled
+document fits, or the caps cannot shrink further.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 from utils.findings import ReportContext, ReportSummary
 from utils.reporters.base import Reporter, atomic_write_bytes
-from utils.reporters.pdf.engine import compile_pdf
-from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
+from utils.reporters.pdf.engine import compile_pdf, page_count
+from utils.reporters.pdf.payload import DEFAULT_APPENDIX_PAGES, DEFAULT_CAPS, build_payload
+
+
+def _shrink(caps: Mapping[str, int]) -> dict[str, int]:
+    """The next point in the shrink sequence: every tier's cap halved, floored
+    at 1. Never per-type — ``caps`` is already tier-level only, so halving it
+    reduces every finding type within a tier by the same factor, uniformly,
+    exactly as the spec requires."""
+    return {tier: max(1, n // 2) for tier, n in caps.items()}
+
+
+def _fit_appendix_budget(
+    report: ReportSummary,
+    caps: Mapping[str, int],
+    client: str,
+    meta: Mapping[str, str] | None,
+    max_pages: int,
+) -> bytes:
+    """Compile the payload, shrinking ``caps`` until the compiled document
+    fits ``max_pages`` physical pages, or every tier is already at the floor
+    of 1. Returns the final compiled PDF bytes.
+
+    Uses :func:`page_count` — the real, compiled page count — rather than a
+    row-count estimate: caps already flatten instance volume, so the thing
+    that actually drives page count (finding-type diversity) is a property
+    of ``report`` a formula cannot see cheaply and correctly. Bounded to a
+    handful of iterations (each one a ``typst.compile`` plus a ``typst.query``
+    call, costing about one extra compile total): caps halve every step, so
+    the loop is O(log2(max(caps.values()))).
+
+    ``compile_pdf`` runs BEFORE ``page_count`` on every iteration, and never
+    the other way around. Measured: ``typst.query`` raises a bare
+    ``RuntimeError`` on a failed compile, not ``typst.TypstError`` the way
+    ``typst.compile`` does (typst 0.15.0) — an asymmetry in the ``typst``
+    package itself. Querying a payload before it is known to compile would
+    reintroduce exactly the swallowed-failure class Task 7 closed: the caller
+    (``main.main``) catches ``TypstError`` by name, and a bare ``RuntimeError``
+    from ``page_count`` would fall through to the generic handler instead,
+    losing the dedicated "pdf could not be compiled" exit-1 path. Compiling
+    first means a broken template is always caught there, before
+    ``page_count`` ever runs against it — this module still may not add an
+    ``except RuntimeError`` of its own to bridge the two (see
+    ``tests/test_pdf_engine.py``'s chain sweep).
+    """
+    payload = build_payload(report, caps=caps, client=client, meta=meta)
+    pdf = compile_pdf(payload)
+    while page_count(payload) > max_pages:
+        shrunk = _shrink(caps)
+        if shrunk == caps:
+            break  # every tier already at the floor of 1 — nothing left to cut
+        caps = shrunk
+        payload = build_payload(report, caps=caps, client=client, meta=meta)
+        pdf = compile_pdf(payload)
+    return pdf
 
 
 class PdfReporter(Reporter):
@@ -32,6 +92,9 @@ class PdfReporter(Reporter):
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
         target = ctx.out_dir / f"{ctx.basename or 'report'}.pdf"
         caps = ctx.pdf_appendix_caps if ctx.pdf_appendix_caps is not None else DEFAULT_CAPS
-        payload = build_payload(report, caps=caps, client=ctx.pdf_client, meta=ctx.pdf_doc_meta)
-        atomic_write_bytes(target, compile_pdf(payload))
+        max_pages = (
+            ctx.pdf_appendix_pages if ctx.pdf_appendix_pages is not None else DEFAULT_APPENDIX_PAGES
+        )
+        pdf = _fit_appendix_budget(report, caps, ctx.pdf_client, ctx.pdf_doc_meta, max_pages)
+        atomic_write_bytes(target, pdf)
         return [target]

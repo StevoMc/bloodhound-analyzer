@@ -26,6 +26,7 @@ from queries import all_queries
 from queries.constants import DOMAIN_FILTER_RE
 from utils.config import (
     MAX_ROW_CAP,
+    PDF_APPENDIX_PAGES_MAX,
     PDF_PAPER_CHOICES,
     SOURCE_CLI,
     Config,
@@ -73,6 +74,12 @@ _PDF_APPENDIX_TIERS: tuple[str, ...] = ("critical", "high", "medium", "low", "in
 _PDF_APPENDIX_MIN = 1
 _PDF_APPENDIX_MAX = 100
 _DEFAULT_PDF_APPENDIX_N = "10:10:5:3:3"
+
+#: ``--pdf-appendix-pages``'s default. Matches
+#: ``utils.reporters.pdf.payload.DEFAULT_APPENDIX_PAGES`` (measured against
+#: the real 408-finding archive) so a run that never types the flag gets the
+#: same page budget it always has.
+_DEFAULT_PDF_APPENDIX_PAGES = 14
 
 _BOLT_SCHEMES: tuple[str, ...] = (
     "bolt",
@@ -285,6 +292,22 @@ def _pdf_appendix_caps(value: str) -> dict[str, int]:
             )
         caps[tier] = n
     return caps
+
+
+def _pdf_appendix_pages(value: str) -> int:
+    """``--pdf-appendix-pages``: a positive int, bounded, checked at parse
+    time — the same shape ``_row_cap_int`` gives ``--row-cap``.
+
+    A second, independent guard on top of ``--pdf-appendix-n``: this becomes
+    ``ReportContext.pdf_appendix_pages`` -> ``PdfReporter``'s page-budget
+    guard (``utils.reporters.pdf._fit_appendix_budget``), which shrinks the
+    per-tier caps uniformly until the compiled appendix fits, or the caps
+    cannot shrink further.
+    """
+    n = _positive_int(value)
+    if n > PDF_APPENDIX_PAGES_MAX:
+        raise argparse.ArgumentTypeError(f"must be <= {PDF_APPENDIX_PAGES_MAX}")
+    return n
 
 
 # ---------------------------------------------------------------------------
@@ -675,6 +698,19 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
             "max findings printed per (query, severity) block in the client "
             "PDF, as critical:high:medium:low:info, each 1.."
             f"{_PDF_APPENDIX_MAX} (default: {_DEFAULT_PDF_APPENDIX_N})"
+        ),
+    )
+    pdf.add_argument(
+        "--pdf-appendix-pages",
+        type=_pdf_appendix_pages,
+        default=_DEFAULT_PDF_APPENDIX_PAGES,
+        metavar="N",
+        help=(
+            "page budget for the client PDF's findings appendix, 1.."
+            f"{PDF_APPENDIX_PAGES_MAX} (default: {_DEFAULT_PDF_APPENDIX_PAGES}). "
+            "If the compiled appendix would exceed it, --pdf-appendix-n's caps "
+            "are shrunk uniformly across all types of the same tier until it "
+            "fits, or until every tier is at 1 finding"
         ),
     )
 

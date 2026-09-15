@@ -30,3 +30,11 @@
     - #render(f)
   ]
 ]
+
+// Task 8: the page-budget guard's marker. ``here().page()`` is the PHYSICAL
+// page number at this point in the document — unlike ``counter(page)``,
+// which a cover page's own numbering reset (Task 9) can put out of step
+// with what a PDF viewer actually shows. Placed last, so its value is the
+// document's total physical page count. Invisible: ``metadata`` never
+// contributes to layout.
+#context [#metadata(here().page()) <pgcount>]

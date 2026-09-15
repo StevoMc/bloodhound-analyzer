@@ -876,6 +876,38 @@ def test_pdf_appendix_n_malformed_value_is_a_usage_error(monkeypatch, value):
     assert excinfo.value.code == cli.EXIT_USAGE
 
 
+def test_pdf_appendix_pages_default(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, [])
+    args = cli.parse_args()
+    assert args.pdf_appendix_pages == 14
+
+
+def test_pdf_appendix_pages_round_trips(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--pdf-appendix-pages", "30"])
+    args = cli.parse_args()
+    assert args.pdf_appendix_pages == 30
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0",  # not positive
+        "-1",  # negative
+        "501",  # above the 500 ceiling
+        "x",  # not an integer
+        "",
+    ],
+)
+def test_pdf_appendix_pages_malformed_value_is_a_usage_error(monkeypatch, value):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--pdf-appendix-pages", value])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
 def test_pdf_paper_accepts_its_documented_choices(monkeypatch):
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     for choice in ("letter", "a4"):

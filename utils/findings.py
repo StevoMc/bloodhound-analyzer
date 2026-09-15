@@ -1301,3 +1301,8 @@ class ReportContext:
     pdf_client: str = ""
     pdf_doc_meta: Mapping[str, str] | None = None
     pdf_appendix_caps: Mapping[str, int] | None = None
+    # Task 8: the Appendix A page budget. ``None`` means "use
+    # utils.reporters.pdf.payload.DEFAULT_APPENDIX_PAGES" — same "absent
+    # stays absent, defaulted only where it is consumed" shape as
+    # ``pdf_appendix_caps`` above.
+    pdf_appendix_pages: int | None = None

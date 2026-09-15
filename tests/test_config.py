@@ -265,6 +265,8 @@ def test_a_choice_value_the_flag_would_reject_is_refused_here_too(tmp_path):
         ("only = 3\n", "list of strings"),
         ("username = 3\n", "string"),
         ("row_cap = 1000000001\n", "<= 1000000000"),
+        ("pdf_appendix_pages = 501\n", "<= 500"),
+        ("pdf_appendix_pages = 0\n", "> 0"),
     ],
 )
 def test_a_value_of_the_wrong_shape_is_refused(tmp_path, body, match):
@@ -783,8 +785,15 @@ def test_settable_keys_carries_the_pdf_layout_knobs_not_the_identity_fields():
     keys = settable_keys()
     assert "pdf_paper" in keys
     assert "pdf_appendix_n" in keys
+    assert "pdf_appendix_pages" in keys
     for refused in ("client", "classification", "doc_status", "assessor"):
         assert refused not in keys
+
+
+def test_pdf_appendix_pages_survives_the_round_trip(monkeypatch, tmp_path):
+    _toml(tmp_path, "pdf_appendix_pages = 30\n")
+    args = _parse(monkeypatch, tmp_path, [])
+    assert args.pdf_appendix_pages == 30
 
 
 def test_pdf_paper_and_pdf_appendix_n_survive_the_round_trip(monkeypatch, tmp_path):

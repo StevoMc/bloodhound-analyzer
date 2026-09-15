@@ -90,6 +90,15 @@ DEFAULT_CAPS: dict[str, int] = {
     "info": 3,
 }
 
+#: ``--pdf-appendix-pages``'s default. A second, independent guard on top of
+#: :data:`DEFAULT_CAPS`: caps already flatten *instance* volume, so what
+#: actually drives page count is finding-*type* diversity — a property of
+#: the DATA the caps cannot see. Matches ``cli._DEFAULT_PDF_APPENDIX_PAGES``
+#: (kept as an independent constant there, the same way
+#: ``cli._DEFAULT_PDF_APPENDIX_N`` duplicates rather than imports this
+#: module's own default).
+DEFAULT_APPENDIX_PAGES = 14
+
 #: Character budget for one displayed field before it is replaced with a
 #: labelled cut (property 3). Chosen from the real archive: the longest
 #: field there (a joined ``target`` list) is 285 characters, so this cap
