@@ -333,6 +333,32 @@ def test_an_unverified_scope_takes_partial_even_when_every_check_delivered() -> 
     assert _verdict_of(summary)["arm"] == "partial"
 
 
+@pytest.mark.parametrize("state", ["SOME_FUTURE_STATE", "", "Unverified"])
+def test_a_scope_state_no_constant_names_takes_the_cautious_arm(state: str) -> None:
+    """The case no enumeration covers, and the one an enumeration creates.
+
+    Arm 1 is keyed on three NAMED states, because saying "did not examine
+    <domain>" is a confident claim and only a measured absence supports it.
+    Arm 2 is keyed on the COMPLEMENT of ``{unfiltered, matched}``, because
+    "the scope is unconfirmed" is the cautious claim and an unrecognised state
+    must land on that side. Naming both would leave a hole between them: a
+    state that is none of the six constants would reach arm 3, the POSTURE
+    arm, and print "This assessment found 15 critical findings" over a scope
+    nothing measured — which is the exact failure the arm-1/arm-2 split exists
+    to prevent.
+
+    ``utils.findings.scope_prose`` already resolves an unrecognised state to
+    ``unverified`` for every other format, for the same reason. This keeps the
+    PDF saying what the other five say.
+    """
+    summary = dataclasses.replace(
+        _analysed(()), meta=_meta(domain_filter="corp.local", domain_filter_state=state)
+    )
+    verdict = _verdict_of(summary)
+    assert verdict["arm"] == "partial", state
+    assert verdict["scope_unverified"] is True, state
+
+
 @pytest.mark.parametrize("state", [SCOPE_UNFILTERED, SCOPE_MATCHED])
 def test_an_in_scope_state_never_takes_arm_1(state: str) -> None:
     summary = dataclasses.replace(
@@ -347,6 +373,7 @@ def test_an_in_scope_state_never_takes_arm_1(state: str) -> None:
         (SCOPE_UNFILTERED, False),
         (SCOPE_MATCHED, False),
         (SCOPE_UNVERIFIED, True),
+        ("SOME_FUTURE_STATE", True),
     ],
 )
 def test_scope_unverified_is_stated_on_every_arm_that_can_carry_it(

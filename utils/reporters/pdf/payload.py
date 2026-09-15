@@ -79,7 +79,6 @@ from utils.findings import (
     SCOPE_STUB_ONLY,
     SCOPE_UNCOLLECTED,
     SCOPE_UNKNOWN,
-    SCOPE_UNVERIFIED,
     SEVERITY_ORDER,
     Finding,
     ReportSummary,
@@ -268,6 +267,18 @@ def _verdict(summary: ReportSummary) -> dict[str, Any]:
     every check may have delivered, so "N checks did not deliver" is the wrong
     sentence for it — what is unconfirmed is the scope.
 
+    **The two arms are keyed differently on purpose, and that asymmetry is
+    what makes the "never the reverse" claim above true.** Arm 1 enumerates
+    three named states; arm 2 takes the COMPLEMENT of
+    ``{unfiltered, matched}`` rather than naming ``unverified``. Enumerating
+    both would leave a hole between them, and a ``domain_filter_state`` that
+    is none of the six constants would fall through to arm 3 and print a
+    posture over a scope nothing measured. ``core.check_domain_scope`` returns
+    only the six today, so this is a library and future-refactor path — but it
+    is exactly the path the explicit arm-2 test exists to close, and
+    :func:`utils.findings.scope_prose` already resolves an unrecognised state
+    to ``unverified`` for every other format for the same reason.
+
     **The added guard**, and why it is here rather than in
     :attr:`ReportSummary.complete`: that property deliberately returns True
     when ``meta`` is None, which is right for the gate (a library caller who
@@ -291,7 +302,14 @@ def _verdict(summary: ReportSummary) -> dict[str, Any]:
     status = summary.run_status()
     attempted = status["queries_attempted"]
     succeeded = status["queries_succeeded"]
-    unverified = meta is not None and meta.domain_filter_state == SCOPE_UNVERIFIED
+    # The COMPLEMENT of ``{unfiltered, matched}``, via the public derived
+    # property, not another enumeration. Arm 1 above is keyed on three NAMED
+    # states because "did not examine <domain>" is a confident claim only a
+    # measured absence supports; this is the cautious claim, so it takes
+    # everything else. Name the states for the confident side, take the
+    # complement for the cautious one, and a state no constant names can only
+    # ever land on the cautious side.
+    unverified = meta is not None and not meta.domain_filter_matched
     partial = (
         unverified
         or meta is None
