@@ -11,6 +11,7 @@ import pytest
 
 import cli
 import main
+from utils.reporters import REPORTERS
 
 
 def _set_argv(monkeypatch, argv):
@@ -672,22 +673,44 @@ def test_report_all_expands_to_every_format(monkeypatch):
 
 def test_expand_report_formats_all_is_every_format():
     """Pins the mechanism the docs must describe: 'all' expands to all SIX
-    formats (_REPORT_FORMATS), not the four that older help text/README
-    prose claimed. If _expand_report_formats regresses to a four-format
-    subset, this fails independently of any --report/-oA integration test."""
+    auto-expand formats (_AUTO_EXPAND_FORMATS), not the four that older help
+    text/README prose claimed, and NOT '_REPORT_FORMATS', which also carries
+    'pdf' (offered through -r but never auto-included — see
+    test_pdf_is_offered_but_never_auto_expanded). If _expand_report_formats
+    regresses to a four-format subset, this fails independently of any
+    --report/-oA integration test."""
     assert cli._expand_report_formats(["all"]) == ["txt", "csv", "md", "json", "html", "sarif"]
-    assert cli._expand_report_formats(["all"]) == list(cli._REPORT_FORMATS)
+    assert cli._expand_report_formats(["all"]) == list(cli._AUTO_EXPAND_FORMATS)
 
 
 def test_report_help_names_html_and_sarif():
     """Contract check: the -r/--report help text must name every format
     'all' actually expands to, so it can't silently drift back out of sync
-    with _REPORT_FORMATS (see test_expand_report_formats_all_is_every_format)."""
+    with _AUTO_EXPAND_FORMATS (see test_expand_report_formats_all_is_every_format)."""
     parser = cli._build_parser(env={})
     help_text = parser.format_help()
     assert "html" in help_text
     assert "sarif" in help_text
     assert "txt+csv+md+json+html+sarif" in help_text
+
+
+def test_pdf_is_offered_but_never_auto_expanded() -> None:
+    """``pdf`` is a real ``-r`` choice, but ``--client`` makes it unlike every
+    other format: it must never ride along with a bare ``-r all``/``-oA``, or
+    every existing invocation in the field would start requiring a flag it
+    never needed before. A comment saying so is enforced by nothing; this is."""
+    assert "pdf" in cli._REPORT_CHOICES
+    assert "pdf" not in cli._AUTO_EXPAND_FORMATS
+    assert set(cli._AUTO_EXPAND_FORMATS) < set(cli._REPORT_FORMATS)
+
+
+def test_every_registered_reporter_is_offered_by_the_cli() -> None:
+    """Nothing asserted this before. A reporter could be registered in
+    ``utils.reporters.REPORTERS``, the whole suite stay green, and ``-r``
+    that format remain an argparse 'invalid choice' forever."""
+    assert set(REPORTERS) == set(cli._REPORT_FORMATS), sorted(
+        set(REPORTERS) ^ set(cli._REPORT_FORMATS)
+    )
 
 
 def test_report_all_dedupes_with_explicit(monkeypatch):

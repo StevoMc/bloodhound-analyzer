@@ -14,6 +14,7 @@ from utils.reporters.csv_reporter import CsvReporter
 from utils.reporters.html_reporter import HtmlReporter
 from utils.reporters.json_reporter import JsonReporter
 from utils.reporters.md_reporter import MarkdownReporter
+from utils.reporters.pdf import PdfReporter
 from utils.reporters.sarif_reporter import SarifReporter
 from utils.reporters.txt_reporter import TxtReporter
 
@@ -24,6 +25,7 @@ REPORTERS: dict[str, type[Reporter]] = {
     "json": JsonReporter,
     "html": HtmlReporter,
     "sarif": SarifReporter,
+    "pdf": PdfReporter,
 }
 
 __all__ = [
@@ -32,6 +34,7 @@ __all__ = [
     "HtmlReporter",
     "JsonReporter",
     "MarkdownReporter",
+    "PdfReporter",
     "Reporter",
     "SarifReporter",
     "TxtReporter",

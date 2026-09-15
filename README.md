@@ -80,7 +80,7 @@ Key flags:
     - **A finding's `domain` column can name something that is not a scopable domain.** The recovered nodes are mostly machine-local groups with no `domain` property, so the value is derived from the principal name: `ADMINISTRATORS@EXTCA01.WRAITH.CORP` yields `domain: EXTCA01.WRAITH.CORP`, a *computer's* FQDN, and `-d EXTCA01.WRAITH.CORP` answers `unknown`. Two findings in `-d WRAITH.CORP` carry it. The category is not new — master's own `-d WRAITH.CORP` already attributes 2 findings to `PHANTOM.CORP` — but these values are, and `domain` is part of the names-regime fingerprint and a column in CSV/JSON/SARIF
 - `-H/--heavy`          Enable expensive queries (ACL graphs, etc.)
 - `--limit N` / `--no-limit`   Per-section row cap (default 50)
-- `--report {txt,csv,md,json,html,sarif,all}` (repeatable) Write report files; `all` expands to the six formats
+- `--report {txt,csv,md,json,html,sarif,pdf,all}` (repeatable) Write report files; `all` expands to the six non-`pdf` formats (`pdf` requires `--client` and is never auto-included — request it explicitly with `-r pdf`)
 - `--output-dir DIR`    Where to write reports (default `./bh-report-<UTC>`)
 - `-f/--force`          Allow `--output-dir` to point at a non-empty directory
 - `-oA/--output-all BASENAME` Write **all six** formats under one basename (`BASENAME.txt`, `BASENAME-summary.csv`, …). Mutually exclusive with a typed `-r`/`-o`
@@ -573,7 +573,7 @@ on the directory it describes, so two operators would get different
 `report.json` from one graph and `--baseline` would compare across the
 difference.
 
-**Three artifacts are paste sources, and three are not.** A command copied
+**Three artifacts are paste sources, and four are not.** A command copied
 out of the wrong one is not a broken command — it is a *different* command,
 naming an account that does not exist or, in one case this project shipped and
 then fixed, running something the operator never read. Which is which:
@@ -586,6 +586,7 @@ then fixed, running something the operator never read. Which is which:
 | `report.md` | **Display only.** The Markdown escaper backslash-escapes `(`, `)`, `[`, `]` and `!` so a name cannot forge a link or a table row — correct as display, wrong as paste. |
 | `report.html` | **Display only.** The Extra cell is `extra` serialised as JSON with `ensure_ascii=True`, so a name holding any non-ASCII character (`Ö`, `Ü`) shows as `\u00d6` on screen. Read the page's `bha-data` JSON, or `report.json`, instead. |
 | `report.sarif` | **No commands at all.** It carries no `extra` block, so there is nothing in it to copy. |
+| `report.pdf` | **No commands at all.** The client deliverable carries no `extra` block; exploit commands are dropped at payload level. |
 
 That table is a test, not a promise, and the three bold markers above are
 where the suite gets the classification from — it is **read out of these
