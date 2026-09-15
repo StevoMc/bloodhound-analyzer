@@ -12,12 +12,32 @@ import inspect
 import json
 import shutil
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 import pytest
 import typst
 
+from utils.findings import Finding, ReportSummary
 from utils.reporters.pdf import engine
+from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
+
+
+def _payload(findings: list[Finding]) -> str:
+    """A REAL payload for ``findings``.
+
+    Task 9 gave ``report.typ`` a document that reads ``blocks``, ``ledger``,
+    ``verdict`` and the rest; a hand-rolled ``{"findings": [...]}`` renders an
+    empty appendix and would quietly make every page-count check below a
+    measurement of the front matter. ``from_counts`` (never the
+    ``ReportSummary`` constructor) is what produces the ordering, the per-tier
+    totals and the grouping the payload then bounds.
+    """
+    counts = Counter(f.query for f in findings)
+    summary = ReportSummary.from_counts(
+        [(query, "critical", n) for query, n in counts.items()], findings
+    )
+    return build_payload(summary, caps=DEFAULT_CAPS, client="Acme GmbH")
 
 
 def test_the_compiler_never_receives_report_data_in_its_source() -> None:
@@ -38,7 +58,7 @@ def test_the_template_carries_the_determinism_anchor() -> None:
 
 @pytest.mark.typst
 def test_a_compiled_pdf_carries_no_creation_date() -> None:
-    pdf = engine.compile_pdf(json.dumps({"findings": [], "meta": {}}))
+    pdf = engine.compile_pdf(_payload([]))
     assert pdf.startswith(b"%PDF-")
     assert b"/CreationDate" not in pdf
 
@@ -49,8 +69,17 @@ def test_hostile_ad_content_leaves_the_template_untouched() -> None:
     byte-identical for benign and hostile data."""
     hostile = ['#eval("1+1")', '#read("/etc/hostname")', "#{1+1}", "$x^2$"]
     before = engine.template_bytes()
-    engine.compile_pdf(json.dumps({"findings": hostile, "meta": {}}))
-    engine.compile_pdf(json.dumps({"findings": ["ADMIN@CORP"], "meta": {}}))
+    # Carried in the RENDERED fields, not as a bare list of strings: since
+    # Task 9 those are the values that actually reach the page.
+    engine.compile_pdf(
+        _payload(
+            [
+                Finding(query="acl", severity="critical", title=t, source=t, target=t, detail=t)
+                for t in hostile
+            ]
+        )
+    )
+    engine.compile_pdf(_payload([Finding(query="acl", severity="critical", title="ADMIN@CORP")]))
     assert engine.template_bytes() == before
 
 
@@ -197,24 +226,21 @@ def test_the_compilers_source_argument_is_exactly_template_bytes() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _empty_payload() -> str:
-    return json.dumps({"findings": [], "meta": {}})
-
-
 def _n_findings_payload(n: int) -> str:
-    findings = [
-        {
-            "severity": "critical",
-            "query": f"q{i % 30}",
-            "title": "t" * 20,
-            "source": "s" * 30,
-            "target": "t" * 30,
-            "domain": "CORP",
-            "detail": "d" * 50,
-        }
-        for i in range(n)
-    ]
-    return json.dumps({"findings": findings, "meta": {}})
+    return _payload(
+        [
+            Finding(
+                query=f"q{i % 30}",
+                severity="critical",
+                title="finding title",
+                source=f"SRC-{i}@CORP.LOCAL",
+                target=f"TGT-{i}.CORP.LOCAL",
+                domain="CORP.LOCAL",
+                detail="representative detail text, padded to a realistic length",
+            )
+            for i in range(n)
+        ]
+    )
 
 
 @pytest.mark.typst

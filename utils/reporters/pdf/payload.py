@@ -82,7 +82,7 @@ from utils.findings import (
     scope_prose,
     severity_tier,
 )
-from utils.reporters.base import dumps_strict
+from utils.reporters.base import dumps_strict, strip_ansi
 
 #: Caps validated against the real 408-finding archive
 #: (``handoff/histogram-2026-09-14-report.json``): 30 ``(query, severity)``
@@ -137,22 +137,38 @@ _RANK = {tier: i for i, tier in enumerate(SEVERITY_ORDER)}
 
 
 def _cap_field(value: str) -> str:
-    """Return ``value``, or a labelled cut of it at :data:`_FIELD_CHAR_CAP`.
+    r"""Return ``value`` scrubbed of non-printing controls, then capped with a
+    label at :data:`_FIELD_CHAR_CAP`.
 
     Never a bare ``…`` — see property 3 in the module docstring.
+
+    **Property 4 — the same control scrub every other format applies.**
+    ``strip_ansi`` is what keeps ``\x08``, ``\x7f`` and an ANSI introducer out
+    of csv/txt/md/html; the PDF used to inherit that by accident, because the
+    stub template rendered every field through typst's ``repr()``, which spells
+    a control as a literal ``\u{08}``. A real document shows the string, so the
+    accident is gone and the scrub has to be deliberate. Measured after the
+    document landed and before this was added: ``\x7f`` and ``\x01\x02\x03``
+    reached the extracted PDF text raw.
+
+    Scrub BEFORE the cap, never after: capping first can cut an escape
+    sequence in half, and scrubbing afterwards would change a length the
+    ``[+N more chars]`` label has already stated.
     """
-    if len(value) <= _FIELD_CHAR_CAP:
-        return value
-    cut = len(value) - _FIELD_CHAR_CAP
-    return f"{value[:_FIELD_CHAR_CAP]}\n[+{cut:,} more chars]"
+    scrubbed = strip_ansi(value)
+    if len(scrubbed) <= _FIELD_CHAR_CAP:
+        return scrubbed
+    cut = len(scrubbed) - _FIELD_CHAR_CAP
+    return f"{scrubbed[:_FIELD_CHAR_CAP]}\n[+{cut:,} more chars]"
 
 
 def _finding_view(f: Finding) -> dict[str, str]:
     """The client-safe view of one finding.
 
     A whitelist, not a blacklist: only these eight fields are ever copied
-    out of a :class:`Finding`. ``extra`` — the one field capable of carrying
-    an exploit command — is deliberately absent.
+    out of a :class:`Finding`, and every one of them goes through
+    :func:`_cap_field`. ``extra`` — the one field capable of carrying an
+    exploit command — is deliberately absent.
 
     ``tier`` is DERIVED (``severity_tier(f.severity)``), not a second copy of
     ``severity``: the two differ for a garbled severity, and ``blocks`` is
@@ -162,13 +178,13 @@ def _finding_view(f: Finding) -> dict[str, str]:
     the rows were printed.
     """
     return {
-        "severity": f.severity,
+        "severity": _cap_field(f.severity),
         "tier": severity_tier(f.severity),
-        "query": f.query,
+        "query": _cap_field(f.query),
         "title": _cap_field(f.title),
         "source": _cap_field(f.source),
         "target": _cap_field(f.target),
-        "domain": f.domain,
+        "domain": _cap_field(f.domain),
         "detail": _cap_field(f.detail),
     }
 
@@ -189,7 +205,10 @@ def _block_entry(
     two differently-titled findings at the same tier.
     """
     return {
-        "query": query,
+        # Scrubbed and capped exactly as ``_finding_view`` does it, so a
+        # block's key still equals its own rows' ``(query, tier)`` and the
+        # appendix table cannot come out empty while the block claims rows.
+        "query": _cap_field(query),
         "severity": tier,
         "title": title,
         "printed": printed,
