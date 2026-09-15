@@ -12,6 +12,7 @@ wiring; ``cli.py``'s flag parsing is pinned in ``tests/test_cli.py`` and
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from collections import Counter
@@ -253,3 +254,76 @@ def test_the_budget_is_spent_on_the_appendix_and_not_on_the_front_matter(
     if _PDFINFO:
         assert _pdf_pages(paths[0]) == 13, "2 front matter + 9 Appendix A + 2 Appendix B"
         assert engine.page_counts(captured["payload"])[1] == 9, "the budget's own number"
+
+
+# ---------------------------------------------------------------------------
+# I1: every file the document names must be a file the run actually wrote.
+# ---------------------------------------------------------------------------
+
+#: Anything shaped like one of this tool's artefact names, as the document
+#: renders it (``#raw()``, so it reaches ``pdftotext`` verbatim).
+_ARTEFACT_NAME = re.compile(r"\b[\w-]+\.(?:csv|json|txt|md|html|sarif|pdf)\b")
+
+_PDFTOTEXT = shutil.which("pdftotext")
+
+
+def _named_files(pdf: Path) -> set[str]:
+    out = subprocess.run(
+        ["pdftotext", str(pdf), "-"], capture_output=True, text=True, check=True
+    ).stdout
+    return set(_ARTEFACT_NAME.findall(out))
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize("findings", [0, 3])
+def test_the_document_never_cites_a_file_the_run_did_not_write(
+    tmp_path: Path, findings: int
+) -> None:
+    """A cross-reference in a client deliverable is a promise about the
+    directory it ships in, and the branch that made it most emphatically was
+    the one where it was false.
+
+    ``csv_reporter._plan_findings`` returns ``[]`` when there are no findings,
+    so a zero-findings run writes NO ``findings.csv`` — while Appendix A's
+    zero branch said "findings.csv holds the complete — here empty — set of
+    findings". Both halves read as correct alone: Task 7 guarantees the csv
+    reporter RUNS beside the PDF, and ``payload.py`` restated that as "always
+    written beside the PDF". A reporter running is not a file existing.
+
+    Parametrised over both arms deliberately: the zero arm is the one that
+    was false, and the loaded arm is what keeps the zero arm's fix from
+    silently dropping a citation that IS true.
+    """
+    if not (_PDFTOTEXT and engine.typst_is_installed()):
+        pytest.skip("pdftotext not installed")
+    summary = (
+        _empty_summary()
+        if findings == 0
+        else ReportSummary.from_counts(
+            [("acl_analysis", "critical", findings)],
+            [
+                Finding(
+                    query="acl_analysis",
+                    severity="critical",
+                    title="Overbroad control",
+                    source=f"SVC{i}@CORP.LOCAL",
+                    target=f"SRV{i}.CORP.LOCAL",
+                )
+                for i in range(findings)
+            ],
+        )
+    )
+    # The real write path, not engine.compile_pdf: what the document may
+    # name is decided by what the SIBLING reporters put on disk, and `-r pdf`
+    # implies csv+json precisely so they are there.
+    ReportWriter(["pdf", "csv", "json"]).write_all(summary, tmp_path, pdf_client="Acme GmbH")
+
+    on_disk = {path.name for path in tmp_path.iterdir()}
+    cited = _named_files(tmp_path / "report.pdf")
+    # Non-vacuity: a document that cited nothing would satisfy the assertion
+    # below without carrying a single cross-reference.
+    assert "report.json" in cited, cited
+    assert not cited - on_disk, (sorted(cited - on_disk), sorted(on_disk))
+    # And the complement, so the zero branch cannot be "fixed" by citing
+    # nothing at all: where findings.csv IS written, the document names it.
+    assert ("findings.csv" in cited) == ("findings.csv" in on_disk), (cited, on_disk)
