@@ -2,17 +2,73 @@
 
 AD data reaches the compiler as a JSON string through ``sys_inputs``, never
 as part of the source.
+
+``typst`` is an OPTIONAL dependency (``pyproject.toml``'s ``pdf`` extra), so
+this module must import — and ``utils.reporters`` must register
+:class:`~utils.reporters.pdf.PdfReporter` — on an install that does not have
+it. Every ``import typst`` here is therefore deferred: at function scope in
+the two call sites, and inside a ``try`` for the re-exported error class. A
+module-scope ``import typst`` made ``bhqc --version`` and ``--list-queries``
+die with ``ModuleNotFoundError`` on every install without the extra, because
+``utils/reporters/__init__.py`` imports ``PdfReporter`` unconditionally and
+``main.py`` imports this module for :data:`TypstError`.
 """
 
+import importlib
 import json
 from pathlib import Path
 
-import typst
 
-#: Re-exported so a caller that only wants to catch a failed compile BY NAME
-#: (``main.main``'s ``except engine.TypstError``) never has to import
-#: ``typst`` itself — this stays the only module that does.
-TypstError = typst.TypstError
+class MissingTypstError(Exception):
+    """The client PDF was requested on an install without the ``pdf`` extra.
+
+    Raised by :func:`compile_pdf` and :func:`page_counts` rather than letting
+    ``ModuleNotFoundError`` escape, so a library caller gets the same
+    actionable sentence the CLI prints. ``main.main`` never sees it: it
+    refuses ``-r pdf`` before the run starts (``main._require_pdf_engine``).
+    """
+
+
+#: The sentence both the CLI's start-up refusal and :class:`MissingTypstError`
+#: carry. One string, so the install instruction cannot drift between them.
+MISSING_TYPST_HINT = (
+    "this installation cannot render the client PDF — typst is an optional "
+    "dependency and is not installed. Install the 'pdf' extra: "
+    '`uv sync --extra pdf`, `pip install "bloodhound-quickwin[pdf]"`, or '
+    '`pipx install "bloodhound-quickwin[pdf] @ '
+    'git+https://github.com/kaluche/bloodhound-analyzer.git"`.'
+)
+
+
+def typst_is_installed() -> bool:
+    """Whether the optional ``pdf`` extra's compiler can actually be imported.
+
+    A real import, not ``importlib.util.find_spec``: "a spec exists" and "the
+    package imports" are different facts, and the run this guards is about to
+    import it anyway. ``import_module`` rather than a bare ``import typst``
+    only so the name is used — the import is the point.
+    """
+    try:
+        importlib.import_module("typst")
+    except ModuleNotFoundError:
+        return False
+    return True
+
+
+try:
+    import typst
+except ModuleNotFoundError:
+    #: Without the extra there is no ``typst.TypstError`` to re-export, and
+    #: ``main.py`` binds this name at import time. Aliasing it to the missing-
+    #: dependency error keeps ``main.main``'s ``except TypstError`` arm meaning
+    #: exactly what it always meant — "the PDF could not be produced, exit 1" —
+    #: in both worlds, instead of leaving the name undefined.
+    TypstError: type[Exception] = MissingTypstError
+else:
+    #: Re-exported so a caller that only wants to catch a failed compile BY
+    #: NAME (``main.main``'s ``except engine.TypstError``) never has to import
+    #: ``typst`` itself — this stays the only module that does.
+    TypstError = typst.TypstError
 
 _ASSET = Path(__file__).resolve().parent.parent / "assets" / "report.typ"
 TEMPLATE_SHA256 = "8e286a36a072318daa43dedb36797b21001ae3ea46018a0bd644714cfa0f1170"
@@ -50,7 +106,16 @@ def compile_pdf(payload: str) -> bytes:
     ``typst.TypstError`` subclasses ``RuntimeError``: a bare
     ``except RuntimeError`` anywhere up the stack silently swallows a failed
     compile. Catch it by name.
+
+    The import is function-scope because the ``pdf`` extra is optional: see
+    the module docstring. ``ModuleNotFoundError`` is translated rather than
+    propagated so a library caller reading the exception learns which extra
+    to install.
     """
+    try:
+        import typst
+    except ModuleNotFoundError as exc:
+        raise MissingTypstError(MISSING_TYPST_HINT) from exc
     return typst.compile(
         template_bytes(),
         output=None,
@@ -81,7 +146,13 @@ def page_counts(payload: str) -> tuple[int, int]:
     Queries :data:`_PGCOUNT_LABEL`, the marker ``report.typ`` places last —
     see the module-level docstring by :data:`_PGCOUNT_LABEL` for why every
     number in it is ``here().page()`` and not ``counter(page).final()``.
+
+    Function-scope import, for the same reason as :func:`compile_pdf`.
     """
+    try:
+        import typst
+    except ModuleNotFoundError as exc:
+        raise MissingTypstError(MISSING_TYPST_HINT) from exc
     results = typst.query(
         template_bytes(),
         _PGCOUNT_LABEL,

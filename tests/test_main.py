@@ -3432,3 +3432,27 @@ def test_a_broken_pipe_on_flush_does_not_take_down_the_run():
     broken.flush.side_effect = BrokenPipeError("closed")
 
     assert main._TeeStdout(broken, None).write("line\n") == 5
+
+
+def test_a_pdf_run_is_refused_before_it_starts_when_the_extra_is_absent(monkeypatch):
+    """``typst`` is optional; ``-r pdf`` without it is a could-not-start, and
+    the refusal happens before anything connects.
+
+    Both halves matter: a guard that fired when the extra IS present would
+    brick every PDF run, and a guard that fired on a run that never asked for
+    a PDF would brick every run.
+    """
+    monkeypatch.setattr(main, "typst_is_installed", lambda: False)
+    with pytest.raises(SystemExit) as excinfo:
+        main._require_pdf_engine(argparse.Namespace(report=["csv", "pdf"]))
+    message = str(excinfo.value)
+    assert "-r/--report pdf" in message
+    assert "'pdf' extra" in message
+    assert "typst" in message
+
+    # Never for a run that did not ask for one...
+    for report in ([], ["csv", "json"], ["html"]):
+        main._require_pdf_engine(argparse.Namespace(report=report))
+    # ...nor when the extra is installed, which is this environment.
+    monkeypatch.undo()
+    main._require_pdf_engine(argparse.Namespace(report=["pdf"]))

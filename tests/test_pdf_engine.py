@@ -7,12 +7,16 @@ the contract's runtime behaviour and, via the AST sweep, its structure.
 """
 
 import ast
+import contextlib
 import hashlib
+import importlib
 import inspect
 import json
 import shutil
 import subprocess
+import sys
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -444,3 +448,80 @@ def test_no_module_outside_engine_imports_typst() -> None:
     assert not offenders, (
         f"only {_ALLOWED_TYPST_IMPORTER} may import typst; also found in: {offenders}"
     )
+
+
+# ---------------------------------------------------------------------------
+# C1: ``typst`` is OPTIONAL (``pyproject.toml``'s ``pdf`` extra), so every
+# import of it in this module is deferred. These pin the three deferred sites
+# from the inside; ``tests/test_dependency_hygiene.py`` pins the outcome for
+# the whole CLI in a child process.
+# ---------------------------------------------------------------------------
+
+
+class _NoTypstFinder:
+    """Makes ``import typst`` fail exactly the way an install without the
+    ``pdf`` extra does — a finder that raises rather than one that returns
+    ``None``, because the real package IS installed here and any later finder
+    would go on to find it."""
+
+    def find_spec(self, name: str, path: object = None, target: object = None) -> None:
+        if name == "typst" or name.startswith("typst."):
+            raise ModuleNotFoundError("No module named 'typst'", name="typst")
+        return None
+
+
+@contextlib.contextmanager
+def _typst_unimportable() -> Iterator[None]:
+    finder = _NoTypstFinder()
+    saved = sys.modules.pop("typst", None)
+    sys.meta_path.insert(0, finder)
+    try:
+        # Non-vacuity, in-band: if the finder ever stopped blocking, every
+        # assertion under this manager would pass for the wrong reason.
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("typst")
+        yield
+    finally:
+        sys.meta_path.remove(finder)
+        if saved is not None:
+            sys.modules["typst"] = saved
+
+
+def test_typst_is_installed_answers_the_environment_it_is_asked_in() -> None:
+    assert engine.typst_is_installed() is True, "the dev group pins typst"
+    with _typst_unimportable():
+        assert engine.typst_is_installed() is False
+
+
+@pytest.mark.parametrize("call", ["compile_pdf", "page_counts"])
+def test_a_deferred_call_site_names_the_extra_instead_of_raising_modulenotfound(
+    call: str,
+) -> None:
+    """A library caller gets an actionable exception, not the interpreter's.
+    The CLI never reaches here — ``main._require_pdf_engine`` refuses first."""
+    with _typst_unimportable(), pytest.raises(engine.MissingTypstError) as excinfo:
+        getattr(engine, call)(_payload([]))
+    assert "'pdf' extra" in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
+
+
+def test_typsterror_is_defined_even_when_the_extra_is_absent() -> None:
+    """``main.py`` binds ``engine.TypstError`` at import time, so the name must
+    exist without the extra or the whole tool fails to import.
+
+    The module's own source is re-executed in a throwaway namespace rather
+    than reloaded in place: a reload would rebind the class every other module
+    already holds a reference to.
+    """
+    path = Path(engine.__file__)
+    namespace: dict[str, object] = {"__name__": "engine_without_typst", "__file__": str(path)}
+    with _typst_unimportable():
+        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), namespace)
+
+    assert namespace["TypstError"] is namespace["MissingTypstError"]
+    assert isinstance(namespace["TypstError"], type)
+    assert issubclass(namespace["TypstError"], Exception)
+    # The installed case is the one this suite runs in, and it must NOT be the
+    # fallback — otherwise the alias would be vacuous in both worlds.
+    assert engine.TypstError is typst.TypstError
+    assert engine.TypstError is not engine.MissingTypstError
