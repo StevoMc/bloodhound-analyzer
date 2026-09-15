@@ -1213,7 +1213,8 @@ def test_the_third_columns_reasons_are_printed_and_point_at_appendix_b(
     assert "2 did not deliver — checks that ran and could not complete." in front
     assert "Appendix B names them." in front
     assert "are out of catalogue — classes of Active Directory weakness" in front
-    assert "Appendix B lists every one of them." in front
+    assert "no check here sets out to find" in front
+    assert "Appendix B lists every one, and says where a check looks at something near it." in front
 
 
 @pytest.mark.typst
@@ -1550,6 +1551,10 @@ def test_a_plugin_check_is_never_counted_among_the_checks_this_tool_ships(
             _loaded_summary(),
             meta=_clean_meta(
                 attempted=(*_attempted_names(17), "vendor_extra"),
+                # 18, because the plugin ran too — which is exactly what made
+                # ``queries_attempted`` the wrong number for page 2's bullet.
+                queries_attempted=18,
+                queries_succeeded=18,
                 plugins=("vendor_extra <- /opt/vendor/extra.py",),
             ),
         )
@@ -1569,6 +1574,12 @@ def test_a_plugin_check_is_never_counted_among_the_checks_this_tool_ships(
     assert f"This tool ships {shipped} checks." in region
     assert f"This tool ships {shipped + 1} checks." not in region
     assert "This run also executed 1 check this tool does not ship." in front
+    # N3: page 2's bullet claims what THIS TOOL'S checks can see, so it may
+    # not count the plugin either. ``queries_attempted`` did: the same
+    # document printed "30 automated graph checks" beside "This tool ships 30
+    # checks" — two different sets behind one numeral.
+    assert "It reports what 17 automated graph checks this tool ships can see" in front
+    assert "what 18 automated graph" not in front, "queries_attempted counted the plugin"
     # The row is still printed — a check that ran and is not listed is the
     # omission Appendix B exists to prevent — and it is marked as not ours.
     assert "vendor_extra" in rows
@@ -1579,28 +1590,128 @@ def test_a_plugin_check_is_never_counted_among_the_checks_this_tool_ships(
     assert f"it is not counted among the {shipped} above" in region
 
 
+def _unreached(deep_count: int, not_run: int) -> ReportSummary:
+    """A run that reached everything except ``not_run`` checks, ``deep_count``
+    of which are the deeper ones."""
+    from queries._registry import all_queries, heavy_queries
+
+    deep = set(heavy_queries())
+    assert deep_count <= len(deep), (deep_count, deep)
+    unreached = sorted(deep)[:deep_count]
+    unreached += [n for n in all_queries() if n not in deep][: not_run - deep_count]
+    reached = tuple(n for n in all_queries() if n not in unreached)
+    return dataclasses.replace(
+        _analysed((), _clean_meta()),
+        meta=_clean_meta(
+            attempted=reached, queries_attempted=len(reached), queries_succeeded=len(reached)
+        ),
+    )
+
+
 @pytest.mark.typst
+@pytest.mark.parametrize(
+    ("deep_count", "not_run", "expected"),
+    [
+        # THE case that ships: a plain, non-deep run leaves exactly one check
+        # unreached and that one check is the deep one. Rendered "1 of it run"
+        # until this fix, on the executive page of every default invocation.
+        (1, 1, "a check this tool ships that this assessment did not reach; it runs only when"),
+        (1, 25, "1 of them runs only when the tool is asked for its deeper checks"),
+        (2, 2, "checks this tool ships that this assessment did not reach; all of them run only"),
+        (2, 25, "2 of them run only when the tool is asked for its deeper checks"),
+    ],
+)
 def test_unreached_checks_are_attributed_to_depth_only_when_they_are_deep(
+    deep_count: int, not_run: int, expected: str, tmp_path: Path
+) -> None:
+    """m2, and N2 on top of it.
+
+    The clause used to be appended whenever the run was not a deep one,
+    regardless of how many unreached checks are actually deep — and exactly
+    one of the thirty is. The fix counted them; this parametrisation is what
+    the fix was missing, because its fixture used 25 unreached checks and so
+    only ever rendered the plural. **``deep == not_run == 1`` is the only
+    configuration that occurs in practice** and it was the one that rendered
+    "1 of it run".
+
+    ``deep_count == 2`` is unreachable from the shipped registry (one query is
+    heavy), so it registers a second heavy check to reach the branch: an arm
+    no fixture can enter is an arm nobody has read."""
+    _need_tools()
+    from queries import _registry
+    from queries.base import BaseQuery
+
+    class _Deep(BaseQuery):
+        title = "A second deep check"
+
+        def execute(self) -> None:  # pragma: no cover - never executed here
+            raise NotImplementedError
+
+    saved = (dict(_registry._REGISTRY), list(_registry._CRITICAL), list(_registry._HEAVY))
+    try:
+        if deep_count > 1:
+            _registry.register_query("second_deep_check", heavy=True)(_Deep)
+        summary = _unreached(deep_count, not_run)
+        front = " ".join(
+            _text(_render(summary, tmp_path, f"deep-{deep_count}-{not_run}"), 2, 2).split()
+        )
+    finally:
+        _registry.clear_registry()
+        _registry._REGISTRY.update(saved[0])
+        _registry._CRITICAL.extend(saved[1])
+        _registry._HEAVY.extend(saved[2])
+
+    assert expected in front
+    assert "of it run" not in front, "the ungrammatical shape N2 measured"
+    assert "the deeper checks run only when the tool is asked for them" not in front
+
+
+@pytest.mark.typst
+def test_no_unreached_check_is_blamed_on_depth_when_none_of_them_is_deep(
     tmp_path: Path,
 ) -> None:
-    """m2. The clause used to be appended whenever the run was not a deep one,
-    regardless of how many unreached checks are actually deep — and exactly
-    one of the thirty is. On a live non-heavy run (1 unreached, 1 deep) that
-    was accurate by coincidence; on a run that reached five checks it
-    attributed all twenty-five to depth."""
+    """The other side of the fork: 25 unreached checks, none deep, no clause."""
     _need_tools()
-    from queries._registry import heavy_queries
+    summary = _unreached(0, 25)
+    front = " ".join(_text(_render(summary, tmp_path, "nodeep"), 2, 2).split())
+    assert "did not run — checks this tool ships that this assessment did not reach." in front
+    assert "deeper checks" not in front
 
-    (deep,) = heavy_queries()
-    # A run that reached only five checks, none of them the deep one.
-    shallow = tuple(n for n in _attempted_names(6) if n != deep)[:5]
+
+@pytest.mark.typst
+def test_every_count_the_executive_page_states_reads_as_english_at_one(
+    tmp_path: Path,
+) -> None:
+    """N2's class, swept rather than spot-checked.
+
+    The executive page pluralises five independent counts, and N2 was a count
+    whose ``n == 1`` rendering shipped on every default run while its pin used
+    a fixture of 25. These two were the remaining sites no test reached at 1:
+    one check that did not deliver, and one finding held back by the appendix
+    bound."""
+    _need_tools()
     summary = dataclasses.replace(
-        _analysed((), _clean_meta()),
-        meta=_clean_meta(attempted=shallow, queries_attempted=5, queries_succeeded=5),
+        _loaded_summary(),
+        meta=_clean_meta(queries_succeeded=16, queries_failed=1, complete=False),
+        errors=(QueryError(query="rbcd", kind="statement", message="x"),),
     )
-    front = " ".join(_text(_render(summary, tmp_path, "shallow"), 2, 2).split())
-    assert "1 of them run only when the tool is asked for its deeper checks" in front
-    assert "the deeper checks run only when the tool is asked for them" not in front
+    # cap 14 over 15 criticals holds exactly one finding back.
+    payload = build_payload(
+        summary, caps={"critical": 14, "high": 10}, client="Acme GmbH", meta=_DOC_META
+    )
+    pdf = tmp_path / "singulars.pdf"
+    pdf.write_bytes(engine.compile_pdf(payload))
+    front = " ".join(_text(pdf, 2, 2).split())
+    assert "1 check did not deliver a result" in front
+    assert "1 checks did not deliver" not in front
+    # Quote-free fragment: Typst folds the template's own straight quotes into
+    # typographic ones, so an assertion carrying a " can never match the page.
+    assert "The finding in the" in front
+    assert "column was recorded in full and is not printed here" in front
+    assert "findings in the" not in front
+    assert "1 did not deliver — a check that ran and could not complete. Appendix B names it." in (
+        front
+    )
 
 
 @pytest.mark.typst

@@ -486,9 +486,18 @@
     why.push("this run was restricted to a subset of the checks")
   }
   if deep > 0 {
+    // Every combination has to read as English, and the one that SHIPS is
+    // deep == n == 1 (a plain, non-deep run, where exactly one of the thirty
+    // checks is a deep one). "1 of it run" was measured on the executive page
+    // of every default run; the pin that was supposed to cover this used a
+    // 25-check fixture, so it only ever rendered "them".
     why.push(
-      num(deep) + " of " + plural(n, "it", "them")
-        + " run only when the tool is asked for its deeper checks",
+      if deep == n {
+        plural(n, "it runs", "all of them run")
+      } else {
+        num(deep) + " of them " + plural(deep, "runs", "run")
+      }
+        + " only when the tool is asked for its deeper checks",
     )
   }
   (
@@ -507,10 +516,14 @@
   )
 }
 
+// N1: "no check for at all" is absolute, and nine catalogue entries now say
+// in their own words what this assessment DOES look at nearby. The claim the
+// list can actually carry is about what a check SETS OUT to find.
 #let catalogue_reason() = (
   num(coverage_count("out_of_catalogue")) + " are out of catalogue " + em
-    + " classes of Active Directory weakness this tool has no check for at all. "
-    + "Appendix B lists every one of them."
+    + " classes of Active Directory weakness no check here sets out to find. "
+    + "Appendix B lists every one, and says where a check looks at something "
+    + "near it."
 )
 
 #v(4pt)
@@ -603,9 +616,10 @@
 
 #set text(size: 9pt)
 - It describes the directory as it was collected before this analysis ran#if RUN_DATE != "" [ on #RUN_DATE], not as it is today.
-- It reports what #num(coverage_count("attempted")) automated graph checks can
-  see in collected data. It is not a penetration test, a configuration review,
-  or an audit of anything outside Active Directory.
+- It reports what #num(coverage_count("ran")) automated graph
+  #plural(coverage_count("ran"), "check", "checks") this tool ships can see in
+  collected data. It is not a penetration test, a configuration review, or an
+  audit of anything outside Active Directory.
 - Absence of a finding is evidence about these checks. It is not evidence
   about the directory.
 
@@ -901,8 +915,10 @@ form.
 This list is fixed. It is the same in every report this tool produces, it is
 not narrowed for any engagement, and it is the reason the third column of the
 coverage panel can never read zero. Each entry is a class of weakness no check
-above looks for, so nothing in this document --- and nothing in the files
-beside it --- says anything about it in either direction.
+above sets out to find. Several entries name, in their own words, what this
+assessment does look at nearby --- and that naming is the whole of it: outside
+exactly what an entry says, nothing in this document, and nothing in the files
+beside it, says anything about that entry in either direction.
 
 #block(width: 100%, {
   set text(size: 8.5pt)
