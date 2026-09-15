@@ -9,13 +9,25 @@ properties the payload must hold — see the module docstring of
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections import Counter
 from collections.abc import Iterable
 
 import pytest
 
-from utils.findings import Finding, ReportSummary
+from utils.findings import (
+    SCOPE_MATCHED,
+    SCOPE_STUB_ONLY,
+    SCOPE_UNCOLLECTED,
+    SCOPE_UNFILTERED,
+    SCOPE_UNKNOWN,
+    SCOPE_UNVERIFIED,
+    Finding,
+    ReportSummary,
+    RunMeta,
+    scope_prose,
+)
 from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
 
 CAPS = DEFAULT_CAPS
@@ -97,6 +109,7 @@ def test_withheld_is_stated_with_where_the_complete_set_lives(
     assert {
         "query": "acl_analysis",
         "severity": "critical",
+        "title": "broad control 0",
         "printed": 10,
         "withheld": 5,
         "total": 15,
@@ -153,6 +166,7 @@ def test_blocks_covers_every_block_including_fully_printed_ones(
     assert blocks[("laps", "high")] == {
         "query": "laps",
         "severity": "high",
+        "title": "laps 0",
         "printed": 4,
         "withheld": 0,
         "total": 4,
@@ -218,3 +232,289 @@ def test_client_is_capped_like_every_other_rendered_field(analysed: ReportSummar
     assert len(data["client"]) < 500
     assert "more chars" in data["client"]
     assert not data["client"].endswith("…")
+
+
+# ---------------------------------------------------------------------------
+# Task 9 / R4: the honest-verdict ladder.
+#
+# Spec §5.7's governing rule, computed in Python and emitted as structured
+# data, because arm SELECTION is logic and must be testable without a
+# compiler; only the SENTENCES live in the template. A finding count never
+# produces a headline on its own — zero findings is an input to the verdict,
+# never the verdict — so every case below fixes the finding set and moves
+# only the execution record.
+# ---------------------------------------------------------------------------
+
+
+def _meta(**kw: object) -> RunMeta:
+    """A ``RunMeta`` describing a clean, complete, unfiltered 17-check run,
+    overridden field by field per case."""
+    base: dict[str, object] = {
+        "queries_attempted": 17,
+        "queries_succeeded": 17,
+        "queries_failed": 0,
+        "complete": True,
+        "truncated": False,
+        "domain_filter": "",
+        "domain_filter_state": SCOPE_UNFILTERED,
+    }
+    base.update(kw)
+    return RunMeta(**base)  # type: ignore[arg-type]
+
+
+def _verdict_of(summary: ReportSummary) -> dict:
+    return json.loads(build_payload(summary, caps=CAPS, client="Acme"))["verdict"]
+
+
+def test_arm_1_a_scope_that_did_not_match_is_a_non_result(analysed: ReportSummary) -> None:
+    """The false-clean defect this page exists to make impossible: every
+    check ran and succeeded against an empty slice."""
+    summary = _analysed(analysed.findings)
+    summary = dataclasses.replace(
+        summary, meta=_meta(domain_filter="ghost.corp", domain_filter_state=SCOPE_STUB_ONLY)
+    )
+    verdict = _verdict_of(summary)
+    assert verdict["arm"] == "non_result"
+    assert verdict["domain"] == "ghost.corp"
+
+
+@pytest.mark.parametrize(
+    "state",
+    [SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED, SCOPE_UNKNOWN, SCOPE_UNVERIFIED],
+)
+def test_arm_1_covers_every_out_of_scope_state(state: str) -> None:
+    """Swept over the whole constant set, not one representative: the arm is
+    defined as ``scope_state not in {unfiltered, matched}``, and a check
+    reusing one example cannot find the state the example omits."""
+    summary = dataclasses.replace(
+        _analysed(()), meta=_meta(domain_filter="d", domain_filter_state=state)
+    )
+    assert _verdict_of(summary)["arm"] == "non_result"
+
+
+@pytest.mark.parametrize("state", [SCOPE_UNFILTERED, SCOPE_MATCHED])
+def test_an_in_scope_state_never_takes_arm_1(state: str) -> None:
+    summary = dataclasses.replace(
+        _analysed(()), meta=_meta(domain_filter="d", domain_filter_state=state)
+    )
+    assert _verdict_of(summary)["arm"] != "non_result"
+
+
+def test_arm_1_outranks_a_partial_run(analysed: ReportSummary) -> None:
+    """Stop at the FIRST arm that applies: a run that is both out of scope
+    and incomplete is a non-result, not a PARTIAL."""
+    summary = dataclasses.replace(
+        analysed,
+        meta=_meta(
+            domain_filter="ghost.corp",
+            domain_filter_state=SCOPE_UNKNOWN,
+            complete=False,
+            queries_succeeded=9,
+            queries_failed=8,
+        ),
+    )
+    assert _verdict_of(summary)["arm"] == "non_result"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"complete": False},
+        {"queries_failed": 3, "queries_succeeded": 14},
+        {"truncated": True},
+    ],
+    ids=["incomplete", "failed-queries", "truncated"],
+)
+def test_arm_2_partial_on_each_of_its_three_triggers(overrides: dict) -> None:
+    summary = dataclasses.replace(_analysed(()), meta=_meta(**overrides))
+    verdict = _verdict_of(summary)
+    assert verdict["arm"] == "partial"
+    assert verdict["attempted"] == 17
+
+
+def test_arm_2_names_how_many_checks_did_not_deliver() -> None:
+    summary = dataclasses.replace(
+        _analysed(()), meta=_meta(queries_succeeded=14, queries_failed=3, complete=False)
+    )
+    verdict = _verdict_of(summary)
+    assert verdict["missing"] == 3 == verdict["attempted"] - verdict["succeeded"]
+
+
+def test_arm_2_is_taken_when_there_is_no_execution_record_at_all() -> None:
+    """The added guard. ``ReportSummary.complete`` returns True when ``meta``
+    is None — right for the gate, wrong for a posture headline: arm 3's
+    sentence is only meaningful bounded to the checks that ran, and with no
+    execution record the bound is empty."""
+    summary = _analysed(())
+    assert summary.meta is None
+    assert summary.complete, "the property this guard exists to override"
+    verdict = _verdict_of(summary)
+    assert verdict["arm"] == "partial"
+    assert verdict["attempted"] == 0
+
+
+def test_arm_2_is_taken_when_no_check_was_attempted() -> None:
+    """Same guard, the other half: a recorded run that attempted nothing has
+    an empty bound too, and ``17 of 17 succeeded`` is vacuously true at 0."""
+    summary = dataclasses.replace(
+        _analysed(()), meta=_meta(queries_attempted=0, queries_succeeded=0)
+    )
+    assert summary.complete and summary.run_status()["queries_failed"] == 0
+    assert _verdict_of(summary)["arm"] == "partial"
+
+
+def test_arm_3_posture_only_for_a_complete_run_that_actually_ran_checks(
+    analysed: ReportSummary,
+) -> None:
+    summary = dataclasses.replace(analysed, meta=_meta())
+    verdict = _verdict_of(summary)
+    assert verdict["arm"] == "posture"
+    assert verdict["attempted"] == 17
+
+
+def test_zero_findings_is_an_input_to_the_verdict_never_the_verdict() -> None:
+    """The same execution record gives the same ARM whether the run found 21
+    things or nothing at all — the finding count never selects a headline."""
+    loaded = dataclasses.replace(
+        _analysed([Finding(query="q", severity="critical", title="t", source="S", target="T")]),
+        meta=_meta(),
+    )
+    empty = dataclasses.replace(_analysed(()), meta=_meta())
+    assert _verdict_of(loaded)["arm"] == _verdict_of(empty)["arm"] == "posture"
+
+    broken_loaded = dataclasses.replace(loaded, meta=_meta(complete=False))
+    broken_empty = dataclasses.replace(empty, meta=_meta(complete=False))
+    assert _verdict_of(broken_loaded)["arm"] == _verdict_of(broken_empty)["arm"] == "partial"
+
+
+# ---------------------------------------------------------------------------
+# R7: one source for the executive counts panel.
+# ---------------------------------------------------------------------------
+
+
+def test_the_ledger_per_tier_totals_equal_the_gates_severity_totals(
+    analysed: ReportSummary,
+) -> None:
+    """The executive counts panel renders from ``payload["ledger"]``, never
+    from a second independently supplied set of totals: two records of one
+    fact let a document contradict itself on its own face. This proves the
+    choice cannot drift from the gate's own numbers."""
+    led = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))["ledger"]
+    totals = analysed.severity_totals()
+    assert {tier: led[tier]["total"] for tier in totals} == totals
+    assert led["total"] == analysed.total_findings
+
+
+# ---------------------------------------------------------------------------
+# The rest of the executive page's inputs: scope, coverage, the run date, the
+# caps in force, and where the complete list of CHECKS lives (a different
+# question from where the complete list of FINDINGS lives).
+# ---------------------------------------------------------------------------
+
+
+def test_the_scope_block_reuses_the_one_shared_state_wording() -> None:
+    """Five copies of this prose drifted once already, which is why
+    ``scope_prose`` exists. The PDF must not become a sixth."""
+    summary = dataclasses.replace(
+        _analysed(()), meta=_meta(domain_filter="ghost.corp", domain_filter_state=SCOPE_STUB_ONLY)
+    )
+    scope = json.loads(build_payload(summary, caps=CAPS, client="Acme"))["scope"]
+    assert scope == {
+        "state": SCOPE_STUB_ONLY,
+        "state_word": scope_prose(SCOPE_STUB_ONLY, "ghost.corp")[0],
+        "domain": "ghost.corp",
+    }
+
+
+def test_the_scope_block_never_carries_scope_proses_command_line_detail() -> None:
+    """``scope_prose``'s DETAIL sentence quotes ``--domain {scope}``. Spec
+    §5.7 bans a command line from page 1 without exception, so only the
+    headline crosses into the payload — swept over every state, because a
+    check that reuses one example cannot find the state the example omits."""
+    for state in (
+        SCOPE_UNFILTERED,
+        SCOPE_MATCHED,
+        SCOPE_STUB_ONLY,
+        SCOPE_UNCOLLECTED,
+        SCOPE_UNKNOWN,
+        SCOPE_UNVERIFIED,
+    ):
+        summary = dataclasses.replace(
+            _analysed(()), meta=_meta(domain_filter="corp.local", domain_filter_state=state)
+        )
+        raw = build_payload(summary, caps=CAPS, client="Acme")
+        assert "--domain" not in raw, state
+        assert scope_prose(state, "corp.local")[0] in raw, state
+
+
+def test_the_coverage_panel_splits_the_checks_three_ways(analysed: ReportSummary) -> None:
+    summary = dataclasses.replace(
+        analysed, meta=_meta(queries_attempted=17, queries_succeeded=14, queries_failed=3)
+    )
+    coverage = json.loads(build_payload(summary, caps=CAPS, client="Acme"))["coverage"]
+    # The fixture's three queries all recorded findings.
+    assert coverage == {
+        "attempted": 17,
+        "succeeded": 14,
+        "failed": 3,
+        "found": 3,
+        "clean": 11,
+    }
+    assert coverage["found"] + coverage["clean"] == coverage["succeeded"]
+
+
+def test_the_clean_column_is_floored_rather_than_going_negative(
+    analysed: ReportSummary,
+) -> None:
+    """``succeeded`` and ``found`` are two independent channels: a summary
+    with rows but no execution record has ``succeeded == 0`` and
+    ``found == 3``. A negative column would be nonsense on the page."""
+    assert analysed.meta is None
+    coverage = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))["coverage"]
+    assert coverage["found"] == 3
+    assert coverage["succeeded"] == 0
+    assert coverage["clean"] == 0
+
+
+def test_the_run_date_is_the_date_only_and_empty_when_unrecorded(
+    analysed: ReportSummary,
+) -> None:
+    dated = dataclasses.replace(analysed, meta=_meta(started_at="2026-09-15T08:31:07Z"))
+    assert json.loads(build_payload(dated, caps=CAPS, client="A"))["run_date"] == "2026-09-15"
+    assert json.loads(build_payload(analysed, caps=CAPS, client="A"))["run_date"] == ""
+
+
+def test_the_caps_in_force_travel_with_the_payload(analysed: ReportSummary) -> None:
+    """Spec §5.8 requires the appendix opener to state the bound. The caps
+    that reached ``build_payload`` are that bound — including a tier the
+    caller left out, which prints none of its findings and must say so as a
+    zero rather than as a missing key."""
+    caps = {"critical": 2, "high": 2, "medium": 1}
+    data = json.loads(build_payload(analysed, caps=caps, client="Acme"))
+    assert data["caps"] == {"critical": 2, "high": 2, "medium": 1, "low": 0, "info": 0}
+
+
+def test_the_payload_names_where_the_checks_are_listed_not_only_the_findings(
+    analysed: ReportSummary,
+) -> None:
+    """``findings.csv`` cannot answer "which checks ran": a check that found
+    nothing writes no row to it. ``report.json`` enumerates every attempted
+    query, and ``-r pdf`` implies csv+json, so it is always beside the PDF."""
+    data = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    assert data["checks_file"] == "report.json"
+    assert data["evidence_file"] != data["checks_file"]
+
+
+def test_every_printed_finding_carries_the_tier_its_block_is_keyed_on() -> None:
+    """``blocks`` is keyed on the TIER and ``findings`` carries the raw
+    ``severity``; for a garbled severity the two differ. Without a derived
+    ``tier`` on the row, the appendix table would match no rows while its
+    block still claimed they were printed."""
+    f = Finding(query="q", severity="SEV-9000", title="t", source="S", target="T")
+    data = json.loads(build_payload(_analysed((f,)), caps=CAPS, client="Acme"))
+    (row,) = data["findings"]
+    assert row["severity"] == "SEV-9000"
+    assert row["tier"] == "info"
+    (block,) = data["blocks"]
+    assert block["severity"] == "info"
+    assert (row["query"], row["tier"]) == (block["query"], block["severity"])
