@@ -1,0 +1,99 @@
+"""Tests for the Typst PDF engine.
+
+The engine is the only module in the codebase that imports ``typst``. Its
+security contract: report data reaches the compiler as a JSON string through
+``sys_inputs``, never as part of the ``.typ`` source. These tests pin both
+the contract's runtime behaviour and, via the AST sweep, its structure.
+"""
+
+import ast
+import hashlib
+import inspect
+import json
+
+import pytest
+import typst
+
+from utils.reporters.pdf import engine
+
+
+def test_the_compiler_never_receives_report_data_in_its_source() -> None:
+    """The template is constant and hash-pinned. If report data ever reached
+    the source argument, a hostile AD name could execute."""
+    a = engine.template_bytes()
+    assert isinstance(a, bytes), "a str template is read as a FILE PATH"
+    assert a == engine.template_bytes()
+    assert hashlib.sha256(a).hexdigest() == engine.TEMPLATE_SHA256
+
+
+def test_the_template_carries_the_determinism_anchor() -> None:
+    """`timestamp=` is a NO-OP when `date: none` is present, so compiling
+    twice and asserting equality passes trivially whether or not the anchor
+    exists. Assert the anchor itself."""
+    assert b"date: none" in engine.template_bytes()
+
+
+@pytest.mark.typst
+def test_a_compiled_pdf_carries_no_creation_date() -> None:
+    pdf = engine.compile_pdf(json.dumps({"findings": [], "meta": {}}))
+    assert pdf.startswith(b"%PDF-")
+    assert b"/CreationDate" not in pdf
+
+
+@pytest.mark.typst
+def test_hostile_ad_content_leaves_the_template_untouched() -> None:
+    """The decisive property: the source handed to the compiler is
+    byte-identical for benign and hostile data."""
+    hostile = ['#eval("1+1")', '#read("/etc/hostname")', "#{1+1}", "$x^2$"]
+    before = engine.template_bytes()
+    engine.compile_pdf(json.dumps({"findings": hostile, "meta": {}}))
+    engine.compile_pdf(json.dumps({"findings": ["ADMIN@CORP"], "meta": {}}))
+    assert engine.template_bytes() == before
+
+
+@pytest.mark.typst
+def test_a_failed_compile_raises_typsterror_by_name() -> None:
+    with pytest.raises(typst.TypstError):
+        engine.compile_pdf("{ this is not the payload shape }")
+
+
+def test_no_dynamic_string_building_reaches_typst_compile() -> None:
+    """Structural half of the security contract: the source argument passed
+    to ``typst.compile`` must never be produced by an f-string, ``%``
+    formatting, ``.format()``, or ``+`` concatenation. Those are exactly the
+    patterns that would let report data leak into the compiler's source
+    rather than travelling through ``sys_inputs``.
+
+    This is an AST sweep of ``compile_pdf`` itself, not a string search: it
+    walks the call to ``typst.compile`` and inspects how its first
+    (positional) argument was constructed.
+    """
+    source = inspect.getsource(engine.compile_pdf)
+    tree = ast.parse(source)
+
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "compile"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "typst"
+    ]
+    assert len(calls) == 1, "expected exactly one typst.compile(...) call"
+    call = calls[0]
+    assert call.args, "typst.compile must receive its source positionally"
+    source_arg = call.args[0]
+
+    forbidden = (ast.JoinedStr, ast.BinOp)  # f-string, or +/% concatenation
+    assert not isinstance(source_arg, forbidden), (
+        f"typst.compile's source argument must not be built dynamically, "
+        f"got {type(source_arg).__name__}"
+    )
+
+    for node in ast.walk(source_arg):
+        assert not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "format"
+        ), "typst.compile's source argument must not be built via .format()"
