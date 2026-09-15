@@ -459,18 +459,23 @@ enumeration is a sample.
     #text(size: 9.5pt)[
       *Table A-#num(index + 1) --- #str_of("title", b)* (#raw(query), #tier_word(tier)).
       #if bounded [
-        Showing #num(printed) of #num(total) instances.
+        Showing #num(printed) of #num(total) #plural(total, "instance", "instances").
       ] else [
         All #num(total) #plural(total, "instance is", "instances are") listed.
       ]
     ]
   ]
 
+  // (2) Margin column, beside the first row. Driven off the TABLE, never off
+  // ``rows``: a block whose cap is 0 prints no rows, and hanging the margin
+  // cell off row zero then silently drops the second of the three statements
+  // -- leaving a bare header over a terminal row. ``calc.max(1, ...)`` gives
+  // the table a first row whatever the sample size is, so the margin cell
+  // always exists and an empty table says so in the margin as well.
   let cells = ()
-  let i = 0
-  for f in rows {
+  for i in range(calc.max(1, rows.len())) {
+    let f = if i < rows.len() { rows.at(i) } else { (:) }
     cells += (
-      // (2) Margin column, beside the first row only.
       if i == 0 {
         text(size: 7pt)[
           #num(printed) of #num(total) \
@@ -482,7 +487,6 @@ enumeration is a sample.
       [#str_of("domain", f)],
       [#str_of("detail", f)],
     )
-    i += 1
   }
 
   table(
@@ -499,10 +503,11 @@ enumeration is a sample.
     // photocopy of one page.
     table.hline(stroke: (paint: luma(20%), thickness: 1pt, dash: "dashed")),
     table.cell(colspan: 5, text(size: 8pt, if bounded [
-      Showing #num(printed) of #num(total) instances. The remaining
-      #num(omitted) are not listed in this document. Complete set:
-      #raw(EVIDENCE), rows filtered on query = #raw(query) and severity =
-      #raw(tier) (#num(total) rows).
+      Showing #num(printed) of #num(total) #plural(total, "instance", "instances").
+      The remaining #num(omitted) #plural(omitted, "is", "are") not listed in
+      this document. Complete set: #raw(EVIDENCE), rows filtered on query =
+      #raw(query) and severity = #raw(tier)
+      (#num(total) #plural(total, "row", "rows")).
     ] else [
       All #num(total) #plural(total, "instance is", "instances are") listed.
     ])),
