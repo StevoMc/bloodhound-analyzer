@@ -218,10 +218,21 @@
       "This assessment did not examine " + dom + "."
     }
   } else if ARM == "partial" {
-    if verdict_count("attempted") == 0 {
+    let missing = verdict_count("missing")
+    // The scope could not be VERIFIED. Every check may have delivered, so
+    // "N checks did not deliver" is the wrong sentence: what is unconfirmed
+    // is which part of the directory was looked at, not whether the looking
+    // happened.
+    if VERDICT.at("scope_unverified", default: false) {
+      if missing > 0 {
+        "PARTIAL: this assessment could not confirm which part of the directory it examined, and " + num(missing) + " of " + num(verdict_count("attempted")) + " checks did not deliver."
+      } else {
+        "PARTIAL: this assessment could not confirm which part of the directory it examined, so what these results cover is unconfirmed."
+      }
+    } else if verdict_count("attempted") == 0 {
       "PARTIAL: this assessment kept no record of which checks ran, so nothing on this page can be read as a statement about the directory."
     } else {
-      "PARTIAL: " + num(verdict_count("missing")) + " of " + num(verdict_count("attempted")) + " checks did not deliver, so this assessment does not describe the whole directory."
+      "PARTIAL: " + num(missing) + " of " + num(verdict_count("attempted")) + " checks did not deliver, so this assessment does not describe the whole directory."
     }
   } else {
     posture_sentence()
@@ -246,12 +257,20 @@
   lists every one of them, including the ones that recorded nothing.
 ]
 
+// Arm 1's qualifier. It states WHAT WAS MEASURED, never an absolute negative
+// about the counts: the box has to stay true whatever the ledger says, and a
+// sentence beginning "A count of zero" is simply false above a non-zero
+// ledger. The measurement is the probe's, and it is what makes any count on
+// this page unusable as a statement about the named domain -- in either
+// direction.
 #if ARM == "non_result" [
   #v(6pt)
   #block(width: 100%, inset: 8pt, stroke: 0.8pt + luma(20%))[
-    A count of zero for that domain is not a clean result --- it is an absence
-    of data. Nothing on this page describes the directory the assessment was
-    asked to look at.
+    The scope probe measured this domain as #smallcaps(str_of("state_word", VERDICT)).
+    No number on this page is a measurement of it: the checks ran against
+    whatever the database holds under that name, which the probe found is not
+    the collected objects of the domain itself. A low count here is an absence
+    of data, and a high one is not about the domain named above either.
   ]
 ]
 

@@ -76,6 +76,10 @@ from itertools import groupby
 from typing import Any
 
 from utils.findings import (
+    SCOPE_STUB_ONLY,
+    SCOPE_UNCOLLECTED,
+    SCOPE_UNKNOWN,
+    SCOPE_UNVERIFIED,
     SEVERITY_ORDER,
     Finding,
     ReportSummary,
@@ -134,6 +138,22 @@ _CHECKS_FILE = "report.json"
 # split one block into several. Sorting here makes the split correct
 # regardless of how ``summary`` was constructed.
 _RANK = {tier: i for i, tier in enumerate(SEVERITY_ORDER)}
+
+#: The scope states that are a positive MEASUREMENT OF ABSENCE, and so a
+#: non-result (§5.7 arm 1). Each one's own ``_SCOPE_PROSE`` entry in
+#: ``utils.findings`` ends "...so these totals describe an empty scope, not a
+#: clean domain": the probe ran and found nothing analysable.
+#:
+#: Deliberately NOT the complement of ``_SCOPE_IN_SCOPE``. ``SCOPE_UNVERIFIED``
+#: is an ABSENCE OF MEASUREMENT — its prose reads "whether these totals
+#: describe the domain you named is unknown" — and the probe alone being
+#: rejected while every query succeeds is a combination this repo has measured
+#: live (18 of 18). Routing it here would print "This assessment did not
+#: examine <domain>" above real, non-zero findings, which is the mirror image
+#: of the false-clean defect §5.7 exists to prevent: it tells a client to
+#: disregard findings that are real. It takes arm 2 instead, named explicitly
+#: (see :func:`_verdict`).
+_NON_RESULT_STATES = frozenset({SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED, SCOPE_UNKNOWN})
 
 
 def _cap_field(value: str) -> str:
@@ -226,14 +246,27 @@ def _verdict(summary: ReportSummary) -> dict[str, Any]:
     because prose is document furniture. Evaluated in order, stopping at the
     first arm that applies:
 
-    1. ``non_result`` — ``--domain`` named a slice the queries cannot see
-       (``scope_state`` outside ``{unfiltered, matched}``). This is the
-       false-clean defect the executive page exists to make impossible:
-       every check ran, every check succeeded, all of it against an empty
-       slice. Nothing else on the page may present a posture.
-    2. ``partial`` — the run is incomplete, a check failed, a bound bit, or
-       there is no execution record to bound a claim to.
+    1. ``non_result`` — the scope probe MEASURED that ``--domain`` named a
+       slice the queries cannot see (``scope_state`` in
+       :data:`_NON_RESULT_STATES`). This is the false-clean defect the
+       executive page exists to make impossible: every check ran, every check
+       succeeded, all of it against an empty slice. Nothing else on the page
+       may present a posture.
+    2. ``partial`` — the scope could not be VERIFIED, the run is incomplete, a
+       check failed, a bound bit, or there is no execution record to bound a
+       claim to.
     3. ``posture`` — a statement bounded to the checks that ran.
+
+    ``scope_unverified`` is carried on arms 2 and 3 as its own boolean, and
+    arm 2 tests it EXPLICITLY rather than letting it fall through on
+    ``complete == False``. The probe rejection reaches ``complete`` only
+    because ``core`` records it in ``errors``; a refactor that stopped doing
+    that would drop an unverified run onto arm 3, the posture arm — the worst
+    reachable outcome. Naming it here makes the failure mode of any such
+    refactor "reads PARTIAL when it might have read posture", never the
+    reverse. It is also what the template branches on for arm 2's wording:
+    every check may have delivered, so "N checks did not deliver" is the wrong
+    sentence for it — what is unconfirmed is the scope.
 
     **The added guard**, and why it is here rather than in
     :attr:`ReportSummary.complete`: that property deliberately returns True
@@ -248,17 +281,20 @@ def _verdict(summary: ReportSummary) -> dict[str, Any]:
     verdict, never the verdict.
     """
     meta = summary.meta
-    if meta is not None and not meta.domain_filter_matched:
+    if meta is not None and meta.domain_filter_state in _NON_RESULT_STATES:
         return {
             "arm": "non_result",
             "domain": _cap_field(meta.domain_filter),
             "scope_state": meta.domain_filter_state,
+            "state_word": scope_prose(meta.domain_filter_state, meta.domain_filter)[0],
         }
     status = summary.run_status()
     attempted = status["queries_attempted"]
     succeeded = status["queries_succeeded"]
+    unverified = meta is not None and meta.domain_filter_state == SCOPE_UNVERIFIED
     partial = (
-        meta is None
+        unverified
+        or meta is None
         or attempted == 0
         or not summary.complete
         or status["queries_failed"] > 0
@@ -266,6 +302,8 @@ def _verdict(summary: ReportSummary) -> dict[str, Any]:
     )
     return {
         "arm": "partial" if partial else "posture",
+        "scope_unverified": unverified,
+        "domain": _cap_field(meta.domain_filter) if meta is not None else "",
         "attempted": attempted,
         "succeeded": succeeded,
         "missing": attempted - succeeded,

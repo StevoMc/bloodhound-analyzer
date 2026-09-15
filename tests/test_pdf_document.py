@@ -25,6 +25,9 @@ import pytest
 
 from utils.findings import (
     SCOPE_STUB_ONLY,
+    SCOPE_UNCOLLECTED,
+    SCOPE_UNKNOWN,
+    SCOPE_UNVERIFIED,
     Finding,
     ReportSummary,
     RunMeta,
@@ -383,19 +386,102 @@ def test_each_verdict_arm_renders_its_own_sentence(
     assert expected in front
 
 
+#: Sentences that assert something absolute about the counts. Each is TRUE
+#: only when the ledger is empty, so none of them may render above a ledger
+#: that is not — a page that tells a client to disregard findings that are
+#: real is the mirror image of the false-clean defect §5.7 exists to prevent.
+_ABSOLUTE_NEGATIVES = (
+    "A count of zero",
+    "Nothing on this page describes",
+    "No check in this assessment found",
+    "no instance tables",
+    "Five zeros",
+)
+
+
 @pytest.mark.typst
-def test_a_non_result_says_a_zero_count_is_not_a_clean_result(tmp_path: Path) -> None:
+def test_a_non_result_states_what_the_probe_measured(tmp_path: Path) -> None:
     """Arm 1: nothing else on the page may present a posture. The counts are
-    still printed — they are facts — but the page states in its own words
-    that they describe an absence of data."""
+    still printed — they are facts — but the page states what the scope probe
+    MEASURED, which is what makes any count on it unusable as a statement
+    about the named domain."""
     _need_tools()
     summary = dataclasses.replace(
         _analysed((), _clean_meta()),
         meta=_clean_meta(domain_filter="ghost.corp", domain_filter_state=SCOPE_STUB_ONLY),
     )
     front = " ".join(_text(_render(summary, tmp_path, "nonresult"), 2, 2).split())
-    assert "is not a clean result --- it is an absence of data" in front.replace("—", "---")
-    assert "No check in this assessment found a way" not in front
+    assert "This assessment did not examine ghost.corp." in front
+    assert "The scope probe measured this domain as" in front
+    assert "No number on this page is a measurement of it" in front
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize("state", [SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED, SCOPE_UNKNOWN])
+def test_a_non_result_over_a_non_empty_ledger_asserts_no_absolute_negative(
+    state: str, tmp_path: Path
+) -> None:
+    """The arm-1 qualifier has to be true whatever the ledger says.
+
+    Reachable: ``--domain`` selecting a slice the probe reads as an absence
+    does not by itself guarantee that every detection recorded nothing, and
+    the page is compiled from the ledger either way. A box reading "A count of
+    zero for that domain is not a clean result" printed directly above 15
+    criticals told the client to disregard real findings. Swept over all three
+    arm-1 states, and the counts panel is asserted to still print the real
+    numbers — facts are facts."""
+    _need_tools()
+    summary = dataclasses.replace(
+        _loaded_summary(),
+        meta=_clean_meta(domain_filter="ghost.corp", domain_filter_state=state),
+    )
+    front = " ".join(_text(_render(summary, tmp_path, f"nonzero-{state}"), 2, 2).split())
+    assert "This assessment did not examine ghost.corp." in front
+    for phrase in _ABSOLUTE_NEGATIVES:
+        assert phrase not in front, (state, phrase)
+    assert "Critical 15 10 5" in " ".join(
+        _text(_render(summary, tmp_path, f"nonzero-{state}"), 2, 2, layout=True).split()
+    )
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        (
+            "clean_run",
+            "PARTIAL: this assessment could not confirm which part of the directory "
+            "it examined, so what these results cover is unconfirmed.",
+        ),
+        (
+            "with_failures",
+            "PARTIAL: this assessment could not confirm which part of the directory "
+            "it examined, and 8 of 17 checks did not deliver.",
+        ),
+    ],
+)
+def test_an_unverified_scope_reads_partial_not_did_not_examine(
+    case: str, expected: str, tmp_path: Path
+) -> None:
+    """The corrected R4 boundary, at the page.
+
+    ``unverified`` is the probe failing, not the domain being absent — this
+    repo measured 18 of 18 queries succeeding with the probe alone rejected.
+    The page must say the SCOPE is unconfirmed, never "did not examine", and
+    never "N checks did not deliver" on its own when every check delivered."""
+    _need_tools()
+    overrides: dict[str, object] = {
+        "domain_filter": "corp.local",
+        "domain_filter_state": SCOPE_UNVERIFIED,
+    }
+    if case == "with_failures":
+        overrides |= {"queries_succeeded": 9, "queries_failed": 8, "complete": False}
+    summary = dataclasses.replace(_loaded_summary(), meta=_clean_meta(**overrides))
+    front = " ".join(_text(_render(summary, tmp_path, case), 2, 2).split())
+    assert expected in front
+    assert "did not examine" not in front
+    for phrase in _ABSOLUTE_NEGATIVES:
+        assert phrase not in front, phrase
 
 
 # ---------------------------------------------------------------------------
