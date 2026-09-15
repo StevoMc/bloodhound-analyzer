@@ -75,7 +75,13 @@ from collections.abc import Mapping
 from itertools import groupby
 from typing import Any
 
-from utils.findings import SEVERITY_ORDER, Finding, ReportSummary, severity_tier
+from utils.findings import (
+    SEVERITY_ORDER,
+    Finding,
+    ReportSummary,
+    scope_prose,
+    severity_tier,
+)
 from utils.reporters.base import dumps_strict
 
 #: Caps validated against the real 408-finding archive
@@ -112,6 +118,14 @@ _FIELD_CHAR_CAP = 300
 #: which is the rolled-up file every run writes.
 _EVIDENCE_FILE = "findings.csv"
 
+#: Where every check this run ATTEMPTED is listed — a different question from
+#: :data:`_EVIDENCE_FILE`'s, and one it cannot answer: a check that found
+#: nothing writes no row to ``findings.csv``. ``report.json`` carries
+#: ``summary.queries``, which has enumerated every attempted query (zero-finding
+#: rows included) since schema v4. Safe to name unconditionally: ``-r pdf``
+#: implies csv+json (Task 7), so this file is always written beside the PDF.
+_CHECKS_FILE = "report.json"
+
 # Local rank so this module can sort ``ReportSummary.findings`` into
 # ``(severity, query)`` order itself rather than trust the caller's
 # ordering. ``ReportSummary.from_counts`` happens to produce that order, but
@@ -136,12 +150,20 @@ def _cap_field(value: str) -> str:
 def _finding_view(f: Finding) -> dict[str, str]:
     """The client-safe view of one finding.
 
-    A whitelist, not a blacklist: only these seven fields are ever copied
+    A whitelist, not a blacklist: only these eight fields are ever copied
     out of a :class:`Finding`. ``extra`` — the one field capable of carrying
     an exploit command — is deliberately absent.
+
+    ``tier`` is DERIVED (``severity_tier(f.severity)``), not a second copy of
+    ``severity``: the two differ for a garbled severity, and ``blocks`` is
+    keyed on the tier. Without it the template would have to match an
+    appendix table's rows against its block on ``severity``, and one
+    unrecognised value would empty the table while the block still claimed
+    the rows were printed.
     """
     return {
         "severity": f.severity,
+        "tier": severity_tier(f.severity),
         "query": f.query,
         "title": _cap_field(f.title),
         "source": _cap_field(f.source),
@@ -155,14 +177,119 @@ def _empty_tier_ledger() -> dict[str, int]:
     return {"printed": 0, "withheld": 0, "total": 0}
 
 
-def _block_entry(query: str, tier: str, printed: int, withheld: int, total: int) -> dict[str, Any]:
-    """One row of ``payload["blocks"]`` / ``payload["withheld"]``."""
+def _block_entry(
+    query: str, tier: str, title: str, printed: int, withheld: int, total: int
+) -> dict[str, Any]:
+    """One row of ``payload["blocks"]`` / ``payload["withheld"]``.
+
+    ``title`` is the first title recorded in the block, in the document's own
+    row order — the appendix caption and the reconciliation table both name
+    the block, and ``(query, severity)`` alone is a machine identity a client
+    cannot read. It is representative, not exhaustive: one query can record
+    two differently-titled findings at the same tier.
+    """
     return {
         "query": query,
         "severity": tier,
+        "title": title,
         "printed": printed,
         "withheld": withheld,
         "total": total,
+    }
+
+
+def _verdict(summary: ReportSummary) -> dict[str, Any]:
+    """Which arm of spec §5.7's governing rule this run lands on, and the
+    facts that arm's sentence needs.
+
+    Arm SELECTION lives here, in Python, because it is logic and has to be
+    testable without a compiler; the SENTENCES live in ``report.typ``,
+    because prose is document furniture. Evaluated in order, stopping at the
+    first arm that applies:
+
+    1. ``non_result`` — ``--domain`` named a slice the queries cannot see
+       (``scope_state`` outside ``{unfiltered, matched}``). This is the
+       false-clean defect the executive page exists to make impossible:
+       every check ran, every check succeeded, all of it against an empty
+       slice. Nothing else on the page may present a posture.
+    2. ``partial`` — the run is incomplete, a check failed, a bound bit, or
+       there is no execution record to bound a claim to.
+    3. ``posture`` — a statement bounded to the checks that ran.
+
+    **The added guard**, and why it is here rather than in
+    :attr:`ReportSummary.complete`: that property deliberately returns True
+    when ``meta`` is None, which is right for the gate (a library caller who
+    supplied no metadata has not thereby failed) and wrong for a posture
+    headline. Arm 3's sentence is only meaningful bounded to the checks that
+    ran; with no execution record — ``meta is None``, or
+    ``queries_attempted == 0`` — that bound is empty and the sentence
+    asserts something it cannot support. So no-record takes arm 2.
+
+    **A finding count is never read here.** Zero findings is an input to the
+    verdict, never the verdict.
+    """
+    meta = summary.meta
+    if meta is not None and not meta.domain_filter_matched:
+        return {
+            "arm": "non_result",
+            "domain": _cap_field(meta.domain_filter),
+            "scope_state": meta.domain_filter_state,
+        }
+    status = summary.run_status()
+    attempted = status["queries_attempted"]
+    succeeded = status["queries_succeeded"]
+    partial = (
+        meta is None
+        or attempted == 0
+        or not summary.complete
+        or status["queries_failed"] > 0
+        or bool(status["truncated"])
+    )
+    return {
+        "arm": "partial" if partial else "posture",
+        "attempted": attempted,
+        "succeeded": succeeded,
+        "missing": attempted - succeeded,
+    }
+
+
+def _scope_view(summary: ReportSummary) -> dict[str, str]:
+    """What ``--domain`` selected, as the scope probe measured it.
+
+    ``state_word`` comes from :func:`utils.findings.scope_prose`, the single
+    source of that wording for every format — five copies of it drifted once
+    already. Only the HEADLINE is taken, never ``scope_prose``'s detail
+    sentence: that sentence quotes ``--domain {scope}``, and spec §5.7 bans
+    a command line from page 1 without exception.
+    """
+    meta = summary.meta
+    domain = meta.domain_filter if meta is not None else ""
+    state = summary.scope_state
+    state_word, _detail = scope_prose(state, domain)
+    return {"state": state, "state_word": state_word, "domain": _cap_field(domain)}
+
+
+def _coverage_view(summary: ReportSummary) -> dict[str, int]:
+    """The executive coverage panel's three columns: checked and clean,
+    checked and found something, NOT CHECKED.
+
+    ``clean`` is floored at zero rather than trusted: ``succeeded`` comes
+    from the execution record and ``found`` from the per-query rows, two
+    independent channels, and a summary carrying rows but no metadata (every
+    library caller, every hand-built fixture) has ``succeeded == 0`` with
+    ``found > 0``. A negative column would be nonsense on the page; the
+    honest reading there is that nothing is known to have been checked and
+    come back clean.
+    """
+    status = summary.run_status()
+    succeeded = status["queries_succeeded"]
+    found = sum(1 for row in summary.queries if row.count > 0)
+    return {
+        "attempted": status["queries_attempted"],
+        "succeeded": succeeded,
+        "failed": status["queries_failed"],
+        "found": found,
+        "clean": max(0, succeeded - found),
     }
 
 
@@ -212,7 +339,9 @@ def build_payload(
         counts["printed"] += len(keep)
         counts["withheld"] += len(drop)
         counts["total"] += len(block)
-        entry = _block_entry(query, tier, len(keep), len(drop), len(block))
+        entry = _block_entry(
+            query, tier, _cap_field(block[0].title), len(keep), len(drop), len(block)
+        )
         all_blocks.append(entry)
         if drop:
             withheld_blocks.append(entry)
@@ -228,13 +357,24 @@ def build_payload(
     if meta is not None:
         doc = {k: _cap_field(v) for k, v in meta.items()}
 
+    run = summary.meta
     payload: dict[str, Any] = {
         "client": _cap_field(client),
         "doc": doc,
+        "verdict": _verdict(summary),
+        "scope": _scope_view(summary),
+        "coverage": _coverage_view(summary),
+        # Date only: the executive page states when the directory was looked
+        # at, and a wall-clock time to the second on page 1 is noise a client
+        # cannot act on. Empty when the caller recorded no run metadata —
+        # empty is the honest answer there, not today's date.
+        "run_date": run.started_at[:10] if run is not None else "",
         "ledger": ledger,
+        "caps": {tier: caps.get(tier, 0) for tier in SEVERITY_ORDER},
         "findings": printed_findings,
         "blocks": all_blocks,
         "withheld": withheld_blocks,
         "evidence_file": _EVIDENCE_FILE,
+        "checks_file": _CHECKS_FILE,
     }
     return dumps_strict(payload)
