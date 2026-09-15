@@ -15,19 +15,24 @@ import typst
 TypstError = typst.TypstError
 
 _ASSET = Path(__file__).resolve().parent.parent / "assets" / "report.typ"
-TEMPLATE_SHA256 = "c5e1ded2451f8590b6d7b77bfea1a26a3f7b51afc022d1ca0e48c69240ee7824"
+TEMPLATE_SHA256 = "42d6e94c6ec18960278b902dd2efa4dd40579818cb983038f66d4177823a3b69"
 
-#: The label ``report.typ`` attaches to its page-count marker (Task 8). The
-#: marker's value is ``here().page()`` — the PHYSICAL page number at that
-#: point in the document, not ``counter(page).final()``. Measured: a cover
-#: page followed by a ``counter(page).update(1)`` reset (Task 9's design)
-#: makes the logical counter under-report the true page count by exactly the
-#: pages emitted before the reset (``pdfinfo`` says 19, the logical counter
-#: says 18) — ``here().page()`` is immune to that reset by construction, so
-#: it needs no correction and cannot be put out of step by a future reset.
-#: See ``tests/test_pdf_engine.py`` for the fixture that pins this against a
-#: template with a counter reset, and the reconstruction of the bug ``.page()``
-#: avoids.
+#: The label ``report.typ`` attaches to its page-count marker (Task 8,
+#: widened by Task 9). Its value is a dictionary of three PHYSICAL page
+#: numbers — ``total``, ``appendix_start``, ``appendix_end`` — all read from
+#: ``here().page()``, never ``counter(page).final()``. Measured: a cover page
+#: followed by a ``counter(page).update(1)`` reset makes the logical counter
+#: under-report the true page count by exactly the pages emitted before the
+#: reset (``pdfinfo`` says 19, the logical counter says 18) —
+#: ``here().page()`` is immune to that reset by construction, so it needs no
+#: correction and cannot be put out of step by a future reset. See
+#: ``tests/test_pdf_engine.py`` for the fixture that pins this against a
+#: template with a counter reset, and the reconstruction of the bug
+#: ``.page()`` avoids.
+#:
+#: All three travel under ONE label so :func:`page_counts` stays a single
+#: ``typst.query`` — the shrink loop calls it once per iteration and a query
+#: costs about as much as an extra compile.
 _PGCOUNT_LABEL = "<pgcount>"
 
 
@@ -55,18 +60,27 @@ def compile_pdf(payload: str) -> bytes:
     )
 
 
-def page_count(payload: str) -> int:
-    """The compiled document's true physical page count for ``payload``.
+def page_counts(payload: str) -> tuple[int, int]:
+    """``(document pages, Appendix A pages)`` for ``payload``, both physical.
+
+    Two numbers, not one, because they answer different questions and Task 9
+    made them different values: the document carries a cover and an executive
+    page in front of the appendix. ``--pdf-appendix-pages`` is a budget for
+    the APPENDIX (``cli.py``: "page budget for the client PDF's findings
+    appendix"), so :func:`utils.reporters.pdf._fit_appendix_budget` compares
+    the second; the first is what ``pdfinfo`` reports for the same file, and
+    is what the ground-truth test pins against.
 
     ``typst.query`` — never ``typst.compile`` followed by a PDF parser:
     measured, the query costs about one extra compile (0.28s vs 0.38s at 408
     findings) and needs no temp file (``bytes`` is accepted here exactly as
-    it is by :func:`compile_pdf` — only a ``str`` is read as a path).
+    it is by :func:`compile_pdf` — only a ``str`` is read as a path). ONE
+    query returns both numbers: the marker is a dictionary, so the shrink
+    loop's per-iteration cost is unchanged.
 
-    Queries :data:`_PGCOUNT_LABEL`, the marker ``report.typ`` places last, and
-    reads its ``here().page()`` value — see the module-level docstring by
-    :data:`_PGCOUNT_LABEL` for why that, not ``counter(page).final()``, is
-    what keeps this correct across a future cover-page counter reset.
+    Queries :data:`_PGCOUNT_LABEL`, the marker ``report.typ`` places last —
+    see the module-level docstring by :data:`_PGCOUNT_LABEL` for why every
+    number in it is ``here().page()`` and not ``counter(page).final()``.
     """
     results = typst.query(
         template_bytes(),
@@ -74,4 +88,6 @@ def page_count(payload: str) -> int:
         sys_inputs={"payload": payload},
         ignore_system_fonts=True,
     )
-    return int(json.loads(results)[0]["value"])
+    marker = json.loads(results)[0]["value"]
+    appendix = int(marker["appendix_end"]) - int(marker["appendix_start"]) + 1
+    return int(marker["total"]), appendix

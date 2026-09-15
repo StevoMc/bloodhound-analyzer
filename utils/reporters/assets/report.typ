@@ -373,9 +373,28 @@
 
 // ===========================================================================
 // Appendix A -- bounded evidence sample (spec 5.8)
+//
+// The page-budget markers. ``--pdf-appendix-pages`` is a budget for THIS
+// SECTION -- ``cli.py``'s own help text says "page budget for the client
+// PDF's findings appendix" -- so the number the shrink loop compares against
+// it has to be the appendix's own page count, not the document's. Comparing
+// the whole document spends the operator's appendix budget on the cover and
+// the executive page and silently shrinks the sample below what was asked
+// for.
+//
+// One ``state()`` per boundary, read back in the SAME context block that
+// emits the final marker, so one label carries all three numbers and the
+// shrink loop still pays exactly one ``typst.query`` per iteration (a query
+// costs about one extra compile). Recording the END as well as the start is
+// what keeps the arithmetic right when a later task adds a section after
+// this one.
 // ===========================================================================
 
+#let appendix_start = state("appendix-start", 0)
+#let appendix_end = state("appendix-end", 0)
+
 #pagebreak()
+#context appendix_start.update(here().page())
 
 = Appendix A --- Bounded evidence sample
 
@@ -521,10 +540,18 @@ enumeration is a sample.
   })
 ]
 
-// Task 8: the page-budget guard's marker. ``here().page()`` is the PHYSICAL
-// page number at this point in the document -- unlike ``counter(page)``,
-// which a cover page's own numbering reset can put out of step with what a
-// PDF viewer actually shows. Placed last, so its value is the document's
-// total physical page count. Invisible: ``metadata`` never contributes to
-// layout.
-#context [#metadata(here().page()) <pgcount>]
+#context appendix_end.update(here().page())
+
+// Task 8's page-budget marker, widened by Task 9. ``here().page()`` is the
+// PHYSICAL page number at this point in the document -- unlike
+// ``counter(page)``, which a numbering reset can put out of step with what a
+// PDF viewer actually shows. Placed last, so ``total`` is the document's
+// total physical page count, and ``appendix_start``/``appendix_end`` bound
+// Appendix A inside it. Invisible: ``metadata`` never contributes to layout.
+#context [
+  #metadata((
+    total: here().page(),
+    appendix_start: appendix_start.final(),
+    appendix_end: appendix_end.final(),
+  )) <pgcount>
+]
