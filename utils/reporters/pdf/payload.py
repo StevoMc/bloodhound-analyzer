@@ -356,6 +356,7 @@ def build_payload(
     caps: Mapping[str, int],
     client: str,
     meta: Mapping[str, str] | None = None,
+    requested_caps: Mapping[str, int] | None = None,
 ) -> str:
     """Build the bounded client-PDF payload as a JSON string.
 
@@ -375,9 +376,21 @@ def build_payload(
     assessor, ...) — see the module docstring for the rule that an absent
     key stays absent, never defaulted.
 
-    Returns a JSON string shaped ``{"client", "doc", "ledger", "findings",
-    "blocks", "withheld", "evidence_file"}`` — see the module docstring for
-    what each key promises.
+    ``requested_caps`` is what the OPERATOR asked for, when that differs from
+    ``caps`` — i.e. when the page budget shrank the sample. Spec §5.8 requires
+    the appendix opener to state the reduction, and a reader seeing "showing 5
+    of 1,412" otherwise cannot tell whether 5 was a choice or a silent cut; a
+    sample cut by the budget and presented as chosen is the misrepresentation
+    this document exists to close. Additive, keyword-only and defaulting to
+    ``None`` — the same shape ``meta`` has — so no existing caller changes;
+    ``None`` means "nothing was reduced" and lands in the payload as a copy of
+    ``caps``, which makes the template's comparison False without a second
+    "was there a reduction" flag to keep in step.
+
+    Returns a JSON string shaped ``{"client", "doc", "verdict", "scope",
+    "coverage", "run_date", "ledger", "caps", "caps_requested", "findings",
+    "blocks", "withheld", "evidence_file", "checks_file"}`` — see the module
+    docstring for what each key promises.
     """
     tiers: dict[str, dict[str, int]] = {tier: _empty_tier_ledger() for tier in SEVERITY_ORDER}
     printed_findings: list[dict[str, str]] = []
@@ -428,6 +441,10 @@ def build_payload(
         "run_date": run.started_at[:10] if run is not None else "",
         "ledger": ledger,
         "caps": {tier: caps.get(tier, 0) for tier in SEVERITY_ORDER},
+        "caps_requested": {
+            tier: (requested_caps if requested_caps is not None else caps).get(tier, 0)
+            for tier in SEVERITY_ORDER
+        },
         "findings": printed_findings,
         "blocks": all_blocks,
         "withheld": withheld_blocks,
