@@ -9,10 +9,13 @@ properties the payload must hold — see the module docstring of
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
+import re
 from collections import Counter
 from collections.abc import Iterable
+from pathlib import Path
 
 import pytest
 
@@ -569,6 +572,10 @@ def test_the_coverage_panel_splits_the_checks_three_ways(analysed: ReportSummary
         coverage["clean"] + coverage["found"] + coverage["failed"] + coverage["not_run"]
         == coverage["registered"]
     ), "the four buckets partition the catalogue"
+    # ``ran`` is the three that have a record, and is what page 2's bullet
+    # claims can see the directory — never ``attempted``, which counts a
+    # plugin's check as one of this tool's own.
+    assert coverage["ran"] == coverage["clean"] + coverage["found"] + coverage["failed"]
     assert set(coverage) == {
         "attempted",
         "succeeded",
@@ -576,6 +583,7 @@ def test_the_coverage_panel_splits_the_checks_three_ways(analysed: ReportSummary
         "found",
         "clean",
         "registered",
+        "ran",
         "not_run",
         "not_run_deep",
         "out_of_catalogue",
@@ -1115,6 +1123,234 @@ _AUDITED_AGAINST = frozenset(
         "weak_password_policy",
     }
 )
+
+
+# ---------------------------------------------------------------------------
+# Fix round 2. The re-keyed audit pin.
+#
+# The registry pin below fires when a DETECTION is added. Entry #7 was
+# falsified with the registry unchanged: ``acl_analysis`` matches an UNTYPED
+# ``-[rr]->`` (``queries/acl_analysis.py:438``, ``:479``) and so reports edge
+# types enumerated nowhere in this repository — on the live graph it printed
+# 14 ``Enroll`` rows beside an entry claiming certificate enrolment was unchecked.
+# The registry is the wrong quantity for that drift class.
+#
+# What actually bounds coverage is the GRAPH SURFACE the shipped queries read:
+# edge types, node labels, properties — and every untyped traversal, because
+# an untyped traversal means no catalogue entry may claim ANY edge type is
+# unread by that query.
+# ---------------------------------------------------------------------------
+
+_EDGE = re.compile(r"-\[\s*[A-Za-z_]*\s*:\s*([^\]]*?)\s*(?:\*[^\]]*)?\]")
+_UNTYPED = re.compile(r"-\[\s*[A-Za-z_]*\s*(?:\*[^\]]*)?\]-")
+_LABEL = re.compile(r"\(\s*[A-Za-z_]*\s*:\s*([A-Za-z][A-Za-z0-9_]*)")
+_PROPERTY = re.compile(r"\b[a-z][a-z0-9_]*\.([a-z][a-z0-9_]{2,})\b")
+_EDGE_NAME = re.compile(r"[A-Z][A-Za-z0-9]*\Z")
+
+
+def _cypher_literals(tree: ast.AST) -> list[str]:
+    """Every string literal in a query module that carries Cypher.
+
+    DOCSTRINGS ARE EXCLUDED. Measured: two module docstrings that quote Cypher
+    contributed ``domain_filter`` and ``translate`` to the property set, which
+    would have made the pin fire on prose edits that widen no coverage at all.
+    """
+    docstrings = {
+        id(node.body[0].value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+        and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+        and isinstance(node.body[0].value.value, str)
+    }
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) not in docstrings:
+                out.append(node.value)
+        elif isinstance(node, ast.JoinedStr):
+            # Literal parts only: an f-string's ``{...}`` expressions are
+            # resolved at runtime, which is why the edge-name CONSTANTS are
+            # folded in separately below.
+            out.append(
+                "".join(
+                    v.value
+                    for v in node.values
+                    if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                )
+            )
+    return [text for text in out if "MATCH" in text or "RETURN " in text]
+
+
+def _coverage_surface() -> dict[str, tuple[str, ...]]:
+    """Every graph fact the shipped detections can see, read out of the code.
+
+    Four sets, each a different way the catalogue can be falsified without a
+    single detection being added:
+
+    * ``edges`` — every relationship type any Cypher names, plus every
+      edge-shaped member of ``queries.constants``' edge tuples, because
+      ``tier_zero_reach`` interpolates ``ESCALATION_EDGES_RE`` rather than
+      spelling the types out.
+    * ``labels`` — every node label matched. The absence of ``CertTemplate``,
+      ``EnterpriseCA``, ``RootCA``, ``NTAuthStore`` and ``AIACA`` here is what
+      makes entry #7's rewritten claim true.
+    * ``properties`` — every ``alias.property`` read.
+    * ``untyped`` — ``<module>:<count>`` for each untyped relationship
+      traversal. **This is the one that matters most.** An untyped traversal
+      reports whatever the graph happens to hold, so no entry may claim any
+      edge type is unread by that query, and a NEW untyped traversal widens
+      coverage by an amount this repository cannot enumerate.
+    """
+    import queries.constants as constants
+
+    edges: set[str] = set()
+    labels: set[str] = set()
+    properties: set[str] = set()
+    untyped: dict[str, int] = {}
+    for path in sorted(Path("queries").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for text in _cypher_literals(tree):
+            for match in _EDGE.findall(text):
+                edges.update(
+                    piece.strip() for piece in match.split("|") if _EDGE_NAME.match(piece.strip())
+                )
+            found = len(_UNTYPED.findall(text))
+            if found:
+                untyped[path.name] = untyped.get(path.name, 0) + found
+            labels.update(_LABEL.findall(text))
+            properties.update(_PROPERTY.findall(text))
+    for name in dir(constants):
+        value = getattr(constants, name)
+        if name.isupper() and isinstance(value, tuple | frozenset):
+            edges.update(x for x in value if isinstance(x, str) and _EDGE_NAME.match(x))
+    return {
+        "edges": tuple(sorted(edges)),
+        "labels": tuple(sorted(labels)),
+        "properties": tuple(sorted(properties)),
+        "untyped": tuple(sorted(f"{k}:{v}" for k, v in untyped.items())),
+    }
+
+
+#: The graph surface the catalogue was audited against. Update it ONLY
+#: together with a re-read of ``OUT_OF_CATALOGUE``.
+_AUDITED_SURFACE: dict[str, tuple[str, ...]] = {
+    "edges": (
+        "ADCSESC1",
+        "ADCSESC10a",
+        "ADCSESC10b",
+        "ADCSESC13",
+        "ADCSESC3",
+        "ADCSESC4",
+        "ADCSESC6a",
+        "ADCSESC6b",
+        "ADCSESC9a",
+        "ADCSESC9b",
+        "AddAllowedToAct",
+        "AddKeyCredentialLink",
+        "AddMember",
+        "AddSelf",
+        "AdminTo",
+        "AllExtendedRights",
+        "AllowedToAct",
+        "AllowedToDelegate",
+        "CanPSRemote",
+        "CanRDP",
+        "CoerceToTGT",
+        "Contains",
+        "DCSync",
+        "DumpSMSAPassword",
+        "ExecuteDCOM",
+        "ForceChangePassword",
+        "GPLink",
+        "GenericAll",
+        "GenericWrite",
+        "GetChanges",
+        "GetChangesAll",
+        "GoldenCert",
+        "HasSIDHistory",
+        "HasSession",
+        "ManageCA",
+        "ManageCertificates",
+        "MemberOf",
+        "Owns",
+        "OwnsRaw",
+        "ReadGMSAPassword",
+        "ReadLAPSPassword",
+        "SyncLAPSPassword",
+        "WriteAccountRestrictions",
+        "WriteDacl",
+        "WriteOwner",
+        "WriteOwnerRaw",
+        "WritePKIEnrollmentFlag",
+        "WritePKINameFlag",
+        "WriteSPN",
+    ),
+    "labels": ("Computer", "Domain", "GPO", "Group", "OU", "User"),
+    "properties": (
+        "admincount",
+        "allowedtodelegate",
+        "distinguishedname",
+        "domain",
+        "dontreqpreauth",
+        "enabled",
+        "haslaps",
+        "hasspn",
+        "lastlogon",
+        "lastlogontimestamp",
+        "name",
+        "objectid",
+        "operatingsystem",
+        "owned",
+        "passwordnotreqd",
+        "pwdlastset",
+        "pwdneverexpires",
+        "sensitive",
+        "sidhistory",
+        "system_tags",
+        "trustedtoauth",
+        "unconstraineddelegation",
+    ),
+    # ``acl_analysis`` matches ``-[rr]->`` twice per sweep, two sweeps.
+    "untyped": ("acl_analysis.py:4",),
+}
+
+
+@pytest.mark.parametrize("axis", ["edges", "labels", "properties", "untyped"])
+def test_a_widening_of_the_graph_surface_forces_the_catalogue_to_be_re_audited(
+    axis: str,
+) -> None:
+    """The re-keyed audit pin.
+
+    ``OUT_OF_CATALOGUE`` claims this tool has no check for each entry. Every
+    edge type, node label or property a query starts reading can falsify one
+    of those claims — and entry #7 was falsified exactly that way, with the
+    registry unchanged, by an untyped traversal meeting a graph that contained
+    ``Enroll`` and ``GoldenCert``.
+
+    When this fails: re-read all of ``OUT_OF_CATALOGUE`` against what the
+    queries now match, fix or hedge any entry the change contradicts, and only
+    then update ``_AUDITED_SURFACE``. Do not update the constant alone.
+
+    The ``untyped`` axis is the sharpest of the four. A query that traverses
+    ``-[rr]->`` with no type reports whatever the graph holds, so NO entry may
+    claim any edge type is unread by it, and a new one widens coverage by an
+    amount this repository cannot enumerate at all."""
+    assert _coverage_surface()[axis] == _AUDITED_SURFACE[axis]
+
+
+def test_the_untyped_traversal_axis_is_not_vacuous() -> None:
+    """The axis that matters most is the one most easily written as a no-op.
+
+    It must see a traversal that names no edge type, and must not fire on the
+    typed ones that make up the rest of the surface."""
+    assert _UNTYPED.search("MATCH (g:Group)-[rr]->(u:User) RETURN u")
+    assert _UNTYPED.search("MATCH (a)-[r*1..3]-(b) RETURN b")
+    assert not _UNTYPED.search("MATCH (g)-[r:AdminTo]->(c:Computer) RETURN c")
+    assert not _UNTYPED.search("MATCH (m)-[:MemberOf*1..]->(g:Group) RETURN g")
+    # And it is currently satisfied by a real traversal, not by an empty set.
+    assert _coverage_surface()["untyped"], "acl_analysis still has one"
 
 
 def test_a_change_to_the_detection_set_forces_the_catalogue_to_be_re_audited() -> None:

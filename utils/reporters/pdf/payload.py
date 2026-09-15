@@ -188,9 +188,13 @@ OUT_OF_CATALOGUE: tuple[str, ...] = (
     "The domain's own password policy: minimum length, complexity, history "
     "and account lockout. This assessment reads per-account settings such as "
     "password-never-expires, never the policy those accounts sit under.",
-    "The wider certificate infrastructure: template issuance requirements "
-    "other than the escalation patterns checked here, and the trust chain "
-    "the certificates hang from.",
+    "How the certificate infrastructure is put together: which authority "
+    "issued and signed which, which of them sit in the forest's trust stores, "
+    "and where each template is published. This assessment reports the "
+    "certificate weaknesses it recognises \u2014 an escalation pattern, "
+    "control over an authority or a template, a right to enrol on one, an "
+    "authority able to mint a certificate for any principal \u2014 but never "
+    "maps the structure those findings sit in.",
     "Trust relationships between domains and forests, including identifier "
     "filtering and selective authentication.",
     "DNS zone permissions, dynamic-update settings and stale records. This "
@@ -654,6 +658,14 @@ def _coverage_view(summary: ReportSummary, checks: list[dict[str, Any]]) -> dict
         "found": tally(_CHECK_FOUND),
         "clean": tally(_CHECK_CLEAN),
         "registered": len(shipped),
+        # Shipped checks with a record of having run — found + clean + failed.
+        # This, never ``queries_attempted``, is what page 2's "it reports what
+        # N automated graph checks can see" may claim: ``queries_attempted``
+        # counts a plugin's check too, so a plugin document printed "30
+        # automated graph checks" beside "This tool ships 30 checks" — two
+        # different sets behind one numeral, with the plugin's work folded
+        # into what this tool's own checks claim to see.
+        "ran": len(shipped) - not_run,
         "not_run": not_run,
         # How many of the unreached checks are ones the tool runs only when
         # asked for its deeper pass. Counted, not inferred from ``heavy``: the
