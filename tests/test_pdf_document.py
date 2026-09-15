@@ -665,8 +665,9 @@ def test_a_non_result_states_what_the_probe_measured(tmp_path: Path) -> None:
 
 @pytest.mark.typst
 @pytest.mark.parametrize("state", [SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED, SCOPE_UNKNOWN])
+@pytest.mark.parametrize("population", [None, {"users_all": 0, "computers_all": 0}])
 def test_a_non_result_over_a_non_empty_ledger_asserts_no_absolute_negative(
-    state: str, tmp_path: Path
+    state: str, population: dict | None, tmp_path: Path
 ) -> None:
     """The arm-1 qualifier has to be true whatever the ledger says.
 
@@ -676,18 +677,29 @@ def test_a_non_result_over_a_non_empty_ledger_asserts_no_absolute_negative(
     zero for that domain is not a clean result" printed directly above 15
     criticals told the client to disregard real findings. Swept over all three
     arm-1 states, and the counts panel is asserted to still print the real
-    numbers — facts are facts."""
+    numbers — facts are facts.
+
+    **Fix round 1: ``population`` is now an axis of this pin, and it had to
+    be.** Every case here omitted the field, which routed all three states to
+    the scope note's ``unrecorded`` arm — so the pin certified an invariant
+    while never once reaching the arm that broke it. A recorded, all-zero
+    population is what Task 11's §5.7(f) line keys on, and it is exactly what
+    ``SCOPE_STUB_ONLY`` produces: nodes carry the domain value, none of them is
+    a ``:User`` or a ``:Computer``, and a GPO/OU/ADCS detection can still
+    record rows against the same slice. A fixture that omits the field
+    deciding the branch cannot certify the branch."""
     _need_tools()
-    summary = dataclasses.replace(
-        _loaded_summary(),
-        meta=_clean_meta(domain_filter="ghost.corp", domain_filter_state=state),
-    )
-    front = " ".join(_text(_render(summary, tmp_path, f"nonzero-{state}"), 2, 2).split())
+    name = f"nonzero-{state}-{'zero' if population else 'unrecorded'}"
+    overrides: dict[str, object] = {"domain_filter": "ghost.corp", "domain_filter_state": state}
+    if population is not None:
+        overrides["population"] = population
+    summary = dataclasses.replace(_loaded_summary(), meta=_clean_meta(**overrides))
+    front = " ".join(_text(_render(summary, tmp_path, name), 2, 2).split())
     assert "This assessment did not examine ghost.corp." in front
     for phrase in _ABSOLUTE_NEGATIVES:
-        assert phrase not in front, (state, phrase)
+        assert phrase not in front, (state, population, phrase)
     assert "Critical 15 10 5" in " ".join(
-        _text(_render(summary, tmp_path, f"nonzero-{state}"), 2, 2, layout=True).split()
+        _text(_render(summary, tmp_path, name), 2, 2, layout=True).split()
     )
 
 
@@ -1181,6 +1193,9 @@ def test_the_third_columns_reasons_are_printed_and_point_at_appendix_b(
     counted and given somewhere the reader can follow it."""
     _need_tools()
     names = _attempted_names(5)
+    # Named failures, not a bare count: the by-reason line says "Appendix B
+    # names them", and Appendix B can only name a check the run recorded an
+    # error against.
     summary = dataclasses.replace(
         _loaded_summary(),
         meta=_clean_meta(
@@ -1190,6 +1205,7 @@ def test_the_third_columns_reasons_are_printed_and_point_at_appendix_b(
             queries_failed=2,
             complete=False,
         ),
+        errors=tuple(QueryError(query=q, kind="statement", message="x") for q in names[2:4]),
     )
     front = " ".join(_text(_render(summary, tmp_path, "reasons"), 2, 2).split())
     assert "The third column, by reason." in front
@@ -1264,6 +1280,30 @@ def _appendix_b(pdf: Path) -> str:
     return " ".join(flat[flat.index(marker) :].split())
 
 
+def _appendix_b_rows(pdf: Path) -> list[str]:
+    """The check name that opens each rendered Appendix B table row.
+
+    Whole tokens, never substrings. Measured: dropping the ``laps`` row left
+    all 138 PDF tests green, because ``assert "laps" in region`` is satisfied
+    by ``missing_laps`` and ``sync_laps_password`` — while the page kept
+    printing "This tool ships 30 checks. Every one of them is listed below."
+    Containment inside a region is the same defect as containment inside a
+    document; only the haystack shrank.
+    """
+    from queries._registry import all_queries
+
+    registered = set(all_queries())
+    flat = _text(pdf, layout=True)
+    start = flat.index("Checks attempted")
+    end = flat.index("What this assessment does not check at all", start)
+    rows = []
+    for line in flat[start:end].splitlines():
+        tokens = line.split()
+        if tokens and tokens[0] in registered:
+            rows.append(tokens[0])
+    return rows
+
+
 @pytest.mark.typst
 def test_appendix_b_lists_every_registered_check_and_what_became_of_it(
     tmp_path: Path,
@@ -1277,14 +1317,24 @@ def test_appendix_b_lists_every_registered_check_and_what_became_of_it(
     registered = all_queries()
     names = _attempted_names(17)
     summary = dataclasses.replace(_loaded_summary(), meta=_clean_meta(attempted=names))
-    region = _appendix_b(_render(summary, tmp_path, "appendixb"))
+    pdf = _render(summary, tmp_path, "appendixb")
+    region = _appendix_b(pdf)
     assert f"This tool ships {len(registered)} checks." in region
-    for name in registered:
-        assert name in region, name
-    # The three states this fixture produces, each read off the rendered page.
+
+    # EXACT rows, not substring containment (see :func:`_appendix_b_rows`):
+    # one row per registered check, no more and no fewer, and the count the
+    # page claims is the count it prints.
+    rows = _appendix_b_rows(pdf)
+    assert sorted(rows) == sorted(registered)
+    assert len(rows) == len(registered)
+
+    # Whole rows for each of the three states this fixture produces — name,
+    # title and result together, so a row cannot be satisfied by a sibling's
+    # text and a state cannot be certified by the word appearing anywhere.
     assert "acl_analysis ACL Analysis (Heavy - Groups and Users) 15 recorded" in region
-    assert "Nothing recorded" in region
-    assert "Not run" in region
+    assert "missing_laps Critical: Computers without LAPS 4 recorded" in region
+    assert "laps LAPS Readers Nothing recorded" in region
+    assert "unsupported_os Critical: Active Computers on Unsupported OS Not run" in region
 
 
 @pytest.mark.typst
@@ -1361,3 +1411,226 @@ def test_appendix_b_is_never_bounded_by_the_appendix_page_budget(tmp_path: Path)
     for entry in OUT_OF_CATALOGUE:
         assert " ".join(entry.split()) in region, entry
     assert "This tool ships" in region
+
+
+# ---------------------------------------------------------------------------
+# Fix round 1.
+#
+# I1: the §5.7(f) absence line rendered above a NON-EMPTY ledger, breaking
+# Task 9's ``_ABSOLUTE_NEGATIVES`` invariant. The pin that forbids that passed
+# only because its fixture OMITTED ``population``, which routed every case to
+# the ``unrecorded`` arm — a fixture omitting the one field that decides the
+# arm it is asked to certify. Same shape as Trap #15.
+# ---------------------------------------------------------------------------
+
+#: A recorded, all-zero population. The arm that prints §5.7(f)'s verbatim
+#: line is reachable ONLY with this — ``SCOPE_STUB_ONLY`` is defined as "nodes
+#: carry the value but none is a :User or a :Computer", so ``users_all`` and
+#: ``computers_all`` are 0 while a GPO, OU or ADCS detection can still record
+#: rows against the same slice.
+_ZERO_POPULATION = {"users_all": 0, "computers_all": 0}
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize("state", [SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED, SCOPE_UNKNOWN])
+def test_the_absence_line_never_prints_above_a_ledger_that_is_not_empty(
+    state: str, tmp_path: Path
+) -> None:
+    """Task 9's invariant, now reachable.
+
+    Measured before this fix: ``SCOPE_STUB_ONLY`` + a recorded zero population
+    + 15 criticals rendered *"A count of zero for those domains is not a clean
+    result"* directly under a counts panel reading ``Critical 15 10 5`` — a
+    page telling a client to disregard findings that are real, which is the
+    mirror image of the false-clean defect §5.7 exists to prevent.
+
+    The zero is still stated, and so is its meaning; what changes is that the
+    sentence is one that stays true over a non-empty ledger."""
+    _need_tools()
+    summary = dataclasses.replace(
+        _loaded_summary(),
+        meta=_clean_meta(
+            domain_filter="ghost.corp.local",
+            domain_filter_state=state,
+            population=_ZERO_POPULATION,
+        ),
+    )
+    pdf = _render(summary, tmp_path, f"absent-loaded-{state}")
+    front = " ".join(_text(pdf, 2, 2).split())
+    for phrase in _ABSOLUTE_NEGATIVES:
+        assert phrase not in front, (state, phrase)
+    # The counts are still facts and are still printed.
+    assert "Critical 15 10 5" in " ".join(_text(pdf, 2, 2, layout=True).split())
+    # And the zero is still stated, with a sentence that is true above them.
+    region = _scope_region(pdf)
+    assert "Collected in that scope: 0 users and 0 computers." in region
+    assert "No users and no computers were collected in this scope" in region
+    assert "The findings this report does list are real" in region
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize("state", [SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED, SCOPE_UNKNOWN])
+def test_the_verbatim_absence_line_still_prints_over_an_empty_ledger(
+    state: str, tmp_path: Path
+) -> None:
+    """The other side of the fork, and the arm the live defect actually
+    produces: the mistyped ``--domain`` run records zero findings AND a zero
+    population, and spec §5.7(f)'s line is printed there verbatim."""
+    _need_tools()
+    summary = _analysed(
+        (),
+        _clean_meta(
+            domain_filter="ghost.corp.local",
+            domain_filter_state=state,
+            population=_ZERO_POPULATION,
+        ),
+    )
+    region = _scope_region(_render(summary, tmp_path, f"absent-zero-{state}"))
+    assert (
+        "A count of zero for those domains is not a clean result "
+        "— it is an absence of data." in region
+    )
+    assert "No users and no computers were collected in this scope" not in region
+
+
+@pytest.mark.typst
+def test_a_scope_the_probe_did_measure_is_not_described_as_unconfirmed(
+    tmp_path: Path,
+) -> None:
+    """m3: the fourth arm is a catch-all, so its sentence may not name a cause.
+
+    It covers ``unverified`` (the probe could not run) AND a measured-absence
+    state whose population contradicts it — where the probe ran perfectly well.
+    The old wording printed *"a scope this assessment could not confirm"*
+    directly beneath *"Measured state: NO MATCH"*, which the probe had
+    confirmed."""
+    _need_tools()
+    summary = _analysed(
+        (),
+        _clean_meta(
+            domain_filter="ghost.corp.local",
+            domain_filter_state=SCOPE_UNKNOWN,
+            population={"users_all": 99, "computers_all": 34},
+        ),
+    )
+    region = _scope_region(_render(summary, tmp_path, "contradicted"))
+    assert "Measured state: NO MATCH" in region
+    assert "could not confirm" not in region
+    assert "could not establish that these counts describe the domain named above" in region
+
+
+@pytest.mark.typst
+def test_a_plugin_check_is_never_counted_among_the_checks_this_tool_ships(
+    tmp_path: Path,
+) -> None:
+    """I3. ``--plugins`` registers out-of-tree checks into the SAME registry
+    Appendix B reads, so counting registrations made the document say "This
+    tool ships 31 checks" on the page after its executive page said "This run
+    also executed 1 check this tool does not ship" — two sentences
+    contradicting each other about the same check.
+
+    A plugin is EXECUTED, not shipped. ``RunMeta.plugins`` names every one, so
+    both facts are computable and both are stated: the shipped count excludes
+    it, the row is still printed, and the row is marked."""
+    _need_tools()
+    from queries import _registry
+    from queries.base import BaseQuery
+
+    class _Plugin(BaseQuery):
+        title = "Out-of-tree plugin check"
+
+        def execute(self) -> None:  # pragma: no cover - never executed here
+            raise NotImplementedError
+
+    saved = (dict(_registry._REGISTRY), list(_registry._CRITICAL), list(_registry._HEAVY))
+    try:
+        _registry.register_query("vendor_extra")(_Plugin)
+        shipped = len(saved[0])
+        summary = dataclasses.replace(
+            _loaded_summary(),
+            meta=_clean_meta(
+                attempted=(*_attempted_names(17), "vendor_extra"),
+                plugins=("vendor_extra <- /opt/vendor/extra.py",),
+            ),
+        )
+        pdf = _render(summary, tmp_path, "plugin")
+        region = _appendix_b(pdf)
+        front = " ".join(_text(pdf, 2, 2).split())
+        # Read INSIDE the try: ``_appendix_b_rows`` asks the live registry
+        # which tokens are check names, and the plugin leaves it on restore.
+        rows = _appendix_b_rows(pdf)
+    finally:
+        _registry.clear_registry()
+        _registry._REGISTRY.update(saved[0])
+        _registry._CRITICAL.extend(saved[1])
+        _registry._HEAVY.extend(saved[2])
+
+    # The shipped count excludes it, on both pages that state a count.
+    assert f"This tool ships {shipped} checks." in region
+    assert f"This tool ships {shipped + 1} checks." not in region
+    assert "This run also executed 1 check this tool does not ship." in front
+    # The row is still printed — a check that ran and is not listed is the
+    # omission Appendix B exists to prevent — and it is marked as not ours.
+    assert "vendor_extra" in rows
+    assert len(rows) == shipped + 1, "every check that ran is listed, ours or not"
+    assert "vendor_extra Not shipped with this tool. Out-of-tree plugin check" in region
+    # And it is not silently folded into the shipped count anywhere.
+    assert "It is listed below too, marked" in region
+    assert f"it is not counted among the {shipped} above" in region
+
+
+@pytest.mark.typst
+def test_unreached_checks_are_attributed_to_depth_only_when_they_are_deep(
+    tmp_path: Path,
+) -> None:
+    """m2. The clause used to be appended whenever the run was not a deep one,
+    regardless of how many unreached checks are actually deep — and exactly
+    one of the thirty is. On a live non-heavy run (1 unreached, 1 deep) that
+    was accurate by coincidence; on a run that reached five checks it
+    attributed all twenty-five to depth."""
+    _need_tools()
+    from queries._registry import heavy_queries
+
+    (deep,) = heavy_queries()
+    # A run that reached only five checks, none of them the deep one.
+    shallow = tuple(n for n in _attempted_names(6) if n != deep)[:5]
+    summary = dataclasses.replace(
+        _analysed((), _clean_meta()),
+        meta=_clean_meta(attempted=shallow, queries_attempted=5, queries_succeeded=5),
+    )
+    front = " ".join(_text(_render(summary, tmp_path, "shallow"), 2, 2).split())
+    assert "1 of them run only when the tool is asked for its deeper checks" in front
+    assert "the deeper checks run only when the tool is asked for them" not in front
+
+
+@pytest.mark.typst
+def test_a_capped_check_is_counted_in_one_column_not_two(tmp_path: Path) -> None:
+    """m1. A row cap files an error AND leaves rows behind, so the check was
+    counted under "recorded something" and again under "did not deliver":
+    ``clean 0 + found 1 + not_run 29 + failed 1 == 31`` against 30 registered.
+
+    Every bucket is now counted off the same per-check states, so the four
+    partition the catalogue by construction."""
+    _need_tools()
+    from queries.base import ROW_CAP_FAILURE_KIND
+
+    summary = dataclasses.replace(
+        _loaded_summary(),
+        meta=_clean_meta(queries_succeeded=16, queries_failed=1, complete=False),
+        errors=(QueryError(query="acl_analysis", kind=ROW_CAP_FAILURE_KIND, message="x"),),
+    )
+    pdf = _render(summary, tmp_path, "capped")
+    payload = json.loads(
+        build_payload(summary, caps=DEFAULT_CAPS, client="Acme GmbH", meta=_DOC_META)
+    )
+    coverage = payload["coverage"]
+    assert (
+        coverage["clean"] + coverage["found"] + coverage["failed"] + coverage["not_run"]
+        == coverage["registered"]
+    )
+    # The capped check appears once, as the check that did not deliver.
+    assert coverage["failed"] == 1
+    assert "acl_analysis ACL Analysis (Heavy - Groups and Users) Did not deliver (capped)" in (
+        _appendix_b(pdf)
+    )
+    assert "acl_analysis" not in _appendix_b(pdf).split("Did not deliver (capped)")[1]

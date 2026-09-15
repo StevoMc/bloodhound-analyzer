@@ -473,20 +473,28 @@
 // "did not reach ; the deeper checks ... them ." on the page.
 #let em = "\u{2014}"
 
+// The causal clause is built from COUNTED facts, never from a mode flag. It
+// used to append "the deeper checks run only when the tool is asked for them"
+// whenever the run was not a deep one, regardless of how many unreached checks
+// were actually deep -- accurate on a live non-heavy run (1 of 1) and false on
+// an interrupted run where 13 went unreached and one of them is deep.
 #let not_run_reason() = {
   let n = coverage_count("not_run")
-  let why = if n == 0 {
-    ""
-  } else if coverage_flag("restricted") {
-    "; this run was restricted to a subset of the checks"
-  } else if not coverage_flag("deep") {
-    "; the deeper checks run only when the tool is asked for them"
-  } else {
-    ""
+  let deep = coverage_count("not_run_deep")
+  let why = ()
+  if n > 0 and coverage_flag("restricted") {
+    why.push("this run was restricted to a subset of the checks")
+  }
+  if deep > 0 {
+    why.push(
+      num(deep) + " of " + plural(n, "it", "them")
+        + " run only when the tool is asked for its deeper checks",
+    )
   }
   (
     num(n) + " did not run " + em + " " + plural(n, "a check", "checks")
-      + " this tool ships that this assessment did not reach" + why + "."
+      + " this tool ships that this assessment did not reach"
+      + (if why.len() == 0 { "" } else { "; " + why.join("; " )}) + "."
   )
 }
 
@@ -570,10 +578,23 @@
   #block(width: 100%, inset: (x: 7pt, y: 5pt), stroke: 0.8pt + luma(20%), text(size: 9pt, {
     if scope_note == "absent" {
       ABSENCE_LINE
+    } else if scope_note == "absent_with_findings" {
+      // The same zero, over a ledger that is NOT empty. ABSENCE_LINE may not
+      // print here: Task 9's _ABSOLUTE_NEGATIVES invariant forbids a sentence
+      // that is true only of an empty ledger from appearing above a full one,
+      // and a client told "a count of zero is not a clean result" directly
+      // above 15 criticals is being told to disregard findings that are real.
+      // This sentence is true of BOTH the zero and the findings.
+      "No users and no computers were collected in this scope, so no count on this page was measured over the users and computers of the domain named above. The findings this report does list are real: they were recorded against other objects held under that name."
     } else if scope_note == "unrecorded" {
       "The collected object counts for this scope were not recorded, so this page carries no measurement of how much data these checks had to work with."
     } else {
-      "These counts were collected under a scope this assessment could not confirm, so they are not a measurement of the domain named above."
+      // The catch-all, so it may NOT name a cause. It covers an unverified
+      // scope (the probe could not run) AND a measured absence whose
+      // population contradicts it (the probe ran perfectly well and simply
+      // disagrees). "a scope this assessment could not confirm" was false of
+      // the second: the page read "Measured state: NO MATCH" directly above it.
+      "This assessment could not establish that these counts describe the domain named above. Read them as a measurement of whatever this database holds under that name, which is not the same thing."
     }
   }))
 ]
@@ -827,6 +848,19 @@ anything or not: a list of only the checks that found something cannot answer
 "did you look at this?". #raw(CHECKS) carries the same list in machine-readable
 form.
 
+// SHIPPED is not REGISTERED. ``--plugins`` loads out-of-tree checks into the
+// same registry, so counting them as shipped made this paragraph say "31
+// checks" on the same document whose executive page said "this run also
+// executed 1 check this tool does not ship".
+#if coverage_count("plugins") > 0 [
+  This run also executed #num(coverage_count("plugins"))
+  #plural(coverage_count("plugins"), "check", "checks") this tool does not
+  ship. #plural(coverage_count("plugins"), "It is", "They are") listed below
+  too, marked, and #plural(coverage_count("plugins"), "it is", "they are") not
+  counted among the #num(coverage_count("registered")) above --- nothing in
+  this document vouches for what #plural(coverage_count("plugins"), "it does", "they do").
+]
+
 #let check_state(row) = {
   let state = row.at("state", default: "")
   let count = int_of(row.at("count", default: 0))
@@ -852,7 +886,11 @@ form.
     table.header([*Check*], [*What it looks for*], [*Result*]),
     ..CHECK_ROWS.map(row => (
       [#raw(str_of("name", row))],
-      [#str_of("title", row)],
+      if row.at("shipped", default: true) == true {
+        [#str_of("title", row)]
+      } else {
+        [*Not shipped with this tool.* #str_of("title", row)]
+      },
       check_state(row),
     )).flatten(),
   )
