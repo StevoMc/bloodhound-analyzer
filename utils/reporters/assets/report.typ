@@ -101,6 +101,15 @@
 
 #let CLASSIFICATION = str_of("classification", DOC)
 
+// ``--pdf-paper``. Mapped through a whitelist rather than passed straight to
+// ``page(paper: ...)``: ``doc`` is an open bag any library caller can fill,
+// and an unrecognised paper name is a hard compile error -- a value that
+// cannot execute but can still destroy the run. An unknown value falls back
+// to the same A4 the flag defaults to, so the worst case is the behaviour
+// this document had before the flag was honoured at all.
+#let PAPER_NAMES = ("a4": "a4", "letter": "us-letter", "us-letter": "us-letter")
+#let PAPER = PAPER_NAMES.at(str_of("paper", DOC), default: "a4")
+
 #let band() = if CLASSIFICATION != "" {
   block(
     width: 100%,
@@ -111,6 +120,7 @@
 }
 
 #set page(
+  paper: PAPER,
   margin: 2.2cm,
   header: context if here().page() > 1 {
     set text(size: 7.5pt, fill: luma(35%))

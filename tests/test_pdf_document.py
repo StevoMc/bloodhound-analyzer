@@ -824,3 +824,90 @@ def test_the_appendix_opener_claims_no_reduction_when_none_happened(tmp_path: Pa
     opener = " ".join(_text(_render(_loaded_summary(), tmp_path), 3, 3).split())
     assert "This appendix lists at most 10 critical, 10 high, 5 medium, 3 low and 3" in opener
     assert "That is a reduction" not in opener
+
+
+# ---------------------------------------------------------------------------
+# F11 / spec §5.9: ``--pdf-paper``. A documented flag that does nothing is a
+# false statement in ``--help``.
+# ---------------------------------------------------------------------------
+
+
+def _paper_size(pdf: Path) -> tuple[float, float]:
+    out = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True, check=True).stdout
+    (line,) = (row for row in out.splitlines() if row.startswith("Page size:"))
+    width, _x, height, *_rest = line.split(":", 1)[1].split()
+    return float(width), float(height)
+
+
+def _render_on(paper: str, summary: ReportSummary, tmp_path: Path, name: str) -> Path:
+    payload = build_payload(
+        summary, caps=DEFAULT_CAPS, client="Acme GmbH", meta=_DOC_META | {"paper": paper}
+    )
+    target = tmp_path / f"{name}.pdf"
+    target.write_bytes(engine.compile_pdf(payload))
+    return target
+
+
+@pytest.mark.typst
+def test_the_paper_flag_actually_changes_the_page(tmp_path: Path) -> None:
+    """``--pdf-paper`` reached the payload and was ignored: an operator who
+    typed ``--pdf-paper letter`` got A4 with no warning. Asserted on the
+    rendered page dimensions, because that is the only thing that can tell a
+    honoured flag from a carried one."""
+    _need_tools()
+    summary = _loaded_summary()
+    a4 = _paper_size(_render_on("a4", summary, tmp_path, "a4"))
+    letter = _paper_size(_render_on("letter", summary, tmp_path, "letter"))
+    assert a4 == pytest.approx((595.276, 841.89), abs=0.01)
+    assert letter == pytest.approx((612.0, 792.0), abs=0.01)
+    assert a4 != letter
+
+
+@pytest.mark.typst
+def test_an_unrecognised_paper_name_falls_back_instead_of_failing_the_compile(
+    tmp_path: Path,
+) -> None:
+    """``doc`` is an open bag any library caller can fill and an unrecognised
+    paper name is a hard compile error in Typst — a value that cannot execute
+    but can still destroy the run. The whitelist makes the worst case the A4
+    this document had before the flag was honoured at all."""
+    _need_tools()
+    pdf = _render_on('A3; #eval("1+1")', _loaded_summary(), tmp_path, "garbled")
+    assert _paper_size(pdf) == pytest.approx((595.276, 841.89), abs=0.01)
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize("case", ["loaded", "zero", "at_the_field_cap"])
+def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Path) -> None:
+    """Letter is 50 pt shorter than A4 — about 7% less room — and the
+    executive summary's one-page cap has to survive that, including on the
+    zero branch whose coverage panel is deliberately the largest block, and
+    with every cover string at the 300-character display cap.
+
+    Measured rather than guarded: the page budget is computed live per run
+    from ``here().page()``, so it self-calibrates, and there is nothing to
+    fail loudly about while the front matter fits.
+    """
+    _need_tools()
+    summaries = {
+        "loaded": _loaded_summary(),
+        "zero": _analysed((), _clean_meta()),
+        "at_the_field_cap": _loaded_summary(),
+    }
+    payload = build_payload(
+        summaries[case],
+        caps=DEFAULT_CAPS,
+        client="C" * 300 if case == "at_the_field_cap" else "Acme GmbH",
+        meta=(
+            {"classification": "L" * 300, "doc_status": "S" * 300, "assessor": "A" * 300}
+            if case == "at_the_field_cap"
+            else _DOC_META
+        )
+        | {"paper": "letter"},
+    )
+    pdf = tmp_path / f"letter-{case}.pdf"
+    pdf.write_bytes(engine.compile_pdf(payload))
+    assert "Executive summary" in _text(pdf, 2, 2)
+    assert "Appendix A" in _text(pdf, 3, 3)
+    total, appendix = engine.page_counts(payload)
+    assert total - appendix == 2, "the cover and exactly one executive page"
