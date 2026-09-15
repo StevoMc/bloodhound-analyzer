@@ -1,7 +1,7 @@
 
 (() => {
   const root = document.documentElement;
-  const STORAGE = { theme: 'bha-theme', width: 'bha-width', view: 'bha-view' };
+  const STORAGE = { theme: 'bha-theme', width: 'bha-width' };
 
   // --- Theme & layout persistence -----------------------------------------
   try {
@@ -11,27 +11,12 @@
     root.dataset.width = savedWidth;
   } catch (_) { /* localStorage may be blocked */ }
 
-  // The view switch is applied here rather than server-side on purpose: the
-  // document ships with no data-view attribute, so a report opened with
-  // JavaScript disabled matches no hiding rule and shows every section.
-  const VIEWS = ['exec', 'analyst'];
-  let savedView = 'exec';
-  try { savedView = localStorage.getItem(STORAGE.view) || 'exec'; } catch (_) {}
-  root.dataset.view = VIEWS.includes(savedView) ? savedView : 'exec';
-
   const themeBtn = document.getElementById('theme-toggle');
   const widthBtn = document.getElementById('width-toggle');
-  const viewBtn = document.getElementById('view-toggle');
   const updateThemeLabel = () => {
     const t = root.dataset.theme;
     themeBtn.textContent = t === 'auto' ? 'Theme: Auto'
       : t === 'dark' ? 'Theme: Dark' : 'Theme: Light';
-  };
-  const updateViewLabel = () => {
-    if (viewBtn) {
-      viewBtn.textContent = root.dataset.view === 'analyst'
-        ? 'View: Analyst' : 'View: Executive';
-    }
   };
   const updateWidthLabel = () => {
     widthBtn.textContent = root.dataset.width === 'full'
@@ -45,15 +30,6 @@
       root.dataset.theme = next;
       try { localStorage.setItem(STORAGE.theme, next); } catch (_) {}
       updateThemeLabel();
-    });
-  }
-  if (viewBtn) {
-    updateViewLabel();
-    viewBtn.addEventListener('click', () => {
-      const next = root.dataset.view === 'analyst' ? 'exec' : 'analyst';
-      root.dataset.view = next;
-      try { localStorage.setItem(STORAGE.view, next); } catch (_) {}
-      updateViewLabel();
     });
   }
   if (widthBtn) {
@@ -143,7 +119,6 @@
     };
     headers.forEach((th, idx) => {
       th.tabIndex = 0;
-      th.setAttribute('role', 'button');
       th.addEventListener('click', () => sortBy(th, idx));
       th.addEventListener('keydown', e => {
         if (e.key === 'Enter' || e.key === ' ') {

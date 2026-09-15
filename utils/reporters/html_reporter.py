@@ -39,6 +39,7 @@ from utils.findings import (
     SUPERSEDED_HEADING,
     BaselineEntry,
     Finding,
+    QuerySummaryRow,
     ReportContext,
     ReportSummary,
     delta_warning_prose,
@@ -239,9 +240,6 @@ def _toolbar(report: ReportSummary) -> str:
         "<button class='btn' id='copy-json' type='button' "
         "title='Copy currently visible findings as JSON'>Copy JSON</button>"
         "<span id='result-count' class='muted-small' aria-live='polite'></span>"
-        "<button class='btn' id='view-toggle' type='button' "
-        "title='Switch between the executive summary and the full analyst view'>"
-        "View</button>"
         "<button class='btn' id='width-toggle' type='button'>Layout</button>"
         "<button class='btn' id='theme-toggle' type='button'>Theme</button>"
         "</div></div></header>"
@@ -410,10 +408,10 @@ def _entry_section(slug: str, heading: str, entries: tuple[BaselineEntry, ...]) 
     rows = "".join(
         f"<tr><td data-label='Severity'>"
         f"<span class='sev {_sev_class(e.severity)}'>{_esc(e.severity)}</span></td>"
-        f"<td data-label='Query'><code>{_esc(e.query)}</code></td>"
-        f"<td data-label='Title'>{_esc(e.title)}</td>"
-        f"<td data-label='Source'><code>{_esc(e.source)}</code></td>"
-        f"<td data-label='Target'>{_esc(e.target)}</td></tr>"
+        f"<td data-label='Query' title='{_esc(e.query)}'><code>{_esc(e.query)}</code></td>"
+        f"<td data-label='Title' title='{_esc(e.title)}'>{_esc(e.title)}</td>"
+        f"<td data-label='Source' title='{_esc(e.source)}'><code>{_esc(e.source)}</code></td>"
+        f"<td data-label='Target' title='{_esc(e.target)}'>{_esc(e.target)}</td></tr>"
         for e in entries[:DELTA_FIXED_PREVIEW]
     )
     more = (
@@ -426,6 +424,14 @@ def _entry_section(slug: str, heading: str, entries: tuple[BaselineEntry, ...]) 
         f"<header><h2 id='{slug}-h'>{heading}</h2>"
         f"<span class='spacer'></span><small class='muted-small'>{len(entries)}</small></header>"
         "<div class='table-wrap body'><table class='findings'>"
+        f"<caption>{heading}</caption>"
+        "<colgroup>"
+        "<col style='width:12ch'>"
+        "<col style='width:16ch'>"
+        "<col style='width:28ch'>"
+        "<col style='width:22ch'>"
+        "<col>"
+        "</colgroup>"
         "<thead><tr><th scope='col'>Severity</th><th scope='col'>Query</th>"
         "<th scope='col'>Title</th><th scope='col'>Source</th>"
         "<th scope='col'>Target</th></tr></thead>"
@@ -484,10 +490,12 @@ def _chains_section(report: ReportSummary) -> str:
     note_class = "banner bad" if chains.partial else "muted-small"
     return (
         "<section class='panel' aria-labelledby='chains-h'>"
+        "<details class='panel-block' open><summary>"
         f"<header><h2 id='chains-h'>Attack paths</h2><span class='spacer'></span>"
         f"<small class='muted-small'>{len(chains.chains)}</small></header>"
+        "</summary>"
         f"<div class='body'><p class='{note_class}'>{_esc(chain_prose(chains))}</p>"
-        f"<ol class='chains'>{ladders}</ol>{more}</div></section>"
+        f"<ol class='chains'>{ladders}</ol>{more}</div></details></section>"
     )
 
 
@@ -499,12 +507,13 @@ def _principals_section(report: ReportSummary) -> str:
     rows = "".join(
         "<tr><td data-label='Severity'>"
         f"<span class='sev {_sev_class(p.max_severity)}'>{_esc(p.max_severity)}</span></td>"
-        f"<td data-label='Principal'>{_esc(p.name)}</td>"
-        f"<td data-label='objectid'><code>{_esc(p.objectid)}</code></td>"
+        f"<td data-label='Principal' title='{_esc(p.name)}'>{_esc(p.name)}</td>"
+        f"<td data-label='objectid' title='{_esc(p.objectid)}'><code>{_esc(p.objectid)}</code></td>"
         f"<td class='num' data-label='Findings'>{p.findings}</td>"
         f"<td class='num' data-label='Chains'>{p.chains}</td>"
         f"<td data-label='Tier-0'>{'yes' if p.reaches_tier0 else 'no'}</td>"
-        f"<td data-label='Queries'>{_esc(join_stripped(p.queries))}</td></tr>"
+        f"<td data-label='Queries' title='{_esc(join_stripped(p.queries))}'>"
+        f"{_esc(join_stripped(p.queries))}</td></tr>"
         for p in principals[:PRINCIPAL_PREVIEW]
     )
     more = (
@@ -514,14 +523,26 @@ def _principals_section(report: ReportSummary) -> str:
     )
     return (
         "<section class='panel' aria-labelledby='principals-h'>"
+        "<details class='panel-block' open><summary>"
         "<header><h2 id='principals-h'>Fix first</h2><span class='spacer'></span>"
         f"<small class='muted-small'>{len(principals)}</small></header>"
+        "</summary>"
         "<div class='table-wrap body'><table class='findings'>"
+        "<caption>Principals ranked by findings and chains</caption>"
+        "<colgroup>"
+        "<col style='width:12ch'>"
+        "<col style='width:22ch'>"
+        "<col style='width:22ch'>"
+        "<col style='width:8ch'>"
+        "<col style='width:8ch'>"
+        "<col style='width:12ch'>"
+        "<col>"
+        "</colgroup>"
         "<thead><tr><th scope='col'>Severity</th><th scope='col'>Principal</th>"
         "<th scope='col'>objectid</th><th scope='col' class='num'>Findings</th>"
         "<th scope='col' class='num'>Chains</th><th scope='col'>Reaches Tier-0</th>"
         "<th scope='col'>Queries</th></tr></thead>"
-        f"<tbody>{rows}</tbody></table>{more}</div></section>"
+        f"<tbody>{rows}</tbody></table>{more}</div></details></section>"
     )
 
 
@@ -532,8 +553,8 @@ def _reach_rows(nodes: tuple[ReachNode, ...]) -> str:
     below, and the filter and Copy-JSON machinery must not count them twice.
     """
     return "".join(
-        f"<tr><td data-label='Principal'>{_esc(n.name)}</td>"
-        f"<td data-label='objectid'><code>{_esc(n.objectid)}</code></td>"
+        f"<tr><td data-label='Principal' title='{_esc(n.name)}'>{_esc(n.name)}</td>"
+        f"<td data-label='objectid' title='{_esc(n.objectid)}'><code>{_esc(n.objectid)}</code></td>"
         f"<td class='num' data-label='Routes crossing'>{n.bounded_betweenness:.2f}</td>"
         f"<td class='num' data-label='Reaches'>{n.reaches}</td>"
         f"<td class='num' data-label='Tier-0 reached'>{n.reaches_tier0}</td>"
@@ -548,6 +569,15 @@ def _reach_table(caption: str, nodes: tuple[ReachNode, ...]) -> str:
         return ""
     return (
         f"<h3>{caption}</h3><div class='table-wrap'><table class='findings'>"
+        f"<caption>{_esc(caption)}</caption>"
+        "<colgroup>"
+        "<col style='width:20ch'>"
+        "<col>"
+        "<col style='width:14ch'>"
+        "<col style='width:10ch'>"
+        "<col style='width:12ch'>"
+        "<col style='width:10ch'>"
+        "</colgroup>"
         "<thead><tr><th scope='col'>Principal</th><th scope='col'>objectid</th>"
         "<th scope='col' class='num'>Routes crossing</th>"
         "<th scope='col' class='num'>Reaches</th>"
@@ -609,9 +639,11 @@ def _remediation_section(report: ReportSummary) -> str:
     )
     return (
         "<section class='panel' aria-labelledby='remediation-h'>"
+        "<details class='panel-block' open><summary>"
         "<header><h2 id='remediation-h'>Remediation</h2><span class='spacer'></span>"
         f"<small class='muted-small'>{len(report.remediation)}</small></header>"
-        f"<div class='body'>{blocks}</div></section>"
+        "</summary>"
+        f"<div class='body'>{blocks}</div></details></section>"
     )
 
 
@@ -654,7 +686,7 @@ def _narrative(report: ReportSummary) -> str:
         )
     body = "".join(f"<p>{_esc(line)}</p>" for line in lines)
     return (
-        "<section class='panel' data-view-only='exec' aria-labelledby='narrative-h'>"
+        "<section class='panel' aria-labelledby='narrative-h'>"
         "<header><h2 id='narrative-h'>What this run found</h2></header>"
         f"<div class='body narrative'>{body}</div></section>"
     )
@@ -673,17 +705,24 @@ def _exposed_section(report: ReportSummary) -> str:
     if not exposed:
         return ""
     rows = "".join(
-        f"<tr><td data-label='Asset'>{_esc(t.name)}</td>"
-        f"<td data-label='objectid'><code>{_esc(t.objectid)}</code></td>"
+        f"<tr><td data-label='Asset' title='{_esc(t.name)}'>{_esc(t.name)}</td>"
+        f"<td data-label='objectid' title='{_esc(t.objectid)}'><code>{_esc(t.objectid)}</code></td>"
         f"<td class='num' data-label='Paths'>{t.chains}</td>"
         f"<td class='num' data-label='Distinct starts'>{t.sources}</td></tr>"
         for t in exposed
     )
     return (
-        "<section class='panel' data-view-only='exec' aria-labelledby='exposed-h'>"
+        "<section class='panel' aria-labelledby='exposed-h'>"
         "<header><h2 id='exposed-h'>Most exposed Tier-0 assets</h2>"
         f"<span class='spacer'></span><small class='muted-small'>{len(exposed)}</small></header>"
         "<div class='table-wrap body'><table class='findings'>"
+        "<caption>Tier-0 assets ranked by inbound attack paths</caption>"
+        "<colgroup>"
+        "<col style='width:22ch'>"
+        "<col>"
+        "<col style='width:14ch'>"
+        "<col style='width:16ch'>"
+        "</colgroup>"
         "<thead><tr><th scope='col'>Asset</th><th scope='col'>objectid</th>"
         "<th scope='col' class='num'>Paths ending here</th>"
         "<th scope='col' class='num'>Distinct starting principals</th></tr></thead>"
@@ -709,12 +748,6 @@ def _graph_section(graph: GraphProjection) -> str:
     how much of the graph is on screen, and what to do when JavaScript is off.
     A truncation an operator can only discover by counting pixels is the same
     false assurance a silently capped finding list would be.
-
-    ``analyst``-only, and that is an interaction fix rather than a taste call:
-    a node click writes "the tables below now show only findings that name it"
-    and the tables it filters are ``section.panel.query``, which the executive
-    view hides. Rendered in the default view the graph promised a change no
-    reader could see.
     """
     if not graph.nodes:
         return ""
@@ -722,8 +755,7 @@ def _graph_section(graph: GraphProjection) -> str:
         f"<span class='chip {short} static'>{label}</span>" for short, label in _GRAPH_LEGEND
     )
     return (
-        "<section class='panel' id='graph-panel' data-view-only='analyst' "
-        "aria-labelledby='graph-h'>"
+        "<section class='panel' id='graph-panel' aria-labelledby='graph-h'>"
         "<header><h2 id='graph-h'>Attack graph</h2><span class='spacer'></span>"
         "<button class='btn' id='graph-reset' type='button'>Clear selection</button>"
         f"<small class='muted-small'>{len(graph.nodes)}</small></header>"
@@ -896,7 +928,7 @@ def _meta_section(report: ReportSummary) -> str:
         "<span class='lbl'>run time</span></span>"
     )
     return (
-        "<section class='panel' data-view-only='analyst' aria-labelledby='meta-h'>"
+        "<section class='panel' aria-labelledby='meta-h'>"
         f"<header><h2 id='meta-h'>Run metadata</h2>{hero}</header>"
         "<div class='body meta-card'><div class='clusters'>"
         f"{timing}{connection}{environment}"
@@ -905,13 +937,36 @@ def _meta_section(report: ReportSummary) -> str:
     )
 
 
+def _sectioned_queries(report: ReportSummary) -> frozenset[str]:
+    """Query names with a rendered ``_findings_section`` panel — i.e. an
+    ``id='q-{query}'`` anchor that actually exists in the document.
+
+    ``report.queries`` is built with ``include_empty=True`` (``core.py``) so
+    an attempted query that found nothing still gets a
+    :class:`QuerySummaryRow` — deliberately, so the report can say "this
+    query ran and found nothing" instead of staying silent about it. But
+    ``_findings_section`` only opens a panel, and its anchor, for a query
+    that has at least one finding. A ``href='#q-{query}'`` for a query
+    outside this set has nothing on the page to land on.
+    """
+    return frozenset(f.query for f in report.findings)
+
+
+def _summary_query_cell(r: QuerySummaryRow, sectioned: frozenset[str]) -> str:
+    cell = f"<code>{_esc(r.query)}</code>"
+    if r.query in sectioned:
+        cell = f"<a href='#q-{_esc(r.query)}'>{cell}</a>"
+    return f"<td data-label='Query' data-sort='{_esc(r.query)}'>{cell}</td>"
+
+
 def _summary_section(report: ReportSummary) -> str:
     if not report.queries:
         return (
-            "<section class='panel' data-view-only='analyst'><header><h2>Summary</h2></header>"
+            "<section class='panel'><header><h2>Summary</h2></header>"
             "<div class='empty body'>No findings recorded.</div></section>"
         )
     top = max((r.count for r in report.queries), default=1) or 1
+    sectioned = _sectioned_queries(report)
     rows: list[str] = []
     for r in report.queries:
         pct = round(100 * r.count / top)
@@ -926,8 +981,7 @@ def _summary_section(report: ReportSummary) -> str:
             f"<td data-label='Severity' data-sort='{_esc(r.severity)}'>"
             f"<span class='sev {_sev_class(r.severity)}'>{_esc(r.severity)}</span>"
             "</td>"
-            f"<td data-label='Query' data-sort='{_esc(r.query)}'>"
-            f"<a href='#q-{_esc(r.query)}'><code>{_esc(r.query)}</code></a></td>"
+            f"{_summary_query_cell(r, sectioned)}"
             f"{tier_cells}"
             f"<td class='num' data-label='Total' data-sort='{r.count}'>"
             f"<strong>{r.count}</strong></td>"
@@ -949,14 +1003,30 @@ def _summary_section(report: ReportSummary) -> str:
         f"<th scope='col' class='sortable num'>{label.split(' ')[0]}</th>"
         for _tier, _short, label in _TIER_CARDS
     )
+    # No table-layout: fixed here (see report.css) — the tier columns are
+    # generated and their count is not known at author time — so the <col>
+    # widths below are only auto-layout hints, sized to match tier_headers
+    # rather than hard-coded, and the table still gets exactly one <colgroup>
+    # like every other table in this document.
+    tier_cols = "<col>" * len(_TIER_CARDS)
     return (
-        "<section class='panel' data-view-only='analyst' aria-labelledby='summary-h'>"
+        "<section class='panel' aria-labelledby='summary-h'>"
         "<header><h2 id='summary-h'>Summary</h2>"
         "<span class='spacer'></span>"
         "<small class='muted-small'>Click a column header to sort</small>"
         "</header>"
         "<div class='table-wrap body'>"
         "<table class='sortable summary-table'>"
+        "<caption>Per-query finding counts by severity</caption>"
+        "<colgroup>"
+        "<col style='width:10ch'>"
+        "<col style='width:18ch'>"
+        f"{tier_cols}"
+        "<col style='width:8ch'>"
+        "<col style='width:10ch'>"
+        "<col style='width:9ch'>"
+        "<col>"
+        "</colgroup>"
         "<thead><tr>"
         "<th scope='col' class='sortable'>Severity</th>"
         "<th scope='col' class='sortable'>Query</th>"
@@ -1001,6 +1071,42 @@ def _row_objectids(f: Finding) -> tuple[str, str]:
     return source_objectid(f), _objectid(extra.get("target_objectid"))
 
 
+def _findings_nav_item(row: QuerySummaryRow, sectioned: frozenset[str]) -> str:
+    label = (
+        f"<code>{_esc(row.query)}</code> "
+        f"<span class='sev {_sev_class(row.severity)}'>{_esc(row.severity)}</span> "
+        f"<span class='num'>{row.count}</span>"
+    )
+    if row.query in sectioned:
+        return f"<li><a href='#q-{_esc(row.query)}'>{label}</a></li>"
+    # No section rendered for this query (it found nothing) — still listed,
+    # since a zero-finding query is information the reader would otherwise
+    # never see, but not linked: there is no anchor to send them to.
+    return f"<li><span class='findings-nav-empty'>{label}</span></li>"
+
+
+def _findings_nav(report: ReportSummary) -> str:
+    """Link every per-query findings section, in render order.
+
+    This replaces what the executive view supplied by hiding things: a short
+    map of the document. It is content, so it survives with JavaScript
+    disabled and is reachable by landmark navigation.
+
+    ``row.query`` is a query name from this repository's own catalogue, never
+    a directory value — but it is escaped anyway, because a plugin supplies
+    its own registry name and plugins are hostile input.
+    """
+    if not report.queries:
+        return ""
+    sectioned = _sectioned_queries(report)
+    nav_items = "".join(_findings_nav_item(row, sectioned) for row in report.queries)
+    return (
+        "<nav aria-label='Findings' class='panel findings-nav'>"
+        "<header><h2>Findings by query</h2></header>"
+        f"<ul class='body'>{nav_items}</ul></nav>"
+    )
+
+
 def _findings_section(report: ReportSummary) -> str:
     findings = report.findings
     if not findings:
@@ -1009,6 +1115,11 @@ def _findings_section(report: ReportSummary) -> str:
     # it, so a report without --baseline/--suppress renders exactly as in v4.
     show_state = report.delta is not None or bool(report.suppressed)
     state_header = "<th scope='col' class='sortable'>Baseline</th>" if show_state else ""
+    # Computed from the SAME condition, right beside state_header: if the two
+    # ever desynchronise, every column after Baseline shifts relative to its
+    # header — a silent data-misalignment defect worse than the density
+    # problem this colgroup exists to fix.
+    state_col = "<col style='width:12ch'>" if show_state else ""
     parts: list[str] = []
     # Same first-seen grouping as group_by_query, carrying each finding's
     # position in ``findings`` — the index the "Copy JSON" button needs to map
@@ -1052,34 +1163,48 @@ def _findings_section(report: ReportSummary) -> str:
                 f"<span class='sev {_sev_class(f.severity)}'>"
                 f"{_esc(f.severity)}</span></td>"
                 f"{state_cell}"
-                f"<td data-label='Title' data-sort='{_esc(f.title)}'>"
+                f"<td data-label='Title' data-sort='{_esc(f.title)}' title='{_esc(f.title)}'>"
                 f"{_esc(f.title)}</td>"
-                f"<td data-label='Source' data-sort='{_esc(f.source)}'>"
+                f"<td data-label='Source' data-sort='{_esc(f.source)}' title='{_esc(f.source)}'>"
                 f"<code>{_esc(f.source)}</code></td>"
-                f"<td data-label='Target' data-sort='{_esc(f.target)}'>"
+                f"<td data-label='Target' data-sort='{_esc(f.target)}' title='{_esc(f.target)}'>"
                 f"{target_cell}</td>"
-                f"<td data-label='Domain' data-sort='{_esc(f.domain)}'>"
+                f"<td data-label='Domain' data-sort='{_esc(f.domain)}' title='{_esc(f.domain)}'>"
                 f"{_esc(f.domain)}</td>"
-                f"<td data-label='Flags'>{_flag_badges(f.flags)}</td>"
-                f"<td data-label='Detail'>{_esc(f.detail)}</td>"
-                f"<td data-label='Extra'>{_extra_cell(f.extra)}</td>"
+                f"<td data-label='Flags' title='{_esc(join_stripped(f.flags))}'>"
+                f"{_flag_badges(f.flags)}</td>"
+                f"<td data-label='Detail' title='{_esc(f.detail)}'>{_esc(f.detail)}</td>"
+                f"<td data-label='Extra' title='{_esc(_extra_json(f.extra))}'>"
+                f"{_extra_cell(f.extra)}</td>"
                 "</tr>"
             )
         body = "\n".join(rows)
         parts.append(
-            f"<section class='panel query' data-view-only='analyst' id='q-{_esc(query)}' "
+            f"<section class='panel query' id='q-{_esc(query)}' "
             f"data-query='{_esc(query)}' role='region' "
             f"aria-labelledby='qh-{_esc(query)}'>"
             "<details class='query-block' open>"
             "<summary><header>"
             f"<h3 id='qh-{_esc(query)}'><code>{_esc(query)}</code> "
-            f"<span class='sev {_sev_class(sev)}'>{_esc(sev)}</span> "
+            f"<span class='sev {_sev_class(sev)}'>{_esc(sev)}</span></h3>"
             f"<span class='section-count' aria-label='visible findings'>"
             f"{len(items)}</span> "
-            f"<small class='muted-small'>finding(s)</small></h3>"
+            f"<small class='muted-small'>finding(s)</small>"
             "</header></summary>"
             "<div class='table-wrap body'>"
             "<table class='sortable findings'>"
+            f"<caption>Findings for {_esc(query)}</caption>"
+            "<colgroup>"
+            "<col style='width:12ch'>"
+            f"{state_col}"
+            "<col style='width:32ch'>"
+            "<col style='width:28ch'>"
+            "<col style='width:28ch'>"
+            "<col style='width:14ch'>"
+            "<col style='width:10ch'>"
+            "<col style='width:20ch'>"
+            "<col>"
+            "</colgroup>"
             "<thead><tr>"
             "<th scope='col' class='sortable'>Severity</th>"
             f"{state_header}"
@@ -1174,6 +1299,7 @@ def _render(report: ReportSummary) -> str:
         f"{_chains_section(report)}"
         f"{_principals_section(report)}"
         f"{_reach_section(report)}"
+        f"{_findings_nav(report)}"
         f"{_findings_section(report)}"
         f"{_remediation_section(report)}"
         "</main>"

@@ -146,8 +146,8 @@ def analysed() -> ReportSummary:
 # the document's own top-of-page ``<noscript>`` banner — a deleted fallback
 # still passed. Every panel below is opened by one unique literal and closed by
 # the next ``<section``; none of them nests a section.
-PANEL_NARRATIVE = "<section class='panel' data-view-only='exec' aria-labelledby='narrative-h'>"
-PANEL_EXPOSED = "<section class='panel' data-view-only='exec' aria-labelledby='exposed-h'>"
+PANEL_NARRATIVE = "<section class='panel' aria-labelledby='narrative-h'>"
+PANEL_EXPOSED = "<section class='panel' aria-labelledby='exposed-h'>"
 PANEL_GRAPH = "<section class='panel' id='graph-panel'"
 
 
@@ -156,6 +156,31 @@ def _panel(text: str, marker: str) -> str:
     start = text.index(marker)
     end = text.find("<section ", start + len(marker))
     return text[start : end if end != -1 else len(text)]
+
+
+def _without_style(text: str) -> str:
+    """The whole document, minus its inlined ``<style>`` block.
+
+    A fourth incident of the same convention documented above: a genuine CSS
+    comment written during this task's own review round
+    (``<details class='panel-block' open>``, to explain the nesting) made
+    ``text.count("<details")`` over the whole file diverge from what the
+    rendered markup actually contains. That specific literal happens to add
+    identically to both sides of the ``opened == count("<details")``
+    assertion below — every match of an "opened" literal is, by
+    construction, also a match of ``"<details"`` at the same position, so no
+    stylesheet text can inflate ``opened`` without inflating the raw count
+    by the same amount, and a genuinely closed ``<details>`` cannot be
+    masked this way. What stylesheet text *can* do is cause a false
+    **failure** — a bare, unmatched ``"<details"`` fragment (no accompanying
+    full literal) was exactly the earlier incident in this file
+    (``8 == 5``). Either way the count has no business depending on
+    ``<style>`` content at all, so it is excluded before either side of the
+    assertion is computed.
+    """
+    start = text.index("<style>")
+    end = text.index("</style>", start) + len("</style>")
+    return text[:start] + text[end:]
 
 
 # ---------------------------------------------------------------------------
@@ -369,62 +394,62 @@ def test_a_report_without_a_score_publishes_no_grade_anywhere(tmp_path: Path) ->
 
 
 # ---------------------------------------------------------------------------
-# D2 — the executive / analyst split
+# D2 — no root attribute may hide content from a reader
 # ---------------------------------------------------------------------------
 
 
-def test_the_document_ships_with_no_view_attribute(analysed: ReportSummary, tmp_path: Path) -> None:
-    """The hiding rules key on ``:root[data-view=...]``. Rendering one
-    server-side would hide half the report from a reader with JavaScript
-    disabled — for whom every finding is still fully rendered."""
+def test_no_root_attribute_hides_content_from_a_no_js_reader(
+    analysed: ReportSummary, tmp_path: Path
+) -> None:
+    """The exec/analyst switch hid half the document behind a root attribute,
+    so a printed report contained zero current findings. The replacement
+    property is stronger and does not mention views: the stylesheet carries
+    no display:none keyed on a root attribute except the graph's own row
+    filter, which hides only what the reader's own click excluded."""
     text = _write(HtmlReporter, analysed, tmp_path)
-    open_tag = text[text.index("<html") : text.index(">", text.index("<html")) + 1]
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
 
-    assert "data-view" not in open_tag
-    # The two attributes that ARE stamped server-side, so "not in" above is not
-    # passing over an element that carries nothing at all.
+    hiding = re.findall(r":root\[data-[a-z-]+[^\]]*\][^{]*\{[^}]*display:\s*none", css)
+    assert hiding == [":root[data-graph-focus] tr.graph-hidden { display: none"], (
+        f"a root attribute hides content: {hiding}"
+    )
+    assert "data-view" not in text
+
+    # data-theme='auto' and data-width='compact' ARE stamped server-side, so
+    # "not in text" above is not passing over an element that carries
+    # nothing at all. report.css:34 scopes the entire dark-mode palette to
+    # :root[data-theme="auto"] — report.js re-stamps this from localStorage
+    # for a JS-enabled reader, but a no-JS reader on a dark OS depends on
+    # this attribute being present in the server-rendered markup alone. This
+    # was previously unpinned: the attribute was removed from the <html>
+    # open tag by a prior reviewer and the full suite still passed.
+    open_tag = text[text.index("<html") : text.index(">", text.index("<html")) + 1]
     assert "data-theme='auto'" in open_tag
     assert "data-width='compact'" in open_tag
-    # ...and the rules that would hide half the page are present, waiting for a
-    # value only the script supplies.
-    assert ':root[data-view="exec"] [data-view-only="analyst"]' in text
 
 
-def test_both_views_are_marked_and_the_findings_table_is_the_analyst_half(
+def test_the_shared_panels_carry_their_own_landmark(
     analysed: ReportSummary, tmp_path: Path
 ) -> None:
+    """The chains, roll-up and remediation panels are the only place these
+    region labels are pinned; the view split that used to sit alongside this
+    assertion is gone, but the landmark requirement survives it."""
     text = _write(HtmlReporter, analysed, tmp_path)
 
-    assert "data-view-only='exec'" in text
-    # The per-query finding panels, the run metadata and the summary table are
-    # what the executive view drops; the chains, roll-up and remediation are in
-    # both, so a reader never has to switch views to see an attack path.
-    assert text.count("data-view-only='analyst'") >= 3
-    assert "<section class='panel query' data-view-only='analyst'" in text
     for shared in ("chains-h", "principals-h", "remediation-h"):
         assert f"aria-labelledby='{shared}'" in text
-        assert f"data-view-only='analyst' aria-labelledby='{shared}'" not in text
 
 
-def test_the_graph_lives_in_the_view_whose_tables_it_filters(
-    analysed: ReportSummary, tmp_path: Path
-) -> None:
-    """Clicking a node writes "the tables below now show only findings that
-    name it". Those tables are the per-query panels, which the executive view
-    hides — so a graph rendered in the DEFAULT view announced a change no
-    reader could see. Both halves are asserted: the graph and the tables it
-    filters must carry the same view marker."""
-    text = _write(HtmlReporter, analysed, tmp_path)
-
-    assert "<section class='panel' id='graph-panel' data-view-only='analyst'" in text
-    assert "<section class='panel query' data-view-only='analyst'" in text
-
-
-def test_the_view_switch_persists_and_defaults_to_executive() -> None:
-    source = ASSETS.joinpath("report.js").read_text(encoding="utf-8")
-
-    assert "view: 'bha-view'" in source
-    assert "root.dataset.view" in source
+def test_every_details_ships_open(analysed: ReportSummary, tmp_path: Path) -> None:
+    """A collapsed section is invisible to find-in-page, to print, and to a
+    reader with JavaScript disabled. Shipping open makes collapsing the
+    reader's choice and never the document's default."""
+    markup = _without_style(_write(HtmlReporter, analysed, tmp_path))
+    assert markup.count("<details") >= 4, "the collapsible panels are not <details>"
+    opened = markup.count("<details class='query-block' open>") + markup.count(
+        "<details class='panel-block' open>"
+    )
+    assert markup.count("<details") == opened, "a <details> ships closed"
 
 
 def test_the_narrative_is_templated_from_counts_and_names_no_principal(
