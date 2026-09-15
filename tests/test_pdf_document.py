@@ -31,6 +31,7 @@ from utils.findings import (
     SCOPE_UNKNOWN,
     SCOPE_UNVERIFIED,
     Finding,
+    QueryError,
     ReportSummary,
     RunMeta,
     scope_prose,
@@ -529,7 +530,8 @@ def test_the_zero_findings_document_is_a_first_class_layout(tmp_path: Path) -> N
     words why it has no tables."""
     _need_tools()
     pdf = _render(_analysed((), _clean_meta()), tmp_path, "zero")
-    assert _pages_containing(pdf, "Executive summary") == [2], "one executive page, hard cap"
+    assert _pages_containing(pdf, "Executive summary") == [2], "it opens after the cover"
+    assert _pages_containing(pdf, "Bounded evidence sample")[0] == 3, "one executive page"
     front = " ".join(_text(pdf, 2, 2).split())
     assert (
         "No check in this assessment found a way for an ordinary user account "
@@ -991,12 +993,19 @@ def test_an_unrecognised_paper_name_falls_back_instead_of_failing_the_compile(
 
 
 @pytest.mark.typst
-@pytest.mark.parametrize("case", ["loaded", "zero", "at_the_field_cap"])
+@pytest.mark.parametrize("case", ["loaded", "zero", "at_the_field_cap", "crowded"])
 def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Path) -> None:
     """Letter is 50 pt shorter than A4 — about 7% less room — and the
     executive summary's one-page cap has to survive that, including on the
     zero branch whose coverage panel is deliberately the largest block, and
     with every cover string at the 300-character display cap.
+
+    ``crowded`` is Task 11's own worst case, and the one that actually risks
+    the cap now: every optional block on the page at once — arm 1's verdict
+    box, the incompleteness stamp, the bounded-sample line, the by-reason
+    breakdown, the plugin sentence and the boxed scope note — on the shorter
+    page. Measured at two pages; there is nothing to fail loudly about while
+    it fits, and the budget is computed live per run from ``here().page()``.
 
     Measured rather than guarded: the page budget is computed live per run
     from ``here().page()``, so it self-calibrates, and there is nothing to
@@ -1007,6 +1016,20 @@ def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Pa
         "loaded": _loaded_summary(),
         "zero": _analysed((), _clean_meta()),
         "at_the_field_cap": _loaded_summary(),
+        "crowded": dataclasses.replace(
+            _loaded_summary(),
+            meta=_clean_meta(
+                domain_filter="ghost.corp.local",
+                domain_filter_state=SCOPE_UNKNOWN,
+                population={"users_all": 0, "computers_all": 0},
+                truncated=True,
+                queries_succeeded=14,
+                queries_failed=3,
+                complete=False,
+                plugins=("extra <- elsewhere",),
+            ),
+            errors=(QueryError(query="rbcd", kind="statement", message="x"),),
+        ),
     }
     payload = build_payload(
         summaries[case],
@@ -1021,8 +1044,13 @@ def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Pa
     )
     pdf = tmp_path / f"letter-{case}.pdf"
     pdf.write_bytes(engine.compile_pdf(payload))
-    assert _pages_containing(pdf, "Executive summary") == [2], "one executive page, hard cap"
-    assert _pages_containing(pdf, "Bounded evidence sample")[0] == 3, "front matter is 2 pages"
+    assert _pages_containing(pdf, "Executive summary") == [2], "it opens after the cover"
+    # THIS is the assertion that catches an overflow. The heading above does
+    # not: an executive page that spills onto page 3 still prints its H1 only
+    # once, on page 2. Appendix A opens on a ``pagebreak``, so it lands on
+    # page 4 the moment the summary needs two. Measured by inflating the
+    # coverage panel's inset until the page really did overflow.
+    assert _pages_containing(pdf, "Bounded evidence sample")[0] == 3, "one executive page"
 
 
 # ---------------------------------------------------------------------------
