@@ -12,7 +12,7 @@ Precedence, strongest first::
 
 The mechanism is structural, not conditional: whatever survives that chain is
 handed to ``argparse``'s ``set_defaults``, so a flag the operator actually typed
-always wins by construction rather than by an ``if`` somebody can invert. Four
+always wins by construction rather than by an ``if`` somebody can invert. Five
 further rules bound what a file can reach:
 
 * **an allow-list, not a deny-list.** An unknown key is an error, never a
@@ -42,6 +42,16 @@ further rules bound what a file can reach:
   edit, so all three stay command-line only. ``report`` remains settable: with
   no ``output_dir`` its destination is a fresh timestamped directory under the
   working directory.
+* **nothing that names or marks a deliverable stands in for the caller's own
+  choice.** ``client``, ``classification``, ``doc_status`` and ``assessor``
+  identify the client PDF is FOR and how it is marked; a shared default here
+  is not wrong the way a credential leak is, but it is the same silent-default
+  shape ``--classification``'s own contract refuses at the flag: a committed
+  file stamping every future report ``CONFIDENTIAL``, or naming a client on a
+  run against a different one's database, is a legal/attribution claim nobody
+  made for *this* run. ``pdf_paper`` and ``pdf_appendix_n`` are not identity —
+  they are cosmetic/volume knobs on the same PDF, same category as ``color``/
+  ``min_severity`` above, and stay settable.
 
 What remains cannot weaken the gate: ``fail_on``'s built-in default is
 ``never``, the weakest value there is, so a config can only ever make the gate
@@ -98,6 +108,14 @@ _REPORT_CHOICES: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif",
 #: a parse error. A billion rows is already far past any collection.
 MAX_ROW_CAP = 1_000_000_000
 
+#: ``--pdf-paper``'s vocabulary. Defined here, not in ``cli``, and imported
+#: the same direction ``MAX_ROW_CAP`` already is (``cli`` imports names FROM
+#: this module) so the flag's ``choices`` and this key's ``choices`` share one
+#: list — unlike ``_REPORT_CHOICES`` above, which had to be a duplicate: the
+#: import only works in this direction because ``cli`` imports ``queries``,
+#: and ``queries`` cannot import back through ``cli``.
+PDF_PAPER_CHOICES: tuple[str, ...] = ("letter", "a4")
+
 
 class ConfigError(ValueError):
     """A config file was malformed, or asked for something it may not have."""
@@ -139,6 +157,15 @@ _ALLOWED: Mapping[str, _Key] = {
     "color": _Key(str, choices=("auto", "always", "never")),
     "fail_on": _Key(str, choices=("never", "critical", "high", "medium", "low", "any")),
     "min_severity": _Key(str, choices=("critical", "high", "medium", "low", "info")),
+    # Layout knobs for the client PDF, not identity or a marking claim — same
+    # category as ``color``/``min_severity`` above, so settable like them.
+    # ``pdf_appendix_n`` stays a plain string here: its ``C:H:M:L:I`` shape is
+    # validated once, by ``cli._pdf_appendix_caps``, which runs over a
+    # config-supplied string default exactly as it runs over a typed one (see
+    # ``_apply_config``'s docstring) — re-checking the bounds here would be a
+    # second copy of that validator.
+    "pdf_paper": _Key(str, choices=PDF_PAPER_CHOICES),
+    "pdf_appendix_n": _Key(str),
 }
 
 # Keys that exist as flags but are deliberately unreachable from a file, each
@@ -179,6 +206,17 @@ _REFUSED: Mapping[str, str] = {
     "exploit_commands": "whether a deliverable carries ready-to-run attacks "
     "against the directory it audits is a per-engagement decision, not a "
     "repository default a committed file makes on every future run's behalf",
+    "client": "the client a report names is a per-engagement decision, not a "
+    "repository default a committed file makes on every future run's behalf: "
+    "a shared default risks stamping the wrong client's name on a deliverable",
+    "classification": "a classification marking is the caller's choice for "
+    "THIS run, never a repository default: a committed file stamping every "
+    "future report is the same silent claim --classification itself refuses "
+    "to make unprompted",
+    "doc_status": "cover-page metadata for the client PDF is a per-run "
+    "decision, not a repository default - same reasoning as 'classification'",
+    "assessor": "cover-page metadata for the client PDF is a per-run "
+    "decision, not a repository default - same reasoning as 'classification'",
 }
 
 # ``[profile.<name>]`` sub-tables are not settings; they are alternatives.

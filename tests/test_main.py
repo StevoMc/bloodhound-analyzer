@@ -1834,6 +1834,96 @@ def test_write_reports_force_overwrites_a_non_empty_dir(tmp_path):
     assert list(out.glob("*.json"))
 
 
+# ---------------------------------------------------------------------------
+# Task 6: --client / --classification / --doc-status / --assessor /
+# --pdf-paper / --pdf-appendix-n reaching the PDF reporter
+# ---------------------------------------------------------------------------
+
+
+def test_pdf_doc_meta_is_none_when_nothing_was_given():
+    """Absent flags stay absent — never a ``{}`` and never a default value.
+
+    Matches ``utils.reporters.pdf.payload.build_payload``'s own contract
+    (``meta=None`` renders ``doc`` as ``{}``), so a run that never types any
+    of the four cover-page flags reaches ``build_payload`` exactly as it did
+    before this helper existed.
+    """
+    args = argparse.Namespace(classification=None, doc_status=None, assessor=None, pdf_paper=None)
+    assert main._pdf_doc_meta(args) is None
+
+
+def test_pdf_doc_meta_only_carries_the_fields_actually_given():
+    args = argparse.Namespace(
+        classification="CONFIDENTIAL", doc_status=None, assessor="Bob", pdf_paper=None
+    )
+    assert main._pdf_doc_meta(args) == {"classification": "CONFIDENTIAL", "assessor": "Bob"}
+
+
+def test_pdf_doc_meta_names_paper_by_concept_not_by_argparse_dest():
+    """``--pdf-paper``'s dest is ``pdf_paper``; the JSON key is ``paper`` —
+    the cover-page CONCEPT, matching how ``classification``/``doc_status``/
+    ``assessor`` are already named."""
+    args = argparse.Namespace(classification=None, doc_status=None, assessor=None, pdf_paper="a4")
+    assert main._pdf_doc_meta(args) == {"paper": "a4"}
+
+
+def _spy_on_build_payload(monkeypatch):
+    """Capture every kwarg ``PdfReporter.write`` passes to ``build_payload``,
+    while still calling the real thing so the reporter's own write succeeds.
+
+    Patched on ``utils.reporters.pdf`` (the name ``PdfReporter.write`` looks
+    up); the real function is imported directly from the module that defines
+    it rather than read back off ``pdf_module``, so this needs no explicit
+    re-export from ``utils.reporters.pdf``.
+    """
+    from utils.reporters import pdf as pdf_module
+    from utils.reporters.pdf.payload import build_payload as real
+
+    captured: dict = {}
+
+    def _spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pdf_module, "build_payload", _spy)
+    return captured
+
+
+def test_write_reports_pdf_defaults_when_the_cli_never_set_any_pdf_flag(tmp_path, monkeypatch):
+    """``_report_args`` carries none of the six Task 6 dests at all (not even
+    as ``None``), so this exercises the ``getattr(args, ..., None)`` fallback
+    paths — the shape a library caller's hand-built ``Namespace`` has."""
+    from utils.reporters.pdf.payload import DEFAULT_CAPS
+
+    captured = _spy_on_build_payload(monkeypatch)
+    args = _report_args(tmp_path)
+    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args)
+    assert captured["client"] == ""
+    assert captured["meta"] is None
+    assert captured["caps"] == DEFAULT_CAPS
+
+
+def test_write_reports_threads_the_cli_pdf_flags_into_the_payload(tmp_path, monkeypatch):
+    captured = _spy_on_build_payload(monkeypatch)
+    args = _report_args(
+        tmp_path,
+        client="Acme Corp",
+        classification="CONFIDENTIAL",
+        doc_status=None,
+        assessor="Jane Doe",
+        pdf_paper="a4",
+        pdf_appendix_n={"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1},
+    )
+    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args)
+    assert captured["client"] == "Acme Corp"
+    assert captured["meta"] == {
+        "classification": "CONFIDENTIAL",
+        "assessor": "Jane Doe",
+        "paper": "a4",
+    }
+    assert captured["caps"] == {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
+
+
 def test_main_end_to_end_writes_reports_without_the_secret(monkeypatch, tmp_path, stub_analyzer):
     """--report txt exercises the tee branch and the on-disk transcript."""
     monkeypatch.setattr(

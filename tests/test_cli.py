@@ -704,6 +704,157 @@ def test_pdf_is_offered_but_never_auto_expanded() -> None:
     assert set(cli._AUTO_EXPAND_FORMATS) < set(cli._REPORT_FORMATS)
 
 
+# ---------------------------------------------------------------------------
+# Task 6: the client-PDF CLI surface
+# ---------------------------------------------------------------------------
+
+
+def test_report_pdf_without_client_is_a_usage_error(monkeypatch):
+    """Constraint 1, first half: ``-r pdf`` alone must fail cleanly — exit
+    64, not a traceback and not a compiled PDF with a blank cover page."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "pdf"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_report_pdf_combined_with_all_still_requires_client(monkeypatch):
+    """``pdf`` reaches ``args.report`` however it got there — an explicit
+    ``-r pdf`` beside a separate ``-r all`` must be caught exactly like a bare
+    ``-r pdf``."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "pdf", "-r", "all"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_report_pdf_with_client_succeeds(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "pdf", "--client", "Acme"])
+    args = cli.parse_args()
+    assert args.report == ["pdf"]
+    assert args.client == "Acme"
+
+
+def test_report_all_never_requires_client(monkeypatch):
+    """Constraint 1, second half: the whole point of Task 4's
+    ``_AUTO_EXPAND_FORMATS`` split — a bare ``-r all``/``-oA`` must keep
+    working for every existing invocation in the field."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "all"])
+    args = cli.parse_args()
+    assert "pdf" not in args.report
+    assert args.client is None
+
+
+def test_output_all_never_requires_client(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-oA", "scan"])
+    args = cli.parse_args()
+    assert "pdf" not in args.report
+    assert args.client is None
+
+
+def test_client_alone_without_r_pdf_is_not_required(monkeypatch):
+    """``--client`` must not become required just because it was typed —
+    only ``pdf`` actually being requested triggers the check."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--client", "Acme"])
+    args = cli.parse_args()
+    assert args.report == []
+    assert args.client == "Acme"
+
+
+def test_client_empty_string_is_treated_as_not_given(monkeypatch):
+    """``--client ""`` is exactly as useless as omitting the flag: a blank
+    name on a cover page is not a name."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "pdf", "--client", ""])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_classification_has_no_cli_default(monkeypatch):
+    """Constraint 2: an unmarked document is the caller's choice. Pinned at
+    the CLI boundary, the way the brief asks — ``utils.reporters.pdf.payload``
+    pins the payload-level half (``test_doc_is_empty_when_no_meta_is_supplied``)."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, [])
+    args = cli.parse_args()
+    assert args.classification is None
+    assert args.doc_status is None
+    assert args.assessor is None
+    assert args.pdf_paper is None
+
+
+def test_pdf_appendix_n_default(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, [])
+    args = cli.parse_args()
+    assert args.pdf_appendix_n == {
+        "critical": 10,
+        "high": 10,
+        "medium": 5,
+        "low": 3,
+        "info": 3,
+    }
+
+
+def test_pdf_appendix_n_round_trips(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--pdf-appendix-n", "1:100:50:2:1"])
+    args = cli.parse_args()
+    assert args.pdf_appendix_n == {
+        "critical": 1,
+        "high": 100,
+        "medium": 50,
+        "low": 2,
+        "info": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0:10:5:3:3",  # constraint 3: 0 is refused
+        "10:10:5:3:0",
+        "all:10:5:3:3",  # constraint 3: "all" is refused
+        "10:10:5:3",  # too few tiers
+        "10:10:5:3:3:3",  # too many tiers
+        "101:10:5:3:3",  # above the 100 ceiling
+        "-1:10:5:3:3",  # negative
+        "x:10:5:3:3",  # not an integer
+        "",
+    ],
+)
+def test_pdf_appendix_n_malformed_value_is_a_usage_error(monkeypatch, value):
+    """Constraint 3: exit 64 for a malformed value, same as a missing
+    ``--client``, never a traceback and never a silently-clamped number."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--pdf-appendix-n", value])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_pdf_paper_accepts_its_documented_choices(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    for choice in ("letter", "a4"):
+        _set_argv(monkeypatch, ["--pdf-paper", choice])
+        assert cli.parse_args().pdf_paper == choice
+
+
+def test_pdf_paper_rejects_an_undocumented_value(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--pdf-paper", "legal"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
 def test_every_registered_reporter_is_offered_by_the_cli() -> None:
     """Nothing asserted this before. A reporter could be registered in
     ``utils.reporters.REPORTERS``, the whole suite stay green, and ``-r``
