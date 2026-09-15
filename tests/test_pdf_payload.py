@@ -579,3 +579,47 @@ def test_every_printed_finding_carries_the_tier_its_block_is_keyed_on() -> None:
     (block,) = data["blocks"]
     assert block["severity"] == "info"
     assert (row["query"], row["tier"]) == (block["query"], block["severity"])
+
+
+# ---------------------------------------------------------------------------
+# F10 / spec §5.8: "the reduction is stated on the appendix opener".
+#
+# A reader who sees "showing 5 of 1,412" cannot tell whether 5 was the
+# operator's choice or a silent budget shrink, and a sample cut by the page
+# budget and presented as chosen is exactly the misrepresentation class this
+# plan exists to close. ``requested_caps`` is additive and keyword-only with a
+# ``None`` default -- the same shape ``meta`` already has -- so no existing
+# call site changes.
+# ---------------------------------------------------------------------------
+
+
+def test_the_requested_caps_default_to_the_caps_in_force(analysed: ReportSummary) -> None:
+    """A caller that never shrank anything asks for exactly what it got, so
+    the opener has nothing to report and the template's comparison is False
+    without needing a second "was there a reduction" flag."""
+    data = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    assert data["caps_requested"] == data["caps"] == dict(DEFAULT_CAPS)
+
+
+def test_the_requested_caps_are_carried_when_they_differ(analysed: ReportSummary) -> None:
+    data = json.loads(
+        build_payload(
+            analysed,
+            caps={"critical": 2, "high": 2, "medium": 1, "low": 1, "info": 1},
+            client="Acme",
+            requested_caps=DEFAULT_CAPS,
+        )
+    )
+    assert data["caps"] == {"critical": 2, "high": 2, "medium": 1, "low": 1, "info": 1}
+    assert data["caps_requested"] == dict(DEFAULT_CAPS)
+    assert data["caps"] != data["caps_requested"]
+
+
+def test_the_requested_caps_are_normalised_over_every_tier(analysed: ReportSummary) -> None:
+    """Same normalisation ``caps`` gets: a tier the caller left out prints
+    none of that tier, and must say so as a zero rather than as a missing key
+    the template would read as "no reduction"."""
+    data = json.loads(
+        build_payload(analysed, caps={"critical": 1}, client="Acme", requested_caps={"critical": 5})
+    )
+    assert data["caps_requested"] == {"critical": 5, "high": 0, "medium": 0, "low": 0, "info": 0}

@@ -26,6 +26,7 @@
 #let COVERAGE = DATA.at("coverage", default: (:))
 #let LEDGER = DATA.at("ledger", default: (:))
 #let CAPS = DATA.at("caps", default: (:))
+#let CAPS_REQUESTED = DATA.at("caps_requested", default: CAPS)
 #let BLOCKS = DATA.at("blocks", default: ())
 #let FINDINGS = DATA.at("findings", default: ())
 #let RUN_DATE = DATA.at("run_date", default: "")
@@ -340,15 +341,25 @@
 // A table, not a grid of blocks: the three columns must be the same shape in
 // every report, and table cells share a row height where free-standing
 // blocks do not.
+//
+// On the zero-findings branch the panel is set LARGER, because spec 5.7
+// makes it the largest block on that page: with nothing found, what was and
+// was not checked is the whole content of the page, and a counts panel of
+// five zeros must not be the thing the eye lands on. Measured on the zero
+// page before this: counts 121.0 pt against coverage 108.3 pt -- the wrong
+// way round.
+#let cover_figure = if ZERO { 36pt } else { 16pt }
+#let cover_inset = if ZERO { 18pt } else { 6pt }
+
 #let coverage_cell(caption, value, note) = [
-  #text(size: 16pt, number-width: "tabular")[#num(value)] \
+  #text(size: cover_figure, number-width: "tabular")[#num(value)] \
   #text(size: 8.5pt)[#caption] \
   #text(size: 7.5pt, fill: luma(35%))[#note]
 ]
 
 #table(
   columns: (1fr, 1fr, 1fr),
-  inset: 6pt,
+  inset: cover_inset,
   stroke: 0.5pt + luma(55%),
   coverage_cell(
     "checked, recorded nothing",
@@ -429,15 +440,31 @@ truncated, sampled or rolled into "and others" --- only the *instances* within
 a type are bounded, so the catalogue of problems is complete and only the
 enumeration is a sample.
 
+#let cap_list(bag) = [
+  #num(int_of(bag.at("critical", default: 0))) critical,
+  #num(int_of(bag.at("high", default: 0))) high,
+  #num(int_of(bag.at("medium", default: 0))) medium,
+  #num(int_of(bag.at("low", default: 0))) low and
+  #num(int_of(bag.at("info", default: 0))) informational
+]
+
 #let bound_statement() = [
-  This appendix lists at most
-  #num(int_of(CAPS.at("critical", default: 0))) critical,
-  #num(int_of(CAPS.at("high", default: 0))) high,
-  #num(int_of(CAPS.at("medium", default: 0))) medium,
-  #num(int_of(CAPS.at("low", default: 0))) low and
-  #num(int_of(CAPS.at("info", default: 0))) informational instances of each
-  check. Every table below states its own bound three times, and the complete,
-  unbounded set of findings is #raw(EVIDENCE).
+  This appendix lists at most #cap_list(CAPS) instances of each check. Every
+  table below states its own bound three times, and the complete, unbounded
+  set of findings is #raw(EVIDENCE).
+
+  // Spec 5.8: "if it binds, N is reduced uniformly across all types of the
+  // same tier and the reduction is stated on the appendix opener." Without
+  // this line a reader cannot tell a bound the operator chose from one the
+  // page budget imposed, and a cut sample presented as a chosen one is the
+  // misrepresentation this document exists to close.
+  #if CAPS != CAPS_REQUESTED [
+    #v(2pt)
+    That is a *reduction*: #cap_list(CAPS_REQUESTED) instances of each check
+    were requested, and the page budget for this appendix required a smaller
+    sample. The reduction is uniform across every check of the same severity
+    --- no single check was cut further than another to make room.
+  ]
 ]
 
 #let block_rows(b) = FINDINGS.filter(f => (

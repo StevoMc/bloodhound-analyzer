@@ -70,6 +70,11 @@ def _fit_appendix_budget(
     call, costing about one extra compile total): caps halve every step, so
     the loop is O(log2(max(caps.values()))).
 
+    The caps the caller ASKED for travel into every payload as
+    ``requested_caps``, so the appendix opener can state the reduction (spec
+    §5.8) rather than presenting a budget-cut sample as a chosen one. They are
+    captured once, before the loop, because ``caps`` is rebound on every step.
+
     ``compile_pdf`` runs BEFORE ``page_counts`` on every iteration, and never
     the other way around. Measured: ``typst.query`` raises a bare
     ``RuntimeError`` on a failed compile, not ``typst.TypstError`` the way
@@ -84,14 +89,17 @@ def _fit_appendix_budget(
     ``except RuntimeError`` of its own to bridge the two (see
     ``tests/test_pdf_engine.py``'s chain sweep).
     """
-    payload = build_payload(report, caps=caps, client=client, meta=meta)
+    requested = dict(caps)
+    payload = build_payload(report, caps=caps, client=client, meta=meta, requested_caps=requested)
     pdf = compile_pdf(payload)
     while page_counts(payload)[1] > max_pages:
         shrunk = _shrink(caps)
         if shrunk == caps:
             break  # every tier already at the floor of 1 — nothing left to cut
         caps = shrunk
-        payload = build_payload(report, caps=caps, client=client, meta=meta)
+        payload = build_payload(
+            report, caps=caps, client=client, meta=meta, requested_caps=requested
+        )
         pdf = compile_pdf(payload)
     return pdf
 

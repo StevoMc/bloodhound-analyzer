@@ -145,6 +145,50 @@ def _reconciliation_region(pdf: Path) -> str:
     return " ".join(flat[flat.index(marker) :].split())
 
 
+_WORD_BOX = re.compile(
+    r'<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">(.*)</word>'
+)
+
+#: Where each executive-page section starts, as a word that occurs exactly
+#: once on that page. Deliberately not the heading text: "Findings" is also
+#: the counts table's own column header, so the lowercase "severity" of
+#: "Findings by severity" is what disambiguates it, and "Scope" (capital) is
+#: distinct from "…any domain in scope." in the verdict sentence.
+_EXEC_SECTION_ANCHORS = ("Executive", "severity", "Coverage", "Scope", "What")
+
+#: Below this the page carries only the footer, which is not a content block.
+_FOOTER_TOP_PT = 780.0
+
+
+def _exec_section_heights(pdf: Path) -> dict[str, float]:
+    """Each executive-page section's vertical extent in points.
+
+    A section runs from its own anchor to the next one; the last runs to the
+    lowest content on the page. Read from ``pdftotext -bbox`` because "the
+    coverage panel is the largest block on the page" is a claim about
+    geometry, and no amount of extracted text can answer it.
+    """
+    out = subprocess.run(
+        ["pdftotext", "-bbox", "-f", "2", "-l", "2", str(pdf), "-"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    boxes = [m.groups() for line in out.splitlines() if (m := _WORD_BOX.search(line))]
+    tops: dict[str, float] = {}
+    for x_min, y_min, x_max, y_max, word in boxes:
+        del x_min, x_max
+        if word in _EXEC_SECTION_ANCHORS and word not in tops:
+            tops[word] = float(y_min)
+        del y_max
+    assert set(tops) == set(_EXEC_SECTION_ANCHORS), tops
+    bottom = max(
+        float(y_max) for _x0, y_min, _x1, y_max, _w in boxes if float(y_min) < _FOOTER_TOP_PT
+    )
+    edges = [tops[a] for a in _EXEC_SECTION_ANCHORS] + [bottom]
+    return {a: edges[i + 1] - edges[i] for i, a in enumerate(_EXEC_SECTION_ANCHORS)}
+
+
 def _need_tools() -> None:
     if _PDFTOTEXT is None or _PDFINFO is None:
         pytest.skip("pdftotext/pdfinfo not installed; the rendered-document leg is unchecked")
@@ -389,6 +433,24 @@ def test_the_zero_findings_document_is_a_first_class_layout(tmp_path: Path) -> N
     appendix = " ".join(_text(pdf, 3, 3).split())
     assert "no instance tables" in appendix
     assert len(appendix.split()) > 40, "a heading and a blank page is the artefact, not the fix"
+
+
+@pytest.mark.typst
+def test_on_the_zero_page_the_coverage_panel_is_the_largest_block(tmp_path: Path) -> None:
+    """Spec §5.7: on the zero-findings page the coverage panel is the largest
+    block. With nothing found, what was and was not checked IS the content of
+    the page, and a counts panel of five zeros must not be what the eye lands
+    on first.
+
+    Measured before the fix: counts 121.0 pt against coverage 108.3 pt — the
+    wrong way round. Asserted on geometry (``pdftotext -bbox``), because no
+    amount of extracted text can answer a question about size.
+    """
+    _need_tools()
+    heights = _exec_section_heights(_render(_analysed((), _clean_meta()), tmp_path, "zero"))
+    coverage = heights["Coverage"]
+    others = {name: h for name, h in heights.items() if name != "Coverage"}
+    assert coverage > max(others.values()), (coverage, others)
 
 
 @pytest.mark.typst
@@ -712,3 +774,53 @@ def test_a_single_check_run_is_not_reported_as_one_checks(tmp_path: Path) -> Non
     summary = _analysed((), _clean_meta(queries_attempted=1, queries_succeeded=1))
     front = " ".join(_text(_render(summary, tmp_path, "onecheck"), 2, 2).split())
     assert "1 check ran." in front
+
+
+# ---------------------------------------------------------------------------
+# F10 / spec §5.8: the reduction is stated on the appendix opener.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.typst
+def test_the_appendix_opener_states_a_budget_reduction(tmp_path: Path) -> None:
+    """Driven through the real reporter, not a hand-made payload: the caps the
+    operator asked for are known only to ``_fit_appendix_budget``, so this is
+    also the pin that the reporter carries them into every payload it builds.
+
+    40 blocks of 20 criticals measure an 18-page appendix at DEFAULT_CAPS,
+    over the 14-page default, and the budget halves every tier once.
+    """
+    _need_tools()
+    from utils.findings import ReportContext
+    from utils.reporters.pdf import PdfReporter
+
+    findings = [
+        Finding(
+            query=f"q{i}",
+            severity="critical",
+            title=f"finding title {i}",
+            source=f"SRC{i}-{j}@CORP.LOCAL",
+            target=f"TGT{i}-{j}@CORP.LOCAL",
+            detail="representative detail text, padded to a realistic length",
+        )
+        for i in range(40)
+        for j in range(20)
+    ]
+    (pdf,) = PdfReporter().write(
+        _analysed(findings, _clean_meta()),
+        ReportContext(out_dir=tmp_path, pdf_client="Acme GmbH"),
+    )
+    opener = " ".join(_text(pdf, 3, 3).split())
+    assert "This appendix lists at most 5 critical, 5 high, 2 medium, 1 low and 1" in opener
+    assert "That is a reduction: 10 critical, 10 high, 5 medium, 3 low and 3" in opener
+    assert "The reduction is uniform across every check of the same severity" in opener
+
+
+@pytest.mark.typst
+def test_the_appendix_opener_claims_no_reduction_when_none_happened(tmp_path: Path) -> None:
+    """The other side of the fork. A notice that appears when nothing was cut
+    is as misleading as one that is missing when something was."""
+    _need_tools()
+    opener = " ".join(_text(_render(_loaded_summary(), tmp_path), 3, 3).split())
+    assert "This appendix lists at most 10 critical, 10 high, 5 medium, 3 low and 3" in opener
+    assert "That is a reduction" not in opener
