@@ -14,6 +14,7 @@ so each check that needs a real compile gates itself the way
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 import shutil
 import subprocess
@@ -338,6 +339,26 @@ def test_the_banned_sweep_catches_what_it_is_for() -> None:
     assert _banned_hits("Downgraded to a lower tier.") == []
 
 
+def test_planting_in_the_template_is_not_the_same_as_planting_in_the_payload() -> None:
+    """The trap this synthetic leg exists for, recorded where it is read.
+
+    R5 says to plant the banned item in the template and watch the sweep
+    fail. Measured, that works for a word but NOT for a URL, a command line or
+    a quoted path: the template is Typst SOURCE and is folded before it is
+    rendered — ``//`` opens a line comment, ``--`` becomes an en dash, and
+    ``"`` becomes a smart quote — so those three never reach the page at all
+    and the sweep is correctly green. Planting them the way they could
+    actually arrive, as payload values, fires every one.
+
+    So a template plant proves only the TEMPLATE route. This test is the
+    proof for the rest, and the fixture sweep above is the proof that the
+    payload route reaches the page.
+    """
+    folded = ("bolt://dc01.corp.local:7687", "--domain corp.local", '"/home/kali/out/report.pdf"')
+    for text in folded:
+        assert _banned_hits(text) != [], text
+
+
 @pytest.mark.typst
 @pytest.mark.parametrize(
     "case",
@@ -367,8 +388,19 @@ def test_no_banned_item_reaches_the_rendered_front_matter(case: str, tmp_path: P
     # add keys to — reads green until some future template edit renders it.
     # Measured: ``meta={"paper": "/home/kali/out/report.pdf"}`` reaches the
     # payload and the rendered sweep returns [].
+    #
+    # NEITHER LEG SUBSUMES THE OTHER, both measured: the payload leg catches
+    # what the template does not print yet, and the rendered leg catches what
+    # the compiler adds. Re-serialised with ``ensure_ascii=False`` first for
+    # the reason ``test_reporters_base`` already re-serialises the JSON
+    # artifacts — ``dumps_strict`` writes U+2713 as ``\u2713``, so a green
+    # tick carried in ``--assessor`` is present in the payload as a code
+    # point and absent from it as a character.
     payload = build_payload(summary, caps=DEFAULT_CAPS, client="Acme GmbH", meta=_DOC_META)
-    assert _banned_hits(payload) == [], (case, "payload")
+    assert _banned_hits(json.dumps(json.loads(payload), ensure_ascii=False)) == [], (
+        case,
+        "payload",
+    )
     assert _banned_hits(_text(_render(summary, tmp_path, case), 1, 2)) == [], (case, "rendered")
 
 
