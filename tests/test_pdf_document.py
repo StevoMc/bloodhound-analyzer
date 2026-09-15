@@ -142,6 +142,51 @@ def _text(
     return subprocess.run(argv, capture_output=True, text=True, check=True).stdout
 
 
+def _coverage_figure(pdf: Path, caption: str, *, rightmost: bool) -> int:
+    """The FIGURE the coverage panel prints above ``caption``.
+
+    Read from the ``-layout`` extraction, where each cell's figure sits on
+    the line directly above its caption. Two shapes have to work: the loaded
+    page puts all three figures on one line ("27  1  25") beside all three
+    captions, and the zero page — whose panel is deliberately set much larger
+    — puts each figure on a line of its own. Taking the first or last token
+    of that line resolves both, because NOT CHECKED is the rightmost column
+    and "checked, recorded nothing" the leftmost.
+
+    Asserted on the figure and never on the caption: the default column-order
+    extraction emits all three figures and then all three captions, so "0" and
+    "NOT CHECKED" are never adjacent in it. Measured — an assertion built on
+    that adjacency left the third column reverted to the bare ``failed``
+    count, rendering 0, and reported GREEN.
+    """
+    lines = _text(pdf, 2, 2, layout=True).splitlines()
+    index = next(i for i, line in enumerate(lines) if caption in line)
+    tokens = lines[index - 1].replace(",", "").split()
+    assert tokens and all(t.isdigit() for t in tokens), tokens
+    return int(tokens[-1] if rightmost else tokens[0])
+
+
+def _scope_region(pdf: Path) -> str:
+    """The executive page's Scope section only — heading to the next heading.
+
+    Scoped for the reason :func:`_reconciliation_region` is: a whole-page
+    sweep is not a pin for a claim about one section. Measured — deleting the
+    state word from the scope row left
+    ``test_a_never_reached_scope_and_a_genuinely_clean_one_do_not_render_the_same_page``
+    GREEN, because arm 1's verdict box says "the scope probe measured this
+    domain as NO MATCH" higher up the same page and satisfied the assertion
+    on its behalf.
+
+    "Scope" with a capital S occurs exactly once on the page: the verdict
+    sentence ends "...any domain in scope.", the row reads "Requested scope:"
+    and the count line "Collected in that scope:", all lowercase.
+    """
+    page = _text(pdf, 2, 2, layout=True)
+    start = page.index("Scope")
+    end = page.index("What this assessment is", start)
+    return " ".join(page[start:end].split())
+
+
 def _pages_containing(pdf: Path, marker: str) -> list[int]:
     """1-based page numbers whose extracted text contains ``marker``.
 
@@ -1053,19 +1098,26 @@ def test_a_never_reached_scope_and_a_genuinely_clean_one_do_not_render_the_same_
     assert "No check in this assessment found a way for an ordinary user account" in clean
     assert "No check in this assessment found" not in reached
 
-    # (2) The scope row's state word, in full, from the one shared vocabulary.
-    assert scope_prose(state, "ghost.corp.local")[0] in reached
-    assert scope_prose(state, "ghost.corp.local")[0] not in clean
+    # (2)-(4) are claims about the SCOPE ROW, so they are asserted over the
+    # scope section alone. Measured: against the whole page, deleting the
+    # state word from the row left this test green — arm 1's verdict box
+    # carries the same word higher up and answered for it.
+    reached_scope = _scope_region(_render(_never_reached(state), tmp_path, f"nr-{state}"))
+    clean_scope = _scope_region(_render(_genuinely_clean(), tmp_path, "clean"))
+
+    # (2) The state word in full, from the one shared vocabulary.
+    assert scope_prose(state, "ghost.corp.local")[0] in reached_scope
+    assert scope_prose(state, "ghost.corp.local")[0] not in clean_scope
 
     # (3) The collected population — the measurement that actually separates
     # the two runs, and the one the live defect had nowhere on the page.
-    assert "Collected in that scope: 0 users and 0 computers." in reached
-    assert "Collected in that scope: 99 users and 34 computers." in clean
+    assert "Collected in that scope: 0 users and 0 computers." in reached_scope
+    assert "Collected in that scope: 99 users and 34 computers." in clean_scope
 
     # (4) Spec §5.7(f)'s boxed line, verbatim, and only where its zero is.
     assert (
         "A count of zero for those domains is not a clean result "
-        "— it is an absence of data." in reached
+        "— it is an absence of data." in reached_scope
     )
     assert "A count of zero" not in clean
 
@@ -1078,15 +1130,19 @@ def test_the_not_checked_column_never_renders_a_zero(tmp_path: Path) -> None:
     _need_tools()
     from utils.reporters.pdf.payload import OUT_OF_CATALOGUE
 
-    names = _attempted_names(len(_clean_meta().attempted))
-    summary = _analysed((), _clean_meta(attempted=names))
-    front = " ".join(_text(_render(summary, tmp_path, "notchecked"), 2, 2).split())
+    summary = _analysed((), _clean_meta())
+    pdf = _render(summary, tmp_path, "notchecked")
+    front = " ".join(_text(pdf, 2, 2).split())
     assert "NOT CHECKED" in front
     assert f"{len(OUT_OF_CATALOGUE)} are out of catalogue" in front
     assert "0 did not deliver" in front
-    # The column figure itself, beside its caption in the column-order
-    # extraction, is the out-of-catalogue count plus what did not run.
-    assert " 0 NOT CHECKED" not in front
+    # The FIGURE, not the caption. Nothing this run did went wrong — no check
+    # failed — so a third column that counted only failures would read 0, and
+    # that is precisely the state measured live before this task.
+    not_checked = _coverage_figure(pdf, "NOT CHECKED", rightmost=True)
+    assert not_checked > 0
+    assert not_checked >= len(OUT_OF_CATALOGUE)
+    assert _coverage_figure(pdf, "checked, recorded nothing", rightmost=False) == 17
 
 
 @pytest.mark.typst
