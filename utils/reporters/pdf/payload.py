@@ -20,11 +20,18 @@ in the payload itself, what it left out — never a silent drop.
 ledger["critical"]["total"]``, and likewise for high/medium/low/info). This
 reconciliation is what a client — or an auditor — checks first.
 
-**Property 2 — nothing is dropped silently.** Every ``(query, severity)``
-block that had anything cut appears in ``payload["withheld"]`` with its own
-printed/withheld/total, and ``payload["evidence_file"]`` names where the
-complete set lives: ``findings.csv``, the rolled-up CSV every run already
-writes (see ``utils.reporters.csv_reporter``).
+**Property 2 — nothing is dropped silently.** ``payload["blocks"]`` lists
+*every* ``(query, severity)`` block — printed in full or not — each with its
+own printed/withheld/total, so a later consumer (a page-budget calculation,
+a per-severity appendix) never has to reconstruct the grouping from the flat
+``findings`` list. ``payload["withheld"]`` is the subset of ``blocks`` whose
+``withheld`` is nonzero: kept as its own key, even though it is a filter
+over ``blocks`` computed in the same pass at no extra cost, because it is
+the direct answer to "what did you leave out" — the one property 2 exists
+to guarantee — without a consumer having to filter ``blocks`` itself just to
+say so. ``payload["evidence_file"]`` names where the complete set lives:
+``findings.csv``, the rolled-up CSV every run already writes (see
+``utils.reporters.csv_reporter``).
 
 **Property 3 — an oversized field is capped WITH A LABEL, never a bare
 ellipsis.** Measured: a single 2,000,000-character field rendered through a
@@ -46,6 +53,20 @@ among them, so nothing placed there can reach the JSON, regardless of what
 key it is filed under. That is pinned here, at the payload, because the
 repo's text sweeps run over generated *text* artefacts and cannot inspect a
 compiled PDF.
+
+**Document metadata (``doc``) is an open bag, not three named parameters.**
+Later tasks add cover-page fields (classification, document status, the
+assessor's name) driven by CLI flags this module does not know about.
+Rather than grow ``build_payload``'s signature once per field — a break its
+caller would also have to absorb — those fields pass through one optional
+``meta`` mapping that lands verbatim under ``payload["doc"]``. Two rules
+govern it: **a key absent from ``meta`` is absent from ``doc`` — never
+defaulted.** In particular, an unstamped ``classification`` must read as
+"the caller did not choose one," never silently render as some default
+marking; a tool that stamps "CONFIDENTIAL" on a document nobody asked it to
+mark is making a legal claim nobody authorised. And every value in ``meta``
+is CLI-supplied, hostile in the same sense an AD field is, so it goes
+through :func:`_cap_field` exactly like every other rendered string.
 """
 
 from __future__ import annotations
@@ -125,7 +146,24 @@ def _empty_tier_ledger() -> dict[str, int]:
     return {"printed": 0, "withheld": 0, "total": 0}
 
 
-def build_payload(summary: ReportSummary, *, caps: Mapping[str, int], client: str) -> str:
+def _block_entry(query: str, tier: str, printed: int, withheld: int, total: int) -> dict[str, Any]:
+    """One row of ``payload["blocks"]`` / ``payload["withheld"]``."""
+    return {
+        "query": query,
+        "severity": tier,
+        "printed": printed,
+        "withheld": withheld,
+        "total": total,
+    }
+
+
+def build_payload(
+    summary: ReportSummary,
+    *,
+    caps: Mapping[str, int],
+    client: str,
+    meta: Mapping[str, str] | None = None,
+) -> str:
     """Build the bounded client-PDF payload as a JSON string.
 
     ``summary`` should be built through :meth:`ReportSummary.from_counts` —
@@ -136,14 +174,18 @@ def build_payload(summary: ReportSummary, *, caps: Mapping[str, int], client: st
     "info") to the maximum number of findings printed per ``(query,
     severity)`` block; a tier absent from ``caps`` prints none of that
     tier's findings (all withheld). ``client`` is the client name shown on
-    the document.
+    the document, always required and always emitted as-is. ``meta`` is the
+    optional document-metadata bag (classification, document status,
+    assessor, ...) — see the module docstring for the rule that an absent
+    key stays absent, never defaulted.
 
-    Returns a JSON string shaped ``{"client", "ledger", "findings",
-    "withheld", "evidence_file"}`` — see the module docstring for what each
-    key promises.
+    Returns a JSON string shaped ``{"client", "doc", "ledger", "findings",
+    "blocks", "withheld", "evidence_file"}`` — see the module docstring for
+    what each key promises.
     """
     tiers: dict[str, dict[str, int]] = {tier: _empty_tier_ledger() for tier in SEVERITY_ORDER}
     printed_findings: list[dict[str, str]] = []
+    all_blocks: list[dict[str, Any]] = []
     withheld_blocks: list[dict[str, Any]] = []
 
     ordered = sorted(summary.findings, key=lambda f: (_RANK[severity_tier(f.severity)], f.query))
@@ -158,16 +200,10 @@ def build_payload(summary: ReportSummary, *, caps: Mapping[str, int], client: st
         counts["printed"] += len(keep)
         counts["withheld"] += len(drop)
         counts["total"] += len(block)
+        entry = _block_entry(query, tier, len(keep), len(drop), len(block))
+        all_blocks.append(entry)
         if drop:
-            withheld_blocks.append(
-                {
-                    "query": query,
-                    "severity": tier,
-                    "printed": len(keep),
-                    "withheld": len(drop),
-                    "total": len(block),
-                }
-            )
+            withheld_blocks.append(entry)
 
     ledger: dict[str, Any] = {
         "printed": sum(t["printed"] for t in tiers.values()),
@@ -176,10 +212,16 @@ def build_payload(summary: ReportSummary, *, caps: Mapping[str, int], client: st
         **tiers,
     }
 
+    doc: dict[str, str] = {}
+    if meta is not None:
+        doc = {k: _cap_field(v) for k, v in meta.items()}
+
     payload: dict[str, Any] = {
         "client": client,
+        "doc": doc,
         "ledger": ledger,
         "findings": printed_findings,
+        "blocks": all_blocks,
         "withheld": withheld_blocks,
         "evidence_file": _EVIDENCE_FILE,
     }
