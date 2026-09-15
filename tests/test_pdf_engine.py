@@ -57,16 +57,23 @@ def test_a_failed_compile_raises_typsterror_by_name() -> None:
         engine.compile_pdf("{ this is not the payload shape }")
 
 
-def test_no_dynamic_string_building_reaches_typst_compile() -> None:
-    """Structural half of the security contract: the source argument passed
-    to ``typst.compile`` must never be produced by an f-string, ``%``
-    formatting, ``.format()``, or ``+`` concatenation. Those are exactly the
-    patterns that would let report data leak into the compiler's source
-    rather than travelling through ``sys_inputs``.
+def test_the_compilers_source_argument_is_exactly_template_bytes() -> None:
+    """Structural half of the security contract, as a whitelist rather than a
+    blacklist.
+
+    The real invariant is not "no f-strings" or "no ``+`` concatenation" —
+    enumerating forbidden constructs is a losing game (an earlier version of
+    this test enumerated four patterns and missed ``.join()``; the space of
+    ways to dynamically build a string is unbounded: ``str.replace``,
+    ``functools.reduce``, a helper function that concatenates and returns,
+    and so on). The actual rule is narrower and total: the source argument
+    passed to ``typst.compile`` must be *exactly* the no-argument call
+    ``template_bytes()`` — nothing else, ever. Anything else, by
+    construction, is data reaching the compiler's source some other way.
 
     This is an AST sweep of ``compile_pdf`` itself, not a string search: it
-    walks the call to ``typst.compile`` and inspects how its first
-    (positional) argument was constructed.
+    walks the call to ``typst.compile`` and inspects the literal shape of
+    its first (positional) argument.
     """
     source = inspect.getsource(engine.compile_pdf)
     tree = ast.parse(source)
@@ -85,15 +92,15 @@ def test_no_dynamic_string_building_reaches_typst_compile() -> None:
     assert call.args, "typst.compile must receive its source positionally"
     source_arg = call.args[0]
 
-    forbidden = (ast.JoinedStr, ast.BinOp)  # f-string, or +/% concatenation
-    assert not isinstance(source_arg, forbidden), (
-        f"typst.compile's source argument must not be built dynamically, "
-        f"got {type(source_arg).__name__}"
+    assert isinstance(source_arg, ast.Call), (
+        f"typst.compile's source argument must be a bare call to "
+        f"template_bytes(), got {type(source_arg).__name__}"
     )
-
-    for node in ast.walk(source_arg):
-        assert not (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "format"
-        ), "typst.compile's source argument must not be built via .format()"
+    assert isinstance(source_arg.func, ast.Name) and source_arg.func.id == "template_bytes", (
+        "typst.compile's source argument must be exactly template_bytes(), "
+        "not a call to anything else"
+    )
+    assert not source_arg.args and not source_arg.keywords, (
+        "template_bytes() must be called with no arguments — any argument "
+        "here would be a channel for dynamic content"
+    )
