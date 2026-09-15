@@ -507,10 +507,21 @@ def test_the_scope_block_reuses_the_one_shared_state_wording() -> None:
         _analysed(()), meta=_meta(domain_filter="ghost.corp", domain_filter_state=SCOPE_STUB_ONLY)
     )
     scope = json.loads(build_payload(summary, caps=CAPS, client="Acme"))["scope"]
-    assert scope == {
-        "state": SCOPE_STUB_ONLY,
-        "state_word": scope_prose(SCOPE_STUB_ONLY, "ghost.corp")[0],
-        "domain": "ghost.corp",
+    assert scope["state"] == SCOPE_STUB_ONLY
+    assert scope["state_word"] == scope_prose(SCOPE_STUB_ONLY, "ghost.corp")[0]
+    assert scope["domain"] == "ghost.corp"
+    # Task 11 added the population counts and the boxed note to this block; it
+    # added no second vocabulary for the state word. Every key is named, so a
+    # future field cannot arrive here unnoticed.
+    assert set(scope) == {
+        "state",
+        "state_word",
+        "domain",
+        "in_scope",
+        "population_recorded",
+        "users",
+        "computers",
+        "note",
     }
 
 
@@ -540,15 +551,29 @@ def test_the_coverage_panel_splits_the_checks_three_ways(analysed: ReportSummary
         analysed, meta=_meta(queries_attempted=17, queries_succeeded=14, queries_failed=3)
     )
     coverage = json.loads(build_payload(summary, caps=CAPS, client="Acme"))["coverage"]
-    # The fixture's three queries all recorded findings.
-    assert coverage == {
-        "attempted": 17,
-        "succeeded": 14,
-        "failed": 3,
-        "found": 3,
-        "clean": 11,
-    }
+    # The fixture's three queries all recorded findings. Task 11 added the
+    # third column's own breakdown; the three columns themselves are
+    # unchanged, which is what this asserts by naming every key.
+    assert coverage["attempted"] == 17
+    assert coverage["succeeded"] == 14
+    assert coverage["failed"] == 3
+    assert coverage["found"] == 3
+    assert coverage["clean"] == 11
     assert coverage["found"] + coverage["clean"] == coverage["succeeded"]
+    assert set(coverage) == {
+        "attempted",
+        "succeeded",
+        "failed",
+        "found",
+        "clean",
+        "registered",
+        "not_run",
+        "out_of_catalogue",
+        "not_checked",
+        "restricted",
+        "deep",
+        "plugins",
+    }
 
 
 def test_the_clean_column_is_floored_rather_than_going_negative(
@@ -650,3 +675,372 @@ def test_the_requested_caps_are_normalised_over_every_tier(analysed: ReportSumma
         build_payload(analysed, caps={"critical": 1}, client="Acme", requested_caps={"critical": 5})
     )
     assert data["caps_requested"] == {"critical": 5, "high": 0, "medium": 0, "low": 0, "info": 0}
+
+
+# ---------------------------------------------------------------------------
+# Task 11 / spec §5.7(e): the NOT CHECKED column is structurally incapable of
+# reading zero.
+#
+# Measured on the live instance before this: the panel rendered
+# ``7 / 23 / 0`` over a complete, unfiltered, 30-check run. A zero there is
+# the page presenting itself as having looked at everything, which is the
+# claim §5.7 exists to make impossible.
+# ---------------------------------------------------------------------------
+
+
+def _registered() -> tuple[str, ...]:
+    from queries._registry import all_queries
+
+    return tuple(all_queries())
+
+
+def _coverage_of(summary: ReportSummary) -> dict:
+    return json.loads(build_payload(summary, caps=CAPS, client="Acme"))["coverage"]
+
+
+def _perfect_run(summary: ReportSummary) -> ReportSummary:
+    """Every registered check reached, every one delivered, nothing capped."""
+    names = _registered()
+    return dataclasses.replace(
+        summary,
+        meta=_meta(
+            attempted=names,
+            queries_attempted=len(names),
+            queries_succeeded=len(names),
+            queries_failed=0,
+        ),
+    )
+
+
+def test_the_not_checked_column_cannot_read_zero_even_on_a_perfect_run(
+    analysed: ReportSummary,
+) -> None:
+    """The most coverage-favourable input there is: every registered check
+    ran, every one succeeded, no cap bit. The column still may not be zero,
+    because "out of catalogue" is always populated."""
+    coverage = _coverage_of(_perfect_run(analysed))
+    assert coverage["not_run"] == 0
+    assert coverage["failed"] == 0
+    assert coverage["out_of_catalogue"] > 0
+    assert coverage["not_checked"] == coverage["out_of_catalogue"]
+    assert coverage["not_checked"] > 0
+
+
+def test_the_third_column_refuses_to_build_a_payload_it_could_read_zero_from(
+    analysed: ReportSummary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Asserted in the EMITTER, not as a convention (§5.7). Empty the authored
+    list and the payload refuses to exist rather than shipping a document
+    whose third column can read zero."""
+    from utils.reporters.pdf import payload as payload_module
+
+    monkeypatch.setattr(payload_module, "OUT_OF_CATALOGUE", ())
+    with pytest.raises(ValueError, match="out of catalogue"):
+        build_payload(_perfect_run(analysed), caps=CAPS, client="Acme")
+
+
+def test_not_checked_is_the_sum_of_its_three_check_level_reasons(
+    analysed: ReportSummary,
+) -> None:
+    """Not run, failed and out of catalogue are all counts of THINGS NOT
+    LOOKED AT. A row cap and the appendix bound are a different statement —
+    the record is partial, not absent — and are carried separately so the
+    column never sums two units."""
+    names = _registered()
+    summary = dataclasses.replace(
+        analysed,
+        meta=_meta(
+            attempted=names[:6],
+            queries_attempted=6,
+            queries_succeeded=4,
+            queries_failed=2,
+            complete=False,
+        ),
+    )
+    coverage = _coverage_of(summary)
+    # The record is the NAMES the run reached, union the names its per-query
+    # rows carry — the fixture's own three queries left rows behind.
+    reached = set(names[:6]) | {row.query for row in summary.queries}
+    assert coverage["not_run"] == len(set(names) - reached)
+    assert coverage["failed"] == 2
+    assert (
+        coverage["not_checked"]
+        == coverage["not_run"] + coverage["failed"] + coverage["out_of_catalogue"]
+    )
+
+
+def test_a_registered_check_the_run_never_reached_is_counted_as_not_run(
+    analysed: ReportSummary,
+) -> None:
+    """``RunMeta.attempted`` names every query identity the run reached. A
+    registered check absent from it did not run — which is what ``--only``,
+    ``--skip`` and the tool's own deeper mode produce, and what a bare
+    ``queries_attempted`` count could never say."""
+    names = _registered()
+    summary = dataclasses.replace(
+        analysed,
+        meta=_meta(attempted=names[:5], queries_attempted=5, queries_succeeded=5),
+    )
+    reached = set(names[:5]) | {row.query for row in summary.queries}
+    assert _coverage_of(summary)["not_run"] == len(set(names) - reached)
+    assert _coverage_of(summary)["not_run"] > 0
+
+
+def test_the_check_record_is_the_names_the_run_kept_not_the_count_it_claimed(
+    analysed: ReportSummary,
+) -> None:
+    """A metadata record that claims a count and names nothing has not said
+    which checks ran, and the page may not read the claim as if it had. The
+    fixture's own three queries have rows, so they are the only checks with a
+    record at all."""
+    summary = dataclasses.replace(
+        analysed, meta=_meta(queries_attempted=17, queries_succeeded=17, attempted=())
+    )
+    recorded = {row.query for row in summary.queries} & set(_registered())
+    assert _coverage_of(summary)["not_run"] == len(_registered()) - len(recorded)
+
+
+def test_the_checks_the_run_has_no_record_of_are_all_of_them(
+    analysed: ReportSummary,
+) -> None:
+    """No execution record at all: every registered check is unaccounted for
+    except the ones that left a row behind."""
+    assert analysed.meta is None
+    recorded = {row.query for row in analysed.queries} & set(_registered())
+    assert _coverage_of(analysed)["not_run"] == len(_registered()) - len(recorded)
+
+
+def test_the_out_of_catalogue_list_travels_as_authored_copy(analysed: ReportSummary) -> None:
+    """A static authored tuple, never computed from the registry: the
+    registry knows what the tool checks and cannot know what it does not."""
+    from utils.reporters.pdf.payload import OUT_OF_CATALOGUE
+
+    data = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    assert data["out_of_catalogue"] == list(OUT_OF_CATALOGUE)
+    assert data["coverage"]["out_of_catalogue"] == len(OUT_OF_CATALOGUE)
+
+
+# ---------------------------------------------------------------------------
+# Task 11 deliverable 3: the incompleteness indicator.
+#
+# Task 9's ladder decides the HEADLINE. This is the persistent marker on the
+# pages that carry the numbers a cap, a timeout or a failed query affects.
+# A row cap and the appendix bound say the record is PARTIAL — a different
+# statement from "not looked at", in a different unit — so they are carried
+# here and never summed into the coverage panel's third column.
+# ---------------------------------------------------------------------------
+
+
+def _incomplete_of(summary: ReportSummary, caps: dict[str, int] | None = None) -> dict:
+    return json.loads(build_payload(summary, caps=caps or CAPS, client="Acme"))["incomplete"]
+
+
+def test_a_complete_run_carries_no_incompleteness_marker(analysed: ReportSummary) -> None:
+    """The other side of the fork. A marker that appears on a run where
+    nothing went wrong is as misleading as one missing from a run where
+    something did — every reader learns to ignore it."""
+    names = _registered()
+    summary = dataclasses.replace(
+        analysed,
+        meta=_meta(attempted=names, queries_attempted=len(names), queries_succeeded=len(names)),
+    )
+    incomplete = _incomplete_of(summary, dict.fromkeys(("critical", "high", "info"), 1000))
+    assert incomplete["any"] is False
+    assert incomplete["failed"] == 0
+    assert incomplete["capped"] is False
+    assert incomplete["bounded"] == 0
+
+
+@pytest.mark.parametrize(
+    ("overrides", "key"),
+    [
+        ({"queries_failed": 2, "queries_succeeded": 15, "complete": False}, "failed"),
+        ({"truncated": True}, "capped"),
+        ({"complete": False}, "incomplete"),
+    ],
+)
+def test_the_incompleteness_marker_fires_on_each_of_its_triggers(
+    analysed: ReportSummary, overrides: dict, key: str
+) -> None:
+    """A row cap, a failed check and a run the tool could not complete are
+    three independent bits, and a check that reuses one example cannot find
+    the trigger the example omits."""
+    del key
+    summary = dataclasses.replace(analysed, meta=_meta(**overrides))
+    assert _incomplete_of(summary)["any"] is True
+
+
+def test_the_bound_this_document_applies_is_stated_as_its_own_number(
+    analysed: ReportSummary,
+) -> None:
+    """The appendix bound is not a coverage failure — the checks ran and
+    recorded everything. It is the DOCUMENT that is a sample, and the reader
+    of the counts panel has to be told so on the page carrying the counts."""
+    incomplete = _incomplete_of(analysed)
+    data = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    assert incomplete["bounded"] == data["ledger"]["withheld"] == 5
+    assert incomplete["bounded_checks"] == len(data["withheld"]) == 1
+    # And it is NOT folded into the column that counts what was not looked at.
+    assert data["coverage"]["not_checked"] == (
+        data["coverage"]["not_run"]
+        + data["coverage"]["failed"]
+        + data["coverage"]["out_of_catalogue"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Task 11 deliverable 2 / spec §5.7(f): the scope row.
+#
+# ONE row for the run's own scope, per the controller ruling: no per-domain
+# user/computer count exists on ``RunMeta`` and adding one needs a new Cypher
+# query. What the row must carry is the state word in full and the collected
+# user and computer counts, and an unrecorded count must never render as 0 —
+# a zero in a scope table is the false-clean statement this page exists to
+# prevent.
+# ---------------------------------------------------------------------------
+
+
+def _scope_of(summary: ReportSummary) -> dict:
+    return json.loads(build_payload(summary, caps=CAPS, client="Acme"))["scope"]
+
+
+def test_the_scope_row_carries_the_collected_user_and_computer_counts() -> None:
+    """``RunMeta.population`` is the Statistics table's counts, keyed by
+    ``queries.stats._STAT_SPECS``. ``users_all`` and ``computers_all`` are the
+    population every finding count on the page is a fraction of."""
+    summary = dataclasses.replace(
+        _analysed(()),
+        meta=_meta(
+            domain_filter="corp.local",
+            domain_filter_state=SCOPE_MATCHED,
+            population={"users_all": 99, "computers_all": 34, "users_enabled": 74},
+        ),
+    )
+    scope = _scope_of(summary)
+    assert scope["population_recorded"] is True
+    assert scope["users"] == 99
+    assert scope["computers"] == 34
+
+
+def test_an_unrecorded_population_is_never_rendered_as_zero() -> None:
+    """``RunMeta.population`` is empty when the statistics check did not run
+    (``--skip stats``, an aborted sweep, a library caller) and the field's own
+    docstring says empty is the honest answer there, not zeroes. A zero here
+    reads as "this domain holds nothing", which is exactly the sentence a
+    mistyped scope must not be able to produce by accident."""
+    summary = dataclasses.replace(
+        _analysed(()), meta=_meta(domain_filter="corp.local", domain_filter_state=SCOPE_MATCHED)
+    )
+    scope = _scope_of(summary)
+    assert scope["population_recorded"] is False
+    assert scope["note"] == ""
+
+
+@pytest.mark.parametrize(
+    ("state", "population", "note"),
+    [
+        (SCOPE_UNKNOWN, {"users_all": 0, "computers_all": 0}, "absent"),
+        (SCOPE_STUB_ONLY, {"users_all": 0, "computers_all": 0}, "absent"),
+        (SCOPE_UNCOLLECTED, {"users_all": 0, "computers_all": 0}, "absent"),
+        (SCOPE_UNVERIFIED, {"users_all": 99, "computers_all": 34}, "unconfirmed"),
+        (SCOPE_UNVERIFIED, {}, "unrecorded"),
+        (SCOPE_UNKNOWN, {}, "unrecorded"),
+        (SCOPE_MATCHED, {"users_all": 0, "computers_all": 0}, ""),
+        (SCOPE_UNFILTERED, {}, ""),
+    ],
+)
+def test_the_scope_note_is_keyed_on_what_the_counts_actually_say(
+    state: str, population: dict, note: str
+) -> None:
+    """The boxed line beneath the scope row. It is selected in Python and
+    written in the template, like every other sentence on this page.
+
+    Three not-in-scope branches, because one sentence cannot be true of all
+    three: a recorded zero is an absence of data, an unrecorded count is an
+    absence of measurement, and a non-zero count under an unconfirmed scope is
+    neither — it is a real number about an unknown slice. Spec §5.7's verbatim
+    "a count of zero ..." line belongs to the first and only the first: printed
+    over the third it is a caption for a number that is not on the page.
+    """
+    summary = dataclasses.replace(
+        _analysed(()),
+        meta=_meta(domain_filter="corp.local", domain_filter_state=state, population=population),
+    )
+    assert _scope_of(summary)["note"] == note
+
+
+# ---------------------------------------------------------------------------
+# Task 11 deliverable 5 / spec §5.6 Appendix B: every registered detection,
+# one row. In scope by the controller's ruling only because it needs no new
+# query: ``RunMeta.attempted`` names every identity the run reached and
+# ``summary.queries`` carries a row per attempted query, zero-finding rows
+# included since schema v4.
+# ---------------------------------------------------------------------------
+
+
+def _checks_of(summary: ReportSummary) -> list[dict]:
+    return json.loads(build_payload(summary, caps=CAPS, client="Acme"))["checks"]
+
+
+def test_appendix_b_has_a_row_for_every_registered_detection(analysed: ReportSummary) -> None:
+    """Never bounded (§5.6), and never a list of only the checks that found
+    something — a table that omits the quiet checks cannot answer "did you
+    look at this?", which is the only question it exists for."""
+    rows = _checks_of(analysed)
+    assert [row["name"] for row in rows] == list(_registered())
+    assert all(row["title"] for row in rows)
+
+
+def test_a_check_that_ran_and_recorded_nothing_is_clean_not_missing() -> None:
+    """The distinction the whole document turns on. ``from_counts`` keeps a
+    zero-count row for an attempted check, and that row is the difference
+    between "looked, found nothing" and "never looked"."""
+    findings = (Finding(query="dcsync", severity="critical", title="T", source="S@CORP"),)
+    summary = ReportSummary.from_counts(
+        [("dcsync", "critical", 1), ("laps", "high", 0)],
+        findings,
+        meta=_meta(attempted=("dcsync", "laps"), queries_attempted=2, queries_succeeded=2),
+        include_empty=True,
+    )
+    states = {row["name"]: row["state"] for row in _checks_of(summary)}
+    assert states["dcsync"] == "found"
+    assert states["laps"] == "clean"
+    assert states["rbcd"] == "not_run"
+
+
+def test_a_check_that_did_not_deliver_carries_its_kind_and_never_its_message() -> None:
+    """``QueryError.kind`` is a closed vocabulary. ``QueryError.message`` is
+    not: it quotes flags and can carry a host or a path, all of which §5.7
+    bans from this document outright."""
+    from utils.findings import QueryError
+
+    summary = dataclasses.replace(
+        _analysed(()),
+        meta=_meta(attempted=("rbcd",), queries_attempted=1, queries_failed=1, complete=False),
+        errors=(
+            QueryError(
+                query="rbcd",
+                kind="statement",
+                message="--row-cap 5 rejected by bolt://dc01.corp.local:7687",
+            ),
+        ),
+    )
+    raw = build_payload(summary, caps=CAPS, client="Acme")
+    assert "bolt://" not in raw and "--row-cap" not in raw
+    (row,) = [r for r in json.loads(raw)["checks"] if r["name"] == "rbcd"]
+    assert row["state"] == "failed"
+    assert row["kind"] == "statement"
+
+
+def test_the_appendix_b_states_and_the_coverage_panel_are_one_derivation() -> None:
+    """Two records of one fact on facing pages can contradict each other. The
+    panel counts the very rows Appendix B prints, so they cannot."""
+    names = _registered()
+    summary = dataclasses.replace(
+        _analysed(()),
+        meta=_meta(attempted=names[:9], queries_attempted=9, queries_succeeded=9),
+    )
+    data = json.loads(build_payload(summary, caps=CAPS, client="Acme"))
+    rows = data["checks"]
+    assert data["coverage"]["registered"] == len(rows) == len(names)
+    assert data["coverage"]["not_run"] == sum(1 for r in rows if r["state"] == "not_run")

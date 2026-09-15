@@ -242,10 +242,9 @@ def test_the_capped_failure_is_rendered_by_every_reporter(tmp_path):
 
     ``report.pdf`` is excluded from the loop below (it writes binary, not
     text ``read_text`` can decode) but NOT silently: see
-    ``test_the_capped_failure_reaches_no_pdf_reporter_today`` right below,
-    which pins the true current state — the client PDF carries no row-cap
-    disclosure at all — as an explicit, enforced-known gap rather than a
-    bare skip. Fix round 1 left this exclusion as a comment-only ``continue``
+    ``test_the_capped_failure_now_reaches_the_pdf_as_a_kind_and_never_as_a_message``
+    right below, which asserts the same fact against the JSON payload the PDF
+    compiler renders, rather than a bare skip. Fix round 1 left this exclusion as a comment-only ``continue``
     with no assertion backing it; review flagged that as unenforced. See
     that test's docstring for why, and for the open design question this
     doesn't settle.
@@ -268,27 +267,35 @@ def test_the_capped_failure_is_rendered_by_every_reporter(tmp_path):
     assert doc["runs"][0]["invocations"][0]["executionSuccessful"] is False
 
 
-def test_the_capped_failure_reaches_no_pdf_reporter_today():
-    """Turns the gap ``test_the_capped_failure_is_rendered_by_every_reporter``
-    excludes ``pdf`` for into an ENFORCED-known negative, not a
-    comment-known one. ``utils.reporters.pdf.payload.build_payload`` reads only
-    ``ReportSummary.findings`` — never ``.errors``/``.meta``/``.complete`` —
-    by design (it is a bounded client deliverable, not a raw dump of run
-    diagnostics), so today's true state is that a row-cap notice cannot
-    reach the client PDF in any form: not the word "row-cap", not
-    ``ROW_CAP_FAILURE_KIND``, nowhere in the payload the compiler renders.
+def test_the_capped_failure_now_reaches_the_pdf_as_a_kind_and_never_as_a_message():
+    """SUPERSEDES ``test_the_capped_failure_reaches_no_pdf_reporter_today``.
 
-    This assertion is the enforcement: a change to ``build_payload`` that
-    starts threading ``.errors``/``.complete`` through — closing the gap —
-    fails THIS test the moment it does, rather than leaving the exclusion
-    above to silently keep passing. Whether the client PDF *should* surface
-    run-incompleteness is a real, open design question for whoever owns
-    that payload next; this test only pins what is true today, not what
-    ought to be true.
+    That test pinned "the client PDF carries no row-cap disclosure at all" as
+    an enforced-known gap, and said in its own docstring that whether the PDF
+    *should* surface run-incompleteness was "a real, open design question for
+    whoever owns that payload next". Task 11 of the p1-client-pdf plan is that
+    decision: spec §5.7 requires a run that hit a row cap, a timeout or a
+    failed query to say so where a reader cannot miss it, so the gap is now
+    deliberately closed and the assertion is inverted rather than deleted.
+
+    What crosses is the error KIND — a closed vocabulary
+    (``capped``/``network``/``auth``/``statement``/...) Appendix B prints
+    beside the check that did not deliver. What still may not cross is the
+    error MESSAGE: it quotes ``--row-cap 5``, and §5.7 bans a command line
+    from this document without exception. Both halves are asserted, because
+    the first without the second would pass on a payload that leaked the
+    whole diagnostic string.
     """
-    payload = build_payload(_capped_report(), caps=DEFAULT_CAPS, client="Acme")
+    report = _capped_report()
+    payload = build_payload(report, caps=DEFAULT_CAPS, client="Acme")
+    data = json.loads(payload)
     assert "row-cap" not in payload
-    assert ROW_CAP_FAILURE_KIND not in payload
+    assert "--row-cap" not in payload
+    (capped,) = [row for row in data["checks"] if row["name"] == "acl_analysis"]
+    assert capped["kind"] == ROW_CAP_FAILURE_KIND
+    assert capped["state"] == "failed"
+    assert data["incomplete"]["any"] is True
+    assert data["incomplete"]["failed"] == 1
 
 
 # ---------------------------------------------------------------------------
