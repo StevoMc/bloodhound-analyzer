@@ -551,15 +551,24 @@ def test_the_coverage_panel_splits_the_checks_three_ways(analysed: ReportSummary
         analysed, meta=_meta(queries_attempted=17, queries_succeeded=14, queries_failed=3)
     )
     coverage = json.loads(build_payload(summary, caps=CAPS, client="Acme"))["coverage"]
-    # The fixture's three queries all recorded findings. Task 11 added the
-    # third column's own breakdown; the three columns themselves are
-    # unchanged, which is what this asserts by naming every key.
+    # The fixture's three queries all recorded findings, and they are the only
+    # checks it names — ``_meta`` records no ``attempted`` list and no errors.
     assert coverage["attempted"] == 17
     assert coverage["succeeded"] == 14
-    assert coverage["failed"] == 3
     assert coverage["found"] == 3
-    assert coverage["clean"] == 11
-    assert coverage["found"] + coverage["clean"] == coverage["succeeded"]
+    # Fix round 1 (m1): every column is now counted off the per-check states,
+    # over the checks this tool SHIPS, so the four partition the catalogue.
+    # ``failed`` reads 0 here and not the metadata's 3, because a count of
+    # failures names no check: ``errors`` is empty, so no registered check is
+    # known to have failed and Appendix B can name none of them. The RUN-level
+    # 3 is still stated, in ``incomplete["failed"]``, which is a claim about
+    # the run rather than about the catalogue.
+    assert coverage["failed"] == 0
+    assert json.loads(build_payload(summary, caps=CAPS, client="Acme"))["incomplete"]["failed"] == 3
+    assert (
+        coverage["clean"] + coverage["found"] + coverage["failed"] + coverage["not_run"]
+        == coverage["registered"]
+    ), "the four buckets partition the catalogue"
     assert set(coverage) == {
         "attempted",
         "succeeded",
@@ -568,6 +577,7 @@ def test_the_coverage_panel_splits_the_checks_three_ways(analysed: ReportSummary
         "clean",
         "registered",
         "not_run",
+        "not_run_deep",
         "out_of_catalogue",
         "not_checked",
         "restricted",
@@ -746,7 +756,12 @@ def test_not_checked_is_the_sum_of_its_three_check_level_reasons(
     LOOKED AT. A row cap and the appendix bound are a different statement —
     the record is partial, not absent — and are carried separately so the
     column never sums two units."""
+    from utils.findings import QueryError
+
     names = _registered()
+    # Errors, not a bare count: a failure the run did not NAME is a failure
+    # Appendix B cannot name either, and the by-reason line says it does.
+    broken = (names[0], names[1])
     summary = dataclasses.replace(
         analysed,
         meta=_meta(
@@ -756,6 +771,7 @@ def test_not_checked_is_the_sum_of_its_three_check_level_reasons(
             queries_failed=2,
             complete=False,
         ),
+        errors=tuple(QueryError(query=q, kind="statement", message="x") for q in broken),
     )
     coverage = _coverage_of(summary)
     # The record is the NAMES the run reached, union the names its per-query
@@ -1044,3 +1060,83 @@ def test_the_appendix_b_states_and_the_coverage_panel_are_one_derivation() -> No
     rows = data["checks"]
     assert data["coverage"]["registered"] == len(rows) == len(names)
     assert data["coverage"]["not_run"] == sum(1 for r in rows if r["state"] == "not_run")
+
+
+# ---------------------------------------------------------------------------
+# Fix round 1. C1: an out-of-catalogue entry that denies a check the tool
+# ships understates coverage in a client deliverable, which is as much a
+# misstatement as overstating it. The list was re-audited entry by entry
+# against the query registry; the audit table is in the task report.
+# ---------------------------------------------------------------------------
+
+#: The registry as the out-of-catalogue list was audited against it.
+#:
+#: This is the guard that makes the audit hold. Entry 15 ("whether privileged
+#: accounts are used from ordinary desktops") denied ``tier_zero_sessions`` —
+#: a non-heavy shipped check that recorded 25 findings on the live instance —
+#: and both statements printed on page 9 of the same document. Nothing in the
+#: emitter can notice that: it is a claim about meaning, not about structure.
+#:
+#: What CAN be enforced is that the list is never left behind by the registry.
+#: A new detection, a rename, or a removal makes this set differ, and the
+#: failure says what to do about it. That is the whole regression path for C1:
+#: the list was true when written and became false when the tool grew.
+_AUDITED_AGAINST = frozenset(
+    {
+        "acl_analysis",
+        "adcs_control",
+        "adcs_escalation",
+        "adcs_golden_cert",
+        "asrep_roast",
+        "constrained_delegation",
+        "dcsync",
+        "dnsadmins_members",
+        "domain_admins",
+        "dump_smsa_password",
+        "gpo_control",
+        "guest_account",
+        "krbtgt_password",
+        "laps",
+        "missing_laps",
+        "ou_control",
+        "privilege_escalation",
+        "protected_users",
+        "rbcd",
+        "read_gmsa_password",
+        "sid_history",
+        "spn_privileges",
+        "stale_accounts",
+        "stats",
+        "sync_laps_password",
+        "tier_zero_reach",
+        "tier_zero_sessions",
+        "unconstrained_delegation",
+        "unsupported_os",
+        "weak_password_policy",
+    }
+)
+
+
+def test_a_change_to_the_detection_set_forces_the_catalogue_to_be_re_audited() -> None:
+    """``OUT_OF_CATALOGUE`` claims this tool has NO CHECK for each entry. Every
+    detection added, renamed or removed can falsify one of those claims, and
+    nothing else in the suite can see it — the emitter checks that the list is
+    non-empty, never that it is true.
+
+    So: when this fails, re-read all of ``OUT_OF_CATALOGUE`` against the
+    registry, fix or hedge any entry the change contradicts, and update this
+    set. Do not update this set alone."""
+    assert frozenset(_registered()) == _AUDITED_AGAINST
+
+
+def test_no_catalogue_entry_claims_the_absence_of_a_check_by_its_registry_name() -> None:
+    """The cheapest half of the audit, and the only half a machine can do.
+
+    An entry that spells a shipped check's own registry name is denying that
+    check outright. It would not have caught C1 — "privileged accounts used
+    from ordinary desktops" never says ``tier_zero_sessions`` — so this is a
+    floor, not the audit."""
+    from utils.reporters.pdf.payload import OUT_OF_CATALOGUE
+
+    blob = " ".join(OUT_OF_CATALOGUE).lower()
+    assert [name for name in _registered() if name in blob] == []

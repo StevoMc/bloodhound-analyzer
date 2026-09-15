@@ -180,29 +180,40 @@ OUT_OF_CATALOGUE: tuple[str, ...] = (
     "Whether the weaknesses listed in this report can be reached from where "
     "an attacker would actually stand: network segmentation, host firewalls "
     "and remote-access paths.",
-    "Patch level of the domain controllers and of the member servers the directory depends on.",
-    "Kerberos policy beyond the accounts named in this report: ticket "
-    "lifetimes, permitted encryption types and pre-authentication settings.",
+    "Which security updates are installed on the domain controllers and the "
+    "member servers the directory depends on. This assessment reads the "
+    "operating system a computer reports, never its update state.",
+    "Kerberos policy as the domain sets it: ticket lifetimes and the "
+    "encryption types the domain permits.",
+    "The domain's own password policy: minimum length, complexity, history "
+    "and account lockout. This assessment reads per-account settings such as "
+    "password-never-expires, never the policy those accounts sit under.",
     "The wider certificate infrastructure: template issuance requirements "
     "other than the escalation patterns checked here, and the trust chain "
     "the certificates hang from.",
     "Trust relationships between domains and forests, including identifier "
     "filtering and selective authentication.",
-    "DNS zone permissions, dynamic-update settings and stale records.",
+    "DNS zone permissions, dynamic-update settings and stale records. This "
+    "assessment reads who administers DNS, never what the zones themselves "
+    "allow.",
     "What each Group Policy object actually configures on the machines it "
     "applies to. This assessment reads who can change policy, not what the "
     "policy does.",
-    "Local administrator group membership on servers and workstations, other "
-    "than the local-password facts named in this report.",
+    "A full inventory of who holds local administrator rights on each server "
+    "and workstation. Those rights are read only where they form part of a "
+    "path this report already describes.",
     "Security event logging: whether it is switched on, how long it is kept, "
     "and whether anyone reads it.",
     "Backup and recovery of the directory, including whether a recent "
     "restorable copy exists and has ever been tested.",
-    "Replication health between domain controllers.",
+    "Whether replication between the domain controllers is actually working. "
+    "This assessment reads who holds replication rights, never whether the "
+    "replication itself is up to date.",
     "Physical and virtual-host access to the domain controllers.",
-    "Administrative practice: whether privileged accounts are used from "
-    "ordinary desktops, and whether separate administrative workstations "
-    "exist.",
+    "Administrative practice: whether separate administrative workstations "
+    "exist, and whether any rule stops privileged accounts signing in "
+    "elsewhere. This assessment reports privileged sessions it observed on "
+    "ordinary computers; it cannot tell you what the rules were meant to be.",
     "Multi-factor authentication on privileged accounts and on remote access.",
     "Cloud identity and directory synchronisation, and anything that lives "
     "outside the on-premises directory.",
@@ -213,7 +224,10 @@ OUT_OF_CATALOGUE: tuple[str, ...] = (
     "Mail, web and remote-access gateways, and every route into the estate "
     "that does not begin in the directory.",
     "Whether any weakness in this report has already been used against this organisation.",
-    "How accounts are created, reviewed and removed when people join, move and leave.",
+    "How accounts are created, reviewed and removed when people join, move "
+    "and leave. Dormant privileged accounts, service accounts and computers "
+    "are reported; ordinary dormant user accounts are not, and neither is the "
+    "process that should have closed any of them.",
     "Anything the collector did not gather: objects, attributes and "
     "relationships absent from the collected data set are absent here too.",
 )
@@ -401,7 +415,7 @@ def _verdict(summary: ReportSummary) -> dict[str, Any]:
     }
 
 
-def _scope_view(summary: ReportSummary) -> dict[str, Any]:
+def _scope_view(summary: ReportSummary, ledger_total: int) -> dict[str, Any]:
     """What ``--domain`` selected, as the scope probe measured it.
 
     ``state_word`` comes from :func:`utils.findings.scope_prose`, the single
@@ -434,17 +448,30 @@ def _scope_view(summary: ReportSummary) -> dict[str, Any]:
     to prevent.
 
     ``note`` selects the boxed line beneath the row (prose in the template).
-    Three not-in-scope arms, because no single sentence is true of all three:
+    FOUR not-in-scope arms, because no single sentence is true of all four:
 
-    * ``absent`` — the counts were recorded and are zero. Spec §5.7's verbatim
-      line ("a count of zero ... is an absence of data") belongs here and
-      ONLY here: it is a caption for a zero, and printing it where the page
-      shows no zero is a caption for a number that is not there.
+    * ``absent`` — the counts were recorded, are zero, **and the finding ledger
+      is empty**. Spec §5.7's verbatim line ("a count of zero ... is an absence
+      of data") belongs here and ONLY here: it is a caption for a zero, and
+      printing it where the page shows no zero captions a number that is not
+      there.
+    * ``absent_with_findings`` — the counts are zero and the ledger is NOT.
+      Measured: ``SCOPE_STUB_ONLY`` with ``users_all``/``computers_all`` at 0
+      and 15 criticals renders the verbatim line directly above a non-empty
+      counts panel, which breaks Task 9's ``_ABSOLUTE_NEGATIVES`` invariant —
+      a page that tells a client to disregard findings that are real is the
+      mirror image of the false-clean defect §5.7 exists to prevent. The state
+      is genuinely different and gets its own sentence: no users and no
+      computers were collected, so no count on the page was measured over
+      them, AND the findings that were recorded are real.
     * ``unrecorded`` — no counts at all. An absence of measurement, which is a
       different claim from an absence of objects.
-    * ``unconfirmed`` — real, non-zero counts under a scope the probe could
-      not confirm (``unverified``: measured live at 18 of 18 queries
-      succeeding with the probe alone rejected).
+    * ``unconfirmed`` — recorded, non-zero counts under a scope this run
+      cannot stand behind. It is the catch-all, so its sentence may not name a
+      cause: it covers ``unverified`` (the probe could not run — measured live
+      at 18 of 18 queries succeeding with the probe alone rejected) AND a
+      measured-absence state whose population contradicts it, where the probe
+      ran perfectly well and simply disagrees with the counts.
     """
     meta = summary.meta
     domain = meta.domain_filter if meta is not None else ""
@@ -458,7 +485,7 @@ def _scope_view(summary: ReportSummary) -> dict[str, Any]:
     elif not population:
         note = "unrecorded"
     elif users == 0 and computers == 0:
-        note = "absent"
+        note = "absent" if ledger_total == 0 else "absent_with_findings"
     else:
         note = "unconfirmed"
     return {
@@ -512,18 +539,36 @@ def _check_states(summary: ReportSummary) -> list[dict[str, Any]]:
     is not evidence a check ran, and treating it as one is the false-coverage
     claim §5.7 exists to prevent.
 
+    **SHIPPED is not the same as REGISTERED, and the document must not say it
+    is.** ``--plugins`` registers out-of-tree checks into this very registry,
+    so ``all_queries()`` returns them too. Left uncorrected, Appendix B printed
+    "This tool ships 31 checks" on the same document whose executive page said
+    "This run also executed 1 check this tool does not ship" — two sentences
+    contradicting each other about the same check. ``RunMeta.plugins`` names
+    every loaded one (``"<registry name> <- <source>"``, the single spelling
+    ``queries.plugins.LoadedPlugin.__str__`` produces for both the terminal and
+    the report), so ``shipped`` is computable and both facts can be stated
+    truthfully.
+
+    ``deep`` marks a check that runs only under the tool's deeper mode. It is
+    what stops the "not run" explanation attributing every unreached check to
+    depth when only one of them is actually deep.
+
     Imported HERE, not at module scope, for the reason
     ``utils.reporters.sarif_reporter`` already records: ``queries._registry``
     pulls in the whole ``queries`` package, whose modules import
     ``utils.formatting``, so an eager import makes ``utils.reporters``
     unimportable from there.
     """
-    from queries._registry import all_queries
+    from queries._registry import all_queries, heavy_queries
 
-    reached = set(summary.meta.attempted) if summary.meta is not None else set()
+    meta = summary.meta
+    reached = set(meta.attempted) if meta is not None else set()
     counts = {row.query: row.count for row in summary.queries}
     reached |= set(counts)
     failed = {e.query: e.kind for e in summary.errors}
+    plugins = {entry.split(" <- ", 1)[0] for entry in meta.plugins} if meta is not None else set()
+    deep = set(heavy_queries())
     rows: list[dict[str, Any]] = []
     for name, cls in all_queries().items():
         count = counts.get(name, 0)
@@ -547,6 +592,8 @@ def _check_states(summary: ReportSummary) -> list[dict[str, Any]]:
                 # and a failure message can carry a host or a path, which
                 # §5.7 bans from this document outright.
                 "kind": _cap_field(failed.get(name, "")),
+                "shipped": name not in plugins,
+                "deep": name in deep,
             }
         )
     return rows
@@ -556,13 +603,27 @@ def _coverage_view(summary: ReportSummary, checks: list[dict[str, Any]]) -> dict
     """The executive coverage panel's three columns: checked and clean,
     checked and found something, NOT CHECKED.
 
-    ``clean`` is floored at zero rather than trusted: ``succeeded`` comes
-    from the execution record and ``found`` from the per-query rows, two
-    independent channels, and a summary carrying rows but no metadata (every
-    library caller, every hand-built fixture) has ``succeeded == 0`` with
-    ``found > 0``. A negative column would be nonsense on the page; the
-    honest reading there is that nothing is known to have been checked and
-    come back clean.
+    **All four buckets are counted off :func:`_check_states`, over the checks
+    this tool SHIPS, so they partition the catalogue exactly.** Each shipped
+    row carries exactly one state, so ``clean + found + failed + not_run ==
+    registered`` by construction, and Appendix B's rows and this panel's counts
+    cannot disagree.
+
+    That is a correction, not a preference. While ``found`` came from
+    ``summary.queries`` and ``failed`` from ``queries_failed``, a check that hit
+    a row cap was counted in BOTH — it recorded rows *and* filed an error — so
+    ``clean 0 + found 1 + not_run 29 + failed 1 == 31`` against 30 registered,
+    and the columns stopped partitioning anything. It also made the by-reason
+    line's cross-reference false: ``queries_failed`` counts the identities a run
+    invents for its own incompleteness (``domain_scope_probe``,
+    ``query_selection_guard``, ``run_interrupted``), which Appendix B does not
+    and cannot name, while the line says "Appendix B names them".
+
+    ``payload["incomplete"]["failed"]`` keeps the RUN-level ``queries_failed``,
+    deliberately: the stamp is a claim about the run, where an invented identity
+    failing is exactly the thing a reader must be told about. This column is a
+    claim about the CATALOGUE. Two questions, two numbers, each read from the
+    source that answers it.
 
     **The third column (§5.7(e)) sums the three reasons that are all counts of
     THINGS NOT LOOKED AT** — a check this tool ships that did not run, a check
@@ -577,21 +638,30 @@ def _coverage_view(summary: ReportSummary, checks: list[dict[str, Any]]) -> dict
     :func:`_out_of_catalogue`.
     """
     status = summary.run_status()
-    succeeded = status["queries_succeeded"]
-    found = sum(1 for row in summary.queries if row.count > 0)
     meta = summary.meta
-    not_run = sum(1 for row in checks if row["state"] == _CHECK_NOT_RUN)
+    shipped = [row for row in checks if row["shipped"]]
+
+    def tally(state: str) -> int:
+        return sum(1 for row in shipped if row["state"] == state)
+
+    not_run = tally(_CHECK_NOT_RUN)
+    failed = tally(_CHECK_FAILED)
     out_of_catalogue = len(_out_of_catalogue())
     return {
         "attempted": status["queries_attempted"],
-        "succeeded": succeeded,
-        "failed": status["queries_failed"],
-        "found": found,
-        "clean": max(0, succeeded - found),
-        "registered": len(checks),
+        "succeeded": status["queries_succeeded"],
+        "failed": failed,
+        "found": tally(_CHECK_FOUND),
+        "clean": tally(_CHECK_CLEAN),
+        "registered": len(shipped),
         "not_run": not_run,
+        # How many of the unreached checks are ones the tool runs only when
+        # asked for its deeper pass. Counted, not inferred from ``heavy``: the
+        # explanation used to attribute every unreached check to depth, which
+        # is true of exactly one of the thirty and false of an interrupted run.
+        "not_run_deep": sum(1 for row in shipped if row["state"] == _CHECK_NOT_RUN and row["deep"]),
         "out_of_catalogue": out_of_catalogue,
-        "not_checked": not_run + status["queries_failed"] + out_of_catalogue,
+        "not_checked": not_run + failed + out_of_catalogue,
         # Why checks can be missing, as booleans the template turns into
         # prose. ``--only``/``--skip`` are recorded unconditionally, and the
         # flag names themselves may never reach this document: §5.7 bans a
@@ -600,8 +670,9 @@ def _coverage_view(summary: ReportSummary, checks: list[dict[str, Any]]) -> dict
         "deep": bool(meta is not None and meta.heavy),
         # A run that executed out-of-tree query code produced findings this
         # repository cannot account for, and cannot vouch for a check it did
-        # not ship.
-        "plugins": len(meta.plugins) if meta is not None else 0,
+        # not ship. Counted off the rows, not off ``meta.plugins``, so the
+        # number and the marked rows in Appendix B are one derivation.
+        "plugins": sum(1 for row in checks if not row["shipped"]),
     }
 
 
@@ -726,7 +797,7 @@ def build_payload(
         "client": _cap_field(client),
         "doc": doc,
         "verdict": _verdict(summary),
-        "scope": _scope_view(summary),
+        "scope": _scope_view(summary, int(ledger["total"])),
         "coverage": _coverage_view(summary, checks),
         "checks": checks,
         "out_of_catalogue": list(_out_of_catalogue()),
