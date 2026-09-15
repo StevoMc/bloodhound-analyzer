@@ -88,7 +88,7 @@ _MAX_VALUE_CHARS = 200
 # argparse ``choices``-checks a value it PARSES but not a list installed through
 # ``set_defaults``, so an unvalidated ``report = ["nonsence"]`` would reach the
 # writer as a format nothing knows how to write.
-_REPORT_CHOICES: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif", "all")
+_REPORT_CHOICES: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif", "pdf", "all")
 
 #: Upper bound on ``--row-cap`` / ``row_cap``, imported by ``cli`` so the flag
 #: and the config key share one number. Not cosmetic: the cap is sent as a Bolt

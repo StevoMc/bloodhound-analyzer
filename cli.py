@@ -49,7 +49,18 @@ _DEFAULT_USERNAME = "neo4j"
 _DEFAULT_LIMIT = 50
 _DEFAULT_TIMEOUT = 10.0
 
-_REPORT_FORMATS: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif")
+#: Every format ``all``/``-oA`` auto-expand to. Deliberately NOT every
+#: registered format: ``pdf`` is a client-report format that will require its
+#: own ``--client`` flag, so including it here would make that flag
+#: mandatory for every existing bare ``-r all``/``-oA`` invocation in the
+#: field.
+_AUTO_EXPAND_FORMATS: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif")
+
+#: Every format ``utils.reporters.REPORTERS`` registers. Pinned equal to it
+#: by ``tests/test_cli.py::test_every_registered_reporter_is_offered_by_the_cli``,
+#: so a reporter that is registered but never offered through ``-r`` cannot
+#: ship silently. NOT the auto-expand set — see ``_AUTO_EXPAND_FORMATS``.
+_REPORT_FORMATS: tuple[str, ...] = (*_AUTO_EXPAND_FORMATS, "pdf")
 _REPORT_CHOICES: tuple[str, ...] = (*_REPORT_FORMATS, "all")
 
 _BOLT_SCHEMES: tuple[str, ...] = (
@@ -521,7 +532,8 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         metavar="FMT",
         help=(
             f"write a report file. Repeatable. choices: "
-            f"{{{','.join(_REPORT_CHOICES)}}} ('all' = txt+csv+md+json+html+sarif)"
+            f"{{{','.join(_REPORT_CHOICES)}}} "
+            f"('all' = {'+'.join(_AUTO_EXPAND_FORMATS)}; 'pdf' is never auto-included)"
         ),
     )
     out.add_argument(
@@ -768,11 +780,17 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
 
 
 def _expand_report_formats(values: list[str]) -> list[str]:
-    """Expand ``all`` shorthand and dedupe while preserving order."""
+    """Expand ``all`` shorthand and dedupe while preserving order.
+
+    ``all`` expands to ``_AUTO_EXPAND_FORMATS``, not every registered format:
+    ``pdf`` requires ``--client``, so it never rides along with a bare
+    ``all``. Explicit ``-r pdf`` still works — that is ``_REPORT_CHOICES``'s
+    job, not this function's.
+    """
     expanded: list[str] = []
     for fmt in values:
         if fmt == "all":
-            expanded.extend(_REPORT_FORMATS)
+            expanded.extend(_AUTO_EXPAND_FORMATS)
         else:
             expanded.append(fmt)
     seen: set[str] = set()
@@ -785,7 +803,12 @@ def _expand_report_formats(values: list[str]) -> list[str]:
 
 
 def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """Translate ``-oA BASENAME`` into the equivalent ``--report``/``--output-dir``."""
+    """Translate ``-oA BASENAME`` into the equivalent ``--report``/``--output-dir``.
+
+    Expands to ``_AUTO_EXPAND_FORMATS``, the same set ``all`` does and for
+    the same reason: ``pdf`` requires ``--client``, so ``-oA`` must not
+    start requiring it for every existing invocation.
+    """
     # Only a TYPED conflict is an error. A config-supplied ``report`` /
     # ``output_dir`` is a default, and -oA is an explicit override of one.
     if args.report and _was_typed(args, "report"):
@@ -800,7 +823,7 @@ def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser)
     args.output_basename = target.name
     parent = str(target.parent)
     args.output_dir = parent if parent not in ("", ".") else "."
-    args.report = list(_REPORT_FORMATS)
+    args.report = list(_AUTO_EXPAND_FORMATS)
 
 
 def _was_typed(args: argparse.Namespace, dest: str) -> bool:

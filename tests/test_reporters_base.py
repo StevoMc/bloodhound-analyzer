@@ -1508,6 +1508,16 @@ def test_no_reporter_deletes_a_printing_character_from_any_artifact(tmp_path: Pa
     finding key, chart payload) and a widened class stripped one of them while
     leaving the others intact, so "the string is in the file somewhere" would
     have passed a report whose visible table said ``Domnen-Admins``.
+
+    ``report.pdf`` is written by the loop below (so a crash in the reporter
+    itself would still fail this test) but excluded from the file sweep: it
+    is compiled binary, not valid UTF-8, and typst stream-compresses page
+    content by default, so even a marker string present in the JSON payload
+    handed to the compiler is not a substring of the resulting bytes —
+    measured directly against a real compile. Reading PDF text back out
+    needs a text-extraction tool (``pdftotext``), which is the live,
+    ``@pytest.mark.typst``-gated check this project uses elsewhere, not a
+    raw-bytes ``in`` search.
     """
     finding = Finding(
         query="q",
@@ -1527,6 +1537,8 @@ def test_no_reporter_deletes_a_printing_character_from_any_artifact(tmp_path: Pa
 
     checked = []
     for path in sorted(p for p in tmp_path.rglob("*") if p.is_file()):
+        if path.suffix == ".pdf":
+            continue
         text = path.read_text(encoding="utf-8")
         if path.suffix in (".json", ".sarif"):
             text = json.dumps(json.loads(text), ensure_ascii=False)
