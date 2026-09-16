@@ -827,7 +827,10 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         help=(
             "fingerprints to drop from the --fail-on gate: one 64-character "
             "sha256 per line, '#' comments allowed. Suppressed findings stay in "
-            "every report, flagged 'suppressed'; a malformed line is an error"
+            "every report: the six operator formats flag each one 'suppressed', "
+            "and the client PDF states how many were listed and how many this "
+            "run silenced, without a per-finding flag. A malformed line is an "
+            "error"
         ),
     )
     behav.add_argument(

@@ -1522,3 +1522,56 @@ def test_suppression_moves_no_other_number_in_the_payload(analysed: ReportSummar
     # counted, so "nothing moved" is a measurement and not 0 == 0.
     assert plain["ledger"]["total"] == 21
     assert len(plain["findings"]) == 16
+
+
+#: Every top-level key ``build_payload`` emits for a run that was given no
+#: suppression list — the contract its own docstring states, pinned as a set
+#: rather than restated in prose that cannot fail.
+_TOP_LEVEL_KEYS = frozenset(
+    {
+        "client",
+        "doc",
+        "verdict",
+        "scope",
+        "coverage",
+        "checks",
+        "out_of_catalogue",
+        "incomplete",
+        "run_date",
+        "ledger",
+        "caps",
+        "caps_requested",
+        "caps_budget_met",
+        "findings",
+        "blocks",
+        "withheld",
+        "evidence_file",
+        "checks_file",
+    }
+)
+
+
+def test_the_payloads_top_level_key_set_is_exactly_the_documented_one(
+    analysed: ReportSummary,
+) -> None:
+    """Both halves of the one optional key, pinned as an exact SET.
+
+    Not a spot check, and not "the two payloads are equal after popping
+    ``suppression``" — that is
+    :func:`test_suppression_moves_no_other_number_in_the_payload`, and it is
+    satisfied by a key added UNCONDITIONALLY to both. Measured on the review's
+    own plant: a top-level ``payload["suppressed_new"] =
+    summary.new_suppressed_total`` lands in the suppressing payload and the
+    plain one alike, so whole-mapping equality stays green while a
+    baseline-derived number sits in the client document.
+
+    An exact set closes that, in both directions: a key that appears is a
+    decision, and a key that disappears is caught by the same assertion.
+    ``suppression`` is the only difference the two states may have.
+    """
+    plain = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    assert set(plain) == _TOP_LEVEL_KEYS
+    suppressing = json.loads(
+        build_payload(_suppressing(analysed, matched=4, stale=5), caps=CAPS, client="Acme")
+    )
+    assert set(suppressing) == _TOP_LEVEL_KEYS | {"suppression"}

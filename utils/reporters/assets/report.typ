@@ -504,8 +504,50 @@
 // five zeros must not be the thing the eye lands on. Measured on the zero
 // page before this: counts 121.0 pt against coverage 108.3 pt -- the wrong
 // way round.
-#let cover_figure = if ZERO { 36pt } else { 16pt }
-#let cover_inset = if ZERO { 18pt } else { 6pt }
+//
+// The size it has to beat is NOT the counts table. It is the whole "Findings
+// by severity" section, and every optional note in that section adds to it:
+// the incompleteness stamp, and 5.7(d)'s suppression block. Measured on A4 --
+// the worse paper, because it is narrower, so the same prose wraps to more
+// lines than it does on Letter:
+//
+//   zero page, no optional note                     counts 121.0
+//   + suppression block                             counts 159.4
+//   + incompleteness stamp, one reason              counts 160.5
+//   + incompleteness stamp, BOTH reasons            counts 171.3
+//   + both notes, stamp at both reasons             counts 210.6
+//
+// 36pt/18pt gave a 168.1pt panel, which was calibrated against the first row
+// and lost the invariant on rows four and five. Row four needs no suppression
+// block at all and was already -3.2pt at 19857ff, a commit before 5.7(d)
+// existed: a panel sized against the shape someone happened to build is a
+// coincidence, not an invariant, and this one had already stopped holding
+// before anyone measured it a second time.
+//
+// A 52pt figure over a 52pt VERTICAL inset gives 246.6pt, which clears the
+// worst reachable shape by 36.0pt on A4 and 58.4pt on Letter, and leaves the
+// executive page 95.8pt / 68.3pt of slack in that same shape -- it is still
+// one page, with room. Half the growth is in the FIGURE on purpose: on a page
+// that found nothing, three large numbers are the content 5.7 wants the eye
+// to land on, where the same height as padding is only air.
+//
+// The inset is split (x, y) and the HORIZONTAL half stays at the 18pt it has
+// always been. Measured -- taking it to 40pt symmetrically narrows the three
+// cells enough that "checked, recorded nothing" wraps onto two lines, which
+// reads as a cramped panel and also breaks the one-line caption the test
+// helper reads a figure off. Only the vertical half may grow.
+//
+// This is a flat size, not one that scales with the notes present, because
+// the page-height budget cannot afford scaling: at two notes a per-note
+// panel would need ~137pt of growth against 146.8pt of Letter slack, and the
+// executive page would spill onto a second one. So the guard is the pin, not
+// the formula -- ``test_on_the_zero_page_the_coverage_panel_is_the_largest_block``
+// enumerates every stamp shape crossed with both suppression states and both
+// papers. A THIRD optional note in this section will fail it; that is
+// the intended behaviour, and the fix is to re-measure this pair, not to
+// drop the shape from the parametrisation.
+#let cover_figure = if ZERO { 52pt } else { 16pt }
+#let cover_inset = if ZERO { (x: 18pt, y: 52pt) } else { 6pt }
 
 #let coverage_cell(caption, value, note) = [
   #text(size: cover_figure, number-width: "tabular")[#num(value)] \

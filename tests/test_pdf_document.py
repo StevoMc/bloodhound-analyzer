@@ -288,8 +288,23 @@ _WORD_BOX = re.compile(
 #: distinct from "…any domain in scope." in the verdict sentence.
 _EXEC_SECTION_ANCHORS = ("Executive", "severity", "Coverage", "Scope", "What")
 
-#: Below this the page carries only the footer, which is not a content block.
-_FOOTER_TOP_PT = 780.0
+#: How far above the bottom of the page the footer band starts. Below this
+#: the page carries only the footer, which is not a content block.
+#:
+#: DERIVED from the page height, not the A4 constant 780.0 it replaces: the
+#: same document renders on Letter, which is 50 pt shorter, and on Letter the
+#: footer sits at y=755.1 — under a fixed 780.0 it counts as content, the
+#: last section swallows it, and every height this function returns for that
+#: paper is wrong. 60 pt reproduces the old constant on A4 (841.89 less 60,
+#: 781.9, against a footer measured at 805.0 and body content never below
+#: 686.1) and puts Letter's threshold at 732.0, against a footer measured at
+#: 755.1. One rule, both papers.
+_FOOTER_MARGIN_PT = 60.0
+
+
+def _footer_top(pdf: Path) -> float:
+    """The y below which this PDF's page 2 carries only footer furniture."""
+    return _paper_size(pdf)[1] - _FOOTER_MARGIN_PT
 
 
 def _exec_section_heights(pdf: Path) -> dict[str, float]:
@@ -300,6 +315,7 @@ def _exec_section_heights(pdf: Path) -> dict[str, float]:
     coverage panel is the largest block on the page" is a claim about
     geometry, and no amount of extracted text can answer it.
     """
+    footer_top = _footer_top(pdf)
     out = subprocess.run(
         ["pdftotext", "-bbox", "-f", "2", "-l", "2", str(pdf), "-"],
         capture_output=True,
@@ -314,9 +330,7 @@ def _exec_section_heights(pdf: Path) -> dict[str, float]:
             tops[word] = float(y_min)
         del y_max
     assert set(tops) == set(_EXEC_SECTION_ANCHORS), tops
-    bottom = max(
-        float(y_max) for _x0, y_min, _x1, y_max, _w in boxes if float(y_min) < _FOOTER_TOP_PT
-    )
+    bottom = max(float(y_max) for _x0, y_min, _x1, y_max, _w in boxes if float(y_min) < footer_top)
     edges = [tops[a] for a in _EXEC_SECTION_ANCHORS] + [bottom]
     return {a: edges[i + 1] - edges[i] for i, a in enumerate(_EXEC_SECTION_ANCHORS)}
 
@@ -493,7 +507,7 @@ def test_planting_in_the_template_is_not_the_same_as_planting_in_the_payload() -
 @pytest.mark.typst
 @pytest.mark.parametrize(
     "case",
-    ["posture", "zero", "partial", "non_result", "suppressed"],
+    ["posture", "zero", "partial", "non_result", "suppressed", "suppressed_stale"],
 )
 def test_no_banned_item_reaches_the_rendered_front_matter(case: str, tmp_path: Path) -> None:
     """Swept over the rendered text of the cover AND the executive page, for
@@ -514,7 +528,15 @@ def test_no_banned_item_reaches_the_rendered_front_matter(case: str, tmp_path: P
         # The suppression block is authored prose like every other sentence
         # on this page, and authored prose is what this sweep has already
         # caught once on this branch ("healthy", in a catalogue entry).
+        #
+        # BOTH of its arms. The block has two mutually exclusive sentences —
+        # "N of the findings counted above are on it" and "none of the
+        # findings counted above are on it" — and they are different strings
+        # written at different times. Sweeping only the first is this branch's
+        # signature defect (one half of a symmetric pair pinned) and the arm
+        # left out would have been the one written separately.
         "suppressed": _suppressing(_loaded_summary(), matched=4, stale=5),
+        "suppressed_stale": _suppressing(_loaded_summary(), matched=0, stale=40),
     }
     summary = summaries[case]
     # Payload as well as rendered text, for the reason the env-leak pin
@@ -606,36 +628,86 @@ def test_the_zero_findings_document_is_a_first_class_layout(tmp_path: Path) -> N
     assert len(appendix.split()) > 40, "a heading and a blank page is the artefact, not the fix"
 
 
+#: Every incompleteness-stamp shape a zero-findings page can carry, as
+#: ``RunMeta`` keyword arguments. The stamp is the OTHER optional block in the
+#: "Findings by severity" section, and it is the one the previous version of
+#: this pin could not build: both its arms passed ``_clean_meta()``, so the
+#: page it measured never had a stamp on it at all.
+#:
+#: All five, not the three anyone would think of. ``failed_and_capped`` is the
+#: one that matters — the stamp joins its two reasons into a second rendered
+#: LINE, which no single-reason shape produces — and ``incomplete_only`` is
+#: the ``reasons.len() == 0`` fallback arm, a run that did not finish with
+#: neither a failed check nor a row cap to name.
+_ZERO_STAMP_SHAPES: dict[str, dict[str, object]] = {
+    "complete": {},
+    "failed": {"queries_succeeded": 9, "queries_failed": 8, "complete": False},
+    "capped": {"truncated": True},
+    "failed_and_capped": {
+        "queries_succeeded": 9,
+        "queries_failed": 8,
+        "complete": False,
+        "truncated": True,
+    },
+    "incomplete_only": {"complete": False},
+}
+
+
 @pytest.mark.typst
-@pytest.mark.parametrize("case", ["plain", "suppressing"])
+@pytest.mark.parametrize("paper", ["a4", "letter"])
+@pytest.mark.parametrize("listed", [0, 40])
+@pytest.mark.parametrize("stamp", list(_ZERO_STAMP_SHAPES))
 def test_on_the_zero_page_the_coverage_panel_is_the_largest_block(
-    case: str, tmp_path: Path
+    stamp: str, listed: int, paper: str, tmp_path: Path
 ) -> None:
     """Spec §5.7: on the zero-findings page the coverage panel is the largest
     block. With nothing found, what was and was not checked IS the content of
     the page, and a counts panel of five zeros must not be what the eye lands
     on first.
 
-    Measured before the fix: counts 121.0 pt against coverage 108.3 pt — the
-    wrong way round. Asserted on geometry (``pdftotext -bbox``), because no
-    amount of extracted text can answer a question about size.
+    Measured before the original fix: counts 121.0 pt against coverage
+    108.3 pt — the wrong way round. Asserted on geometry (``pdftotext
+    -bbox``), because no amount of extracted text can answer a question about
+    size.
 
-    Both reachable shapes of the zero page, because §5.7(d)'s suppression
-    block lands in the counts section and is the only thing that can now grow
-    it: a zero-findings run given a suppression list matched none of it by
-    construction, so the block always prints there. Measured — the counts
-    section goes 121.0 pt to 159.4 pt against an unchanged coverage panel at
-    168.1 pt, so the margin this invariant survives on is about 9 pt and one
-    more sentence in that block would invert it. That is what the second arm
-    is for; the first alone would never see it.
+    **The block it has to beat is the whole section, and the section has two
+    optional notes in it.** This parametrisation is the answer to "which
+    reachable states does it not construct?" — the question the version before
+    it failed. That version had two arms, ``plain`` and ``suppressing``, and
+    BOTH built ``_clean_meta()``: a complete run, so the incompleteness stamp
+    was never on the page it measured, and the shape where both notes print at
+    once could not be constructed by it at all. Measured on A4 at that point:
+
+    ====================================  ======  ========  ======
+    zero page                             counts  coverage  margin
+    ====================================  ======  ========  ======
+    complete, no list                      121.0     168.1   +47.1
+    complete, suppression list             159.4     168.1    +8.7
+    one-reason stamp, no list              160.5     168.1    +7.6
+    **two-reason stamp, no list**          171.3     168.1  **-3.2**
+    **two-reason stamp, + list**           210.6     168.1  **-42.5**
+    ====================================  ======  ========  ======
+
+    The two-reason row was already negative at ``19857ff``, a commit before
+    §5.7(d) existed — verified by compiling that commit's template against the
+    same payload. So this was never "the suppression block broke it": it was a
+    panel size calibrated against one shape, with nothing constructing the
+    others. Enlarging it fixes the symptom; enumerating the space here is what
+    stops the next optional note doing the same thing silently.
+
+    Twenty cases: five stamp shapes x list/no list x both papers. A4 is the
+    worse paper for this invariant — it is NARROWER, so the same note prose
+    wraps to more lines — while Letter is the worse paper for the one-page
+    cap, because it is shorter. Neither dominates, so both are run.
     """
     _need_tools()
-    zero = _analysed((), _clean_meta())
-    summary = zero if case == "plain" else _suppressing(zero, matched=0, stale=40)
-    heights = _exec_section_heights(_render(summary, tmp_path, f"zero-{case}"))
+    zero = _analysed((), _clean_meta(**_ZERO_STAMP_SHAPES[stamp]))
+    summary = zero if listed == 0 else _suppressing(zero, matched=0, stale=listed)
+    name = f"zero-{stamp}-{listed}-{paper}"
+    heights = _exec_section_heights(_render_on(paper, summary, tmp_path, name))
     coverage = heights["Coverage"]
-    others = {name: h for name, h in heights.items() if name != "Coverage"}
-    assert coverage > max(others.values()), (case, coverage, others)
+    others = {section: h for section, h in heights.items() if section != "Coverage"}
+    assert coverage > max(others.values()), (stamp, listed, paper, coverage, others)
 
 
 @pytest.mark.typst
