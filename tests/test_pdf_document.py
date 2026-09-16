@@ -13,13 +13,14 @@ so each check that needs a real compile gates itself the way
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import re
 import shutil
 import subprocess
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 import pytest
@@ -115,6 +116,59 @@ def _loaded_summary() -> ReportSummary:
         for i in range(4)
     ]
     return _analysed(fs, _clean_meta())
+
+
+def _payload_with_plugin_registered(summary: ReportSummary, **kw: object) -> str:
+    """``build_payload`` with an out-of-tree check in the registry.
+
+    Registration alone changes nothing: ``_check_states`` marks a row
+    unshipped only when ``RunMeta.plugins`` NAMES it, so every fixture whose
+    metadata does not is byte-identical with or without this. It is the
+    fixture that names ``vendor_extra`` that gets a plugin sentence — and gets
+    it for real.
+    """
+    with _plugin_registered():
+        return build_payload(summary, **kw)  # type: ignore[arg-type]
+
+
+@contextlib.contextmanager
+def _plugin_registered(name: str = "vendor_extra") -> Iterator[None]:
+    """Register an out-of-tree check into the live registry for the duration.
+
+    Needed because ``_check_states`` decides a row is a plugin's by asking the
+    REGISTRY: ``shipped = name not in {entry.split(" <- ")[0] …}`` over
+    ``all_queries()``. So ``plugins=("extra <- elsewhere",)`` — the spelling
+    two fixtures on this branch used — names a check the registry does not
+    hold, no row is ever marked unshipped, and ``coverage["plugins"]`` comes
+    out 0. Measured: page 2's "This run also executed N checks this tool does
+    not ship" sentence and Appendix B's plugin line were BOTH unreachable from
+    every fixture that looked like it was exercising the plugin path, and a
+    registered plugin costs 12.5 pt of the executive page's height that no
+    measurement here had ever spent.
+
+    Registers for real rather than naming a shipped check, because a fixture
+    that fabricates a state the tool cannot produce is its own trap: this is
+    what ``--plugins`` actually does to the registry.
+    """
+    from queries import _registry
+    from queries.base import BaseQuery
+
+    saved = (dict(_registry._REGISTRY), list(_registry._CRITICAL), list(_registry._HEAVY))
+
+    class _Plugin(BaseQuery):
+        title = "Out-of-tree plugin check"
+
+        def execute(self) -> None:  # pragma: no cover - never executed here
+            raise NotImplementedError
+
+    try:
+        _registry.register_query(name)(_Plugin)
+        yield
+    finally:
+        _registry.clear_registry()
+        _registry._REGISTRY.update(saved[0])
+        _registry._CRITICAL.extend(saved[1])
+        _registry._HEAVY.extend(saved[2])
 
 
 def _suppressing(summary: ReportSummary, *, matched: int, stale: int) -> ReportSummary:
@@ -1285,7 +1339,12 @@ def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Pa
                     queries_succeeded=14,
                     queries_failed=3,
                     complete=False,
-                    plugins=("extra <- elsewhere",),
+                    # Registered, so ``coverage["plugins"]`` is really 1 and
+                    # the plugin sentence really renders — the old
+                    # ``("extra <- elsewhere",)`` left it at 0, so "every
+                    # optional block on the page at once" was one block short.
+                    attempted=(*_attempted_names(17), "vendor_extra"),
+                    plugins=("vendor_extra <- /opt/vendor/extra.py",),
                 ),
                 errors=(QueryError(query="rbcd", kind="statement", message="x"),),
             ),
@@ -1303,7 +1362,7 @@ def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Pa
         # Appendix A on page 4.
         "zero_non_result_suppressed": _zero_page("failed", "non_result_unrecorded", listed=40),
     }
-    payload = build_payload(
+    payload = _payload_with_plugin_registered(
         summaries[case],
         caps=DEFAULT_CAPS,
         client="C" * 300 if case.startswith("at_the_field_cap") else "Acme GmbH",
@@ -2377,12 +2436,20 @@ _SOURCE_SWEEP_SHAPES = (
 
 def _source_sweep_document(case: str, tmp_path: Path) -> Path:
     loaded = _loaded_summary()
+    # A REGISTERED plugin, not ``("extra <- elsewhere",)``. That spelling names
+    # a check ``all_queries()`` does not hold, so no row is marked unshipped,
+    # ``coverage["plugins"]`` stays 0, and both blocks guarded by it — page 2's
+    # "This run also executed N checks this tool does not ship" and Appendix
+    # B's plugin line — never render. Measured: a bare call planted in the
+    # Appendix B block was caught by NONE of the seven shapes before this.
+    # ``_plugin_registered`` wraps every caller (see the sweep test).
     incomplete_meta = _clean_meta(
         queries_succeeded=9,
         queries_failed=8,
         complete=False,
         truncated=True,
-        plugins=("extra <- elsewhere",),
+        attempted=(*_attempted_names(17), "vendor_extra"),
+        plugins=("vendor_extra <- /opt/vendor/extra.py",),
     )
     if case == "reduced_sample":
         # The one shape that is not a plain ``build_payload``: the appendix
@@ -2427,7 +2494,14 @@ def _source_sweep_document(case: str, tmp_path: Path) -> Path:
 @pytest.mark.parametrize("case", _SOURCE_SWEEP_SHAPES)
 def test_no_typst_call_reaches_the_page_as_text(case: str, tmp_path: Path) -> None:
     """Every page of the document, not the front matter: the one instance of
-    this class that shipped was on Appendix A."""
+    this class that shipped was on Appendix A.
+
+    Rendered inside ``_plugin_registered`` so the two plugin-guarded blocks
+    really render — without it ``coverage["plugins"]`` is 0 and Appendix B's
+    plugin line is unreachable, which is how it stayed the one markup block in
+    the template that no shape covered.
+    """
     _need_tools()
-    text = _text(_source_sweep_document(case, tmp_path))
+    with _plugin_registered():
+        text = _text(_source_sweep_document(case, tmp_path))
     assert _typst_source_hits(text) == [], (case, _typst_source_hits(text))
