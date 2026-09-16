@@ -829,9 +829,19 @@ def test_scrolling_up_moves_the_window_back(tmp_path):
             ["--fail-on-new", "--baseline", "old.json", "--fail-on", "critical"],
             "--tui reads the one report it is given",
         ),
-        (["--fail-on-new", "--fail-on", "critical"], "--tui gates nothing and always exits 0"),
+        (
+            ["--fail-on-new", "--fail-on", "critical"],
+            "--tui gates nothing and always exits 0; drop --fail-on-new",
+        ),
+        # The tier on its own: --tui returns from _offline_runner before
+        # main._exit_code_for is ever reached, so the gate the operator asked
+        # for never ran and the run exited 0 without a word.
+        (
+            ["--fail-on", "critical"],
+            "--tui gates nothing and always exits 0; drop the --fail-on tier",
+        ),
     ],
-    ids=["report", "baseline", "suppress", "baseline-beats-fail-on-new", "fail-on-new"],
+    ids=["report", "baseline", "suppress", "baseline-beats-fail-on-new", "fail-on-new", "fail-on"],
 )
 def test_tui_refuses_the_flags_it_would_silently_ignore(tmp_path, capsys, extra, message):
     """``--tui`` returns before ``_load_gate_inputs`` and writes no report, so
@@ -849,6 +859,11 @@ def test_tui_refuses_the_flags_it_would_silently_ignore(tmp_path, capsys, extra,
     ``--diff`` twin of this clause was already pinned by
     ``tests/test_baseline.py::test_diff_alongside_fail_on_new_is_refused_before_the_baseline_pairing``;
     this is the twin that was not.
+
+    The ``fail-on-new`` row names the flag in its message for the same reason,
+    one clause later: the ``--fail-on`` clause beside it fires on that argv too
+    and opens with the same six words, so "gates nothing and always exits 0"
+    alone would survive deleting the clause the row is here to pin.
 
     Mutation target: delete any single clause of the ``--tui`` arm of
     ``cli._validate_gate_flags``, or the ``--tui`` arm of
