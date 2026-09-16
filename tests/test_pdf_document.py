@@ -336,12 +336,46 @@ _WORD_BOX = re.compile(
     r'<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">(.*)</word>'
 )
 
-#: Where each executive-page section starts, as a word that occurs exactly
-#: once on that page. Deliberately not the heading text: "Findings" is also
-#: the counts table's own column header, so the lowercase "severity" of
-#: "Findings by severity" is what disambiguates it, and "Scope" (capital) is
-#: distinct from "…any domain in scope." in the verdict sentence.
-_EXEC_SECTION_ANCHORS = ("Executive", "severity", "Coverage", "Scope", "What")
+#: Every BLOCK on the executive page, by the phrase it starts with, in reading
+#: order. A block runs from its own anchor to the next present one; the last
+#: runs to the lowest content on the page.
+#:
+#: **Phrases, not single words.** "The", "This" and "Findings" each begin
+#: several of these, and a single-word anchor picks whichever comes first.
+#:
+#: **This replaced a SECTION-wise measure, and that correction is the whole
+#: story of three rounds of this branch.** The old helper had five anchors —
+#: ``("Executive", "severity", "Coverage", "Scope", "What")`` — so "the
+#: severity section" was the counts table PLUS the five-zeros sentence, the
+#: incompleteness stamp and the suppression block: four blocks answering for
+#: one. Spec §5.7 says "the coverage panel is the largest BLOCK on the page",
+#: and the spec's own vocabulary calls these things panels; prose notes beneath
+#: the counts panel are not part of it. Measured under the corrected
+#: instrument, the panel at its original 36 pt/18 pt size satisfies §5.7 on
+#: every one of 1,440 zero-page shapes, and the block that comes closest is
+#: not the counts panel at all — it is ``scope``. Two rounds of enlarging the
+#: panel (to 246.6 pt, then 210.6 pt with a denser zero-page table) were
+#: chasing the artifact, and both are reverted.
+#:
+#: So: figures recorded in the ledger as "counts 210.6 pt" or "coverage
+#: 168.1 pt" are SECTION heights and will not reproduce here. That is the
+#: intended difference, not drift.
+_EXEC_BLOCK_ANCHORS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("verdict", ("Executive", "summary")),
+    ("posture_note", ("checks", "ran.")),
+    ("arm1_box", ("The", "scope", "probe", "measured")),
+    ("counts_panel", ("Findings", "by", "severity")),
+    ("zero_note", ("Five", "zeros", "are")),
+    ("stamp", ("This", "run", "is", "incomplete.")),
+    ("bounded_note", ("The", "findings", "in", "the")),
+    ("bounded_note_one", ("The", "finding", "in", "the")),
+    ("suppression", ("Findings", "already", "ruled", "on.")),
+    ("coverage_panel", ("Coverage",)),
+    ("by_reason", ("The", "third", "column,")),
+    ("plugin_note", ("This", "run", "also", "executed")),
+    ("scope", ("Scope",)),
+    ("what", ("What", "this", "assessment")),
+)
 
 #: How far above the bottom of the page the footer band starts. Below this
 #: the page carries only the footer, which is not a content block.
@@ -349,11 +383,10 @@ _EXEC_SECTION_ANCHORS = ("Executive", "severity", "Coverage", "Scope", "What")
 #: DERIVED from the page height, not the A4 constant 780.0 it replaces: the
 #: same document renders on Letter, which is 50 pt shorter, and on Letter the
 #: footer sits at y=755.1 — under a fixed 780.0 it counts as content, the
-#: last section swallows it, and every height this function returns for that
+#: last block swallows it, and every height this function returns for that
 #: paper is wrong. 60 pt reproduces the old constant on A4 (841.89 less 60,
-#: 781.9, against a footer measured at 805.0 and body content never below
-#: 686.1) and puts Letter's threshold at 732.0, against a footer measured at
-#: 755.1. One rule, both papers.
+#: 781.9, against a footer measured at 805.0) and puts Letter's threshold at
+#: 732.0, against a footer measured at 755.1. One rule, both papers.
 _FOOTER_MARGIN_PT = 60.0
 
 
@@ -362,32 +395,58 @@ def _footer_top(pdf: Path) -> float:
     return _paper_size(pdf)[1] - _FOOTER_MARGIN_PT
 
 
-def _exec_section_heights(pdf: Path) -> dict[str, float]:
-    """Each executive-page section's vertical extent in points.
-
-    A section runs from its own anchor to the next one; the last runs to the
-    lowest content on the page. Read from ``pdftotext -bbox`` because "the
-    coverage panel is the largest block on the page" is a claim about
-    geometry, and no amount of extracted text can answer it.
-    """
-    footer_top = _footer_top(pdf)
+def _page_word_boxes(pdf: Path, page: int = 2) -> list[tuple[float, float, str]]:
+    """``(yMin, yMax, word)`` for every word on ``page``, in document order."""
     out = subprocess.run(
-        ["pdftotext", "-bbox", "-f", "2", "-l", "2", str(pdf), "-"],
+        ["pdftotext", "-bbox", "-f", str(page), "-l", str(page), str(pdf), "-"],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
-    boxes = [m.groups() for line in out.splitlines() if (m := _WORD_BOX.search(line))]
-    tops: dict[str, float] = {}
-    for x_min, y_min, x_max, y_max, word in boxes:
-        del x_min, x_max
-        if word in _EXEC_SECTION_ANCHORS and word not in tops:
-            tops[word] = float(y_min)
-        del y_max
-    assert set(tops) == set(_EXEC_SECTION_ANCHORS), tops
-    bottom = max(float(y_max) for _x0, y_min, _x1, y_max, _w in boxes if float(y_min) < footer_top)
-    edges = [tops[a] for a in _EXEC_SECTION_ANCHORS] + [bottom]
-    return {a: edges[i + 1] - edges[i] for i, a in enumerate(_EXEC_SECTION_ANCHORS)}
+    return [
+        (float(m.group(2)), float(m.group(4)), m.group(5))
+        for line in out.splitlines()
+        if (m := _WORD_BOX.search(line))
+    ]
+
+
+def _find_phrase(words: list[tuple[float, float, str]], phrase: tuple[str, ...]) -> float | None:
+    n = len(phrase)
+    for i in range(len(words) - n + 1):
+        if tuple(w[2] for w in words[i : i + n]) == phrase:
+            return words[i][0]
+    return None
+
+
+def _exec_block_heights(pdf: Path) -> dict[str, float]:
+    """Each executive-page BLOCK's vertical extent in points.
+
+    Anchor-to-anchor, so a block's height includes its own padding and the
+    space before the next one — a panel whose height is mostly inset is
+    measured at its drawn size, which a word-extent sum would understate by
+    exactly the padding that makes it a panel.
+
+    Read from ``pdftotext -bbox`` because "the coverage panel is the largest
+    block on the page" is a claim about geometry, and no amount of extracted
+    text can answer it.
+    """
+    words = _page_word_boxes(pdf)
+    found = sorted(
+        (y, name)
+        for name, phrase in _EXEC_BLOCK_ANCHORS
+        if (y := _find_phrase(words, phrase)) is not None
+    )
+    assert {name for _y, name in found} >= {
+        "verdict",
+        "counts_panel",
+        "coverage_panel",
+        "scope",
+        "what",
+    }, found
+    footer_top = _footer_top(pdf)
+    bottom = max(y_max for y_min, y_max, _w in words if y_min < footer_top)
+    edges = [y for y, _n in found] + [bottom]
+    return {name: edges[i + 1] - edges[i] for i, (_y, name) in enumerate(found)}
 
 
 def _need_tools() -> None:
@@ -752,66 +811,67 @@ def _zero_page(stamp: str, scope: str, listed: int) -> ReportSummary:
     return zero if listed == 0 else _suppressing(zero, matched=0, stale=listed)
 
 
+def _assert_executive_page_limits(pdf: Path, name: str, *, zero: bool) -> None:
+    """Both limits, on one rendered document.
+
+    §5.6 is checked first: when the summary spills, the geometry below is
+    measured over a page whose content has moved, and a confusing height
+    failure would mask a plain page-count one.
+
+    **§5.7's largest-block rule is a ZERO-page rule**, and asserting it on a
+    loaded page is simply wrong — the coverage panel is deliberately small
+    there (81.8 pt against a 105-112 pt counts panel), because with findings on
+    the page the counts ARE the content, and §5.7's whole concern is a panel of
+    five zeros dominating a page that found nothing.
+    """
+    assert _pages_containing(pdf, "Executive summary") == [2], (name, "it opens after the cover")
+    assert _pages_containing(pdf, "Bounded evidence sample")[0] == 3, (name, "one executive page")
+    if not zero:
+        return
+    heights = _exec_block_heights(pdf)
+    coverage = heights["coverage_panel"]
+    others = {block: h for block, h in heights.items() if block != "coverage_panel"}
+    assert coverage > max(others.values()), (name, coverage, others)
+
+
 @pytest.mark.typst
 @pytest.mark.parametrize("paper", ["a4", "letter"])
-@pytest.mark.parametrize("listed", [0, 40])
 @pytest.mark.parametrize("scope", list(_ZERO_SCOPE_SHAPES))
 @pytest.mark.parametrize("stamp", list(_ZERO_STAMP_SHAPES))
 def test_the_zero_page_holds_both_of_its_spec_limits(
-    stamp: str, scope: str, listed: int, paper: str, tmp_path: Path
+    stamp: str, scope: str, paper: str, tmp_path: Path
 ) -> None:
-    """The zero page's TWO spec limits, on one corpus, because they constrain
-    the same page in opposite directions and fixing one broke the other.
+    """The zero page's two spec limits, over the branch space — a SANITY
+    CHECK on the bound, not the thing that carries it.
 
-    * **§5.7** — the coverage panel is the largest block. With nothing found,
-      what was and was not checked IS the content of the page, and a counts
-      panel of five zeros must not be what the eye lands on first.
+    * **§5.7** — the coverage panel is the largest BLOCK on the page. With
+      nothing found, what was and was not checked IS the content of the page,
+      and a counts panel of five zeros must not be what the eye lands on first.
     * **§5.6** — the executive summary is one page, hard cap. Appendix A opens
       on a ``pagebreak``, so it lands on page 4 the moment the summary needs
       two; the H1 alone does not move and is not the assertion.
 
-    Asserted on geometry (``pdftotext -bbox``) and on pages, because neither
-    question can be answered by extracted text.
+    Forty cases: five stamp shapes x four scope shapes on the paper each limit
+    is worse on. A4 is worse for §5.7 — it is NARROWER, so the same prose wraps
+    to more lines — and Letter is worse for §5.6, because it is 50 pt shorter.
+    The list axis is gone from here: it is a block-present/absent branch, and
+    the maximal pages above carry it in its present form, which is the only one
+    that can make either limit worse.
 
-    **Why both, and why this corpus.** §5.7 pushes the panel UP; §5.6 caps how
-    much page there is to push it into. Measured, the two constraints very
-    nearly exclude each other on the worst shape: the panel must exceed a
-    210.6 pt counts section, and at 214.6 pt sixteen shapes already spill onto
-    a second executive page. A panel size alone cannot satisfy both, which is
-    why the zero branch also sets the severity table tighter — that reduces
-    what §5.7 has to beat AND returns the height §5.6 needs, where growing the
-    panel only spends it.
-
-    **Eighty cases: five stamp shapes x four scope shapes x list/no list x
-    both papers.** Three successive versions of this pin enumerated the block
-    that was under discussion and missed the one that was not:
-
-    * two arms, both ``_clean_meta()`` — never built a page with an
-      incompleteness stamp at all;
-    * twenty arms over stamp x list — never varied the scope, so §5.7 arm 1's
-      boxed note and the boxed scope note were never both on the page, and
-      the §5.6 overflow they cause was invisible;
-    * this one, over every optional block the page has.
-
-    A4 is the worse paper for §5.7 — it is NARROWER, so the same note prose
-    wraps to more lines — and Letter is the worse paper for §5.6, because it
-    is 50 pt shorter. Neither dominates, so both are run.
+    **Five versions of this pin, and the axis that broke it was never in it:**
+    two arms that never built an incompleteness stamp; twenty over stamp x
+    list that never varied the scope; eighty over every optional block, which
+    never varied the LENGTH of a string inside one. Enumerating harder was the
+    wrong answer each time. The strings are bounded now
+    (``payload._DOMAIN_CHAR_CAP``) and the bound is proved by construction, so
+    this enumeration no longer has to be complete to be safe.
     """
     _need_tools()
+    listed = 40
     summary = _zero_page(stamp, scope, listed)
-    name = f"zero-{stamp}-{scope}-{listed}-{paper}"
+    name = f"zero-{stamp}-{scope}-{paper}"
     pdf = _render_on(paper, summary, tmp_path, name)
-
-    # 5.6 first: when the summary spills, the geometry below is measured over
-    # a page whose content moved, and a confusing height failure would mask a
-    # plain page-count one.
-    assert _pages_containing(pdf, "Executive summary") == [2], (name, "it opens after the cover")
-    assert _pages_containing(pdf, "Bounded evidence sample")[0] == 3, (name, "one executive page")
-
-    heights = _exec_section_heights(pdf)
-    coverage = heights["Coverage"]
-    others = {section: h for section, h in heights.items() if section != "Coverage"}
-    assert coverage > max(others.values()), (name, coverage, others)
+    _assert_executive_page_limits(pdf, name, zero=True)
 
 
 @pytest.mark.typst

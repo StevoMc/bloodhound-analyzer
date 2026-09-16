@@ -367,21 +367,7 @@
     columns: (auto, 1fr, auto, auto, auto),
     align: (left + horizon, left + horizon, right, right, right),
     stroke: none,
-    // Tighter rows on the ZERO branch, and it is not cosmetic. 5.7 wants the
-    // coverage panel to be the largest block on this page; 5.6 caps the page
-    // at one, hard. Measured over 360 zero-page shapes, those two nearly
-    // exclude each other at the original row density: the panel has to clear
-    // a 210.6pt counts section, and the largest panel that never spills the
-    // summary onto a second page is 210.6pt, which clears nothing. A panel
-    // size ALONE cannot satisfy both specs.
-    //
-    // Tightening a table of five zeros is the only lever that moves both at
-    // once: it reduces what 5.7 has to beat AND returns the height 5.6 needs,
-    // where growing the panel only spends it. It costs no content -- five
-    // tiers, five meters, five words, three figures each, exactly as 5.7(d)
-    // asks -- and making the zeros less prominent is the direction 5.7 wants
-    // the zero page to go anyway.
-    inset: (x: 5pt, y: if ZERO { 1pt } else { 2.5pt }),
+    inset: (x: 5pt, y: 2.5pt),
     table.header(
       [],
       [*Severity*],
@@ -519,59 +505,23 @@
 // page before this: counts 121.0 pt against coverage 108.3 pt -- the wrong
 // way round.
 //
-// The size it has to beat is NOT the counts table. It is the whole "Findings
-// by severity" section, and every optional note in that section adds to it:
-// the incompleteness stamp, and 5.7(d)'s suppression block. Measured on A4 --
-// the worse paper, because it is narrower, so the same prose wraps to more
-// lines than it does on Letter:
+// The size it has to beat is the largest OTHER BLOCK on the page -- the
+// severity table, a boxed note, the scope row -- not the whole "Findings by
+// severity" section. Measured block-wise over 1,440 zero-page shapes at these
+// numbers: the coverage panel is 118.9pt and the largest competing block is
+// 109.6pt (the Scope block, at a capped domain string), a margin of +9.3pt,
+// with ZERO violations. The counts panel never competes at all; it tops out
+// at 93.9pt.
 //
-//   zero page, no optional note                     counts 121.0
-//   + suppression block                             counts 159.4
-//   + incompleteness stamp, one reason              counts 160.5
-//   + incompleteness stamp, BOTH reasons            counts 171.3
-//   + both notes, stamp at both reasons             counts 210.6
-//
-// 36pt/18pt gave a 168.1pt panel, which was calibrated against the first row
-// and lost the invariant on rows four and five. Row four needs no suppression
-// block at all and was already -3.2pt at 19857ff, a commit before 5.7(d)
-// existed: a panel sized against the shape someone happened to build is a
-// coincidence, not an invariant, and this one had already stopped holding
-// before anyone measured it a second time.
-//
-// A 52pt figure over a 34pt VERTICAL inset gives 210.6pt. Half the growth is
-// in the FIGURE on purpose: on a page that found nothing, three large numbers
-// are the content 5.7 wants the eye to land on, where the same height as
-// padding is only air.
-//
-// The number is a JOINT solution with the tighter zero-branch severity table
-// above, not a panel size chosen on its own. 5.7 and 5.6 pull opposite ways
-// and the window between them is empty at the original row density -- every
-// panel large enough to satisfy 5.7 spilled the summary onto a second page on
-// at least 16 of 360 shapes, and the one that never spilled satisfied nothing.
-// With the table tightened the window opens, and 52/34 sits in the middle of
-// it: 5.7 clears its worst shape by 18.0pt and 5.6 keeps 20.0pt of page in
-// hand, about one and two-thirds rendered lines either way. Moving the inset
-// one point trades 2pt of one for 2pt of the other, so this is the balance
-// point, not a ceiling someone can raise for free.
-//
-// The inset is split (x, y) and the HORIZONTAL half stays at the 18pt it has
-// always been. Measured -- taking it to 40pt symmetrically narrows the three
-// cells enough that "checked, recorded nothing" wraps onto two lines, which
-// reads as a cramped panel and also breaks the one-line caption the test
-// helper reads a figure off. Only the vertical half may grow.
-//
-// This is a flat size, not one that scales with the notes present, because
-// the page-height budget cannot afford scaling: at two notes a per-note panel
-// would need ~137pt of growth against 146.8pt of Letter slack, and the
-// executive page would spill onto a second one. So the guard is the pin, not
-// the formula -- ``test_the_zero_page_holds_both_of_its_spec_limits``
-// enumerates every stamp shape crossed with every scope shape, both
-// suppression states and both papers, and asserts 5.7 and 5.6 over each. A
-// THIRD optional note anywhere on this page will fail it; that is the
-// intended behaviour, and the fix is to re-measure this pair against BOTH
-// limits, not to drop the shape from the parametrisation.
-#let cover_figure = if ZERO { 52pt } else { 16pt }
-#let cover_inset = if ZERO { (x: 18pt, y: 34pt) } else { 6pt }
+// Two rounds of this branch enlarged the panel to 246.6pt and then to 210.6pt
+// with a denser zero-page table, because the test helper measured whole
+// SECTIONS -- the severity table plus every prose note beneath it -- and 5.7
+// says "the coverage panel is the largest BLOCK on the page". That was an
+// instrument artifact, and correcting the instrument (see
+// ``_exec_block_heights``) put these numbers back where they were at
+// ``19857ff``. Do not re-enlarge this panel on a section-wise reading.
+#let cover_figure = if ZERO { 36pt } else { 16pt }
+#let cover_inset = if ZERO { 18pt } else { 6pt }
 
 #let coverage_cell(caption, value, note) = [
   #text(size: cover_figure, number-width: "tabular")[#num(value)] \
