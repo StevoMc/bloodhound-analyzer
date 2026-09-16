@@ -8,13 +8,18 @@ delegation, DCSync rights, LAPS coverage, stale accounts, weak password
 policy, Tier-0 sessions, and more).
 
 Findings are emitted to stdout (with ANSI colours) and can additionally be
-exported as **txt / md / csv / json / html / sarif** reports.
+exported as **txt / md / csv / json / html / sarif** reports, plus a
+client-facing **pdf** report from the optional `pdf` extra.
 
 ## Requirements
 
 - Python **3.12+**
 - A reachable Neo4j instance with BloodHound data (`bolt://...`)
 - [`uv`](https://docs.astral.sh/uv/) for environment & dependency management
+- **Only for `-r pdf`:** the optional `pdf` extra (`typst`). Everything else —
+  every other report format, `--version`, `--list-queries` — works without it.
+  Install it with `uv sync --extra pdf` (the `dev` group installs it too, so a
+  `uv sync` clone already has it)
 
 > Don't have `uv` yet?
 >
@@ -80,7 +85,14 @@ Key flags:
     - **A finding's `domain` column can name something that is not a scopable domain.** The recovered nodes are mostly machine-local groups with no `domain` property, so the value is derived from the principal name: `ADMINISTRATORS@EXTCA01.WRAITH.CORP` yields `domain: EXTCA01.WRAITH.CORP`, a *computer's* FQDN, and `-d EXTCA01.WRAITH.CORP` answers `unknown`. Two findings in `-d WRAITH.CORP` carry it. The category is not new — master's own `-d WRAITH.CORP` already attributes 2 findings to `PHANTOM.CORP` — but these values are, and `domain` is part of the names-regime fingerprint and a column in CSV/JSON/SARIF
 - `-H/--heavy`          Enable expensive queries (ACL graphs, etc.)
 - `--limit N` / `--no-limit`   Per-section row cap (default 50)
-- `--report {txt,csv,md,json,html,sarif,all}` (repeatable) Write report files; `all` expands to the six formats
+- `--report {txt,csv,md,json,html,sarif,pdf,all}` (repeatable) Write report files; `all` expands to the six non-`pdf` formats (`pdf` requires `--client` and is never auto-included — request it explicitly with `-r pdf`). Requesting `pdf` always implies `csv`+`json`, in whatever order they end up written: its reconciliation ledger cites `findings.csv` as the complete evidence set and cross-references `report.json`, so `-r pdf` alone still writes all three, and `pdf` itself is always the last file written so the other two already exist by the time its ledger is generated. `pdf` is the one format that needs the optional `pdf` extra: requesting it on an install without `typst` is refused at start-up, naming the extra, exit `1` — before anything connects
+- `--client NAME`       The client name shown on the client PDF. **Required whenever `pdf` is requested** (`-r pdf`, alone or repeated alongside other `-r` values — never through a bare `-r all`/`-oA`, which never auto-include `pdf`); a run that never asks for `pdf` may leave it unset. `-r pdf` without `--client` is a usage error (exit `64`), not a PDF with a blank cover page. It follows that **`pdf` cannot be requested from a config file**: `report = ["pdf"]` there is honoured (and still implies `csv`+`json`), but a config file may not supply `--client` — document identity and marking are per-run by design, so a committed `.bhqc.toml` cannot carry one engagement's client name into the next — so every run under such a config exits `64` until `--client` is given on the command line
+- `--classification LABEL` A classification marking (e.g. `CONFIDENTIAL`) for the client PDF's cover page. **Never defaults**: an unmarked document is the caller's choice, not a default this tool stamps on for you
+- `--doc-status STATUS` A document status (e.g. `DRAFT`) for the client PDF's cover page. Unset unless given, same as `--classification`
+- `--assessor NAME`     The assessor's name for the client PDF's cover page. Unset unless given, same as `--classification`
+- `--pdf-paper {letter,a4}` Paper size for the client PDF. Unset unless given
+- `--pdf-appendix-n C:H:M:L:I` Max findings printed per `(query, severity)` block in the client PDF, as `critical:high:medium:low:info` (default `10:10:5:3:3`); each value must be `1..100` — `0` and `all` are refused, exit `64`
+- `--pdf-appendix-pages N` Page budget for the client PDF's findings appendix (default `14`, `1..500`). A second, independent guard on top of `--pdf-appendix-n`: if the compiled appendix would exceed it, the caps are shrunk uniformly across all types of the same severity tier — never per-type — until it fits, or until every tier is down to 1 finding
 - `--output-dir DIR`    Where to write reports (default `./bh-report-<UTC>`)
 - `-f/--force`          Allow `--output-dir` to point at a non-empty directory
 - `-oA/--output-all BASENAME` Write **all six** formats under one basename (`BASENAME.txt`, `BASENAME-summary.csv`, …). Mutually exclusive with a typed `-r`/`-o`
@@ -250,7 +262,7 @@ from that run.
 That makes a capped run a **partial** run. bhqc asks for `N + 1` rows, drops the
 extra, and records a `capped` failure — its own failure kind, never the display
 cap's `truncated` — which makes `complete: false` and the process exit `3`, with
-the reason named in the terminal and in all six report formats (SARIF carries it
+the reason named in the terminal and in every report format (SARIF carries it
 as `invocations[0].executionSuccessful: false` plus a
 `toolExecutionNotifications` entry). Use it to bound memory on a very large
 collection, not to make a scan finish faster with a clean exit code.
@@ -320,7 +332,7 @@ sanitiser the reports use.
 | Code | Meaning |
 | --- | --- |
 | 0 | Complete run, in scope; nothing met the `--fail-on` threshold |
-| 1 | Could not start (connection refused, bad credentials, the server did not enforce read-only, unusable `--output-dir`) |
+| 1 | Could not start (connection refused, bad credentials, the server did not enforce read-only, unusable `--output-dir`, or `-r/--report pdf` on an install without the optional `pdf` extra) — or `-r/--report pdf` was requested and the PDF failed to compile, which **outranks `2`**: the run produced nothing that was asked for. The missing extra is `1` and not `64` for the same reason an unusable `--output-dir` is: the command line is valid — that same invocation renders a PDF wherever the extra is installed — so it is the environment that could not start, not the invocation that could not be used |
 | 2 | Complete run, in scope; findings met the `--fail-on` threshold |
 | 64 | **The command line could not be used** — an unknown flag, an invalid value, a refused combination (sysexits.h `EX_USAGE`). Its own code, outside the run band above, because a usage error is not a run: nothing connected and nothing was scanned. It used to be `2`, so a typo'd flag was indistinguishable from "findings met the gate" in the recipe below |
 | 3 | **The totals are not an answer** — a query could not execute, or `--domain` matched no domain in this database (or named one this database holds no collected objects for, or one present only as cross-domain reference stubs with no collected users or computers) so the run looked at an empty slice, or the scope could not be verified at all |
@@ -573,7 +585,7 @@ on the directory it describes, so two operators would get different
 `report.json` from one graph and `--baseline` would compare across the
 difference.
 
-**Three artifacts are paste sources, and three are not.** A command copied
+**Three artifacts are paste sources, and four are not.** A command copied
 out of the wrong one is not a broken command — it is a *different* command,
 naming an account that does not exist or, in one case this project shipped and
 then fixed, running something the operator never read. Which is which:
@@ -586,6 +598,7 @@ then fixed, running something the operator never read. Which is which:
 | `report.md` | **Display only.** The Markdown escaper backslash-escapes `(`, `)`, `[`, `]` and `!` so a name cannot forge a link or a table row — correct as display, wrong as paste. |
 | `report.html` | **Display only.** The Extra cell is `extra` serialised as JSON with `ensure_ascii=True`, so a name holding any non-ASCII character (`Ö`, `Ü`) shows as `\u00d6` on screen. Read the page's `bha-data` JSON, or `report.json`, instead. |
 | `report.sarif` | **No commands at all.** It carries no `extra` block, so there is nothing in it to copy. |
+| `report.pdf` | **No commands at all.** The client deliverable carries no `extra` block; exploit commands are dropped at payload level. |
 
 That table is a test, not a promise, and the three bold markers above are
 where the suite gets the classification from — it is **read out of these
@@ -781,12 +794,17 @@ says nothing about that.
 
 `--suppress FILE` takes one 64-character sha256 per line (`#` comments, blank
 lines ignored; a malformed line is an error, never a silently skipped one).
-Suppressed findings **leave the `--fail-on` gate and stay in every report**,
-flagged `suppressed` — the gate is narrowed, the evidence is not. A suppressed
-finding that is also new reads as `suppressed (new)`: the operator already
-ruled on it. Every format also states how many fingerprints the file listed, so
-a stale suppression file that no longer matches anything is visible rather than
-silent. The end-of-run Summary names that drift outright — `N listed
+Suppressed findings **leave the `--fail-on` gate and stay in every report** —
+the gate is narrowed, the evidence is not. The six operator formats flag each
+one `suppressed`, and a suppressed finding that is also new reads as
+`suppressed (new)`: the operator already ruled on it. Every format also states
+how many fingerprints the file listed *and* how many of this run's findings it
+silenced, so a stale suppression file that no longer matches anything is
+visible rather than silent. The client PDF states those same two counts in its
+executive page's counts panel — in the reader's own words, with no flag name,
+file name or path, and saying in the same block that being on the list removes
+nothing from the report and moves no count on the page — but carries no
+per-finding flag. The end-of-run Summary names that drift outright — `N listed
 fingerprint(s) matched nothing in this run` — printed only when some listed
 fingerprint is stale, and informational: it changes no finding, no count and no
 exit code.
@@ -1082,6 +1100,15 @@ pipx install "git+https://github.com/kaluche/bloodhound-analyzer.git"
 
 # Or run it once, without installing anything
 uvx --from "git+https://github.com/kaluche/bloodhound-analyzer.git" bhqc --list-queries
+```
+
+Neither pulls the optional `pdf` extra, so neither can render `-r pdf` — every
+other format, and every other flag, works exactly as it does from a clone. Ask
+for the extra by name to get the client PDF as well:
+
+```bash
+pipx install "bloodhound-quickwin[pdf] @ git+https://github.com/kaluche/bloodhound-analyzer.git"
+uvx --from "bloodhound-quickwin[pdf] @ git+https://github.com/kaluche/bloodhound-analyzer.git" bhqc --help
 ```
 
 ### Container image

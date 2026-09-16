@@ -62,6 +62,7 @@ from utils.redaction import (
     unregister_secret,
 )
 from utils.redaction import sanitize_url as _sanitize_bolt_url
+from utils.reporters.pdf.engine import MISSING_TYPST_HINT, TypstError, typst_is_installed
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 from utils.risk import score as risk_score
 from utils.serve import ServeError, serve_report_dir
@@ -371,6 +372,62 @@ def _resolve_report_dir(args: argparse.Namespace) -> Path:
         raise SystemExit(redact(str(e))) from e
 
 
+def _require_pdf_engine(args: argparse.Namespace) -> None:
+    """Refuse ``-r/--report pdf`` before the run starts when the optional
+    ``pdf`` extra is not installed.
+
+    Exit 1, the ladder's "could not start", and NOT 64: the command line is
+    valid — the identical invocation renders a PDF wherever the extra is
+    installed — so what failed is the environment, exactly as it is for an
+    unusable ``--output-dir``, which answers 1 from this same stage. 64 would
+    tell a CI consumer to fix an invocation that has nothing wrong with it.
+    Exit 1 is also already what ``-r pdf`` answers when the PDF cannot be
+    produced (the ``TypstError`` arm in :func:`main`): a compiler that is not
+    installed is the limiting case of a compile that did not deliver.
+
+    Checked here rather than at the first ``typst.compile`` for the same
+    reason as :func:`_resolve_report_dir`: the condition is knowable in the
+    first millisecond, and discovering it after a full sweep discards every
+    finding of a run that can never produce what was asked for.
+    """
+    if "pdf" in getattr(args, "report", ()) and not typst_is_installed():
+        # SystemExit(str) prints the message to stderr with no traceback and
+        # exits 1 — the same shape _resolve_report_dir uses for OutputDirError.
+        raise SystemExit(f"-r/--report pdf: {MISSING_TYPST_HINT}")
+
+
+#: The ``--classification``/``--doc-status``/``--assessor``/``--pdf-paper``
+#: dest -> JSON key mapping for ``utils.reporters.pdf.payload.build_payload``'s
+#: ``meta``. The JSON key names the COVER-PAGE CONCEPT (``paper``, not
+#: ``pdf_paper``), matching ``classification``/``doc_status``/``assessor``,
+#: which already read that way because their dest happens to spell it.
+_PDF_DOC_META_DESTS: tuple[tuple[str, str], ...] = (
+    ("classification", "classification"),
+    ("doc_status", "doc_status"),
+    ("assessor", "assessor"),
+    ("pdf_paper", "paper"),
+)
+
+
+def _pdf_doc_meta(args: argparse.Namespace) -> dict[str, str] | None:
+    """The client-PDF cover-page fields actually supplied, or ``None``.
+
+    ``utils.reporters.pdf.payload.build_payload``'s own contract: a key
+    ``meta`` does not carry is absent from ``doc`` — never defaulted. That
+    starts here: a flag never typed leaves ``args.<dest>`` at its argparse
+    default of ``None``, and is left OUT of the dict rather than passed
+    through as ``None`` or an empty string. ``None`` (not ``{}``) when nothing
+    was given, so ``build_payload``'s own "no meta at all" behaviour applies
+    unchanged rather than this function inventing a second empty-meta path.
+    """
+    meta = {
+        json_key: value
+        for dest, json_key in _PDF_DOC_META_DESTS
+        if (value := getattr(args, dest, None)) is not None
+    }
+    return meta or None
+
+
 def _write_reports(
     formats: list[str],
     report: ReportSummary,
@@ -384,6 +441,10 @@ def _write_reports(
         out_dir,
         transcript=transcript,
         basename=getattr(args, "output_basename", None),
+        pdf_client=getattr(args, "client", None) or "",
+        pdf_doc_meta=_pdf_doc_meta(args),
+        pdf_appendix_caps=getattr(args, "pdf_appendix_n", None),
+        pdf_appendix_pages=getattr(args, "pdf_appendix_pages", None),
     )
     logger.info("Wrote %d report file(s) to %s", len(written), out_dir)
     for p in written:
@@ -921,6 +982,11 @@ def main() -> int:
                 register_secret(value)
             return runner(args)
 
+        # Before any credential is resolved and before anything connects: a
+        # run that cannot render the deliverable it was asked for should cost
+        # a start-up error, not a full scan.
+        _require_pdf_engine(args)
+
         # Teach every log handler both resolved credentials — the one the CLI
         # resolved and the one embedded in the bolt URL — before anything can
         # log.
@@ -982,6 +1048,28 @@ def main() -> int:
         return _EXIT_INTERRUPTED
     except SystemExit:
         raise
+    except TypstError as e:
+        # Caught BY NAME, ahead of the generic handler below: typst.TypstError
+        # subclasses RuntimeError, so a bare ``except RuntimeError`` anywhere
+        # up this stack would silently swallow a failed compile and the
+        # caller would believe the PDF was written. ``pdf`` is never
+        # auto-included by ``all``/``-oA`` (cli._AUTO_EXPAND_FORMATS), so this
+        # can only fire when ``-r/--report pdf`` was explicitly requested.
+        # Exit 1, outranking whatever --fail-on would have answered: the run
+        # produced nothing that was asked for. findings.csv and report.json
+        # are on disk regardless — ``pdf`` implies both and is always written
+        # last (cli._expand_report_formats, utils.reporters.writer.ReportWriter).
+        # Imported from ``utils.reporters.pdf.engine`` (a re-export) rather
+        # than ``import typst`` directly, so ``engine`` stays the only module
+        # in the codebase that touches the ``typst`` package.
+        logger.error("PDF compile failed\n%s", redact(str(e)))
+        print(
+            f"\n{C.RED}[!] --report pdf could not be compiled: the run "
+            f"produced nothing that was asked for. Run with --debug for "
+            f"details.{C.RESET}",
+            file=sys.stderr,
+        )
+        return 1
     except Exception:
         # The traceback is rendered and redacted HERE rather than left to the
         # handler, for the same reason as ``core``'s generic arm: ``exc_info`` is

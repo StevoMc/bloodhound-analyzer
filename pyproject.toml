@@ -30,6 +30,9 @@ bhqc = "main:main"
 Homepage = "https://github.com/kaluche/bloodhound-analyzer"
 Issues = "https://github.com/kaluche/bloodhound-analyzer/issues"
 
+[project.optional-dependencies]
+pdf = ["typst>=0.15,<0.16"]
+
 # ---------------------------------------------------------------------------
 # Build backend
 # ---------------------------------------------------------------------------
@@ -75,6 +78,7 @@ dev = [
     "pyyaml>=6.0.3",
     "types-pyyaml>=6.0.12.20260815",
     "xenon>=0.9.3",
+    "typst>=0.15,<0.16",
 ]
 
 [tool.uv]
@@ -131,6 +135,9 @@ addopts = [
 filterwarnings = [
     "error",
 ]
+markers = [
+    "typst: needs the typst compiler",
+]
 
 # ---------------------------------------------------------------------------
 # coverage
@@ -146,6 +153,9 @@ skip_covered = true
 # Ratchet: may only ever increase. Honoured by `pytest --cov`; override on the
 # command line with --cov-fail-under only to raise it.
 fail_under = 97
+# Without this, coverage.py rounds the total to 0 decimals before comparing
+# against fail_under, so the effective floor is ~96.5%, not 97%.
+precision = 3
 exclude_lines = [
     "pragma: no cover",
     "raise NotImplementedError",

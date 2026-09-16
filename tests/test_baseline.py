@@ -55,6 +55,7 @@ from utils.findings import (
     finding_marks,
 )
 from utils.reporters import (
+    REPORTERS,
     CsvReporter,
     HtmlReporter,
     JsonReporter,
@@ -63,6 +64,7 @@ from utils.reporters import (
     TxtReporter,
 )
 from utils.reporters.base import strip_ansi
+from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
 
 from ._reporter_helpers import _ctx, _read_csv
 
@@ -1043,14 +1045,80 @@ def test_run_diff_maps_a_bad_file_to_a_start_up_error(tmp_path: Path):
 # Reporter parity — every format states the same two facts
 # ---------------------------------------------------------------------------
 
-_ALL_REPORTERS = (
-    CsvReporter,
-    HtmlReporter,
-    JsonReporter,
-    MarkdownReporter,
-    SarifReporter,
-    TxtReporter,
-)
+#: Derived from ``REPORTERS`` rather than a hand-kept tuple, so an eighth
+#: format inherits this parity sweep automatically instead of waiting for
+#: someone to remember to list it -- this tuple used to omit ``SarifReporter``
+#: for exactly that reason. ``PdfReporter`` is excluded on purpose, not
+#: silently: every call site below reads the written files as UTF-8 text,
+#: which raises on the compiled binary, and the tokens the sweep looks for are
+#: the six OPERATOR formats' own wording -- "fingerprint(s) listed", a
+#: ``run_suppressed`` CSV row -- none of which the client document may print,
+#: because it may carry no flag name, file name or path. What that document
+#: does state, since the 2026-09-16 ruling on spec 5.7(d), is the two
+#: suppression COUNTS in its own words; the baseline delta still reaches no
+#: part of it. See ``test_the_pdf_carries_suppression_counts_but_no_baseline``
+#: right below for the enforcement that keeps this exclusion honest rather
+#: than silent, the same pattern ``tests/test_row_cap.py`` uses for the same
+#: payload.
+_ALL_REPORTERS = tuple(cls for name, cls in REPORTERS.items() if name != "pdf")
+
+
+def test_the_pdf_carries_suppression_counts_but_no_baseline():
+    """Turns the ``pdf`` exclusion above into an ENFORCED pair of facts, one
+    of them a negative.
+
+    The open design question this test used to pin as "neither reaches it"
+    was answered on 2026-09-16, for the suppression half only: spec 5.7(d)'s
+    counts panel states how many fingerprints the list carried and how many
+    of this run's findings it silenced. So the payload now carries a
+    ``suppression`` block -- and ONLY that block, holding only counts. There
+    is still no per-finding suppression flag, because ``build_payload``'s
+    seven-field whitelist is unchanged.
+
+    The BASELINE half is not closed, and this test is what keeps it that way:
+    no baseline state, no baseline number, and no ``new_suppressed`` -- the
+    one member of ``ReportSummary.suppression_counts`` that is derived from a
+    delta, and therefore the exact route by which a baseline comparison could
+    arrive inside a block that looks like it is only about suppression.
+
+    The block's VALUES are pinned in ``tests/test_pdf_payload.py`` against
+    ``from_counts`` fixtures; ``_delta_report`` is hand-built, so what is
+    asserted here is its shape, the negatives, and ONE non-vacuity count that
+    ``from_counts`` cannot move — ``new_suppressed_total`` is a sum over the
+    findings and the delta handed in, neither of which the constructor
+    fabricates, and the payload comparison is relative anyway (both sides
+    built from the same fixture, so any fabrication cancels). Trap #15 is
+    about ordering, per-tier totals and grouping, and no assertion here reads
+    one.
+    """
+    report = _delta_report()
+    payload = build_payload(report, caps=DEFAULT_CAPS, client="Acme")
+    lowered = payload.lower()
+    assert "baseline" not in lowered
+    assert "new_suppressed" not in lowered
+    data = json.loads(payload)
+    assert set(data["suppression"]) == {"listed", "suppressed"}
+    # The reach the old ``"suppress" not in payload`` had, restored and
+    # widened. The same report with its delta removed must build a
+    # BYTE-IDENTICAL payload: equal means nothing the baseline comparison
+    # computes reached this document, under any key name, at any depth. The
+    # two assertions above cannot say that -- measured on the reviewer's
+    # plant, a top-level ``payload["suppressed_new"] =
+    # summary.new_suppressed_total`` passes both of them, and so does a
+    # payload-equality check that pops one known key, because an
+    # unconditional key is in both payloads. Neither could the old substring:
+    # a delta value named ``since_last_time`` escaped it too.
+    #
+    # Non-vacuous: this report's ``new_suppressed_total`` is 1 with the delta
+    # and 0 without it, so the two payloads really can differ.
+    assert report.new_suppressed_total == 1
+    assert payload == build_payload(
+        dataclasses.replace(report, delta=None), caps=DEFAULT_CAPS, client="Acme"
+    )
+    # No per-finding flag: the whitelist still copies the same seven fields,
+    # so nothing in the appendix says which findings the operator had ruled
+    # on -- only the panel's two totals do.
+    assert [f for f in data["findings"] if "suppressed" in f] == []
 
 
 def _delta_report() -> ReportSummary:

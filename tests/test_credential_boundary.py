@@ -22,6 +22,8 @@ import io
 import logging
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -38,9 +40,27 @@ from utils.redaction import (
     redact,
     register_secret,
 )
+from utils.reporters import REPORTERS
 from utils.reporters.writer import ReportWriter
 
 SECRET = "Sup3rSecret-Passw0rd!"
+
+#: ``report.pdf`` is compiled binary, not valid UTF-8 -- ``read_text()`` raises
+#: on it. Guarded the same way ``tests/test_reporters_base.py`` guards its own
+#: pdftotext-gated checks: skip only the pdf leg, never launder the decode with
+#: ``errors="replace"`` (that would silently mangle the very bytes this sweep
+#: exists to catch, and a raw-byte substring search is vacuous besides --
+#: typst stream-compresses page content, so even a literal leak would not be a
+#: substring of the compiled file).
+_PDFTOTEXT = shutil.which("pdftotext")
+
+
+def _pdf_text(path: pathlib.Path) -> str:
+    """The text ``pdftotext`` extracts from a compiled PDF's page(s)."""
+    return subprocess.run(
+        ["pdftotext", str(path), "-"], capture_output=True, text=True, check=True
+    ).stdout
+
 
 # Every non-test module the sweep below walks, so a new one is covered the day
 # it is added rather than the day someone remembers to list it.
@@ -143,10 +163,17 @@ def test_the_one_exception_renderer_survives_a_hostile_type_and_message(secret):
 
 
 def test_every_report_format_is_swept_for_the_credential(secret, tmp_path):
-    """The end-to-end statement of the boundary: six formats, one sweep.
+    """The end-to-end statement of the boundary: every REGISTERED format, one
+    sweep -- derived from ``REPORTERS`` rather than a hand-kept tuple, so an
+    eighth format is swept the day it registers rather than the day someone
+    remembers to list it here. ``pdf`` was exactly such an omission until this
+    test named it: ``utils/reporters/`` holds no ``redact()`` call sites at
+    all, so this is the test that would have caught all four rounds of
+    "another producer forgot" -- and, before this fix, had stopped covering
+    the seventh (client PDF) and most recently-added format entirely.
 
-    ``utils/reporters/`` holds no ``redact()`` call sites at all, so this is the
-    test that would have caught all four rounds of "another producer forgot".
+    ``report.pdf`` is compiled binary and needs its own extraction leg (see
+    ``_pdf_text``); the other six are read as text exactly as before.
     """
     report = ReportSummary(
         critical_total=0,
@@ -160,13 +187,19 @@ def test_every_report_format_is_swept_for_the_credential(secret, tmp_path):
         meta=RunMeta(tool_version="test"),
     )
 
-    written = ReportWriter(("json", "txt", "md", "csv", "html", "sarif")).write_all(
-        report, tmp_path
-    )
+    written = ReportWriter(tuple(REPORTERS)).write_all(report, tmp_path)
 
     assert written, "the writer produced no files, so the sweep would pass vacuously"
-    leaking = [p.name for p in written if secret in p.read_text(errors="replace")]
+    assert any(p.suffix == ".pdf" for p in written), "pdf was not written; the leg is vacuous"
+
+    text_files = [p for p in written if p.suffix != ".pdf"]
+    leaking = [p.name for p in text_files if secret in p.read_text(errors="replace")]
     assert leaking == []
+
+    if _PDFTOTEXT is None:
+        pytest.skip("pdftotext not installed; the pdf leg of this sweep is unchecked")
+    pdf_leaking = [p.name for p in written if p.suffix == ".pdf" and secret in _pdf_text(p)]
+    assert pdf_leaking == []
 
 
 def _modules_under_test() -> list[pathlib.Path]:

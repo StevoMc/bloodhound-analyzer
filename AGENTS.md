@@ -7,7 +7,7 @@ Conventions every agent (and human) must follow in this repository.
 `bloodhound-analyzer` (`bhqc`) — a modular BloodHound QuickWin analyzer. It
 connects to a Neo4j database populated by BloodHound/SharpHound, runs curated
 Active Directory attack-path and hygiene queries, and emits findings to stdout
-and to txt/csv/md/json/html/sarif reports.
+and to txt/csv/md/json/html/sarif/pdf reports.
 
 ## Toolchain
 

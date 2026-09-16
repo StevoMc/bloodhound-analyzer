@@ -22,6 +22,7 @@ from utils.config import (
     SOURCE_ENV,
     ConfigError,
     effective_sources,
+    imply_pdf_evidence,
     load_config,
     render_config_lines,
     settable_keys,
@@ -264,6 +265,8 @@ def test_a_choice_value_the_flag_would_reject_is_refused_here_too(tmp_path):
         ("only = 3\n", "list of strings"),
         ("username = 3\n", "string"),
         ("row_cap = 1000000001\n", "<= 1000000000"),
+        ("pdf_appendix_pages = 501\n", "<= 500"),
+        ("pdf_appendix_pages = 0\n", "> 0"),
     ],
 )
 def test_a_value_of_the_wrong_shape_is_refused(tmp_path, body, match):
@@ -652,7 +655,7 @@ def test_output_all_overrides_a_config_supplied_destination(monkeypatch, tmp_pat
     _toml(tmp_path, 'report = ["json"]\n')
     args = _parse(monkeypatch, tmp_path, ["-oA", "scan"])
     assert args.output_basename == "scan"
-    assert args.report == list(cli._REPORT_FORMATS)
+    assert args.report == list(cli._AUTO_EXPAND_FORMATS)
 
 
 def test_a_typed_report_flag_still_conflicts_with_output_all(monkeypatch, tmp_path):
@@ -710,4 +713,115 @@ def test_a_valid_report_list_survives_the_round_trip(monkeypatch, tmp_path):
 
 def test_the_all_shorthand_still_expands_from_a_config(monkeypatch, tmp_path):
     _toml(tmp_path, 'report = ["all"]\n')
-    assert _parse(monkeypatch, tmp_path, []).report == list(cli._REPORT_FORMATS)
+    assert _parse(monkeypatch, tmp_path, []).report == list(cli._AUTO_EXPAND_FORMATS)
+
+
+# ---------------------------------------------------------------------------
+# Task 7: a config-installed ``report = ["pdf"]`` implies csv+json too.
+#
+# ``cli._expand_report_formats`` already runs over every ``args.report``,
+# config-supplied or typed (see the two tests above), so a fix living only
+# there would already cover ``cli.parse_args()``. This module carries its
+# OWN copy of the rule because a config-installed list bypasses argparse
+# ``choices`` (see ``_REPORT_CHOICES``/``test_an_unknown_report_format_is_refused``
+# above) and can reach a caller of ``load_config`` directly, without ever
+# going through ``cli.parse_args`` at all — the same "a cli-only rule is not
+# a rule" reasoning.
+# ---------------------------------------------------------------------------
+
+
+def test_imply_pdf_evidence_adds_csv_and_json():
+    assert imply_pdf_evidence(["pdf"]) == ["pdf", "csv", "json"]
+
+
+def test_imply_pdf_evidence_does_not_duplicate_an_explicit_sibling():
+    assert imply_pdf_evidence(["pdf", "csv"]) == ["pdf", "csv", "json"]
+    assert imply_pdf_evidence(["csv", "pdf"]) == ["csv", "pdf", "json"]
+
+
+def test_imply_pdf_evidence_is_a_no_op_without_pdf():
+    assert imply_pdf_evidence(["json", "sarif"]) == ["json", "sarif"]
+
+
+def test_config_report_pdf_implies_csv_and_json_at_the_config_layer(tmp_path):
+    """Proven at ``load_config`` directly, not through ``cli.parse_args``:
+    the whole point is that this enforcement point does not depend on the
+    other one."""
+    config = load_config(
+        explicit=_toml(tmp_path, 'report = ["pdf"]\n', name="c.toml"), cwd=str(tmp_path)
+    )
+    assert config.defaults["report"] == ["pdf", "csv", "json"]
+
+
+def test_config_report_pdf_implication_survives_the_cli_round_trip_too(monkeypatch, tmp_path):
+    """``client`` is config-refused (a per-engagement decision, not a
+    repository default — see ``_REFUSED``), so the round trip supplies it as
+    a typed ``--client`` beside the config-installed ``report = ["pdf"]``."""
+    _toml(tmp_path, 'report = ["pdf"]\n')
+    args = _parse(monkeypatch, tmp_path, ["--client", "Acme"])
+    assert args.report == ["pdf", "csv", "json"]
+
+
+# ---------------------------------------------------------------------------
+# Task 6: the client-PDF CLI surface
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("key", ["client", "classification", "doc_status", "assessor"])
+def test_a_document_identity_key_is_refused(tmp_path, key):
+    """``client``/``classification``/``doc_status``/``assessor`` name and mark
+    the client PDF. A shared repository default here is the same silent-default
+    shape ``--classification``'s own contract refuses at the flag: an unmarked
+    (or misattributed) document must be the caller's explicit choice for THIS
+    run, never a repository default made on every future run's behalf.
+
+    Mutation target: adding any of these to ``_ALLOWED``.
+    """
+    with pytest.raises(ConfigError, match=key):
+        load_config(explicit=_toml(tmp_path, f'{key} = "x"\n', name="c.toml"), cwd=str(tmp_path))
+
+
+def test_settable_keys_carries_the_pdf_layout_knobs_not_the_identity_fields():
+    keys = settable_keys()
+    assert "pdf_paper" in keys
+    assert "pdf_appendix_n" in keys
+    assert "pdf_appendix_pages" in keys
+    for refused in ("client", "classification", "doc_status", "assessor"):
+        assert refused not in keys
+
+
+def test_pdf_appendix_pages_survives_the_round_trip(monkeypatch, tmp_path):
+    _toml(tmp_path, "pdf_appendix_pages = 30\n")
+    args = _parse(monkeypatch, tmp_path, [])
+    assert args.pdf_appendix_pages == 30
+
+
+def test_pdf_paper_and_pdf_appendix_n_survive_the_round_trip(monkeypatch, tmp_path):
+    _toml(tmp_path, 'pdf_paper = "a4"\npdf_appendix_n = "1:2:3:4:5"\n')
+    args = _parse(monkeypatch, tmp_path, [])
+    assert args.pdf_paper == "a4"
+    assert args.pdf_appendix_n == {"critical": 1, "high": 2, "medium": 3, "low": 4, "info": 5}
+
+
+def test_pdf_paper_config_choice_is_refused_here_too(tmp_path):
+    """Same class as ``test_a_choice_value_the_flag_would_reject_is_refused_here_too``:
+    a value installed through ``set_defaults`` is type-converted but never
+    ``choices``-checked by argparse itself."""
+    with pytest.raises(ConfigError, match="one of"):
+        load_config(
+            explicit=_toml(tmp_path, 'pdf_paper = "legal"\n', name="c.toml"), cwd=str(tmp_path)
+        )
+
+
+def test_pdf_appendix_n_config_value_still_goes_through_the_flags_own_validator(
+    monkeypatch, tmp_path
+):
+    """``pdf_appendix_n``'s shape (five bounded, colon-separated integers) is
+    validated once, by ``cli._pdf_appendix_caps`` — this module stores only a
+    plain string, and lets ``set_defaults`` hand it to that same validator
+    exactly as it does for a typed ``--pdf-appendix-n``."""
+    _toml(tmp_path, 'pdf_appendix_n = "0:10:5:3:3"\n')
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(["-p", "pw"])
+    assert excinfo.value.code == cli.EXIT_USAGE

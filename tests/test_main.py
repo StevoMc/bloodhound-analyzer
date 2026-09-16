@@ -1834,6 +1834,311 @@ def test_write_reports_force_overwrites_a_non_empty_dir(tmp_path):
     assert list(out.glob("*.json"))
 
 
+# ---------------------------------------------------------------------------
+# Task 6: --client / --classification / --doc-status / --assessor /
+# --pdf-paper / --pdf-appendix-n reaching the PDF reporter
+# ---------------------------------------------------------------------------
+
+
+def test_pdf_doc_meta_is_none_when_nothing_was_given():
+    """Absent flags stay absent — never a ``{}`` and never a default value.
+
+    Matches ``utils.reporters.pdf.payload.build_payload``'s own contract
+    (``meta=None`` renders ``doc`` as ``{}``), so a run that never types any
+    of the four cover-page flags reaches ``build_payload`` exactly as it did
+    before this helper existed.
+    """
+    args = argparse.Namespace(classification=None, doc_status=None, assessor=None, pdf_paper=None)
+    assert main._pdf_doc_meta(args) is None
+
+
+def test_pdf_doc_meta_only_carries_the_fields_actually_given():
+    args = argparse.Namespace(
+        classification="CONFIDENTIAL", doc_status=None, assessor="Bob", pdf_paper=None
+    )
+    assert main._pdf_doc_meta(args) == {"classification": "CONFIDENTIAL", "assessor": "Bob"}
+
+
+def test_pdf_doc_meta_names_paper_by_concept_not_by_argparse_dest():
+    """``--pdf-paper``'s dest is ``pdf_paper``; the JSON key is ``paper`` —
+    the cover-page CONCEPT, matching how ``classification``/``doc_status``/
+    ``assessor`` are already named."""
+    args = argparse.Namespace(classification=None, doc_status=None, assessor=None, pdf_paper="a4")
+    assert main._pdf_doc_meta(args) == {"paper": "a4"}
+
+
+def _spy_on_build_payload(monkeypatch):
+    """Capture every kwarg ``PdfReporter.write`` passes to ``build_payload``,
+    while still calling the real thing so the reporter's own write succeeds.
+
+    Patched on ``utils.reporters.pdf`` (the name ``PdfReporter.write`` looks
+    up); the real function is imported directly from the module that defines
+    it rather than read back off ``pdf_module``, so this needs no explicit
+    re-export from ``utils.reporters.pdf``.
+    """
+    from utils.reporters import pdf as pdf_module
+    from utils.reporters.pdf.payload import build_payload as real
+
+    captured: dict = {}
+
+    def _spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pdf_module, "build_payload", _spy)
+    return captured
+
+
+def test_write_reports_pdf_defaults_when_the_cli_never_set_any_pdf_flag(tmp_path, monkeypatch):
+    """``_report_args`` carries none of the six Task 6 dests at all (not even
+    as ``None``), so this exercises the ``getattr(args, ..., None)`` fallback
+    paths — the shape a library caller's hand-built ``Namespace`` has."""
+    from utils.reporters.pdf.payload import DEFAULT_CAPS
+
+    captured = _spy_on_build_payload(monkeypatch)
+    args = _report_args(tmp_path)
+    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args)
+    assert captured["client"] == ""
+    assert captured["meta"] is None
+    assert captured["caps"] == DEFAULT_CAPS
+
+
+def test_write_reports_threads_the_cli_pdf_flags_into_the_payload(tmp_path, monkeypatch):
+    captured = _spy_on_build_payload(monkeypatch)
+    args = _report_args(
+        tmp_path,
+        client="Acme Corp",
+        classification="CONFIDENTIAL",
+        doc_status=None,
+        assessor="Jane Doe",
+        pdf_paper="a4",
+        pdf_appendix_n={"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1},
+    )
+    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args)
+    assert captured["client"] == "Acme Corp"
+    assert captured["meta"] == {
+        "classification": "CONFIDENTIAL",
+        "assessor": "Jane Doe",
+        "paper": "a4",
+    }
+    assert captured["caps"] == {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
+
+
+def _many_blocks_report() -> ReportSummary:
+    """20 ``critical`` blocks of 20 findings each — measured 34 physical
+    pages at the default appendix caps, comfortably over any small
+    ``--pdf-appendix-pages`` budget."""
+    findings_list = tuple(
+        findings.Finding(
+            query=f"q{i}",
+            severity="critical",
+            title=f"finding title {i}-{j}",
+            source=f"SRC{i}-{j}@CORP.LOCAL",
+            target=f"TGT{i}-{j}@CORP.LOCAL",
+            detail="representative detail text, padded to a realistic length",
+        )
+        for i in range(20)
+        for j in range(20)
+    )
+    rows = tuple((f"q{i}", "critical", 20) for i in range(20))
+    return ReportSummary.from_counts(rows, findings_list)
+
+
+def test_write_reports_threads_pdf_appendix_pages_into_the_budget_guard(tmp_path, monkeypatch):
+    """``main._write_reports`` must pass ``args.pdf_appendix_pages`` through
+    to ``ReportWriter.write_all`` -> ``ReportContext`` -> ``PdfReporter``.
+    Observed the same way ``pdf_appendix_n`` reaching ``build_payload`` is
+    observed elsewhere: a tight budget forces the caps ``build_payload`` was
+    last called with to be smaller than the ones the CLI passed in."""
+    captured = _spy_on_build_payload(monkeypatch)
+    caps = {"critical": 10, "high": 10, "medium": 5, "low": 3, "info": 3}
+    args = _report_args(
+        tmp_path,
+        client="Acme Corp",
+        classification=None,
+        doc_status=None,
+        assessor=None,
+        pdf_paper=None,
+        pdf_appendix_n=caps,
+        pdf_appendix_pages=1,
+    )
+    main._write_reports(["pdf"], _many_blocks_report(), None, main._resolve_report_dir(args), args)
+    assert captured["caps"] != caps
+    assert captured["caps"] == {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
+
+
+def test_write_reports_pdf_appendix_pages_defaults_when_the_cli_never_set_it(tmp_path, monkeypatch):
+    """Mirrors ``test_write_reports_pdf_defaults_when_the_cli_never_set_any_pdf_flag``:
+    a hand-built ``Namespace`` without ``pdf_appendix_pages`` at all must
+    still render, using the default 14-page budget."""
+    from utils.reporters.pdf.payload import DEFAULT_CAPS
+
+    captured = _spy_on_build_payload(monkeypatch)
+    args = _report_args(tmp_path)
+    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args)
+    assert captured["caps"] == DEFAULT_CAPS
+
+
+# ---------------------------------------------------------------------------
+# Task 7: -r pdf implies csv+json, pdf writes last, and a failed compile is
+# exit 1 — outranking --fail-on.
+# ---------------------------------------------------------------------------
+
+
+def _one_critical_finding_report(meta):
+    """A report carrying exactly one real finding, critical severity — enough
+    for ``findings.csv``/``findings/<query>.csv`` to actually be written
+    (``_report()``'s ``findings=()`` never triggers that) and for
+    ``--fail-on critical`` to trip."""
+    return ReportSummary(
+        critical_total=1,
+        high_total=0,
+        info_total=0,
+        queries=(findings.QuerySummaryRow("acl_analysis", "critical", 1),),
+        findings=_analysable_findings()[1:],
+        meta=meta,
+    )
+
+
+def test_write_reports_pdf_alone_also_writes_the_implied_evidence_files(tmp_path):
+    """The ledger's claim depends on this holding at the FILE SYSTEM, not
+    just in ``args.report``: ``cli._expand_report_formats`` is what actually
+    turns ``-r pdf`` into ``["pdf", "csv", "json"]`` before it ever reaches
+    ``ReportWriter``."""
+    args = _report_args(
+        tmp_path,
+        client="Acme",
+        classification=None,
+        doc_status=None,
+        assessor=None,
+        pdf_paper=None,
+        pdf_appendix_n=None,
+    )
+    formats = cli._expand_report_formats(["pdf"])
+    out_dir = main._resolve_report_dir(args)
+    main._write_reports(formats, _one_critical_finding_report(None), None, out_dir, args)
+    assert (out_dir / "findings.csv").exists()
+    assert (out_dir / "report.json").exists()
+    assert (out_dir / "report.pdf").exists()
+
+
+@pytest.mark.parametrize("report_flags", [["-r", "pdf", "-r", "csv"], ["-r", "csv", "-r", "pdf"]])
+def test_main_writes_the_pdf_last_whichever_order_was_typed(
+    monkeypatch, tmp_path, stub_analyzer, report_flags
+):
+    """``-r pdf -r csv`` and ``-r csv -r pdf`` are both expressible; the PDF's
+    ledger cites its siblings, so it must be the LAST file on disk either way."""
+    stub_analyzer.summary_data.side_effect = _one_critical_finding_report
+    out_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bhqc",
+            "-p",
+            _SECRET,
+            *report_flags,
+            "--client",
+            "Acme",
+            "-o",
+            str(out_dir),
+            "--quiet",
+        ],
+    )
+    assert main.main() == 0
+    csv_mtime = (out_dir / "findings.csv").stat().st_mtime_ns
+    json_mtime = (out_dir / "report.json").stat().st_mtime_ns
+    pdf_mtime = (out_dir / "report.pdf").stat().st_mtime_ns
+    assert pdf_mtime >= csv_mtime, "report.pdf must be written no earlier than findings.csv"
+    assert pdf_mtime >= json_mtime, "report.pdf must be written no earlier than report.json"
+
+
+def test_main_exits_one_when_an_explicitly_requested_pdf_fails_to_compile(
+    monkeypatch, tmp_path, stub_analyzer
+):
+    """Forces a REAL ``typst.TypstError`` with a deliberately broken template
+    — the clean way, not a mocked exception — and confirms exit 1 outranks
+    what ``--fail-on critical`` would otherwise have answered (2: a critical
+    finding is present). ``findings.csv``/``report.json`` are still on disk —
+    ``pdf`` implies both and writes last — but ``report.pdf`` never lands."""
+    from utils.reporters.pdf import engine as pdf_engine
+
+    monkeypatch.setattr(pdf_engine, "template_bytes", lambda: b"#this is not valid typst {{{")
+    stub_analyzer.summary_data.side_effect = _one_critical_finding_report
+    out_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bhqc",
+            "-p",
+            _SECRET,
+            "-r",
+            "pdf",
+            "--client",
+            "Acme",
+            "-o",
+            str(out_dir),
+            "--fail-on",
+            "critical",
+            "--quiet",
+        ],
+    )
+    assert main.main() == 1
+    assert (out_dir / "findings.csv").exists()
+    assert (out_dir / "report.json").exists()
+    assert not (out_dir / "report.pdf").exists()
+
+
+def test_main_pdf_compile_failure_message_names_what_happened(
+    monkeypatch, tmp_path, capsys, stub_analyzer
+):
+    from utils.reporters.pdf import engine as pdf_engine
+
+    monkeypatch.setattr(pdf_engine, "template_bytes", lambda: b"#this is not valid typst {{{")
+    stub_analyzer.summary_data.side_effect = _one_critical_finding_report
+    out_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bhqc", "-p", _SECRET, "-r", "pdf", "--client", "Acme", "-o", str(out_dir), "--quiet"],
+    )
+    assert main.main() == 1
+    err = capsys.readouterr().err
+    assert "could not be compiled" in err
+    assert "nothing that was asked for" in err
+
+
+def test_main_still_exits_two_on_findings_when_pdf_compiles_successfully(
+    monkeypatch, tmp_path, stub_analyzer
+):
+    """The exit-1 override is conditioned on a FAILED compile, not on ``pdf``
+    merely being requested: a successful ``-r pdf`` run must still answer the
+    ordinary ``--fail-on`` ladder untouched."""
+    stub_analyzer.summary_data.side_effect = _one_critical_finding_report
+    out_dir = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "bhqc",
+            "-p",
+            _SECRET,
+            "-r",
+            "pdf",
+            "--client",
+            "Acme",
+            "-o",
+            str(out_dir),
+            "--fail-on",
+            "critical",
+            "--quiet",
+        ],
+    )
+    assert main.main() == 2
+    assert (out_dir / "report.pdf").exists()
+
+
 def test_main_end_to_end_writes_reports_without_the_secret(monkeypatch, tmp_path, stub_analyzer):
     """--report txt exercises the tee branch and the on-disk transcript."""
     monkeypatch.setattr(
@@ -3127,3 +3432,27 @@ def test_a_broken_pipe_on_flush_does_not_take_down_the_run():
     broken.flush.side_effect = BrokenPipeError("closed")
 
     assert main._TeeStdout(broken, None).write("line\n") == 5
+
+
+def test_a_pdf_run_is_refused_before_it_starts_when_the_extra_is_absent(monkeypatch):
+    """``typst`` is optional; ``-r pdf`` without it is a could-not-start, and
+    the refusal happens before anything connects.
+
+    Both halves matter: a guard that fired when the extra IS present would
+    brick every PDF run, and a guard that fired on a run that never asked for
+    a PDF would brick every run.
+    """
+    monkeypatch.setattr(main, "typst_is_installed", lambda: False)
+    with pytest.raises(SystemExit) as excinfo:
+        main._require_pdf_engine(argparse.Namespace(report=["csv", "pdf"]))
+    message = str(excinfo.value)
+    assert "-r/--report pdf" in message
+    assert "'pdf' extra" in message
+    assert "typst" in message
+
+    # Never for a run that did not ask for one...
+    for report in ([], ["csv", "json"], ["html"]):
+        main._require_pdf_engine(argparse.Namespace(report=report))
+    # ...nor when the extra is installed, which is this environment.
+    monkeypatch.undo()
+    main._require_pdf_engine(argparse.Namespace(report=["pdf"]))
