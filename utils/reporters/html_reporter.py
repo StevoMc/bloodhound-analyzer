@@ -45,6 +45,7 @@ from utils.findings import (
     delta_warning_prose,
     finding_marks,
     scope_prose,
+    type_id_of,
 )
 from utils.graph import GraphProjection, graph_prose, project
 from utils.principals import PRINCIPAL_PREVIEW, source_objectid
@@ -1126,7 +1127,7 @@ def _findings_section(report: ReportSummary) -> str:
     # a visible row onto its entry in the #bha-data payload.
     grouped: dict[str, list[tuple[int, Finding]]] = {}
     for position, finding in enumerate(findings):
-        grouped.setdefault(finding.query, []).append((position, finding))
+        grouped.setdefault(type_id_of(finding), []).append((position, finding))
     for query, items in grouped.items():
         sev = items[0][1].severity
         rows: list[str] = []
