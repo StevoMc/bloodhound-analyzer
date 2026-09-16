@@ -1212,6 +1212,19 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     elif args.report:
         args.report = _expand_report_formats(args.report)
     else:
+        if args.output_dir is not None and _was_typed(args, "output_dir"):
+            # The directory is never named back: an operator's path can embed
+            # the credential ("-o /tmp/bhqc-Summer2026!"), and a usage error
+            # reaches stderr before ``redact`` holds any secret to scrub.
+            # The _was_typed half mirrors the -oA guards above and fails closed
+            # for a hand-built Namespace, but it is forward-looking rather than
+            # load-bearing: output_dir is a refused config key with no env
+            # binding, so nothing in tree can reach here with it False, and no
+            # test covers it.
+            parser.error(
+                "-o/--output-dir requires -r/--report: with no format nothing "
+                "is written, so the directory would be silently ignored"
+            )
         args.report = []
     _validate_pdf_flags(args, parser)
 

@@ -161,7 +161,7 @@ def test_w2_the_error_escapes_execute_without_becoming_data(exc_class):
 # ---------------------------------------------------------------------------
 
 
-def test_a_neo4j_outage_is_never_indistinguishable_from_a_clean_domain(monkeypatch, tmp_path):
+def test_a_neo4j_outage_is_never_indistinguishable_from_a_clean_domain(monkeypatch):
     """The bug survived five critic rounds by satisfying each observable alone.
 
     §5.4, now assertable in full because Wave 3 gave ``ReportSummary`` the
@@ -237,13 +237,13 @@ def test_a_neo4j_outage_is_never_indistinguishable_from_a_clean_domain(monkeypat
         monkeypatch.setattr(
             sys,
             "argv",
-            ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", policy, "-o", str(tmp_path / policy)],
+            ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", policy],
         )
         assert main.main() == 3, policy
 
 
 @pytest.mark.parametrize("policy", ["never", "critical", "any"])
-def test_w4_an_incomplete_run_never_exits_zero(monkeypatch, tmp_path, policy):
+def test_w4_an_incomplete_run_never_exits_zero(monkeypatch, policy):
     """W4: "never fail on findings" is not "never fail on blindness".
 
     Asserted as the exact §5.3 code, not merely "non-zero": returning 1 here
@@ -256,19 +256,19 @@ def test_w4_an_incomplete_run_never_exits_zero(monkeypatch, tmp_path, policy):
     monkeypatch.setattr(
         sys,
         "argv",
-        ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", policy, "-o", str(tmp_path)],
+        ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", policy],
     )
 
     assert main.main() == 3
 
 
-def test_w4b_a_clean_run_over_the_same_path_still_exits_zero(monkeypatch, tmp_path):
+def test_w4b_a_clean_run_over_the_same_path_still_exits_zero(monkeypatch):
     """The counterweight: the fix must not make every run fail."""
     monkeypatch.setattr(core, "Neo4jConnection", lambda **kw: _connection(return_value=[]))
     monkeypatch.setattr(
         sys,
         "argv",
-        ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", "never", "-o", str(tmp_path)],
+        ["bhqc", "-b", _URL, "-p", _SECRET, "--fail-on", "never"],
     )
 
     assert main.main() == 0

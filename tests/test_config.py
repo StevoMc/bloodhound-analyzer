@@ -200,7 +200,7 @@ def test_a_typed_output_dir_is_still_credited_to_the_command_line(monkeypatch, t
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit):
         cli.parse_args(["--show-config", "-o", "out", "-p", "pw"])
-    args = _parse(monkeypatch, tmp_path, ["-o", "out"])
+    args = _parse(monkeypatch, tmp_path, ["-o", "out", "-r", "json"])
     assert args.config_sources["output_dir"] == SOURCE_CLI
 
 
@@ -656,6 +656,21 @@ def test_output_all_overrides_a_config_supplied_destination(monkeypatch, tmp_pat
     args = _parse(monkeypatch, tmp_path, ["-oA", "scan"])
     assert args.output_basename == "scan"
     assert args.report == list(cli._AUTO_EXPAND_FORMATS)
+
+
+def test_a_config_supplied_report_satisfies_a_typed_output_dir(monkeypatch, tmp_path):
+    """The guard that refuses ``-o`` with no format keys on the EFFECTIVE
+    ``report``, not a typed one: a repository whose ``.bhqc.toml`` names the
+    formats is the normal way to scan, and ``-o out`` beside it writes exactly
+    those formats. Refusing it would be a false refusal of a working command.
+
+    Mutation target: adding ``_was_typed(args, "report")`` to that guard, or
+    placing it before the ``elif args.report`` branch.
+    """
+    _toml(tmp_path, 'report = ["json"]\n')
+    args = _parse(monkeypatch, tmp_path, ["-o", "out"])
+    assert args.output_dir == "out"
+    assert args.report == ["json"]
 
 
 def test_a_typed_report_flag_still_conflicts_with_output_all(monkeypatch, tmp_path):
