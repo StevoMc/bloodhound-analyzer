@@ -890,7 +890,7 @@ def _maximal_summary(arm: str, *, zero: bool) -> ReportSummary:
             "truncated": False,
         }
     findings = () if zero else _loaded_summary().findings
-    summary = _analysed(findings, _clean_meta(**meta_kw))  # type: ignore[arg-type]
+    summary = _analysed(findings, _clean_meta(**meta_kw))
     return _suppressing(summary, matched=0, stale=999)
 
 
