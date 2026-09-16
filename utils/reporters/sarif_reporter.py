@@ -31,6 +31,7 @@ from utils.findings import (
     QueryError,
     ReportContext,
     ReportSummary,
+    scope_prose,
 )
 from utils.reporters.base import Reporter, atomic_write_text, dumps_strict
 
@@ -97,7 +98,8 @@ class SarifReporter(Reporter):
     REGISTERED query (see :meth:`_rules`); one ``result`` per finding
     carrying its severity level, message, ``bhqcFingerprint/v2`` partial
     fingerprint and a synthetic location; and one ``invocation`` carrying the
-    run's own status, so a partial scan cannot be read as a clean one.
+    run's own status — both halves of it, execution AND domain scope — so
+    neither a partial scan nor an empty-scope one can be read as a clean one.
     """
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
@@ -114,10 +116,10 @@ class SarifReporter(Reporter):
             "tool": {"driver": driver},
             "invocations": [self._invocation(report)],
             "results": results,
+            # Unconditional: ``_run_properties`` always carries ``bhqcRunStatus``
+            # now, so there is no longer an "empty bag" case to guard against.
+            "properties": self._run_properties(report),
         }
-        properties = self._run_properties(report)
-        if properties:
-            run["properties"] = properties
 
         log = {
             "$schema": _SARIF_SCHEMA,
@@ -140,16 +142,80 @@ class SarifReporter(Reporter):
         dashboard actually reads, and it said nothing at all.
 
         ``executionSuccessful`` is SARIF's required field for exactly this, and
-        it is bound to ``report.complete`` — the same value ``main`` turns into
-        exit 3 — so the dashboard and the pipeline cannot disagree. Each recorded
-        error becomes a ``toolExecutionNotifications`` entry so the *reason* is
-        readable too.
+        it is bound to ``report.complete and report.scope_matched`` — the same
+        conjunction ``main._exit_code_for`` turns into exit 3 — so the dashboard
+        and the pipeline cannot disagree. Each recorded error becomes a
+        ``toolExecutionNotifications`` entry so the *reason* is readable too.
+
+        The scope half is the newer one, and it is why ``complete`` alone was
+        not enough. A mistyped ``--domain`` runs every query and every query
+        SUCCEEDS; it simply runs against an empty slice of the graph. So
+        ``complete`` stayed True, ``errors`` stayed empty, and ``report.sarif``
+        came out BYTE-IDENTICAL to a genuinely clean domain — measured, not
+        assumed. That is the worst reading of this file there is: GitHub code
+        scanning closes previously-open alerts off an empty ``results`` array
+        only when ``executionSuccessful`` is true, so a typo did not merely
+        report "no findings", it resolved the estate's entire alert list.
+
+        No ``exitCode``: this reporter is handed a ``ReportSummary``, and the
+        process's actual exit code additionally depends on ``--fail-on``, which
+        lives in ``main``. Emitting a guess here would put a second, wrong
+        number next to the one field a consumer trusts.
         """
-        invocation: dict[str, object] = {"executionSuccessful": report.complete}
+        invocation: dict[str, object] = {
+            "executionSuccessful": report.complete and report.scope_matched
+        }
         notifications = [SarifReporter._notification(e) for e in report.errors]
         if notifications:
             invocation["toolExecutionNotifications"] = notifications
+        scope = SarifReporter._scope_notification(report)
+        if scope is not None:
+            invocation["toolConfigurationNotifications"] = [scope]
         return invocation
+
+    @staticmethod
+    def _scope_notification(report: ReportSummary) -> dict[str, object] | None:
+        """Why the scope, not the execution, makes this run unreadable as clean.
+
+        ``toolConfigurationNotifications`` rather than the execution array
+        (SARIF 2.1.0 §3.20.22): nothing broke while running — every query
+        delivered its rows — the run was *configured* to look at a slice this
+        database does not hold. Filing it under execution failures would claim
+        an outage that did not happen, and a consumer separating the two arrays
+        would be told the wrong story about which half of the run to retry.
+
+        The wording is :func:`utils.findings.scope_prose`, the same table the
+        HTML banner, the Markdown callout, the terminal block, the PDF box and
+        ``summary.csv``'s ``run_scope`` row all read. That is deliberate: this
+        is the sixth format to state the fact and the fifth to reuse the
+        sentence, so "NO MATCH" cannot come to mean one thing here and another
+        there. It also keys on the state BY NAME, so ``unverified`` ("the probe
+        could not run") and ``unknown`` ("the probe ran; no such domain") stay
+        two answers rather than collapsing into one not-matched bucket.
+
+        ``None`` — no entry at all — only for a run that really was in scope,
+        via the same ``scope_matched`` the exit code uses; the positive claim is
+        carried by ``executionSuccessful: true``, which is always present.
+        """
+        if report.scope_matched:
+            return None
+        meta = report.meta
+        # ``scope_matched`` is True whenever ``meta`` is None, so this is
+        # reachable only with metadata; the fallback keeps the annotation honest
+        # rather than asserting.
+        domain = meta.domain_filter if meta is not None else ""
+        headline, detail = scope_prose(report.scope_state, domain)
+        return {
+            # ``error``, on the same reasoning as a failed query: this IS the
+            # reason the totals are not an answer, and a warning could be
+            # filtered away by the consumer that most needs to see it.
+            "level": "error",
+            "message": {"text": f"Domain scope: {headline}. {detail}"},
+            "properties": {
+                "scope_state": report.scope_state,
+                "domain_filter": domain,
+            },
+        }
 
     @staticmethod
     def _notification(error: QueryError) -> dict[str, object]:
@@ -175,8 +241,27 @@ class SarifReporter(Reporter):
         was not comparable. Without this block a stale suppress file and no
         suppress file at all read identically to a SARIF consumer, and the
         other five formats already refuse that ambiguity.
+
+        ``bhqcRunStatus`` is the numbers behind ``executionSuccessful``, and
+        unlike the two blocks below it is emitted unconditionally — an absent
+        status block reads exactly like a complete run, which is the same
+        reasoning ``ReportSummary.as_dict`` gives for never dropping it from
+        ``report.json``. It does not *carry* the verdict (a property bag no
+        consumer reads could not), it explains one: how many queries were
+        attempted, how many delivered, and which of the two independent facts —
+        execution or scope — spent the green.
         """
-        properties: dict[str, object] = {}
+        properties: dict[str, object] = {
+            "bhqcRunStatus": {
+                **report.run_status(),
+                # The scope pair travels beside the execution counts rather than
+                # inside ``run_status()``: they are orthogonal, and every query
+                # succeeding says nothing about whether ``--domain`` selected
+                # anything. Collapsing them would re-create the ambiguity.
+                "scope_state": report.scope_state,
+                "scope_matched": report.scope_matched,
+            }
+        }
         if report.delta is not None:
             properties["bhqcBaselineDelta"] = {
                 **report.delta.counts(),

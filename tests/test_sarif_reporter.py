@@ -15,12 +15,19 @@ import pytest
 from queries import all_queries
 from utils.findings import (
     FINGERPRINT_SCHEME,
+    SCOPE_MATCHED,
+    SCOPE_STUB_ONLY,
+    SCOPE_UNCOLLECTED,
+    SCOPE_UNFILTERED,
+    SCOPE_UNKNOWN,
+    SCOPE_UNVERIFIED,
     Finding,
     QueryError,
     QuerySummaryRow,
     ReportContext,
     ReportSummary,
     RunMeta,
+    scope_prose,
 )
 from utils.reporters import REPORTERS, SarifReporter
 
@@ -408,3 +415,153 @@ def test_sarif_still_writes_an_ordinary_non_ascii_name(tmp_path: Path):
     raw = (tmp_path / "report.sarif").read_text(encoding="utf-8")
     assert "\\u00e4" in raw and "\\ud83d\\ude00" in raw
     assert json.loads(raw)["runs"][0]["results"][0]["message"]["text"].startswith("Domänen")
+
+
+# ---------------------------------------------------------------------------
+# Domain scope — "could not check" must not read as "checked and found nothing"
+# ---------------------------------------------------------------------------
+
+
+def _scoped(state: str, *findings: Finding) -> ReportSummary:
+    """A run in which every query SUCCEEDED, against scope ``state``.
+
+    Built through ``from_counts`` rather than the bare constructor: the whole
+    claim under test is what a genuinely-constructed zero-finding run emits,
+    and a hand-filled ``ReportSummary`` would be asserting on the fixture.
+    ``complete`` stays True on every branch on purpose — a scope miss is not a
+    failure, which is exactly why it used to slip past ``executionSuccessful``.
+    """
+    meta = RunMeta(
+        domain_filter="CORP.LOCAL",
+        domain_filter_state=state,
+        queries_attempted=18,
+        queries_succeeded=18,
+        complete=True,
+    )
+    rows = tuple((f.query, f.severity, 1) for f in findings)
+    return ReportSummary.from_counts(rows, findings, meta=meta)
+
+
+def _config_notifications(doc: dict) -> list[dict]:
+    """The invocation's configuration notifications, or [] when it has none."""
+    return doc["runs"][0]["invocations"][0].get("toolConfigurationNotifications", [])
+
+
+def test_could_not_check_and_checked_and_empty_are_different_sarif(tmp_path):
+    """THE key property, stated as the two branches by name.
+
+    ``matched`` is a domain that was checked and found nothing. ``unverified``
+    is a domain the scope probe could not check at all. Both run every query,
+    both succeed, and both carry zero findings — so before this the two wrote
+    a BYTE-IDENTICAL ``report.sarif`` and GitHub code scanning resolved the
+    estate's whole alert list off a run that had established nothing.
+
+    Measured on master: ``BYTE-IDENTICAL SARIF: True``.
+    """
+    checked_and_empty = _write(tmp_path / "a", _scoped(SCOPE_MATCHED))
+    could_not_check = _write(tmp_path / "b", _scoped(SCOPE_UNVERIFIED))
+
+    assert checked_and_empty != could_not_check
+    # ... and the difference is in the field a standard consumer reads, not
+    # only in a property bag: GitHub closes previously-open alerts off an
+    # empty results array ONLY when executionSuccessful is true.
+    assert checked_and_empty["runs"][0]["invocations"][0]["executionSuccessful"] is True
+    assert could_not_check["runs"][0]["invocations"][0]["executionSuccessful"] is False
+
+
+@pytest.mark.parametrize(
+    "state",
+    [SCOPE_UNKNOWN, SCOPE_UNCOLLECTED, SCOPE_STUB_ONLY, SCOPE_UNVERIFIED],
+)
+def test_every_out_of_scope_state_refuses_execution_successful(tmp_path, state):
+    """Enumerated by name, never as "not matched": each of the four states is
+    its own answer, and one of them silently rejoining the clean branch is the
+    regression this parametrisation exists to catch.
+
+    Binds to the same ``scope_matched`` that ``main._exit_code_for`` turns into
+    exit 3, so the dashboard and the pipeline cannot disagree.
+    """
+    doc = _write(tmp_path, _scoped(state))
+    assert doc["runs"][0]["invocations"][0]["executionSuccessful"] is False
+
+
+@pytest.mark.parametrize("state", [SCOPE_MATCHED, SCOPE_UNFILTERED])
+def test_an_in_scope_run_stays_execution_successful(tmp_path, state):
+    """The positive branch, also by name: a run that really did look at the
+    slice it was asked to is still a clean success, and emits no configuration
+    notification. Without this the fix could "pass" by failing everything."""
+    doc = _write(tmp_path, _scoped(state))
+    assert doc["runs"][0]["invocations"][0]["executionSuccessful"] is True
+    assert _config_notifications(doc) == []
+
+
+def test_a_scope_miss_names_its_reason_in_a_configuration_notification(tmp_path):
+    """``executionSuccessful: false`` says the run is not an answer; this says
+    why, in SARIF's own home for it.
+
+    ``toolConfigurationNotifications`` rather than ``toolExecutionNotifications``:
+    nothing broke while running — every query succeeded — the run was CONFIGURED
+    to look at a slice that does not exist, which is what the configuration
+    array is for (SARIF 2.1.0 §3.20.22).
+    """
+    doc = _write(tmp_path, _scoped(SCOPE_UNKNOWN))
+    notifications = _config_notifications(doc)
+    assert len(notifications) == 1
+    note = notifications[0]
+    # level error, on the same reasoning as a failed query: a warning could be
+    # filtered away, and this IS the reason the totals are not an answer.
+    assert note["level"] == "error"
+    assert note["properties"]["scope_state"] == SCOPE_UNKNOWN
+    assert note["properties"]["domain_filter"] == "CORP.LOCAL"
+    # The wording is the shared one every other format prints, not a new one.
+    headline, detail = scope_prose(SCOPE_UNKNOWN, "CORP.LOCAL")
+    assert headline in note["message"]["text"]
+    assert detail in note["message"]["text"]
+
+
+def test_unverified_and_unknown_do_not_share_a_message(tmp_path):
+    """ "Could not check" and "checked, and this database has no such domain"
+    are different facts. Both refuse exit 0, so ``executionSuccessful`` alone
+    cannot separate them — the notification text must, and it comes from
+    ``scope_prose``, which keys on the state by name."""
+    unknown = _config_notifications(_write(tmp_path / "a", _scoped(SCOPE_UNKNOWN)))[0]
+    unverified = _config_notifications(_write(tmp_path / "b", _scoped(SCOPE_UNVERIFIED)))[0]
+    assert unknown["message"]["text"] != unverified["message"]["text"]
+    assert "could not be checked" in unverified["message"]["text"]
+    assert "matched no domain" in unknown["message"]["text"]
+
+
+def test_the_run_status_counts_ride_in_the_run_property_bag(tmp_path):
+    """The numbers behind the verdict. ``executionSuccessful`` is one bit; a
+    consumer triaging a red run still wants the attempt record, and every other
+    format has carried ``run_status`` since wave E1 while SARIF carried none of
+    it (``grep -c run_status sarif_reporter.py`` was 0)."""
+    doc = _write(tmp_path, _scoped(SCOPE_UNKNOWN))
+    status = doc["runs"][0]["properties"]["bhqcRunStatus"]
+    assert status["queries_attempted"] == 18
+    assert status["queries_succeeded"] == 18
+    assert status["queries_failed"] == 0
+    assert status["complete"] is True
+    # complete AND out of scope: the block keeps the two facts apart rather
+    # than collapsing them into the one bit executionSuccessful carries.
+    assert status["scope_state"] == SCOPE_UNKNOWN
+    assert status["scope_matched"] is False
+
+
+def test_a_successful_run_with_findings_is_unchanged_in_spirit(tmp_path):
+    """The no-regression pin: the ordinary case a dashboard sees every day
+    still carries its results, its rule index, its fingerprints and a plain
+    green invocation."""
+    finding = Finding(query="acl_analysis", severity="critical", title="A", source="U@C")
+    doc = _write(tmp_path, _scoped(SCOPE_MATCHED, finding))
+    run = doc["runs"][0]
+    assert run["invocations"][0]["executionSuccessful"] is True
+    assert "toolConfigurationNotifications" not in run["invocations"][0]
+    assert "toolExecutionNotifications" not in run["invocations"][0]
+    assert len(run["results"]) == 1
+    result = run["results"][0]
+    assert result["ruleId"] == "acl_analysis"
+    assert run["tool"]["driver"]["rules"][result["ruleIndex"]]["id"] == "acl_analysis"
+    assert result["level"] == "error"
+    assert result["partialFingerprints"][FINGERPRINT_SCHEME] == finding.fingerprint
+    assert result["locations"][0]["logicalLocations"][0]["fullyQualifiedName"] == "U@C"
