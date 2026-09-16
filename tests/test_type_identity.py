@@ -228,3 +228,31 @@ def test_pdf_appendix_block_follows_the_seam(summary: ReportSummary, planted: st
     assert (planted, "high") in keyed
     assert keyed[(planted, "high")]["total"] == 1
     assert keyed[("stale_accounts", "medium")]["total"] == 1
+
+
+def test_one_type_over_two_queries_is_one_pdf_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``build_payload`` must SORT on the key it groups on.
+
+    ``groupby`` collapses only ADJACENT equal keys. Order the findings by
+    query name while keying the blocks on the type id and a type spanning two
+    queries splits into two blocks the moment any third finding at the same
+    tier sorts between them — the appendix would then claim two blocks of one
+    where the document prints one of two. One query per type cannot tell the
+    two keys apart, so this fixture deliberately has ``dcsync`` sorting
+    between ``admin_count`` and ``stale_accounts``.
+    """
+    monkeypatch.setitem(TYPE_BY_TITLE, _KEY, "rolled_up")
+    monkeypatch.setitem(TYPE_BY_TITLE, ("admin_count", _KEY[1]), "rolled_up")
+    findings = (
+        Finding(query="admin_count", severity="high", title=_KEY[1], source="A@CORP"),
+        Finding(query="dcsync", severity="high", title="DCSync rights", source="B@CORP"),
+        Finding(query=_KEY[0], severity="high", title=_KEY[1], source="C@CORP"),
+    )
+    rows = [("admin_count", "high", 1), ("dcsync", "high", 1), (_KEY[0], "high", 1)]
+    payload = json.loads(
+        build_payload(ReportSummary.from_counts(rows, findings), caps=DEFAULT_CAPS, client="Acme")
+    )
+    assert [(b["query"], b["total"]) for b in payload["blocks"]] == [
+        ("dcsync", 1),
+        ("rolled_up", 2),
+    ]
