@@ -182,8 +182,11 @@ def type_id_of(f: Finding) -> str:
     report groups under, the heading it prints, the stem of the per-type CSV,
     the SARIF ``ruleId``. With :data:`TYPE_BY_TITLE` empty this is exactly
     ``f.query``, which is what those call sites read directly before the seam
-    existed — that equality is what makes the change byte-identical, and
-    ``tests/test_type_identity.py`` pins it over the whole registry.
+    existed — that equality is what makes the change byte-identical.
+    ``tests/test_type_identity.py`` pins it two ways, because neither alone is
+    enough: a sweep of title shapes (blank, localized, separator-bearing), and
+    an assertion on the table itself, since a table with one entry still
+    answers ``f.query`` for every key a sweep did not happen to sample.
 
     ``or f.query`` rather than a two-argument ``get``: an override mapping a
     title to the empty string is a mistake in the table, and a report whose
