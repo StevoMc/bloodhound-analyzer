@@ -116,6 +116,36 @@ DEFAULT_APPENDIX_PAGES = 14
 #: measurement).
 _FIELD_CHAR_CAP = 300
 
+#: The same budget for ``--domain``, which needs a much tighter one.
+#:
+#: **Measured against the tallest page this tool can build, not chosen.** The
+#: domain is the only payload value that renders TWICE on the executive page —
+#: inside spec §5.7 arm 1's verdict sentence and again in the Scope row — and
+#: ``cli._domain_filter`` enforces an alphabet with NO length bound at all, so
+#: a 300-character "domain" is legal input.
+#:
+#: Swept over the twelve maximal executive pages (three verdict arms x
+#: zero/loaded x both papers, every optional block on and every other string
+#: past its own cap — see
+#: ``tests/test_pdf_document.py::test_the_worst_executive_page_that_can_be_built_still_fits``):
+#: **34 characters is the largest cap at which all twelve still fit the one
+#: page §5.6 allows; at 36 the non-result zero page spills onto a second.**
+#: 32 is that bound with two characters in hand.
+#:
+#: The cut is LABELLED, like every other capped field, so nothing is hidden and
+#: the untruncated value is in ``report.json``. It does mean an FQDN longer
+#: than 32 characters is shown cut on this document — ``corp.local``,
+#: ``emea.contoso.com`` and ``ad.contoso-group.example.com`` all render whole;
+#: ``emea.ad.contoso-group.example.com`` (33) does not. That is the cost of a
+#: hard one-page cap on a page that names the domain twice, and it is a
+#: visible cost rather than an overflowing one.
+#:
+#: **This is a bound on the INPUT, not a layout fix.** Three rounds of moving
+#: the coverage panel to buy the same page space all failed; the string was the
+#: thing that was unbounded, and `_FIELD_CHAR_CAP`'s 300 was a legal cap that
+#: this page could never take.
+_DOMAIN_CHAR_CAP = 32
+
 #: Where the untruncated value of every field, and every withheld finding,
 #: can be found. Named consistently with ``utils.reporters.csv_reporter``,
 #: which writes it whenever the run HAS findings —
@@ -252,9 +282,10 @@ _CHECK_FAILED = "failed"
 _CHECK_NOT_RUN = "not_run"
 
 
-def _cap_field(value: str) -> str:
+def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     r"""Return ``value`` scrubbed of non-printing controls, then capped with a
-    label at :data:`_FIELD_CHAR_CAP`.
+    label at ``cap`` (:data:`_FIELD_CHAR_CAP` unless the caller says otherwise
+    — :data:`_DOMAIN_CHAR_CAP` is the one field that needs a tighter one).
 
     Never a bare ``…`` — see property 3 in the module docstring.
 
@@ -272,10 +303,10 @@ def _cap_field(value: str) -> str:
     ``[+N more chars]`` label has already stated.
     """
     scrubbed = strip_ansi(value)
-    if len(scrubbed) <= _FIELD_CHAR_CAP:
+    if len(scrubbed) <= cap:
         return scrubbed
-    cut = len(scrubbed) - _FIELD_CHAR_CAP
-    return f"{scrubbed[:_FIELD_CHAR_CAP]}\n[+{cut:,} more chars]"
+    cut = len(scrubbed) - cap
+    return f"{scrubbed[:cap]}\n[+{cut:,} more chars]"
 
 
 def _finding_view(f: Finding) -> dict[str, str]:
@@ -396,7 +427,7 @@ def _verdict(summary: ReportSummary) -> dict[str, Any]:
     if meta is not None and meta.domain_filter_state in _NON_RESULT_STATES:
         return {
             "arm": "non_result",
-            "domain": _cap_field(meta.domain_filter),
+            "domain": _cap_field(meta.domain_filter, _DOMAIN_CHAR_CAP),
             "scope_state": meta.domain_filter_state,
             "state_word": scope_prose(meta.domain_filter_state, meta.domain_filter)[0],
         }
@@ -422,7 +453,7 @@ def _verdict(summary: ReportSummary) -> dict[str, Any]:
     return {
         "arm": "partial" if partial else "posture",
         "scope_unverified": unverified,
-        "domain": _cap_field(meta.domain_filter) if meta is not None else "",
+        "domain": _cap_field(meta.domain_filter, _DOMAIN_CHAR_CAP) if meta is not None else "",
         "attempted": attempted,
         "succeeded": succeeded,
         "missing": attempted - succeeded,
@@ -505,7 +536,7 @@ def _scope_view(summary: ReportSummary, ledger_total: int) -> dict[str, Any]:
     return {
         "state": state,
         "state_word": state_word,
-        "domain": _cap_field(domain),
+        "domain": _cap_field(domain, _DOMAIN_CHAR_CAP),
         "in_scope": summary.scope_matched,
         "population_recorded": bool(population),
         "users": users,
