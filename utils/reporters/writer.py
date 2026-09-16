@@ -7,7 +7,7 @@ filesystem-validation logic that used to live inline in the CLI.
 from __future__ import annotations
 
 import datetime as _dt
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from utils.findings import ReportContext, ReportSummary
@@ -120,6 +120,14 @@ class ReportWriter:
         unknown = [f for f in self._formats if f not in REPORTERS]
         if unknown:
             raise ValueError(f"Unknown report format(s): {unknown}")
+        # ``PdfReporter``'s ledger cites sibling files (``findings.csv``,
+        # ``report.json``) as the complete evidence set, so they must already
+        # exist when it renders. Reporters otherwise run in the caller's own
+        # order (``-r pdf -r csv`` and ``-r csv -r pdf`` are both expressible),
+        # so ``pdf`` is moved to the end here rather than trusted to arrive
+        # last — the one reorder this writer ever applies.
+        if "pdf" in self._formats:
+            self._formats = [f for f in self._formats if f != "pdf"] + ["pdf"]
 
     def write_all(
         self,
@@ -128,6 +136,10 @@ class ReportWriter:
         *,
         transcript: str | None = None,
         basename: str | None = None,
+        pdf_client: str = "",
+        pdf_doc_meta: Mapping[str, str] | None = None,
+        pdf_appendix_caps: Mapping[str, int] | None = None,
+        pdf_appendix_pages: int | None = None,
     ) -> list[Path]:
         """Run each configured reporter and return all written paths.
 
@@ -135,8 +147,20 @@ class ReportWriter:
         always written when the report carries a :class:`RunMeta` so
         downstream tooling can read run metadata without parsing the
         full ``report.json``.
+
+        ``pdf_client``/``pdf_doc_meta``/``pdf_appendix_caps`` (Task 6) and
+        ``pdf_appendix_pages`` (Task 8) reach ``PdfReporter`` alone, through
+        :class:`ReportContext`; every other reporter ignores them.
         """
-        ctx = ReportContext(out_dir=out_dir, transcript=transcript, basename=basename)
+        ctx = ReportContext(
+            out_dir=out_dir,
+            transcript=transcript,
+            basename=basename,
+            pdf_client=pdf_client,
+            pdf_doc_meta=pdf_doc_meta,
+            pdf_appendix_caps=pdf_appendix_caps,
+            pdf_appendix_pages=pdf_appendix_pages,
+        )
         written: list[Path] = []
         for fmt in self._formats:
             written.extend(REPORTERS[fmt]().write(report, ctx))

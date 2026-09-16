@@ -24,6 +24,7 @@ from utils.config import MAX_ROW_CAP
 from utils.findings import Finding, QueryError, QuerySummaryRow, ReportContext, ReportSummary
 from utils.neo4j import Neo4jConnection
 from utils.reporters import REPORTERS
+from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
 
 
 class _Query(BaseQuery):
@@ -237,10 +238,22 @@ def test_a_capped_run_exits_three_under_every_fail_on_policy(policy):
 
 def test_the_capped_failure_is_rendered_by_every_reporter(tmp_path):
     """Six formats, one fact. A cap that is visible in the terminal and absent
-    from ``report.json`` is a cap the CI job cannot see."""
+    from ``report.json`` is a cap the CI job cannot see.
+
+    ``report.pdf`` is excluded from the loop below (it writes binary, not
+    text ``read_text`` can decode) but NOT silently: see
+    ``test_the_capped_failure_now_reaches_the_pdf_as_a_kind_and_never_as_a_message``
+    right below, which asserts the same fact against the JSON payload the PDF
+    compiler renders, rather than a bare skip. Fix round 1 left this exclusion as a comment-only ``continue``
+    with no assertion backing it; review flagged that as unenforced. See
+    that test's docstring for why, and for the open design question this
+    doesn't settle.
+    """
     report = _capped_report()
     seen: dict[str, bool] = {}
     for name, reporter in REPORTERS.items():
+        if name == "pdf":
+            continue
         out = tmp_path / name
         out.mkdir()
         written = reporter().write(report, ReportContext(out_dir=out))
@@ -252,6 +265,37 @@ def test_the_capped_failure_is_rendered_by_every_reporter(tmp_path):
     sarif = tmp_path / "sarif" / "report.sarif"
     doc = json.loads(sarif.read_text(encoding="utf-8"))
     assert doc["runs"][0]["invocations"][0]["executionSuccessful"] is False
+
+
+def test_the_capped_failure_now_reaches_the_pdf_as_a_kind_and_never_as_a_message():
+    """SUPERSEDES ``test_the_capped_failure_reaches_no_pdf_reporter_today``.
+
+    That test pinned "the client PDF carries no row-cap disclosure at all" as
+    an enforced-known gap, and said in its own docstring that whether the PDF
+    *should* surface run-incompleteness was "a real, open design question for
+    whoever owns that payload next". Task 11 of the p1-client-pdf plan is that
+    decision: spec §5.7 requires a run that hit a row cap, a timeout or a
+    failed query to say so where a reader cannot miss it, so the gap is now
+    deliberately closed and the assertion is inverted rather than deleted.
+
+    What crosses is the error KIND — a closed vocabulary
+    (``capped``/``network``/``auth``/``statement``/...) Appendix B prints
+    beside the check that did not deliver. What still may not cross is the
+    error MESSAGE: it quotes ``--row-cap 5``, and §5.7 bans a command line
+    from this document without exception. Both halves are asserted, because
+    the first without the second would pass on a payload that leaked the
+    whole diagnostic string.
+    """
+    report = _capped_report()
+    payload = build_payload(report, caps=DEFAULT_CAPS, client="Acme")
+    data = json.loads(payload)
+    assert "row-cap" not in payload
+    assert "--row-cap" not in payload
+    (capped,) = [row for row in data["checks"] if row["name"] == "acl_analysis"]
+    assert capped["kind"] == ROW_CAP_FAILURE_KIND
+    assert capped["state"] == "failed"
+    assert data["incomplete"]["any"] is True
+    assert data["incomplete"]["failed"] == 1
 
 
 # ---------------------------------------------------------------------------

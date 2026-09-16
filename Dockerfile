@@ -35,7 +35,7 @@ COPY api.py cli.py core.py main.py ./
 ENV UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1 \
     UV_PROJECT_ENVIRONMENT=/app/.venv
-RUN uv sync --locked --no-dev
+RUN uv sync --locked --no-dev --extra pdf
 
 # ---- runtime -------------------------------------------------------------
 # Non-root. The tool reads a database over Bolt and writes report files; nothing

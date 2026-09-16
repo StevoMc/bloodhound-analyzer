@@ -12,7 +12,7 @@ Precedence, strongest first::
 
 The mechanism is structural, not conditional: whatever survives that chain is
 handed to ``argparse``'s ``set_defaults``, so a flag the operator actually typed
-always wins by construction rather than by an ``if`` somebody can invert. Four
+always wins by construction rather than by an ``if`` somebody can invert. Five
 further rules bound what a file can reach:
 
 * **an allow-list, not a deny-list.** An unknown key is an error, never a
@@ -42,6 +42,17 @@ further rules bound what a file can reach:
   edit, so all three stay command-line only. ``report`` remains settable: with
   no ``output_dir`` its destination is a fresh timestamped directory under the
   working directory.
+* **nothing that names or marks a deliverable stands in for the caller's own
+  choice.** ``client``, ``classification``, ``doc_status`` and ``assessor``
+  identify the client PDF is FOR and how it is marked; a shared default here
+  is not wrong the way a credential leak is, but it is the same silent-default
+  shape ``--classification``'s own contract refuses at the flag: a committed
+  file stamping every future report ``CONFIDENTIAL``, or naming a client on a
+  run against a different one's database, is a legal/attribution claim nobody
+  made for *this* run. ``pdf_paper``, ``pdf_appendix_n`` and
+  ``pdf_appendix_pages`` are not identity — they are cosmetic/volume knobs on
+  the same PDF, same category as ``color``/``min_severity`` above, and stay
+  settable.
 
 What remains cannot weaken the gate: ``fail_on``'s built-in default is
 ``never``, the weakest value there is, so a config can only ever make the gate
@@ -88,7 +99,7 @@ _MAX_VALUE_CHARS = 200
 # argparse ``choices``-checks a value it PARSES but not a list installed through
 # ``set_defaults``, so an unvalidated ``report = ["nonsence"]`` would reach the
 # writer as a format nothing knows how to write.
-_REPORT_CHOICES: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif", "all")
+_REPORT_CHOICES: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif", "pdf", "all")
 
 #: Upper bound on ``--row-cap`` / ``row_cap``, imported by ``cli`` so the flag
 #: and the config key share one number. Not cosmetic: the cap is sent as a Bolt
@@ -97,6 +108,50 @@ _REPORT_CHOICES: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif",
 #: statement — 25 recorded query failures and exit 3 where the honest answer is
 #: a parse error. A billion rows is already far past any collection.
 MAX_ROW_CAP = 1_000_000_000
+
+#: ``--pdf-paper``'s vocabulary. Defined here, not in ``cli``, and imported
+#: the same direction ``MAX_ROW_CAP`` already is (``cli`` imports names FROM
+#: this module) so the flag's ``choices`` and this key's ``choices`` share one
+#: list — unlike ``_REPORT_CHOICES`` above, which had to be a duplicate: the
+#: import only works in this direction because ``cli`` imports ``queries``,
+#: and ``queries`` cannot import back through ``cli``.
+PDF_PAPER_CHOICES: tuple[str, ...] = ("letter", "a4")
+
+#: Upper bound on ``--pdf-appendix-pages`` / ``pdf_appendix_pages``, imported
+#: by ``cli`` the same direction ``MAX_ROW_CAP`` already is. Not a measured
+#: ceiling — just large enough that nobody sane wants a bigger page budget,
+#: the same "keeps a fat-fingered value from being silently unusable" role
+#: ``MAX_ROW_CAP`` plays for ``--row-cap``.
+PDF_APPENDIX_PAGES_MAX = 500
+
+#: Formats ``pdf`` implies. The client PDF's reconciliation ledger cites
+#: ``findings.csv`` as the complete evidence set and cross-references
+#: ``report.json`` — files a run that writes only the PDF never produces.
+#: Defined here, imported by ``cli``, for the same reason ``PDF_PAPER_CHOICES``
+#: is: enforcement has to happen in BOTH places. ``cli._expand_report_formats``
+#: covers a typed ``-r pdf`` (and ``-r pdf`` combined with ``all``/``-oA``, which
+#: never carries ``pdf`` itself); this module's own :func:`imply_pdf_evidence`
+#: call in :func:`_coerce` covers a config-installed ``report`` list, which
+#: bypasses argparse ``choices`` (see ``_REPORT_CHOICES`` above) and can reach a
+#: caller of :func:`load_config` directly, without ever going through
+#: ``cli.parse_args``.
+PDF_IMPLIED_FORMATS: tuple[str, ...] = ("csv", "json")
+
+
+def imply_pdf_evidence(formats: list[str]) -> list[str]:
+    """Add whatever of :data:`PDF_IMPLIED_FORMATS` is missing, when ``pdf`` is
+    present. Append-only and order-preserving: nothing already in ``formats``
+    moves, so this never disturbs a caller's own ordering (``PdfReporter``
+    still has to run last — that is ``utils.reporters.writer.ReportWriter``'s
+    job, not this function's).
+    """
+    if "pdf" not in formats:
+        return formats
+    result = list(formats)
+    for implied in PDF_IMPLIED_FORMATS:
+        if implied not in result:
+            result.append(implied)
+    return result
 
 
 class ConfigError(ValueError):
@@ -139,6 +194,18 @@ _ALLOWED: Mapping[str, _Key] = {
     "color": _Key(str, choices=("auto", "always", "never")),
     "fail_on": _Key(str, choices=("never", "critical", "high", "medium", "low", "any")),
     "min_severity": _Key(str, choices=("critical", "high", "medium", "low", "info")),
+    # Layout knobs for the client PDF, not identity or a marking claim — same
+    # category as ``color``/``min_severity`` above, so settable like them.
+    # ``pdf_appendix_n`` stays a plain string here: its ``C:H:M:L:I`` shape is
+    # validated once, by ``cli._pdf_appendix_caps``, which runs over a
+    # config-supplied string default exactly as it runs over a typed one (see
+    # ``_apply_config``'s docstring) — re-checking the bounds here would be a
+    # second copy of that validator.
+    "pdf_paper": _Key(str, choices=PDF_PAPER_CHOICES),
+    "pdf_appendix_n": _Key(str),
+    # A plain bounded int, unlike ``pdf_appendix_n``'s colon-separated shape,
+    # so it is validated directly here, the same way ``row_cap`` is.
+    "pdf_appendix_pages": _Key(int, positive=True, maximum=PDF_APPENDIX_PAGES_MAX),
 }
 
 # Keys that exist as flags but are deliberately unreachable from a file, each
@@ -179,6 +246,17 @@ _REFUSED: Mapping[str, str] = {
     "exploit_commands": "whether a deliverable carries ready-to-run attacks "
     "against the directory it audits is a per-engagement decision, not a "
     "repository default a committed file makes on every future run's behalf",
+    "client": "the client a report names is a per-engagement decision, not a "
+    "repository default a committed file makes on every future run's behalf: "
+    "a shared default risks stamping the wrong client's name on a deliverable",
+    "classification": "a classification marking is the caller's choice for "
+    "THIS run, never a repository default: a committed file stamping every "
+    "future report is the same silent claim --classification itself refuses "
+    "to make unprompted",
+    "doc_status": "cover-page metadata for the client PDF is a per-run "
+    "decision, not a repository default - same reasoning as 'classification'",
+    "assessor": "cover-page metadata for the client PDF is a per-run "
+    "decision, not a repository default - same reasoning as 'classification'",
 }
 
 # ``[profile.<name>]`` sub-tables are not settings; they are alternatives.
@@ -349,6 +427,8 @@ def _coerce(name: str, spec: _Key, value: object, path: str) -> object:
     checked = _CHECKERS[spec.kind](f"config key '{name}' in {_display(path)}", spec, value)
     if name == "bolt" and isinstance(checked, str):
         _check_bolt(checked)
+    if name == "report" and isinstance(checked, list):
+        checked = imply_pdf_evidence(checked)
     return checked
 
 

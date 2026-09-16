@@ -17,6 +17,8 @@ from __future__ import annotations
 import csv
 import json
 import re
+import shutil
+import subprocess
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -31,12 +33,27 @@ from utils.findings import (
     RunMeta,
 )
 from utils.reporters import (
+    REPORTERS,
     CsvReporter,
     HtmlReporter,
     JsonReporter,
     MarkdownReporter,
     TxtReporter,
 )
+from utils.reporters.sarif_reporter import _level_for, _message_text, _principal
+
+#: See ``tests/test_reporters_base.py`` / ``tests/test_credential_boundary.py``
+#: for the same guard: ``report.pdf`` is compiled binary, so its identity leg
+#: below is read through ``pdftotext`` rather than ``read_text()``.
+_PDFTOTEXT = shutil.which("pdftotext")
+
+
+def _pdf_text(path: Path) -> str:
+    """The text ``pdftotext`` extracts from a compiled PDF's page(s)."""
+    return subprocess.run(
+        ["pdftotext", str(path), "-"], capture_output=True, text=True, check=True
+    ).stdout
+
 
 # ---------------------------------------------------------------------------
 # Fixed sample (deterministic; matches sorted-finding order)
@@ -586,18 +603,121 @@ def _txt_identities(out_dir: Path) -> list[_Identity]:
     return out
 
 
+def _sarif_identities(out_dir: Path) -> list[_Identity]:
+    """The same 5-tuple, in SARIF's own vocabulary.
+
+    SARIF has no separate ``title``/``detail`` fields (``message.text`` is
+    ``_message_text(f)``, which folds ``detail`` in when it is set) and no
+    separate ``source``/``target`` (one ``fullyQualifiedName`` is
+    ``_principal(f)``, source-or-target-or-query). A literal 5-tuple match
+    against those two merged fields would be a false equivalence rather than
+    a stronger check, so this reads them back exactly as the reporter wrote
+    them, and the caller compares against ``expected`` run through the SAME
+    two functions -- proving count parity and "nothing silently
+    dropped/duplicated", which is what SARIF *can* state.
+    """
+    payload = json.loads((out_dir / "report.sarif").read_text(encoding="utf-8"))
+    out: list[_Identity] = []
+    for r in payload["runs"][0]["results"]:
+        principal = r["locations"][0]["logicalLocations"][0]["fullyQualifiedName"]
+        out.append((r["ruleId"], r["level"], r["message"]["text"], principal, principal))
+    return out
+
+
+#: The appendix caption, which is where the compiled document states a
+#: block's ``(title, query, severity)``. The severity is spelled as the tier
+#: WORD there, so it is mapped back below.
+_PDF_CAPTION_RE = re.compile(
+    r"Table A-\d+ \u2014 (?P<title>.+?) \((?P<query>[^,()]+), (?P<severity>[A-Za-z]+)\)\."
+)
+_PDF_TIER_WORDS = {
+    "Critical": "critical",
+    "High": "high",
+    "Medium": "medium",
+    "Low": "low",
+    "Informational": "info",
+}
+_PDF_TERMINAL_ROW = ("Showing ", "All ")
+
+
+def _pdf_identities(pdf_path: Path) -> list[_Identity]:
+    """The same 5-tuple, read out of the compiled client PDF via pdftotext.
+
+    Task 9 replaced the stub template (which rendered each finding as typst's
+    ``repr()`` of the whitelist dict, one ``key: "value"`` pair per line) with
+    the real document, so the five fields are now recovered from Appendix A's
+    instance tables: ``(title, query, severity)`` from each table's caption,
+    ``source``/``target`` from its rows.
+
+    Read with ``-layout``, which preserves the table's column positions; the
+    header row then gives the x offset of each column, so a row is sliced
+    rather than split on whitespace (a target may legitimately be empty, and
+    splitting would silently shift ``domain`` into it).
+
+    **The ``title`` this recovers is the block's REPRESENTATIVE title**, not
+    the finding's own: Appendix A has no per-finding title column, and
+    ``payload["blocks"][n]["title"]`` is the first title recorded in the
+    block (see ``_block_entry``). One query can record two differently-titled
+    findings at the same tier — ``acl_analysis`` records both ``ACL`` and the
+    broad-control title at ``high`` — so a fixture shaped that way would fail
+    this parity gate for a reason that is NOT a reporter disagreement. If that
+    happens, the fixture is what needs fixing, or the appendix needs a title
+    column; it is not evidence that the PDF dropped or mangled a finding.
+    """
+    text = subprocess.run(
+        ["pdftotext", "-layout", str(pdf_path), "-"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    lines = text.splitlines()
+    found: list[_Identity] = []
+    index = 0
+    while index < len(lines):
+        caption = _PDF_CAPTION_RE.search(lines[index])
+        index += 1
+        if caption is None:
+            continue
+        while index < len(lines) and "Source" not in lines[index]:
+            index += 1
+        header = lines[index]
+        source_at, target_at, domain_at = (header.index(c) for c in ("Source", "Target", "Domain"))
+        index += 1
+        while index < len(lines):
+            row = lines[index]
+            if not row.strip() or row.strip().startswith(_PDF_TERMINAL_ROW):
+                break
+            source = row[source_at:target_at].strip()
+            if source:
+                found.append(
+                    (
+                        caption["query"],
+                        _PDF_TIER_WORDS[caption["severity"]],
+                        caption["title"],
+                        source,
+                        row[target_at:domain_at].strip(),
+                    )
+                )
+            index += 1
+    return found
+
+
 def test_all_reporters_agree_on_finding_identities_and_counts(
     tmp_path: Path, fixed_summary: ReportSummary
 ) -> None:
-    """PA1: one summary, five formats, one set of finding identities.
+    """PA1: one summary, every REGISTERED format, one set of finding identities.
 
     Every reporter must emit the same ``(query, severity, title, source,
     target)`` set *and* the same row count. A reporter that silently drops,
     duplicates or mangles a finding fails here even when its own golden
     snapshot still matches.
+
+    Derived from ``REPORTERS`` rather than a hand-kept five-class tuple: this
+    test's own name claimed "all reporters" while silently leaving SARIF (and,
+    once it registered, PDF) out of the sweep entirely.
     """
     ctx = _ctx(tmp_path)
-    for reporter in (CsvReporter, JsonReporter, HtmlReporter, MarkdownReporter, TxtReporter):
+    for reporter in REPORTERS.values():
         reporter().write(fixed_summary, ctx)
 
     expected = [(f.query, f.severity, f.title, f.source, f.target) for f in fixed_summary.findings]
@@ -613,3 +733,19 @@ def test_all_reporters_agree_on_finding_identities_and_counts(
     for name, identities in extracted.items():
         assert len(identities) == len(expected), f"{name} emitted {len(identities)} rows"
         assert sorted(identities) == sorted(expected), name
+
+    sarif_identities = _sarif_identities(tmp_path)
+    expected_sarif = [
+        (f.query, _level_for(f.severity), _message_text(f), _principal(f), _principal(f))
+        for f in fixed_summary.findings
+    ]
+    assert len(sarif_identities) == len(expected_sarif), (
+        f"sarif emitted {len(sarif_identities)} rows"
+    )
+    assert sorted(sarif_identities) == sorted(expected_sarif), "sarif"
+
+    if _PDFTOTEXT is None:
+        pytest.skip("pdftotext not installed; the pdf leg of this parity check is unchecked")
+    pdf_identities = _pdf_identities(tmp_path / "report.pdf")
+    assert len(pdf_identities) == len(expected), f"pdf emitted {len(pdf_identities)} rows"
+    assert sorted(pdf_identities) == sorted(expected), "pdf"

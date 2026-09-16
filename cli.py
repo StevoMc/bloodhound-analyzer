@@ -26,10 +26,13 @@ from queries import all_queries
 from queries.constants import DOMAIN_FILTER_RE
 from utils.config import (
     MAX_ROW_CAP,
+    PDF_APPENDIX_PAGES_MAX,
+    PDF_PAPER_CHOICES,
     SOURCE_CLI,
     Config,
     ConfigError,
     effective_sources,
+    imply_pdf_evidence,
     load_config,
     settable_keys,
 )
@@ -49,8 +52,34 @@ _DEFAULT_USERNAME = "neo4j"
 _DEFAULT_LIMIT = 50
 _DEFAULT_TIMEOUT = 10.0
 
-_REPORT_FORMATS: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif")
+#: Every format ``all``/``-oA`` auto-expand to. Deliberately NOT every
+#: registered format: ``pdf`` is a client-report format that will require its
+#: own ``--client`` flag, so including it here would make that flag
+#: mandatory for every existing bare ``-r all``/``-oA`` invocation in the
+#: field.
+_AUTO_EXPAND_FORMATS: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif")
+
+#: Every format ``utils.reporters.REPORTERS`` registers. Pinned equal to it
+#: by ``tests/test_cli.py::test_every_registered_reporter_is_offered_by_the_cli``,
+#: so a reporter that is registered but never offered through ``-r`` cannot
+#: ship silently. NOT the auto-expand set — see ``_AUTO_EXPAND_FORMATS``.
+_REPORT_FORMATS: tuple[str, ...] = (*_AUTO_EXPAND_FORMATS, "pdf")
 _REPORT_CHOICES: tuple[str, ...] = (*_REPORT_FORMATS, "all")
+
+#: ``--pdf-appendix-n``'s tiers, in the order the ``C:H:M:L:I`` value names
+#: them, and its default. Matches ``utils.reporters.pdf.payload.DEFAULT_CAPS``
+#: (validated there against the real 408-finding archive) so a run that never
+#: types the flag renders the same appendix it always has.
+_PDF_APPENDIX_TIERS: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
+_PDF_APPENDIX_MIN = 1
+_PDF_APPENDIX_MAX = 100
+_DEFAULT_PDF_APPENDIX_N = "10:10:5:3:3"
+
+#: ``--pdf-appendix-pages``'s default. Matches
+#: ``utils.reporters.pdf.payload.DEFAULT_APPENDIX_PAGES`` (measured against
+#: the real 408-finding archive) so a run that never types the flag gets the
+#: same page budget it always has.
+_DEFAULT_PDF_APPENDIX_PAGES = 14
 
 _BOLT_SCHEMES: tuple[str, ...] = (
     "bolt",
@@ -234,6 +263,53 @@ def _query_selection(value: str) -> tuple[str, ...]:
     return names
 
 
+def _pdf_appendix_caps(value: str) -> dict[str, int]:
+    """``--pdf-appendix-n``: ``critical:high:medium:low:info``, each 1..100.
+
+    Bound at PARSE time, the same way ``_row_cap_int`` bounds ``--row-cap``:
+    this becomes ``utils.reporters.pdf.payload.build_payload``'s ``caps``
+    mapping, so a value this tool cannot use must never reach a compiled PDF
+    as five zero-finding appendices. ``0`` and ``"all"`` are both refused —
+    ``int("all")`` fails the same ``ValueError`` branch every other malformed
+    token does, so "print everything" has to be asked for by raising the cap,
+    never by a magic word this function would have to special-case.
+    """
+    parts = value.split(":")
+    if len(parts) != len(_PDF_APPENDIX_TIERS):
+        raise argparse.ArgumentTypeError(
+            f"expected {len(_PDF_APPENDIX_TIERS)} colon-separated integers "
+            f"({':'.join(_PDF_APPENDIX_TIERS)}), got {value!r}"
+        )
+    caps: dict[str, int] = {}
+    for tier, part in zip(_PDF_APPENDIX_TIERS, parts, strict=True):
+        try:
+            n = int(part)
+        except ValueError as e:
+            raise argparse.ArgumentTypeError(f"{tier}: expected an integer, got {part!r}") from e
+        if not (_PDF_APPENDIX_MIN <= n <= _PDF_APPENDIX_MAX):
+            raise argparse.ArgumentTypeError(
+                f"{tier}: must be between {_PDF_APPENDIX_MIN} and {_PDF_APPENDIX_MAX}, got {n}"
+            )
+        caps[tier] = n
+    return caps
+
+
+def _pdf_appendix_pages(value: str) -> int:
+    """``--pdf-appendix-pages``: a positive int, bounded, checked at parse
+    time — the same shape ``_row_cap_int`` gives ``--row-cap``.
+
+    A second, independent guard on top of ``--pdf-appendix-n``: this becomes
+    ``ReportContext.pdf_appendix_pages`` -> ``PdfReporter``'s page-budget
+    guard (``utils.reporters.pdf._fit_appendix_budget``), which shrinks the
+    per-tier caps uniformly until the compiled appendix fits, or the caps
+    cannot shrink further.
+    """
+    n = _positive_int(value)
+    if n > PDF_APPENDIX_PAGES_MAX:
+        raise argparse.ArgumentTypeError(f"must be <= {PDF_APPENDIX_PAGES_MAX}")
+    return n
+
+
 # ---------------------------------------------------------------------------
 # Parser
 # ---------------------------------------------------------------------------
@@ -272,7 +348,12 @@ Configuration (strongest first):
 
 Exit codes:
   0  complete run, in scope, nothing met the --fail-on threshold
-  1  could not start (connection refused, bad credentials, unusable output dir)
+  1  could not start (connection refused, bad credentials, unusable output
+     dir, or -r/--report pdf on an install without the optional 'pdf' extra)
+     - or -r/--report pdf was explicitly requested and the PDF failed
+     to compile. Outranks 2: findings.csv/report.json are on disk (pdf
+     always implies both, and is written last), but the run produced
+     nothing that was asked for.
   2  complete run, in scope, findings met the --fail-on threshold
   3  the totals are not an answer: a query could not execute, or --domain
      matched no domain in this database - or named one this database holds no
@@ -521,7 +602,10 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         metavar="FMT",
         help=(
             f"write a report file. Repeatable. choices: "
-            f"{{{','.join(_REPORT_CHOICES)}}} ('all' = txt+csv+md+json+html+sarif)"
+            f"{{{','.join(_REPORT_CHOICES)}}} "
+            f"('all' = {'+'.join(_AUTO_EXPAND_FORMATS)}; 'pdf' is never auto-included, "
+            f"but requesting 'pdf' always implies 'csv'+'json': its ledger "
+            "cites findings.csv as the complete evidence set)"
         ),
     )
     out.add_argument(
@@ -549,6 +633,86 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         "--force",
         action="store_true",
         help="allow --output-dir to point at a non-empty directory",
+    )
+
+    # -- Client PDF ---------------------------------------------------------
+    pdf = parser.add_argument_group(
+        "Client PDF",
+        (
+            "Cover-page metadata for -r/--report pdf. --client is required "
+            "whenever pdf is requested; the rest never default (an unset value "
+            "reads as 'the caller did not choose one', never as this tool's "
+            "assumption)."
+        ),
+    )
+    pdf.add_argument(
+        "--client",
+        type=str,
+        default=None,
+        metavar="NAME",
+        help=(
+            "the client name shown on the client PDF. REQUIRED whenever pdf "
+            "is requested via -r/--report pdf, alone or repeated alongside "
+            "other -r values (never through a bare -r all/-oA, which never "
+            "auto-include pdf - see --report's own help); a run that never "
+            "asks for pdf may leave this unset"
+        ),
+    )
+    pdf.add_argument(
+        "--classification",
+        type=str,
+        default=None,
+        metavar="LABEL",
+        help=(
+            "a classification marking (e.g. CONFIDENTIAL) for the client PDF's "
+            "cover page. NEVER defaults: an unmarked document is the caller's "
+            "choice, not this tool's assumption"
+        ),
+    )
+    pdf.add_argument(
+        "--doc-status",
+        type=str,
+        default=None,
+        metavar="STATUS",
+        help="a document status (e.g. DRAFT) for the client PDF's cover page",
+    )
+    pdf.add_argument(
+        "--assessor",
+        type=str,
+        default=None,
+        metavar="NAME",
+        help="the assessor's name for the client PDF's cover page",
+    )
+    pdf.add_argument(
+        "--pdf-paper",
+        choices=PDF_PAPER_CHOICES,
+        default=None,
+        metavar="SIZE",
+        help=f"paper size for the client PDF: {'|'.join(PDF_PAPER_CHOICES)}",
+    )
+    pdf.add_argument(
+        "--pdf-appendix-n",
+        type=_pdf_appendix_caps,
+        default=_DEFAULT_PDF_APPENDIX_N,
+        metavar="C:H:M:L:I",
+        help=(
+            "max findings printed per (query, severity) block in the client "
+            "PDF, as critical:high:medium:low:info, each 1.."
+            f"{_PDF_APPENDIX_MAX} (default: {_DEFAULT_PDF_APPENDIX_N})"
+        ),
+    )
+    pdf.add_argument(
+        "--pdf-appendix-pages",
+        type=_pdf_appendix_pages,
+        default=_DEFAULT_PDF_APPENDIX_PAGES,
+        metavar="N",
+        help=(
+            "page budget for the client PDF's findings appendix, 1.."
+            f"{PDF_APPENDIX_PAGES_MAX} (default: {_DEFAULT_PDF_APPENDIX_PAGES}). "
+            "If the compiled appendix would exceed it, --pdf-appendix-n's caps "
+            "are shrunk uniformly across all types of the same tier until it "
+            "fits, or until every tier is at 1 finding"
+        ),
     )
 
     # -- Behaviour --------------------------------------------------------
@@ -663,7 +827,10 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         help=(
             "fingerprints to drop from the --fail-on gate: one 64-character "
             "sha256 per line, '#' comments allowed. Suppressed findings stay in "
-            "every report, flagged 'suppressed'; a malformed line is an error"
+            "every report: the six operator formats flag each one 'suppressed', "
+            "and the client PDF states how many were listed and how many this "
+            "run silenced, without a per-finding flag. A malformed line is an "
+            "error"
         ),
     )
     behav.add_argument(
@@ -768,11 +935,27 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
 
 
 def _expand_report_formats(values: list[str]) -> list[str]:
-    """Expand ``all`` shorthand and dedupe while preserving order."""
+    """Expand ``all`` shorthand, dedupe while preserving order, and add
+    whatever ``pdf`` implies.
+
+    ``all`` expands to ``_AUTO_EXPAND_FORMATS``, not every registered format:
+    ``pdf`` requires ``--client``, so it never rides along with a bare
+    ``all``. Explicit ``-r pdf`` still works — that is ``_REPORT_CHOICES``'s
+    job, not this function's.
+
+    ``-r pdf`` alone used to write only the PDF, whose reconciliation ledger
+    cites ``findings.csv`` as the complete evidence set — a file that run
+    never produced. ``utils.config.imply_pdf_evidence`` adds ``csv``/``json``
+    whenever ``pdf`` is present; called here so it also covers ``pdf``
+    arriving via ``all``/``-oA`` (never, by construction) and via a typed
+    ``-r pdf`` alongside other explicit formats. A config-installed ``report``
+    list gets the same treatment independently, in ``utils.config`` itself —
+    see that function's docstring for why one enforcement point is not enough.
+    """
     expanded: list[str] = []
     for fmt in values:
         if fmt == "all":
-            expanded.extend(_REPORT_FORMATS)
+            expanded.extend(_AUTO_EXPAND_FORMATS)
         else:
             expanded.append(fmt)
     seen: set[str] = set()
@@ -781,11 +964,16 @@ def _expand_report_formats(values: list[str]) -> list[str]:
         if fmt not in seen:
             seen.add(fmt)
             deduped.append(fmt)
-    return deduped
+    return imply_pdf_evidence(deduped)
 
 
 def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """Translate ``-oA BASENAME`` into the equivalent ``--report``/``--output-dir``."""
+    """Translate ``-oA BASENAME`` into the equivalent ``--report``/``--output-dir``.
+
+    Expands to ``_AUTO_EXPAND_FORMATS``, the same set ``all`` does and for
+    the same reason: ``pdf`` requires ``--client``, so ``-oA`` must not
+    start requiring it for every existing invocation.
+    """
     # Only a TYPED conflict is an error. A config-supplied ``report`` /
     # ``output_dir`` is a default, and -oA is an explicit override of one.
     if args.report and _was_typed(args, "report"):
@@ -800,7 +988,7 @@ def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser)
     args.output_basename = target.name
     parent = str(target.parent)
     args.output_dir = parent if parent not in ("", ".") else "."
-    args.report = list(_REPORT_FORMATS)
+    args.report = list(_AUTO_EXPAND_FORMATS)
 
 
 def _was_typed(args: argparse.Namespace, dest: str) -> bool:
@@ -970,6 +1158,23 @@ def _validate_plugin_flags(args: argparse.Namespace, parser: argparse.ArgumentPa
         )
 
 
+def _validate_pdf_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """``pdf`` in the (already-expanded) report list requires ``--client``.
+
+    Runs after ``args.report`` is normalised, so it sees ``pdf`` exactly when
+    the run will actually invoke ``PdfReporter`` — from an explicit ``-r
+    pdf``, alone or repeated alongside other ``-r`` values (``-r pdf -r
+    all``). It can never fire for a bare ``-r all``/``-oA``:
+    ``_AUTO_EXPAND_FORMATS`` deliberately excludes ``pdf`` (see its own
+    comment), so neither expands to it.
+    """
+    if "pdf" in args.report and not args.client:
+        parser.error(
+            "-r/--report pdf requires --client: a client PDF's cover page "
+            "names who it is for, and nothing here may guess that"
+        )
+
+
 def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Apply cross-argument validation and normalise the namespace."""
     _reject_multiple_actions(args, parser)
@@ -1008,6 +1213,7 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         args.report = _expand_report_formats(args.report)
     else:
         args.report = []
+    _validate_pdf_flags(args, parser)
 
     if args.json:
         # The documented spelling. Same payload, same implied --quiet, no

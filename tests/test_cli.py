@@ -11,6 +11,7 @@ import pytest
 
 import cli
 import main
+from utils.reporters import REPORTERS
 
 
 def _set_argv(monkeypatch, argv):
@@ -672,22 +673,285 @@ def test_report_all_expands_to_every_format(monkeypatch):
 
 def test_expand_report_formats_all_is_every_format():
     """Pins the mechanism the docs must describe: 'all' expands to all SIX
-    formats (_REPORT_FORMATS), not the four that older help text/README
-    prose claimed. If _expand_report_formats regresses to a four-format
-    subset, this fails independently of any --report/-oA integration test."""
+    auto-expand formats (_AUTO_EXPAND_FORMATS), not the four that older help
+    text/README prose claimed, and NOT '_REPORT_FORMATS', which also carries
+    'pdf' (offered through -r but never auto-included — see
+    test_pdf_is_offered_but_never_auto_expanded). If _expand_report_formats
+    regresses to a four-format subset, this fails independently of any
+    --report/-oA integration test."""
     assert cli._expand_report_formats(["all"]) == ["txt", "csv", "md", "json", "html", "sarif"]
-    assert cli._expand_report_formats(["all"]) == list(cli._REPORT_FORMATS)
+    assert cli._expand_report_formats(["all"]) == list(cli._AUTO_EXPAND_FORMATS)
 
 
 def test_report_help_names_html_and_sarif():
     """Contract check: the -r/--report help text must name every format
     'all' actually expands to, so it can't silently drift back out of sync
-    with _REPORT_FORMATS (see test_expand_report_formats_all_is_every_format)."""
+    with _AUTO_EXPAND_FORMATS (see test_expand_report_formats_all_is_every_format)."""
     parser = cli._build_parser(env={})
     help_text = parser.format_help()
     assert "html" in help_text
     assert "sarif" in help_text
     assert "txt+csv+md+json+html+sarif" in help_text
+
+
+def test_pdf_is_offered_but_never_auto_expanded() -> None:
+    """``pdf`` is a real ``-r`` choice, but ``--client`` makes it unlike every
+    other format: it must never ride along with a bare ``-r all``/``-oA``, or
+    every existing invocation in the field would start requiring a flag it
+    never needed before. A comment saying so is enforced by nothing; this is."""
+    assert "pdf" in cli._REPORT_CHOICES
+    assert "pdf" not in cli._AUTO_EXPAND_FORMATS
+    assert set(cli._AUTO_EXPAND_FORMATS) < set(cli._REPORT_FORMATS)
+
+
+# ---------------------------------------------------------------------------
+# Task 7: -r pdf implies csv+json (its ledger cites findings.csv/report.json)
+# ---------------------------------------------------------------------------
+
+
+def test_expand_report_formats_pdf_alone_implies_csv_and_json() -> None:
+    """``-r pdf`` alone used to write only the PDF, whose ledger cites
+    ``findings.csv`` — a file that run never produced."""
+    assert cli._expand_report_formats(["pdf"]) == ["pdf", "csv", "json"]
+
+
+def test_expand_report_formats_pdf_does_not_duplicate_an_explicit_sibling() -> None:
+    """Whichever of csv/json is already explicit keeps its own position;
+    only the missing one is appended."""
+    assert cli._expand_report_formats(["pdf", "csv"]) == ["pdf", "csv", "json"]
+    assert cli._expand_report_formats(["csv", "pdf"]) == ["csv", "pdf", "json"]
+    assert cli._expand_report_formats(["pdf", "csv", "json"]) == ["pdf", "csv", "json"]
+
+
+def test_expand_report_formats_without_pdf_never_gains_the_implied_formats() -> None:
+    """The implication is keyed on ``pdf``'s presence, not applied unconditionally."""
+    assert cli._expand_report_formats(["md", "sarif"]) == ["md", "sarif"]
+
+
+# ---------------------------------------------------------------------------
+# Task 6: the client-PDF CLI surface
+# ---------------------------------------------------------------------------
+
+
+def test_report_pdf_without_client_is_a_usage_error(monkeypatch):
+    """Constraint 1, first half: ``-r pdf`` alone must fail cleanly — exit
+    64, not a traceback and not a compiled PDF with a blank cover page."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "pdf"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_report_pdf_combined_with_all_still_requires_client(monkeypatch):
+    """``pdf`` reaches ``args.report`` however it got there — an explicit
+    ``-r pdf`` beside a separate ``-r all`` must be caught exactly like a bare
+    ``-r pdf``."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "pdf", "-r", "all"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_report_pdf_with_client_succeeds(monkeypatch):
+    """``-r pdf`` alone still implies ``csv``+``json`` (Task 7): the PDF's
+    ledger cites ``findings.csv`` as the complete evidence set and
+    cross-references ``report.json``, files a bare ``-r pdf`` never used to
+    produce."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "pdf", "--client", "Acme"])
+    args = cli.parse_args()
+    assert args.report == ["pdf", "csv", "json"]
+    assert args.client == "Acme"
+
+
+def test_report_csv_then_pdf_still_implies_json(monkeypatch):
+    """The implication applies whichever order ``-r`` was repeated in."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "csv", "-r", "pdf", "--client", "Acme"])
+    args = cli.parse_args()
+    assert args.report == ["csv", "pdf", "json"]
+
+
+def test_report_all_never_requires_client(monkeypatch):
+    """Constraint 1, second half: the whole point of Task 4's
+    ``_AUTO_EXPAND_FORMATS`` split — a bare ``-r all``/``-oA`` must keep
+    working for every existing invocation in the field."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "all"])
+    args = cli.parse_args()
+    assert "pdf" not in args.report
+    assert args.client is None
+
+
+def test_output_all_never_requires_client(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-oA", "scan"])
+    args = cli.parse_args()
+    assert "pdf" not in args.report
+    assert args.client is None
+
+
+def test_client_alone_without_r_pdf_is_not_required(monkeypatch):
+    """``--client`` must not become required just because it was typed —
+    only ``pdf`` actually being requested triggers the check."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--client", "Acme"])
+    args = cli.parse_args()
+    assert args.report == []
+    assert args.client == "Acme"
+
+
+def test_client_empty_string_is_treated_as_not_given(monkeypatch):
+    """``--client ""`` is exactly as useless as omitting the flag: a blank
+    name on a cover page is not a name."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-r", "pdf", "--client", ""])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_classification_has_no_cli_default(monkeypatch):
+    """Constraint 2: an unmarked document is the caller's choice. Pinned at
+    the CLI boundary, the way the brief asks — ``utils.reporters.pdf.payload``
+    pins the payload-level half (``test_doc_is_empty_when_no_meta_is_supplied``)."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, [])
+    args = cli.parse_args()
+    assert args.classification is None
+    assert args.doc_status is None
+    assert args.assessor is None
+    assert args.pdf_paper is None
+
+
+def test_pdf_appendix_n_default(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, [])
+    args = cli.parse_args()
+    assert args.pdf_appendix_n == {
+        "critical": 10,
+        "high": 10,
+        "medium": 5,
+        "low": 3,
+        "info": 3,
+    }
+
+
+def test_pdf_appendix_n_round_trips(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--pdf-appendix-n", "1:100:50:2:1"])
+    args = cli.parse_args()
+    assert args.pdf_appendix_n == {
+        "critical": 1,
+        "high": 100,
+        "medium": 50,
+        "low": 2,
+        "info": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0:10:5:3:3",  # constraint 3: 0 is refused
+        "10:10:5:3:0",
+        "all:10:5:3:3",  # constraint 3: "all" is refused
+        "10:10:5:3",  # too few tiers
+        "10:10:5:3:3:3",  # too many tiers
+        "101:10:5:3:3",  # above the 100 ceiling
+        "-1:10:5:3:3",  # negative
+        "x:10:5:3:3",  # not an integer
+        "",
+    ],
+)
+def test_pdf_appendix_n_malformed_value_is_a_usage_error(monkeypatch, value):
+    """Constraint 3: exit 64 for a malformed value, same as a missing
+    ``--client``, never a traceback and never a silently-clamped number."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--pdf-appendix-n", value])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_pdf_appendix_pages_default(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, [])
+    args = cli.parse_args()
+    assert args.pdf_appendix_pages == 14
+
+
+def test_the_pdf_defaults_this_module_duplicates_still_match_the_payloads():
+    """Both constants carry a comment promising they "match"
+    ``utils.reporters.pdf.payload``'s, and nothing checked either — the same
+    "an invariant two docstrings assert and nothing enforces" shape this
+    branch went out of its way to test-enforce for the ``typst`` import.
+
+    Duplicated rather than imported on purpose: ``cli.py`` states its own
+    ``--help`` defaults without importing a reporter. That is a fine reason to
+    duplicate and no reason at all to leave the equality unchecked — a
+    re-tuned ``DEFAULT_CAPS`` would otherwise leave ``--help`` and the
+    rendered appendix disagreeing, silently.
+    """
+    from utils.reporters.pdf.payload import DEFAULT_APPENDIX_PAGES, DEFAULT_CAPS
+
+    assert cli._DEFAULT_PDF_APPENDIX_PAGES == DEFAULT_APPENDIX_PAGES
+    assert cli._pdf_appendix_caps(cli._DEFAULT_PDF_APPENDIX_N) == DEFAULT_CAPS
+    # Through the flag's own parser, so the string in --help is the one an
+    # operator typing nothing actually gets — and the tier ORDER the string
+    # encodes is part of what is being pinned.
+    assert tuple(cli._PDF_APPENDIX_TIERS) == tuple(DEFAULT_CAPS)
+
+
+def test_pdf_appendix_pages_round_trips(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--pdf-appendix-pages", "30"])
+    args = cli.parse_args()
+    assert args.pdf_appendix_pages == 30
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0",  # not positive
+        "-1",  # negative
+        "501",  # above the 500 ceiling
+        "x",  # not an integer
+        "",
+    ],
+)
+def test_pdf_appendix_pages_malformed_value_is_a_usage_error(monkeypatch, value):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--pdf-appendix-pages", value])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_pdf_paper_accepts_its_documented_choices(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    for choice in ("letter", "a4"):
+        _set_argv(monkeypatch, ["--pdf-paper", choice])
+        assert cli.parse_args().pdf_paper == choice
+
+
+def test_pdf_paper_rejects_an_undocumented_value(monkeypatch):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--pdf-paper", "legal"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args()
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_every_registered_reporter_is_offered_by_the_cli() -> None:
+    """Nothing asserted this before. A reporter could be registered in
+    ``utils.reporters.REPORTERS``, the whole suite stay green, and ``-r``
+    that format remain an argparse 'invalid choice' forever."""
+    assert set(REPORTERS) == set(cli._REPORT_FORMATS), sorted(
+        set(REPORTERS) ^ set(cli._REPORT_FORMATS)
+    )
 
 
 def test_report_all_dedupes_with_explicit(monkeypatch):
@@ -863,7 +1127,7 @@ def test_an_empty_password_file_is_a_cli_error(tmp_path):
 # is rendered by every ``--help`` in this file and nothing asserted its content.
 _EXIT_CODE_PHRASES = {
     "0": ["nothing met the --fail-on threshold"],
-    "1": ["could not start"],
+    "1": ["could not start", "pdf failed to compile", "outranks 2"],
     "2": ["findings met the --fail-on threshold"],
     "3": [
         "a query could not execute",
@@ -926,6 +1190,9 @@ def test_help_documents_every_exit_code_main_can_return(monkeypatch, capsys):
     assert "incomplete" in _normalise(documented[str(main._EXIT_INTERRUPTED)])
     # And 64 must keep saying that nothing ran, which is what makes it not 2.
     assert "nothing was scanned" in _normalise(documented[str(cli.EXIT_USAGE)])
+    # And 1 must keep saying that a failed pdf compile leaves the sibling
+    # evidence files on disk — the whole reason -r pdf implies csv+json.
+    assert "findings.csv/report.json are on disk" in _normalise(documented["1"])
 
 
 # Every claim the epilog makes about behaviour, byte for byte. The exit-code
@@ -965,7 +1232,12 @@ Configuration (strongest first):
 
 Exit codes:
   0  complete run, in scope, nothing met the --fail-on threshold
-  1  could not start (connection refused, bad credentials, unusable output dir)
+  1  could not start (connection refused, bad credentials, unusable output
+     dir, or -r/--report pdf on an install without the optional 'pdf' extra)
+     - or -r/--report pdf was explicitly requested and the PDF failed
+     to compile. Outranks 2: findings.csv/report.json are on disk (pdf
+     always implies both, and is written last), but the run produced
+     nothing that was asked for.
   2  complete run, in scope, findings met the --fail-on threshold
   3  the totals are not an answer: a query could not execute, or --domain
      matched no domain in this database - or named one this database holds no
