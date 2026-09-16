@@ -39,6 +39,7 @@ from utils.findings import (
     scope_prose,
 )
 from utils.reporters.pdf import engine
+from utils.reporters.pdf import payload as payload_module
 from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
 
 _PDFTOTEXT = shutil.which("pdftotext")
@@ -822,7 +823,9 @@ def _assert_executive_page_limits(pdf: Path, name: str, *, zero: bool) -> None:
     loaded page is simply wrong — the coverage panel is deliberately small
     there (81.8 pt against a 105-112 pt counts panel), because with findings on
     the page the counts ARE the content, and §5.7's whole concern is a panel of
-    five zeros dominating a page that found nothing.
+    five zeros dominating a page that found nothing. The bound below caught
+    this on its first run, by asserting §5.7 over loaded pages it was never
+    meant for.
     """
     assert _pages_containing(pdf, "Executive summary") == [2], (name, "it opens after the cover")
     assert _pages_containing(pdf, "Bounded evidence sample")[0] == 3, (name, "one executive page")
@@ -832,6 +835,183 @@ def _assert_executive_page_limits(pdf: Path, name: str, *, zero: bool) -> None:
     coverage = heights["coverage_panel"]
     others = {block: h for block, h in heights.items() if block != "coverage_panel"}
     assert coverage > max(others.values()), (name, coverage, others)
+
+
+#: Longer than every display cap in ``payload.py``, on purpose. A value AT a
+#: cap renders as itself; a value PAST it renders as the cap's worth of
+#: characters plus a ``[+N more chars]`` line — one line taller, and therefore
+#: the real maximum. Every string in the maximal pages below is built from
+#: this.
+_OVER_EVERY_CAP = "w" * 2000
+
+
+def _maximal_summary(arm: str, *, zero: bool) -> ReportSummary:
+    """The tallest executive page this tool can produce on one verdict arm.
+
+    Every optional block that can co-exist is ON, and every string that
+    reaches the page is PAST its display cap, so each renders at its maximum
+    height. That is what makes the assertion a bound rather than a sample: the
+    content axis is at its maximum by construction, and the branch axis is
+    enumerated by the caller.
+
+    The three arms are taken separately because they are mutually exclusive
+    and none dominates: arm 1 (``non_result``) adds a boxed scope note the
+    others do not have, arm 2 (``partial``) has the longest verdict sentence,
+    and arm 3 (``posture``) is the only one that can carry the bounded-negative
+    follow-on. Summing their blocks into one number would over-count blocks
+    that cannot appear together.
+    """
+    meta_kw: dict[str, object] = {
+        # Both stamp reasons, which is the two-line form; seven-digit counts,
+        # which is the widest any figure in it can be.
+        "queries_attempted": 99,
+        "queries_succeeded": 1,
+        "queries_failed": 98,
+        "complete": False,
+        "truncated": True,
+        "population": {"users_all": 9999999, "computers_all": 9999999},
+        "only": ("acl_analysis",),
+        "skip": ("dcsync",),
+        "attempted": (*_attempted_names(17), "vendor_extra"),
+        "plugins": ("vendor_extra <- /opt/vendor/extra.py",),
+        "heavy": True,
+    }
+    if arm == "non_result":
+        meta_kw |= {"domain_filter": _OVER_EVERY_CAP, "domain_filter_state": SCOPE_STUB_ONLY}
+    elif arm == "partial":
+        meta_kw |= {"domain_filter": _OVER_EVERY_CAP, "domain_filter_state": SCOPE_UNVERIFIED}
+    else:  # posture — the only arm with no failures and nothing unconfirmed
+        meta_kw |= {
+            "domain_filter": _OVER_EVERY_CAP,
+            "domain_filter_state": SCOPE_MATCHED,
+            "queries_succeeded": 99,
+            "queries_failed": 0,
+            "complete": True,
+            "truncated": False,
+        }
+    findings = () if zero else _loaded_summary().findings
+    summary = _analysed(findings, _clean_meta(**meta_kw))  # type: ignore[arg-type]
+    return _suppressing(summary, matched=0, stale=999)
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize("paper", ["a4", "letter"])
+@pytest.mark.parametrize("zero", [True, False], ids=["zero", "loaded"])
+@pytest.mark.parametrize("arm", ["non_result", "partial", "posture"])
+def test_the_worst_executive_page_that_can_be_built_still_fits(
+    arm: str, zero: bool, paper: str, tmp_path: Path
+) -> None:
+    """The BOUND. Not "these N samples fit" — "the maximum fits".
+
+    Five earlier versions of the zero-page pin each enumerated harder and each
+    missed the axis that actually broke it: the stamp, then the scope, then the
+    length of a string inside a block. An 81st arm would not have helped and a
+    1,441st shape would not either. The fix was to make the content axis
+    *bounded* — every string that reaches this page now goes through a display
+    cap (:func:`test_every_string_that_reaches_the_page_is_length_bounded`
+    proves there is no exception) — and then to build the maximum instead of
+    sampling near it.
+
+    Twelve pages: three verdict arms x zero/loaded x both papers. Within each,
+    every optional block that can co-exist is on and every string is past its
+    cap, so no reachable document of that shape is taller. The branches are
+    enumerated because they are finite and mutually exclusive; the content is
+    maximised because it is bounded. Together those two facts cover shapes
+    nobody thought to vary, which is the whole point.
+
+    **What this does NOT bound, and why.** The APPENDIX is not covered:
+    Appendix A's length is driven by the number of finding TYPES, which is the
+    size of the check registry and grows with the tool, and its page budget is
+    a separate mechanism (``--pdf-appendix-pages`` and the shrink loop in
+    ``utils/reporters/pdf/__init__.py``) that is measured per run rather than
+    bounded ahead of it. Making it bounded here would mean bounding the
+    registry, which is not a document-design question. Every block on the
+    executive page and the cover is bounded.
+    """
+    _need_tools()
+    name = f"max-{arm}-{'zero' if zero else 'loaded'}-{paper}"
+    with _plugin_registered():
+        payload = build_payload(
+            _maximal_summary(arm, zero=zero),
+            caps=DEFAULT_CAPS,
+            client=_OVER_EVERY_CAP,
+            meta={
+                "classification": _OVER_EVERY_CAP,
+                "doc_status": _OVER_EVERY_CAP,
+                "assessor": _OVER_EVERY_CAP,
+                "paper": paper,
+            },
+        )
+    pdf = tmp_path / f"{name}.pdf"
+    pdf.write_bytes(engine.compile_pdf(payload))
+    _assert_executive_page_limits(pdf, name, zero=zero)
+
+
+def test_every_string_that_reaches_the_page_is_length_bounded() -> None:
+    """The premise the bound above rests on: no unbounded string can render.
+
+    Swept over the payload of a run whose every input is 2,000 characters —
+    client, the whole document-metadata bag, the domain, and every AD-derived
+    field of every finding. If any of them reached the template at full length,
+    the maximal pages above would not be maximal and the limits they prove
+    would be samples again.
+
+    Asserted over EVERY string in the payload, recursively, rather than over a
+    list of the fields anyone remembered: the defect this closes was a field
+    (the domain) that had a cap of 300 when the page could only take 84, and
+    the next one will be a field nobody thought to check.
+    """
+    hostile = "z" * 2000
+    findings = tuple(
+        dataclasses.replace(f, source=hostile, target=hostile, detail=hostile, title=hostile)
+        for f in _loaded_summary().findings
+    )
+    summary = _analysed(
+        findings,
+        _clean_meta(domain_filter=hostile, domain_filter_state=SCOPE_STUB_ONLY),
+    )
+    payload = json.loads(
+        build_payload(
+            summary,
+            caps=DEFAULT_CAPS,
+            client=hostile,
+            meta={"classification": hostile, "doc_status": hostile, "assessor": hostile},
+        )
+    )
+
+    def strings(value: object, path: str = "") -> Iterator[tuple[str, str]]:
+        if isinstance(value, str):
+            yield path, value
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                yield from strings(v, f"{path}.{k}")
+        elif isinstance(value, list):
+            for i, v in enumerate(value):
+                yield from strings(v, f"{path}[{i}]")
+
+    cap = payload_module._FIELD_CHAR_CAP
+    label = len("\n[+1,936 more chars]")
+    over = [
+        (path, len(text))
+        for path, text in strings(payload)
+        if len(text) > cap + label and not path.startswith(".out_of_catalogue")
+    ]
+    assert over == [], over
+    # ``out_of_catalogue`` is exempt because it is AUTHORED, not derived from
+    # this run: it is bounded by BEING a constant. The exemption is only honest
+    # if it really is that constant, so that is asserted rather than assumed,
+    # and it renders in Appendix B, never on the executive page the bound
+    # measures.
+    assert tuple(payload["out_of_catalogue"]) == payload_module.OUT_OF_CATALOGUE
+    # Non-vacuous: the hostile value really is in there, cut and labelled.
+    assert any("more chars]" in text for _p, text in strings(payload)), "nothing was cut"
+    # And the domain is held to its own, much tighter cap, in BOTH places it
+    # renders — the one that could not be found by looking at field lengths
+    # alone, because 300 was a legal cap that the page could not take.
+    for path in (".scope.domain", ".verdict.domain"):
+        rendered = dict(strings(payload))[path]
+        assert rendered.startswith("z" * payload_module._DOMAIN_CHAR_CAP)
+        assert rendered[payload_module._DOMAIN_CHAR_CAP :].startswith("\n[+")
 
 
 @pytest.mark.typst
@@ -850,6 +1030,13 @@ def test_the_zero_page_holds_both_of_its_spec_limits(
     * **§5.6** — the executive summary is one page, hard cap. Appendix A opens
       on a ``pagebreak``, so it lands on page 4 the moment the summary needs
       two; the H1 alone does not move and is not the assertion.
+
+    **What carries the invariant is
+    :func:`test_the_worst_executive_page_that_can_be_built_still_fits`**, which
+    constructs the MAXIMUM page rather than sampling shapes. This test varies
+    the branches — which optional blocks are on — while that one varies the
+    content to its cap; together they say "every block combination, at every
+    block's maximum size".
 
     Forty cases: five stamp shapes x four scope shapes on the paper each limit
     is worse on. A4 is worse for §5.7 — it is NARROWER, so the same prose wraps
