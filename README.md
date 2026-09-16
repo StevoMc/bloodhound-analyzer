@@ -794,12 +794,17 @@ says nothing about that.
 
 `--suppress FILE` takes one 64-character sha256 per line (`#` comments, blank
 lines ignored; a malformed line is an error, never a silently skipped one).
-Suppressed findings **leave the `--fail-on` gate and stay in every report**,
-flagged `suppressed` — the gate is narrowed, the evidence is not. A suppressed
-finding that is also new reads as `suppressed (new)`: the operator already
-ruled on it. Every format also states how many fingerprints the file listed, so
-a stale suppression file that no longer matches anything is visible rather than
-silent. The end-of-run Summary names that drift outright — `N listed
+Suppressed findings **leave the `--fail-on` gate and stay in every report** —
+the gate is narrowed, the evidence is not. The six operator formats flag each
+one `suppressed`, and a suppressed finding that is also new reads as
+`suppressed (new)`: the operator already ruled on it. Every format also states
+how many fingerprints the file listed *and* how many of this run's findings it
+silenced, so a stale suppression file that no longer matches anything is
+visible rather than silent. The client PDF states those same two counts in its
+executive page's counts panel — in the reader's own words, with no flag name,
+file name or path, and saying in the same block that being on the list removes
+nothing from the report and moves no count on the page — but carries no
+per-finding flag. The end-of-run Summary names that drift outright — `N listed
 fingerprint(s) matched nothing in this run` — printed only when some listed
 fingerprint is stale, and informational: it changes no finding, no count and no
 exit code.

@@ -116,6 +116,24 @@ def _loaded_summary() -> ReportSummary:
     return _analysed(fs, _clean_meta())
 
 
+def _suppressing(summary: ReportSummary, *, matched: int, stale: int) -> ReportSummary:
+    """``summary`` with a suppression list attached the way a real run does.
+
+    ``dataclasses.replace`` onto a ``from_counts`` summary, which is exactly
+    how ``main`` attaches it — Trap #15 is about ordering, per-tier totals and
+    grouping, and all three stay the ones ``from_counts`` produced.
+
+    ``matched`` fingerprints are the summary's OWN; ``stale`` are 64-hex
+    values no finding carries. Both, because a list built only from present
+    findings renders "N of N" and cannot tell a correct page from one
+    printing a single number twice.
+    """
+    listed = {f.fingerprint for f in summary.findings[:matched]}
+    assert len(listed) == matched, "the fixture's findings must have distinct fingerprints"
+    listed |= {f"{i:064x}" for i in range(1, stale + 1)}
+    return dataclasses.replace(summary, suppressed=frozenset(listed))
+
+
 _DOC_META = {"classification": "CONFIDENTIAL", "doc_status": "DRAFT", "assessor": "Jane Roe"}
 
 
@@ -475,7 +493,7 @@ def test_planting_in_the_template_is_not_the_same_as_planting_in_the_payload() -
 @pytest.mark.typst
 @pytest.mark.parametrize(
     "case",
-    ["posture", "zero", "partial", "non_result"],
+    ["posture", "zero", "partial", "non_result", "suppressed"],
 )
 def test_no_banned_item_reaches_the_rendered_front_matter(case: str, tmp_path: Path) -> None:
     """Swept over the rendered text of the cover AND the executive page, for
@@ -493,6 +511,10 @@ def test_no_banned_item_reaches_the_rendered_front_matter(case: str, tmp_path: P
             _loaded_summary(),
             meta=_clean_meta(domain_filter="ghost.corp", domain_filter_state=SCOPE_STUB_ONLY),
         ),
+        # The suppression block is authored prose like every other sentence
+        # on this page, and authored prose is what this sweep has already
+        # caught once on this branch ("healthy", in a catalogue entry).
+        "suppressed": _suppressing(_loaded_summary(), matched=4, stale=5),
     }
     summary = summaries[case]
     # Payload as well as rendered text, for the reason the env-leak pin
@@ -585,7 +607,10 @@ def test_the_zero_findings_document_is_a_first_class_layout(tmp_path: Path) -> N
 
 
 @pytest.mark.typst
-def test_on_the_zero_page_the_coverage_panel_is_the_largest_block(tmp_path: Path) -> None:
+@pytest.mark.parametrize("case", ["plain", "suppressing"])
+def test_on_the_zero_page_the_coverage_panel_is_the_largest_block(
+    case: str, tmp_path: Path
+) -> None:
     """Spec §5.7: on the zero-findings page the coverage panel is the largest
     block. With nothing found, what was and was not checked IS the content of
     the page, and a counts panel of five zeros must not be what the eye lands
@@ -594,12 +619,23 @@ def test_on_the_zero_page_the_coverage_panel_is_the_largest_block(tmp_path: Path
     Measured before the fix: counts 121.0 pt against coverage 108.3 pt — the
     wrong way round. Asserted on geometry (``pdftotext -bbox``), because no
     amount of extracted text can answer a question about size.
+
+    Both reachable shapes of the zero page, because §5.7(d)'s suppression
+    block lands in the counts section and is the only thing that can now grow
+    it: a zero-findings run given a suppression list matched none of it by
+    construction, so the block always prints there. Measured — the counts
+    section goes 121.0 pt to 159.4 pt against an unchanged coverage panel at
+    168.1 pt, so the margin this invariant survives on is about 9 pt and one
+    more sentence in that block would invert it. That is what the second arm
+    is for; the first alone would never see it.
     """
     _need_tools()
-    heights = _exec_section_heights(_render(_analysed((), _clean_meta()), tmp_path, "zero"))
+    zero = _analysed((), _clean_meta())
+    summary = zero if case == "plain" else _suppressing(zero, matched=0, stale=40)
+    heights = _exec_section_heights(_render(summary, tmp_path, f"zero-{case}"))
     coverage = heights["Coverage"]
     others = {name: h for name, h in heights.items() if name != "Coverage"}
-    assert coverage > max(others.values()), (coverage, others)
+    assert coverage > max(others.values()), (case, coverage, others)
 
 
 @pytest.mark.typst
@@ -1074,7 +1110,17 @@ def test_an_unrecognised_paper_name_falls_back_instead_of_failing_the_compile(
 
 
 @pytest.mark.typst
-@pytest.mark.parametrize("case", ["loaded", "zero", "at_the_field_cap", "crowded"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "loaded",
+        "zero",
+        "at_the_field_cap",
+        "crowded",
+        "zero_suppressed",
+        "at_the_field_cap_suppressed",
+    ],
+)
 def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Path) -> None:
     """Letter is 50 pt shorter than A4 — about 7% less room — and the
     executive summary's one-page cap has to survive that, including on the
@@ -1083,10 +1129,18 @@ def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Pa
 
     ``crowded`` is Task 11's own worst case, and the one that actually risks
     the cap now: every optional block on the page at once — arm 1's verdict
-    box, the incompleteness stamp, the bounded-sample line, the by-reason
-    breakdown, the plugin sentence and the boxed scope note — on the shorter
-    page. Measured at two pages; there is nothing to fail loudly about while
-    it fits, and the budget is computed live per run from ``here().page()``.
+    box, the incompleteness stamp, the bounded-sample line, §5.7(d)'s
+    suppression block, the by-reason breakdown, the plugin sentence and the
+    boxed scope note — on the shorter page. Measured at two pages; there is
+    nothing to fail loudly about while it fits, and the budget is computed
+    live per run from ``here().page()``.
+
+    The suppression block is optional, so it is swept on the two OTHER
+    worst cases as well and not only inside ``crowded``: the zero branch,
+    whose coverage panel is deliberately the largest block on the page, and
+    the run whose every cover string is at the 300-character display cap.
+    Both are pages where the block's own few lines are the ones with least
+    room left, and neither is reachable from the crowded fixture.
 
     Measured rather than guarded: the page budget is computed live per run
     from ``here().page()``, so it self-calibrates, and there is nothing to
@@ -1097,28 +1151,34 @@ def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Pa
         "loaded": _loaded_summary(),
         "zero": _analysed((), _clean_meta()),
         "at_the_field_cap": _loaded_summary(),
-        "crowded": dataclasses.replace(
-            _loaded_summary(),
-            meta=_clean_meta(
-                domain_filter="ghost.corp.local",
-                domain_filter_state=SCOPE_UNKNOWN,
-                population={"users_all": 0, "computers_all": 0},
-                truncated=True,
-                queries_succeeded=14,
-                queries_failed=3,
-                complete=False,
-                plugins=("extra <- elsewhere",),
+        "crowded": _suppressing(
+            dataclasses.replace(
+                _loaded_summary(),
+                meta=_clean_meta(
+                    domain_filter="ghost.corp.local",
+                    domain_filter_state=SCOPE_UNKNOWN,
+                    population={"users_all": 0, "computers_all": 0},
+                    truncated=True,
+                    queries_succeeded=14,
+                    queries_failed=3,
+                    complete=False,
+                    plugins=("extra <- elsewhere",),
+                ),
+                errors=(QueryError(query="rbcd", kind="statement", message="x"),),
             ),
-            errors=(QueryError(query="rbcd", kind="statement", message="x"),),
+            matched=4,
+            stale=5,
         ),
+        "zero_suppressed": _suppressing(_analysed((), _clean_meta()), matched=0, stale=40),
+        "at_the_field_cap_suppressed": _suppressing(_loaded_summary(), matched=4, stale=5),
     }
     payload = build_payload(
         summaries[case],
         caps=DEFAULT_CAPS,
-        client="C" * 300 if case == "at_the_field_cap" else "Acme GmbH",
+        client="C" * 300 if case.startswith("at_the_field_cap") else "Acme GmbH",
         meta=(
             {"classification": "L" * 300, "doc_status": "S" * 300, "assessor": "A" * 300}
-            if case == "at_the_field_cap"
+            if case.startswith("at_the_field_cap")
             else _DOC_META
         )
         | {"paper": "letter"},
@@ -1966,3 +2026,131 @@ def test_a_capped_check_is_counted_in_one_column_not_two(tmp_path: Path) -> None
         _appendix_b(pdf)
     )
     assert "acl_analysis" not in _appendix_b(pdf).split("Did not deliver (capped)")[1]
+
+
+# ---------------------------------------------------------------------------
+# Spec §5.7(d)'s suppression count, on the page.
+#
+# The document-design ruling that reversed ``gate_totals``' recorded gap: the
+# client page states what a suppression list silenced. Three states, and all
+# three have to LOOK different — no list, a list that silenced some of this
+# run's findings, and a list that silenced none of them.
+# ---------------------------------------------------------------------------
+
+
+#: The three states, as ``(matched, stale)`` — ``None`` for "no list at all".
+_SUPPRESSION_CASES: dict[str, tuple[int, int] | None] = {
+    "absent": None,
+    "matched": (4, 5),
+    "stale": (0, 6),
+    "singular": (1, 0),
+}
+
+#: What each state must print, and the whole sentence, never a bare figure.
+#: A figure alone is satisfied by six other numbers in the same region: the
+#: counts table above it prints 15, 10, 5, 4, 0 and a totals row, so ``"4" in
+#: region`` is true of a page that prints no suppression line at all.
+_SUPPRESSION_SENTENCES: dict[str, str] = {
+    "matched": (
+        "This assessment was given a list of 9 findings ruled on before it ran; "
+        "4 of the findings counted above are on it."
+    ),
+    "stale": (
+        "This assessment was given a list of 6 findings ruled on before it ran; "
+        "none of the findings counted above are on it."
+    ),
+    "singular": (
+        "This assessment was given a list of 1 finding ruled on before it ran; "
+        "1 of the findings counted above is on it."
+    ),
+}
+
+#: The lead-in, and the only string the "absent" arm is swept for. It occurs
+#: nowhere else in the document, so its absence is a statement about this
+#: block and not about the extraction.
+_SUPPRESSION_LEAD = "Findings already ruled on."
+
+
+def _suppressed_summary(case: str) -> ReportSummary:
+    spec = _SUPPRESSION_CASES[case]
+    loaded = _loaded_summary()
+    if spec is None:
+        return loaded
+    matched, stale = spec
+    return _suppressing(loaded, matched=matched, stale=stale)
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize("case", list(_SUPPRESSION_CASES))
+def test_the_counts_panel_states_both_suppression_numbers(case: str, tmp_path: Path) -> None:
+    """Both numbers, in the counts panel, in one sentence — and nothing at all
+    when the run was given no list.
+
+    Bounded to :func:`_counts_region`, not the page: the coverage panel four
+    lines below prints "4" and "9" of its own, and Appendix B prints the word
+    "list" repeatedly, so a page-wide sweep for either figure is satisfied by
+    something else entirely. The whole sentence is asserted for the same
+    reason.
+
+    All four arms in one parametrisation, because they are the halves that
+    have to differ: ``absent`` and ``stale`` are the pair a "default it to
+    zero" emitter collapses, and ``matched``/``singular`` are the pair a
+    missing ``plural()`` collapses ("1 of the findings counted above are").
+    """
+    _need_tools()
+    summary = _suppressed_summary(case)
+    region = _counts_region(_render(summary, tmp_path, f"suppression-{case}"))
+    if case == "absent":
+        assert _SUPPRESSION_LEAD not in region, region
+        assert "This assessment was given a list of" not in region, region
+        return
+    assert _SUPPRESSION_LEAD in region, region
+    assert _SUPPRESSION_SENTENCES[case] in region, region
+    # The two figures are the payload's, not this test's idea of them: a
+    # fixture change that moved either would otherwise leave the sentence
+    # above pinned to a number the run no longer computes.
+    payload = json.loads(
+        build_payload(summary, caps=DEFAULT_CAPS, client="Acme GmbH", meta=_DOC_META)
+    )
+    listed, silenced = payload["suppression"]["listed"], payload["suppression"]["suppressed"]
+    assert f"a list of {listed} finding" in region, (listed, region)
+    if silenced:
+        assert f"{silenced} of the findings counted above" in region, (silenced, region)
+
+
+@pytest.mark.typst
+def test_the_suppression_line_never_reads_as_subtracting_from_the_counts(
+    tmp_path: Path,
+) -> None:
+    """Suppression narrows the GATE, never the report — read off the page.
+
+    The counts panel of a suppressing run is the counts panel of the same run
+    without a list, with the suppression block APPENDED and not one digit
+    moved; the reconciliation table four pages later is identical outright.
+    Asserted as region equality, not as a spot check on the totals row: the
+    defect this forbids is any tier count, any column or the ledger quietly
+    losing the suppressed findings, and a spot check names only the cells
+    someone already thought of.
+
+    The page also says so in words, because a second number beside a count
+    panel invites exactly the subtraction this one does not do.
+    """
+    _need_tools()
+    plain = _loaded_summary()
+    suppressing = _suppressing(plain, matched=4, stale=5)
+    plain_pdf = _render(plain, tmp_path, "unsuppressed")
+    suppressed_pdf = _render(suppressing, tmp_path, "suppressed")
+
+    plain_counts = _counts_region(plain_pdf)
+    suppressed_counts = _counts_region(suppressed_pdf)
+    assert suppressed_counts.startswith(plain_counts), (plain_counts, suppressed_counts)
+    assert suppressed_counts != plain_counts, "the fixture must actually print the block"
+    assert _reconciliation_region(suppressed_pdf) == _reconciliation_region(plain_pdf)
+    # Non-vacuous: this fixture suppresses findings that are counted on both
+    # pages, so "nothing moved" is a measurement rather than 0 == 0.
+    assert suppressing.suppressed_total == 4
+    assert "Total 19 14 5" in plain_counts, plain_counts
+    assert (
+        "Being on that list removes nothing from this report and changes no count on this page"
+        in suppressed_counts
+    ), suppressed_counts
