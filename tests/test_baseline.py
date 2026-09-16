@@ -1086,12 +1086,30 @@ def test_the_pdf_carries_suppression_counts_but_no_baseline():
     asserted here is its shape and the two negatives, never a count (Trap
     #15).
     """
-    payload = build_payload(_delta_report(), caps=DEFAULT_CAPS, client="Acme")
+    report = _delta_report()
+    payload = build_payload(report, caps=DEFAULT_CAPS, client="Acme")
     lowered = payload.lower()
     assert "baseline" not in lowered
     assert "new_suppressed" not in lowered
     data = json.loads(payload)
     assert set(data["suppression"]) == {"listed", "suppressed"}
+    # The reach the old ``"suppress" not in payload`` had, restored and
+    # widened. The same report with its delta removed must build a
+    # BYTE-IDENTICAL payload: equal means nothing the baseline comparison
+    # computes reached this document, under any key name, at any depth. The
+    # two assertions above cannot say that -- measured on the reviewer's
+    # plant, a top-level ``payload["suppressed_new"] =
+    # summary.new_suppressed_total`` passes both of them, and so does a
+    # payload-equality check that pops one known key, because an
+    # unconditional key is in both payloads. Neither could the old substring:
+    # a delta value named ``since_last_time`` escaped it too.
+    #
+    # Non-vacuous: this report's ``new_suppressed_total`` is 1 with the delta
+    # and 0 without it, so the two payloads really can differ.
+    assert report.new_suppressed_total == 1
+    assert payload == build_payload(
+        dataclasses.replace(report, delta=None), caps=DEFAULT_CAPS, client="Acme"
+    )
     # No per-finding flag: the whitelist still copies the same seven fields,
     # so nothing in the appendix says which findings the operator had ruled
     # on -- only the panel's two totals do.
