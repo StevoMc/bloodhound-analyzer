@@ -745,6 +745,44 @@ def _incomplete_view(
     }
 
 
+def _suppression_view(summary: ReportSummary) -> dict[str, int] | None:
+    """Spec §5.7(d)'s suppression count, or ``None`` when this run was given
+    no suppression list at all.
+
+    **It narrows the GATE, never this document.** ``--suppress`` removes a
+    fingerprint from ``--fail-on``'s arithmetic and from nothing else: every
+    suppressed finding is still counted in ``ledger``, still grouped into its
+    ``blocks`` entry, and still printed in the appendix sample on the same
+    terms as any other finding. So this view is ADDITIVE — it is read off the
+    same ``ReportSummary`` every other key here is, subtracts from none of
+    them, and a payload built from a run with a suppression list carries a
+    byte-identical ``ledger``/``blocks``/``withheld``/``findings`` to the same
+    run without one.
+
+    **BOTH numbers, never only the second**, and the argument is
+    :meth:`ReportSummary.suppression_counts`'s own: ``listed`` is the size of
+    the list the run was given, ``suppressed`` how many of THIS run's findings
+    are on it, and "a file whose fingerprints no longer match anything is
+    stale, and only stating the second number would hide that". A run that
+    silenced 0 of 40 is telling the reader something real.
+
+    **An absent list stays absent, never a zero** — the rule ``doc`` already
+    holds (see the module docstring). ``None`` here means the key is omitted
+    from the payload entirely and the page prints no suppression line, which
+    is a different statement from a list that matched nothing and must not
+    look the same. Gated on ``summary.suppressed`` exactly as the six operator
+    formats are, so all seven agree on when there is something to say.
+
+    ``new_suppressed`` — :meth:`~ReportSummary.suppression_counts`'s third
+    number — is deliberately dropped: it is derived from the baseline delta,
+    and no baseline comparison reaches this document.
+    """
+    if not summary.suppressed:
+        return None
+    counts = summary.suppression_counts()
+    return {"listed": counts["listed"], "suppressed": counts["suppressed"]}
+
+
 def build_payload(
     summary: ReportSummary,
     *,
@@ -798,6 +836,9 @@ def build_payload(
     "coverage", "run_date", "ledger", "caps", "caps_requested",
     "caps_budget_met", "findings", "blocks", "withheld", "evidence_file",
     "checks_file"}`` — see the module docstring for what each key promises.
+    Plus ``"suppression"``, the one OPTIONAL key: present only for a run that
+    was given a suppression list, on the same "absent stays absent" terms as
+    a ``doc`` field (see :func:`_suppression_view`).
     """
     tiers: dict[str, dict[str, int]] = {tier: _empty_tier_ledger() for tier in SEVERITY_ORDER}
     printed_findings: list[dict[str, str]] = []
@@ -863,4 +904,11 @@ def build_payload(
         "evidence_file": _EVIDENCE_FILE,
         "checks_file": _CHECKS_FILE,
     }
+    # Added after the literal, never inside it with a ``None``: a run given no
+    # suppression list leaves the key OUT, and a ``"suppression": null`` would
+    # be a third state the template would have to tell apart from a list that
+    # matched nothing.
+    suppression = _suppression_view(summary)
+    if suppression is not None:
+        payload["suppression"] = suppression
     return dumps_strict(payload)

@@ -1407,3 +1407,118 @@ def test_no_catalogue_entry_claims_the_absence_of_a_check_by_its_registry_name()
 
     blob = " ".join(OUT_OF_CATALOGUE).lower()
     assert [name for name in _registered() if name in blob] == []
+
+
+# ---------------------------------------------------------------------------
+# Spec §5.7(d)'s suppression count.
+#
+# Three states, and all three have to be distinguishable: no list at all, a
+# list that silenced some of this run's findings, and a list that silenced
+# none of them. The last two are the pair a single number would collapse.
+# ---------------------------------------------------------------------------
+
+
+def _suppressing(summary: ReportSummary, *, matched: int, stale: int) -> ReportSummary:
+    """``summary`` with a suppression list attached the way a real run does.
+
+    ``dataclasses.replace`` and not a constructor call: ``main._apply_gate``
+    attaches the set with exactly this call, onto a summary ``from_counts``
+    already ordered and totalled (Trap #15).
+
+    ``matched`` fingerprints come from the summary's OWN findings, so
+    ``suppressed_total`` counts real matches; ``stale`` are 64-hex
+    fingerprints no finding carries. Both are needed for the two numbers to
+    be genuinely different — a list built only from present findings renders
+    ``N of N`` and cannot tell a right answer from a duplicated one.
+    """
+    listed = {f.fingerprint for f in summary.findings[:matched]}
+    assert len(listed) == matched, "the fixture's findings must have distinct fingerprints"
+    listed |= {f"{i:064x}" for i in range(1, stale + 1)}
+    return dataclasses.replace(summary, suppressed=frozenset(listed))
+
+
+def test_a_run_given_no_suppression_list_carries_no_suppression_key(
+    analysed: ReportSummary,
+) -> None:
+    """The "absent stays absent" rule ``doc`` already holds, applied to the
+    one optional key in the payload.
+
+    Asserted over the JSON TEXT as well as the parsed mapping: a
+    ``"suppression": null`` would be absent from neither and is the third
+    state this key must never have — the template would then have to tell a
+    null apart from a list that matched nothing, which is the distinction the
+    key's presence already makes.
+    """
+    raw = build_payload(analysed, caps=CAPS, client="Acme")
+    assert "suppression" not in json.loads(raw)
+    assert "suppression" not in raw
+
+
+def test_the_suppression_view_states_the_list_size_and_what_it_matched(
+    analysed: ReportSummary,
+) -> None:
+    """Both numbers, never only the second.
+
+    ``listed`` is the size of the list the run was given and ``suppressed``
+    how many of THIS run's findings are on it. The fixture is deliberately
+    lopsided (9 listed, 4 matched) so a view that returned one number twice,
+    or that derived either from the other, is a different value here.
+
+    ``new_suppressed`` — ``suppression_counts``'s third number — is derived
+    from the baseline delta, and no baseline comparison reaches the client
+    document. It is pinned absent by name, and the key set is pinned exactly,
+    so a later widening of this view is a decision and not a slip.
+    """
+    summary = _suppressing(analysed, matched=4, stale=5)
+    raw = build_payload(summary, caps=CAPS, client="Acme")
+    data = json.loads(raw)
+    assert data["suppression"] == {"listed": 9, "suppressed": 4}
+    assert "new_suppressed" not in raw
+    # The same two numbers the six operator formats state, read from the one
+    # derivation all seven share.
+    counts = summary.suppression_counts()
+    assert data["suppression"]["listed"] == counts["listed"] == 9
+    assert data["suppression"]["suppressed"] == counts["suppressed"] == 4
+
+
+def test_a_suppression_list_that_matched_nothing_is_stated_not_omitted(
+    analysed: ReportSummary,
+) -> None:
+    """The symmetric half of the "absent stays absent" pin above, and the
+    reason both numbers are printed at all.
+
+    A list whose entries no longer match anything is STALE, and a run that
+    silenced 0 of 6 is telling the reader something real. Dropping the block
+    here — or, worse, rendering it identically to a run that was given no
+    list — is exactly the drift ``suppression_counts``' own docstring says
+    the second number alone would hide.
+    """
+    summary = _suppressing(analysed, matched=0, stale=6)
+    data = json.loads(build_payload(summary, caps=CAPS, client="Acme"))
+    assert data["suppression"] == {"listed": 6, "suppressed": 0}
+    # And it is NOT the no-list payload: the two states differ in the key's
+    # presence, which is the only thing the template branches on.
+    assert "suppression" not in json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+
+
+def test_suppression_moves_no_other_number_in_the_payload(analysed: ReportSummary) -> None:
+    """Suppression narrows the GATE, never the report.
+
+    Every finding is still counted, still grouped and still sampled, so the
+    payload a suppressing run builds is the payload the same run builds
+    without a list, plus one key. Asserted as whole-mapping equality after
+    removing that key rather than by spot-checking ``ledger["total"]``: the
+    defect this forbids is any total, block, withheld row or printed finding
+    quietly losing the suppressed ones, and a spot check names only the
+    places someone already thought of.
+    """
+    plain = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    suppressed = json.loads(
+        build_payload(_suppressing(analysed, matched=4, stale=5), caps=CAPS, client="Acme")
+    )
+    assert suppressed.pop("suppression") == {"listed": 9, "suppressed": 4}
+    assert suppressed == plain
+    # Non-vacuous: the fixture really does suppress findings that are
+    # counted, so "nothing moved" is a measurement and not 0 == 0.
+    assert plain["ledger"]["total"] == 21
+    assert len(plain["findings"]) == 16

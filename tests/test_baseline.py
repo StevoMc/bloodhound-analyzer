@@ -1050,38 +1050,52 @@ def test_run_diff_maps_a_bad_file_to_a_start_up_error(tmp_path: Path):
 #: someone to remember to list it -- this tuple used to omit ``SarifReporter``
 #: for exactly that reason. ``PdfReporter`` is excluded on purpose, not
 #: silently: every call site below reads the written files as UTF-8 text,
-#: which raises on the compiled binary, and ``build_payload`` copies only
-#: seven whitelisted ``Finding`` fields -- never ``.delta``/``.suppressed`` --
-#: so baseline state and suppression counts cannot reach the client PDF in any
-#: form today. See ``test_baseline_delta_never_reaches_the_pdf_reporter_today``
+#: which raises on the compiled binary, and the tokens the sweep looks for are
+#: the six OPERATOR formats' own wording -- "fingerprint(s) listed", a
+#: ``run_suppressed`` CSV row -- none of which the client document may print,
+#: because it may carry no flag name, file name or path. What that document
+#: does state, since the 2026-09-16 ruling on spec 5.7(d), is the two
+#: suppression COUNTS in its own words; the baseline delta still reaches no
+#: part of it. See ``test_the_pdf_carries_suppression_counts_but_no_baseline``
 #: right below for the enforcement that keeps this exclusion honest rather
 #: than silent, the same pattern ``tests/test_row_cap.py`` uses for the same
 #: payload.
 _ALL_REPORTERS = tuple(cls for name, cls in REPORTERS.items() if name != "pdf")
 
 
-def test_baseline_delta_never_reaches_the_pdf_reporter_today():
-    """Turns the ``pdf`` exclusion above into an ENFORCED-known negative.
+def test_the_pdf_carries_suppression_counts_but_no_baseline():
+    """Turns the ``pdf`` exclusion above into an ENFORCED pair of facts, one
+    of them a negative.
 
-    ``utils.reporters.pdf.payload.build_payload`` reads only
-    ``ReportSummary.findings`` through its own whitelist -- never ``.delta``
-    or ``.suppressed`` -- so today's true state is that neither a baseline
-    delta nor a suppression count can reach the client PDF in any form: not
-    "new", not "unchanged", not "suppress". Measured directly against a real
-    compile via ``build_payload``'s own JSON output, not assumed.
+    The open design question this test used to pin as "neither reaches it"
+    was answered on 2026-09-16, for the suppression half only: spec 5.7(d)'s
+    counts panel states how many fingerprints the list carried and how many
+    of this run's findings it silenced. So the payload now carries a
+    ``suppression`` block -- and ONLY that block, holding only counts. There
+    is still no per-finding suppression flag, because ``build_payload``'s
+    seven-field whitelist is unchanged.
 
-    This assertion is the enforcement: a change to ``build_payload`` that
-    starts threading ``.delta``/``.suppressed`` through -- closing the gap --
-    fails THIS test the moment it does, rather than leaving the
-    ``_ALL_REPORTERS`` exclusion to silently keep passing regardless. Whether
-    the client PDF *should* surface baseline/suppression state is a real, open
-    design question for whoever owns that payload next; this test only pins
-    what is true today.
+    The BASELINE half is not closed, and this test is what keeps it that way:
+    no baseline state, no baseline number, and no ``new_suppressed`` -- the
+    one member of ``ReportSummary.suppression_counts`` that is derived from a
+    delta, and therefore the exact route by which a baseline comparison could
+    arrive inside a block that looks like it is only about suppression.
+
+    The block's VALUES are pinned in ``tests/test_pdf_payload.py`` against
+    ``from_counts`` fixtures; ``_delta_report`` is hand-built, so what is
+    asserted here is its shape and the two negatives, never a count (Trap
+    #15).
     """
     payload = build_payload(_delta_report(), caps=DEFAULT_CAPS, client="Acme")
     lowered = payload.lower()
     assert "baseline" not in lowered
-    assert "suppress" not in lowered
+    assert "new_suppressed" not in lowered
+    data = json.loads(payload)
+    assert set(data["suppression"]) == {"listed", "suppressed"}
+    # No per-finding flag: the whitelist still copies the same seven fields,
+    # so nothing in the appendix says which findings the operator had ruled
+    # on -- only the panel's two totals do.
+    assert [f for f in data["findings"] if "suppressed" in f] == []
 
 
 def _delta_report() -> ReportSummary:

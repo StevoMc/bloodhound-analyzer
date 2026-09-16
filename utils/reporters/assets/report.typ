@@ -36,6 +36,12 @@
 #let CHECK_ROWS = DATA.at("checks", default: ())
 #let OUT_OF_CATALOGUE = DATA.at("out_of_catalogue", default: ())
 #let INCOMPLETE = DATA.at("incomplete", default: (:))
+// Spec 5.7(d)'s suppression count. The ONE optional key in the payload: a run
+// given no suppression list carries no "suppression" key at all, and the empty
+// dictionary that stands in for it here is what makes the whole block absent
+// rather than a pair of zeros. A list that matched nothing is a DIFFERENT
+// statement from no list, and both have to be distinguishable on the page.
+#let SUPPRESSION = DATA.at("suppression", default: (:))
 
 #let int_of(value) = if type(value) == int { value } else { 0 }
 #let str_of(key, bag) = render(bag.at(key, default: ""))
@@ -45,6 +51,8 @@
 #let verdict_count(key) = int_of(VERDICT.at(key, default: 0))
 #let coverage_flag(key) = COVERAGE.at(key, default: false) == true
 #let incomplete_count(key) = int_of(INCOMPLETE.at(key, default: 0))
+#let suppression_count(key) = int_of(SUPPRESSION.at(key, default: 0))
+#let HAS_SUPPRESSION = SUPPRESSION.len() > 0
 #let RUN_INCOMPLETE = INCOMPLETE.at("any", default: false) == true
 
 #let plural(n, one, many) = if int_of(n) == 1 { one } else { many }
@@ -433,6 +441,55 @@
     printed here: Appendix A is a bounded sample, and #raw(EVIDENCE) holds
     every one of them.
   ]
+]
+
+// Spec 5.7(d)'s suppression count, printed where the counts it is about are
+// read -- and SUBTRACTING FROM NOTHING. A suppression list narrows the gate a
+// run finishes on and narrows nothing else: every finding on it is still
+// counted in the table above, still grouped, still sampled in Appendix A on
+// the same terms as any other. So the table, the totals row and the
+// reconciliation four pages later are the same numbers this document renders
+// for a run that was given no list, and the block says so in words rather
+// than leaving a reader to infer it from an unexplained second number.
+//
+// BOTH numbers, never only the second one. "listed" is the size of the list
+// the run was given and "matched" how many of THIS run's findings are on it;
+// a list whose entries no longer match anything is stale, and stating only
+// how many were matched would hide that. 0 of 40 is a real thing to say.
+//
+// Tool vocabulary is banned on this page, so the numbers are stated in the
+// reader's terms: a list of findings someone had already ruled on, and how
+// many of the findings above are on it. No flag name, no file name, no path.
+#let suppression_note() = {
+  let listed = suppression_count("listed")
+  let matched = suppression_count("suppressed")
+  // A code block ends a statement at the newline, so every continuation line
+  // inside one has to sit in parentheses -- built as a single grouped
+  // expression rather than two, which is how the first draft of this arm
+  // came out as a unary "+" applied to a string and refused to compile.
+  let on_it = if matched == 0 {
+    "none of the findings counted above are on it"
+  } else {
+    (num(matched) + " of the findings counted above "
+      + plural(matched, "is", "are") + " on it")
+  }
+  (
+    "This assessment was given a list of "
+      + num(listed) + " " + plural(listed, "finding", "findings")
+      + " ruled on before it ran; " + on_it
+      // No hyphenated compound in this sentence: ``hyphenate: false`` stops
+      // Typst inventing a break, not breaking at a hyphen that is already
+      // there. Measured -- "pass-or-fail" wrapped as "pass-or- fail" on the
+      // arm whose first clause is one word longer.
+      + ". Being on that list removes nothing from this report and changes no "
+      + "count on this page: it affects only whether the run that produced it "
+      + "finished as a failure."
+  )
+}
+
+#if HAS_SUPPRESSION [
+  #v(3pt)
+  #text(size: 8.5pt)[*Findings already ruled on.* #suppression_note()]
 ]
 
 == Coverage

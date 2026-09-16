@@ -968,16 +968,23 @@ class ReportSummary:
         Neither narrows the report: suppressed and unchanged findings are
         still listed in every format. This is a gate, not a filter.
 
-        FLAGGED in the six operator formats (txt/csv/md/json/html/sarif). The
-        client PDF deliberately carries no suppression marker: ``--suppress``
-        is the OPERATOR's triage state, and ``utils/reporters/pdf/`` has no
-        reference to ``suppressed``, ``is_suppressed`` or ``delta``. Nothing
-        is hidden or miscounted by that — the PDF's ledger totals every
-        finding, and reconciles against ``findings.csv``, which does carry the
-        flag — but a reader of the client document cannot tell which findings
-        the operator had already accepted. Whether a client deliverable should
-        show an internal triage state is a document-design question with its
-        own review; it is recorded here rather than answered in passing.
+        FLAGGED per finding in the six operator formats
+        (txt/csv/md/json/html/sarif). The client PDF carries the two COUNTS
+        and no per-finding flag: user ruling of 2026-09-16, reversing the gap
+        recorded here, on spec §5.7(d) — the executive page's counts panel
+        states how many fingerprints the list carried and how many of this
+        run's findings it silenced, in the reader's own terms and with no flag
+        name, file name or path (``utils/reporters/pdf/payload.py``'s
+        ``_suppression_view``). It states, in the same block, that being on
+        that list removes nothing and moves no count, because the two numbers
+        sit beside a counts panel they must not read as subtracting from.
+        Baseline ``delta`` still reaches no part of that document: the third
+        number ``suppression_counts`` returns (``new_suppressed``) is derived
+        from it and is dropped.
+
+        Nothing is hidden or miscounted either way — the PDF's ledger totals
+        every finding and reconciles against ``findings.csv``, which does
+        carry the per-finding flag.
         """
         if not new_only and not self.suppressed:
             return self.severity_totals()
