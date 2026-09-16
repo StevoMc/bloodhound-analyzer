@@ -1083,8 +1083,13 @@ def test_the_pdf_carries_suppression_counts_but_no_baseline():
 
     The block's VALUES are pinned in ``tests/test_pdf_payload.py`` against
     ``from_counts`` fixtures; ``_delta_report`` is hand-built, so what is
-    asserted here is its shape and the two negatives, never a count (Trap
-    #15).
+    asserted here is its shape, the negatives, and ONE non-vacuity count that
+    ``from_counts`` cannot move — ``new_suppressed_total`` is a sum over the
+    findings and the delta handed in, neither of which the constructor
+    fabricates, and the payload comparison is relative anyway (both sides
+    built from the same fixture, so any fabrication cancels). Trap #15 is
+    about ordering, per-tier totals and grouping, and no assertion here reads
+    one.
     """
     report = _delta_report()
     payload = build_payload(report, caps=DEFAULT_CAPS, client="Acme")
