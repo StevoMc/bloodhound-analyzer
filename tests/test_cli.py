@@ -1531,6 +1531,38 @@ def test_output_dir_with_a_report_format_still_parses(monkeypatch):
     assert args.report == ["json"]
 
 
+@pytest.mark.parametrize(
+    "report_flags",
+    [["-r", "json"], ["-r", "all"]],
+    ids=["one-format", "all-formats"],
+)
+def test_an_empty_output_dir_beside_a_report_format_is_refused(monkeypatch, capsys, report_flags):
+    """Mechanism: the guard above lives in the ``else`` arm — the branch taken
+    when no format was asked for. With ``-r`` present the run takes the
+    ``elif args.report:`` arm instead, and ``-o ''`` reached
+    ``writer.resolve_output_dir``, whose ``if output_dir:`` is a TRUTHINESS
+    test: the empty string fell through to the unnamed
+    ``./bh-report-<UTC-timestamp>`` fallback and the reports landed somewhere
+    the operator never named. ``bhqc -o "$OUTDIR" -r json`` with ``OUTDIR``
+    unset is exactly how the empty string arrives.
+
+    The refusal is asserted by MESSAGE and the sibling's message asserted
+    absent: both refusals answer ``EXIT_USAGE``, and both fire on ``-o ''``,
+    so an exit-code assertion alone would pass with this guard deleted.
+
+    Mutation target: delete the guard, or move it to the ``else`` arm where
+    ``args.report`` is empty.
+    """
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-o", "", *report_flags])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "-o/--output-dir requires a directory name" in err
+    assert "requires -r/--report" not in err
+
+
 def test_output_all_still_parses(monkeypatch):
     """Non-regression only: ``-oA`` still expands to all six formats.
 
@@ -1734,6 +1766,94 @@ def test_every_pair_of_actions_is_refused(argv):
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args(argv)
     assert excinfo.value.code == cli.EXIT_USAGE
+
+
+#: argv that selects each top-level action and nothing else. Keyed by dest so
+#: the sweep below can prove it covers ``cli._ACTIONS`` exactly: an eighth
+#: action added to that table with no entry here fails the coverage assertion
+#: instead of quietly going unswept, which is the failure this whole guard
+#: exists because of.
+_ACTION_ARGV: dict[str, list[str]] = {
+    "list_domains": ["-l"],
+    "list_queries": ["--list-queries"],
+    "show_config": ["--show-config"],
+    "diff": ["--diff", "a.json", "b.json"],
+    "tui": ["--tui", "r.json"],
+    "export": ["--export", "owned", "r.json"],
+    "serve": ["--serve", "reports"],
+}
+
+
+@pytest.mark.parametrize(
+    "gate_flags,tail",
+    [
+        (["--fail-on", "critical"], "drop the --fail-on tier"),
+        (["--fail-on-new"], "drop --fail-on-new"),
+    ],
+    ids=["fail-on", "fail-on-new"],
+)
+@pytest.mark.parametrize("dest,spelling", cli._ACTIONS, ids=[d for d, _ in cli._ACTIONS])
+def test_every_top_level_action_refuses_a_typed_gate_flag(capsys, dest, spelling, gate_flags, tail):
+    """``main._exit_code_for`` is called from one place, the tail of a real run,
+    and every one of these seven returns before it. A gate flag typed beside any
+    of them is therefore a gate that never runs — CI asked for exit 2 on a
+    critical and got a silent 0.
+
+    Three of the fourteen rows were already refused, by three hand-written
+    clauses in ``--diff``'s, ``--tui``'s and ``--export``'s arms of
+    ``_validate_gate_flags``. ``--serve`` is the fourth member of the very
+    ``main._offline_runner`` list those clauses reason from and was left
+    accepting both flags, and ``-l``/``--list-queries``/``--show-config`` had
+    never been considered at all.
+
+    Parametrised over ``cli._ACTIONS`` ITSELF, not over a list of flags copied
+    out of it: this row set cannot go stale while that table is the one the
+    guard derives from. The message is asserted down to the action it names, so
+    a guard that fired for the wrong reason — or named the wrong flag — is not a
+    pass.
+
+    Mutation target: replace ``_typed_actions(args)`` in
+    ``cli._reject_gate_flags_on_actions`` with any hand-written subset.
+    """
+    assert set(_ACTION_ARGV) == {d for d, _ in cli._ACTIONS}, "an action has no argv here"
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args([*_ACTION_ARGV[dest], *gate_flags])
+    assert excinfo.value.code == cli.EXIT_USAGE
+    assert f"{spelling} gates nothing and always exits 0; {tail}" in capsys.readouterr().err
+
+
+def test_serve_with_a_baseline_still_refuses_fail_on_new(capsys):
+    """``--serve`` was the one action where ``--fail-on-new --baseline`` PARSED.
+
+    The other six each refuse it — the three offline twins by their own
+    ``--baseline``/``--suppress`` clause, the three terminal actions by the
+    clause above — so a baseline made this one spelling the only way to hand a
+    listener a dead gate and a clean exit. Asserted separately from the sweep
+    because supplying ``--baseline`` is exactly what routes the other six into a
+    DIFFERENT refusal; without it, this hole never shows.
+
+    Mutation target: restrict ``_reject_gate_flags_on_actions`` to the actions
+    that pre-date ``--serve``.
+    """
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(["--serve", "reports", "--fail-on-new", "--baseline", "b.json"])
+    assert excinfo.value.code == cli.EXIT_USAGE
+    assert "--serve gates nothing and always exits 0; drop --fail-on-new" in capsys.readouterr().err
+
+
+def test_an_action_with_fail_on_never_still_parses():
+    """The counterweight for the four actions this commit added, in the shape
+    ``test_diff_alongside_fail_on_never_still_parses`` already holds for
+    ``--diff``: ``never`` asks for no gate, so there is no silent no-op to
+    refuse, and it is what a hand-built ``Namespace`` carries.
+
+    Mutation target: dropping the ``!= "never"`` half of
+    ``_fail_on_tier_was_typed``, which now governs seven actions rather than
+    three.
+    """
+    args = cli.parse_args(["--serve", "reports", "--fail-on", "never"])
+    assert args.serve == "reports"
+    assert args.fail_on == "never"
 
 
 def test_one_action_alone_is_still_accepted():
