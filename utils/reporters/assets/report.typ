@@ -367,7 +367,21 @@
     columns: (auto, 1fr, auto, auto, auto),
     align: (left + horizon, left + horizon, right, right, right),
     stroke: none,
-    inset: (x: 5pt, y: 2.5pt),
+    // Tighter rows on the ZERO branch, and it is not cosmetic. 5.7 wants the
+    // coverage panel to be the largest block on this page; 5.6 caps the page
+    // at one, hard. Measured over 360 zero-page shapes, those two nearly
+    // exclude each other at the original row density: the panel has to clear
+    // a 210.6pt counts section, and the largest panel that never spills the
+    // summary onto a second page is 210.6pt, which clears nothing. A panel
+    // size ALONE cannot satisfy both specs.
+    //
+    // Tightening a table of five zeros is the only lever that moves both at
+    // once: it reduces what 5.7 has to beat AND returns the height 5.6 needs,
+    // where growing the panel only spends it. It costs no content -- five
+    // tiers, five meters, five words, three figures each, exactly as 5.7(d)
+    // asks -- and making the zeros less prominent is the direction 5.7 wants
+    // the zero page to go anyway.
+    inset: (x: 5pt, y: if ZERO { 1pt } else { 2.5pt }),
     table.header(
       [],
       [*Severity*],
@@ -524,12 +538,21 @@
 // coincidence, not an invariant, and this one had already stopped holding
 // before anyone measured it a second time.
 //
-// A 52pt figure over a 52pt VERTICAL inset gives 246.6pt, which clears the
-// worst reachable shape by 36.0pt on A4 and 58.4pt on Letter, and leaves the
-// executive page 95.8pt / 68.3pt of slack in that same shape -- it is still
-// one page, with room. Half the growth is in the FIGURE on purpose: on a page
-// that found nothing, three large numbers are the content 5.7 wants the eye
-// to land on, where the same height as padding is only air.
+// A 52pt figure over a 34pt VERTICAL inset gives 210.6pt. Half the growth is
+// in the FIGURE on purpose: on a page that found nothing, three large numbers
+// are the content 5.7 wants the eye to land on, where the same height as
+// padding is only air.
+//
+// The number is a JOINT solution with the tighter zero-branch severity table
+// above, not a panel size chosen on its own. 5.7 and 5.6 pull opposite ways
+// and the window between them is empty at the original row density -- every
+// panel large enough to satisfy 5.7 spilled the summary onto a second page on
+// at least 16 of 360 shapes, and the one that never spilled satisfied nothing.
+// With the table tightened the window opens, and 52/34 sits in the middle of
+// it: 5.7 clears its worst shape by 18.0pt and 5.6 keeps 20.0pt of page in
+// hand, about one and two-thirds rendered lines either way. Moving the inset
+// one point trades 2pt of one for 2pt of the other, so this is the balance
+// point, not a ceiling someone can raise for free.
 //
 // The inset is split (x, y) and the HORIZONTAL half stays at the 18pt it has
 // always been. Measured -- taking it to 40pt symmetrically narrows the three
@@ -538,16 +561,17 @@
 // helper reads a figure off. Only the vertical half may grow.
 //
 // This is a flat size, not one that scales with the notes present, because
-// the page-height budget cannot afford scaling: at two notes a per-note
-// panel would need ~137pt of growth against 146.8pt of Letter slack, and the
+// the page-height budget cannot afford scaling: at two notes a per-note panel
+// would need ~137pt of growth against 146.8pt of Letter slack, and the
 // executive page would spill onto a second one. So the guard is the pin, not
-// the formula -- ``test_on_the_zero_page_the_coverage_panel_is_the_largest_block``
-// enumerates every stamp shape crossed with both suppression states and both
-// papers. A THIRD optional note in this section will fail it; that is
-// the intended behaviour, and the fix is to re-measure this pair, not to
-// drop the shape from the parametrisation.
+// the formula -- ``test_the_zero_page_holds_both_of_its_spec_limits``
+// enumerates every stamp shape crossed with every scope shape, both
+// suppression states and both papers, and asserts 5.7 and 5.6 over each. A
+// THIRD optional note anywhere on this page will fail it; that is the
+// intended behaviour, and the fix is to re-measure this pair against BOTH
+// limits, not to drop the shape from the parametrisation.
 #let cover_figure = if ZERO { 52pt } else { 16pt }
-#let cover_inset = if ZERO { (x: 18pt, y: 52pt) } else { 6pt }
+#let cover_inset = if ZERO { (x: 18pt, y: 34pt) } else { 6pt }
 
 #let coverage_cell(caption, value, note) = [
   #text(size: cover_figure, number-width: "tabular")[#num(value)] \
@@ -778,7 +802,13 @@
       not deliver.
     ],
   )
-  v(4pt)
+  // ``#v``, not ``v``. Inside a markup block a bare call is BODY TEXT: this
+  // line printed the literal string "v(4pt)" on Appendix A of every
+  // incomplete run, directly under the stamp, and no assertion in the suite
+  // could see it -- the payload was right, the prose was right, and the page
+  // carried template source in front of a client. See
+  // ``test_no_typst_call_reaches_the_page_as_text``, which sweeps the class.
+  #v(4pt)
 ]
 
 Every finding *type* this assessment recorded appears below. Types are never

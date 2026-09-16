@@ -28,6 +28,7 @@ from utils.findings import (
     SCOPE_MATCHED,
     SCOPE_STUB_ONLY,
     SCOPE_UNCOLLECTED,
+    SCOPE_UNFILTERED,
     SCOPE_UNKNOWN,
     SCOPE_UNVERIFIED,
     Finding,
@@ -653,61 +654,110 @@ _ZERO_STAMP_SHAPES: dict[str, dict[str, object]] = {
 }
 
 
+#: Every combination of OPTIONAL BLOCK the Executive and Scope sections can
+#: carry on a zero page, as ``(domain_filter, domain_filter_state,
+#: population)``. Four, and they partition the space rather than sampling it:
+#:
+#: * ``in_scope`` — no arm-1 box, no boxed scope note. The shortest page.
+#: * ``unconfirmed`` — no arm-1 box, ``scope_note == "unconfirmed"``.
+#: * ``non_result_unrecorded`` — §5.7 arm 1's boxed scope note AND
+#:   ``scope_note == "unrecorded"``. The longest.
+#: * ``non_result_absent`` — the same arm-1 box over ``ABSENCE_LINE``, which
+#:   is the shorter of the two notes; measured, this is the one that escapes
+#:   an overflow the other non-result shape hits.
+#:
+#: ``absent_with_findings`` is the fifth ``scope_note`` arm and is structurally
+#: unreachable here: ``_scope_view`` only selects it when the ledger is NOT
+#: empty, which no zero page is.
+#:
+#: These are the states neither the implementer's 20-case grid nor the
+#: review's table constructed. Both enumerated the counts section — the block
+#: under discussion — and the page is what has to fit.
+_ZERO_SCOPE_SHAPES: dict[str, dict[str, object]] = {
+    "in_scope": {"domain_filter": "", "domain_filter_state": SCOPE_UNFILTERED},
+    "unconfirmed": {
+        "domain_filter": "corp.local",
+        "domain_filter_state": SCOPE_UNVERIFIED,
+        "population": {"users_all": 99, "computers_all": 34},
+    },
+    "non_result_unrecorded": {
+        "domain_filter": "ghost.corp",
+        "domain_filter_state": SCOPE_STUB_ONLY,
+    },
+    "non_result_absent": {
+        "domain_filter": "ghost.corp",
+        "domain_filter_state": SCOPE_UNCOLLECTED,
+        "population": {"users_all": 0, "computers_all": 0},
+    },
+}
+
+
+def _zero_page(stamp: str, scope: str, listed: int) -> ReportSummary:
+    meta = dict(_ZERO_STAMP_SHAPES[stamp]) | dict(_ZERO_SCOPE_SHAPES[scope])
+    zero = _analysed((), _clean_meta(**meta))
+    return zero if listed == 0 else _suppressing(zero, matched=0, stale=listed)
+
+
 @pytest.mark.typst
 @pytest.mark.parametrize("paper", ["a4", "letter"])
 @pytest.mark.parametrize("listed", [0, 40])
+@pytest.mark.parametrize("scope", list(_ZERO_SCOPE_SHAPES))
 @pytest.mark.parametrize("stamp", list(_ZERO_STAMP_SHAPES))
-def test_on_the_zero_page_the_coverage_panel_is_the_largest_block(
-    stamp: str, listed: int, paper: str, tmp_path: Path
+def test_the_zero_page_holds_both_of_its_spec_limits(
+    stamp: str, scope: str, listed: int, paper: str, tmp_path: Path
 ) -> None:
-    """Spec §5.7: on the zero-findings page the coverage panel is the largest
-    block. With nothing found, what was and was not checked IS the content of
-    the page, and a counts panel of five zeros must not be what the eye lands
-    on first.
+    """The zero page's TWO spec limits, on one corpus, because they constrain
+    the same page in opposite directions and fixing one broke the other.
 
-    Measured before the original fix: counts 121.0 pt against coverage
-    108.3 pt — the wrong way round. Asserted on geometry (``pdftotext
-    -bbox``), because no amount of extracted text can answer a question about
-    size.
+    * **§5.7** — the coverage panel is the largest block. With nothing found,
+      what was and was not checked IS the content of the page, and a counts
+      panel of five zeros must not be what the eye lands on first.
+    * **§5.6** — the executive summary is one page, hard cap. Appendix A opens
+      on a ``pagebreak``, so it lands on page 4 the moment the summary needs
+      two; the H1 alone does not move and is not the assertion.
 
-    **The block it has to beat is the whole section, and the section has two
-    optional notes in it.** This parametrisation is the answer to "which
-    reachable states does it not construct?" — the question the version before
-    it failed. That version had two arms, ``plain`` and ``suppressing``, and
-    BOTH built ``_clean_meta()``: a complete run, so the incompleteness stamp
-    was never on the page it measured, and the shape where both notes print at
-    once could not be constructed by it at all. Measured on A4 at that point:
+    Asserted on geometry (``pdftotext -bbox``) and on pages, because neither
+    question can be answered by extracted text.
 
-    ====================================  ======  ========  ======
-    zero page                             counts  coverage  margin
-    ====================================  ======  ========  ======
-    complete, no list                      121.0     168.1   +47.1
-    complete, suppression list             159.4     168.1    +8.7
-    one-reason stamp, no list              160.5     168.1    +7.6
-    **two-reason stamp, no list**          171.3     168.1  **-3.2**
-    **two-reason stamp, + list**           210.6     168.1  **-42.5**
-    ====================================  ======  ========  ======
+    **Why both, and why this corpus.** §5.7 pushes the panel UP; §5.6 caps how
+    much page there is to push it into. Measured, the two constraints very
+    nearly exclude each other on the worst shape: the panel must exceed a
+    210.6 pt counts section, and at 214.6 pt sixteen shapes already spill onto
+    a second executive page. A panel size alone cannot satisfy both, which is
+    why the zero branch also sets the severity table tighter — that reduces
+    what §5.7 has to beat AND returns the height §5.6 needs, where growing the
+    panel only spends it.
 
-    The two-reason row was already negative at ``19857ff``, a commit before
-    §5.7(d) existed — verified by compiling that commit's template against the
-    same payload. So this was never "the suppression block broke it": it was a
-    panel size calibrated against one shape, with nothing constructing the
-    others. Enlarging it fixes the symptom; enumerating the space here is what
-    stops the next optional note doing the same thing silently.
+    **Eighty cases: five stamp shapes x four scope shapes x list/no list x
+    both papers.** Three successive versions of this pin enumerated the block
+    that was under discussion and missed the one that was not:
 
-    Twenty cases: five stamp shapes x list/no list x both papers. A4 is the
-    worse paper for this invariant — it is NARROWER, so the same note prose
-    wraps to more lines — while Letter is the worse paper for the one-page
-    cap, because it is shorter. Neither dominates, so both are run.
+    * two arms, both ``_clean_meta()`` — never built a page with an
+      incompleteness stamp at all;
+    * twenty arms over stamp x list — never varied the scope, so §5.7 arm 1's
+      boxed note and the boxed scope note were never both on the page, and
+      the §5.6 overflow they cause was invisible;
+    * this one, over every optional block the page has.
+
+    A4 is the worse paper for §5.7 — it is NARROWER, so the same note prose
+    wraps to more lines — and Letter is the worse paper for §5.6, because it
+    is 50 pt shorter. Neither dominates, so both are run.
     """
     _need_tools()
-    zero = _analysed((), _clean_meta(**_ZERO_STAMP_SHAPES[stamp]))
-    summary = zero if listed == 0 else _suppressing(zero, matched=0, stale=listed)
-    name = f"zero-{stamp}-{listed}-{paper}"
-    heights = _exec_section_heights(_render_on(paper, summary, tmp_path, name))
+    summary = _zero_page(stamp, scope, listed)
+    name = f"zero-{stamp}-{scope}-{listed}-{paper}"
+    pdf = _render_on(paper, summary, tmp_path, name)
+
+    # 5.6 first: when the summary spills, the geometry below is measured over
+    # a page whose content moved, and a confusing height failure would mask a
+    # plain page-count one.
+    assert _pages_containing(pdf, "Executive summary") == [2], (name, "it opens after the cover")
+    assert _pages_containing(pdf, "Bounded evidence sample")[0] == 3, (name, "one executive page")
+
+    heights = _exec_section_heights(pdf)
     coverage = heights["Coverage"]
     others = {section: h for section, h in heights.items() if section != "Coverage"}
-    assert coverage > max(others.values()), (stamp, listed, paper, coverage, others)
+    assert coverage > max(others.values()), (name, coverage, others)
 
 
 @pytest.mark.typst
@@ -1191,6 +1241,7 @@ def test_an_unrecognised_paper_name_falls_back_instead_of_failing_the_compile(
         "crowded",
         "zero_suppressed",
         "at_the_field_cap_suppressed",
+        "zero_non_result_suppressed",
     ],
 )
 def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Path) -> None:
@@ -1243,6 +1294,14 @@ def test_the_front_matter_still_fits_two_pages_on_letter(case: str, tmp_path: Pa
         ),
         "zero_suppressed": _suppressing(_analysed((), _clean_meta()), matched=0, stale=40),
         "at_the_field_cap_suppressed": _suppressing(_loaded_summary(), matched=4, stale=5),
+        # The arm that exposed the §5.6 regression this test is FOR, and the
+        # one it never had: a zero page whose scope is a non-result, so §5.7
+        # arm 1's boxed note is in the Executive section and a boxed scope
+        # note is in Scope, ON TOP of an incompleteness stamp and the
+        # suppression block. Every case above it varies the counts section
+        # only. Measured at the panel size that shipped in 7b0217d: 6 pages,
+        # Appendix A on page 4.
+        "zero_non_result_suppressed": _zero_page("failed", "non_result_unrecorded", listed=40),
     }
     payload = build_payload(
         summaries[case],
@@ -2226,3 +2285,149 @@ def test_the_suppression_line_never_reads_as_subtracting_from_the_counts(
         "Being on that list removes nothing from this report and changes no count on this page"
         in suppressed_counts
     ), suppressed_counts
+
+
+# ---------------------------------------------------------------------------
+# The template must not print its own source.
+#
+# ``report.typ`` mixes Typst CODE and MARKUP. Inside a markup block — ``[ … ]``,
+# or the body of an ``#if`` — a function call needs a leading ``#``; without
+# one it is body text, and Typst renders it happily and silently. Measured on
+# this branch: a bare ``v(4pt)`` after the incompleteness stamp put the literal
+# string "v(4pt)" on Appendix A of EVERY incomplete run, in front of a client,
+# with the payload correct and every prose assertion green.
+#
+# No payload assertion can see this class, and no text-content check flags it
+# as wrong — it is not a wrong number or a banned word, it is garbage that
+# happens to be spelled like the template.
+# ---------------------------------------------------------------------------
+
+
+def _typst_call_names() -> frozenset[str]:
+    """Every function name ``report.typ`` calls, harvested from its own source.
+
+    Derived, never a hand-kept list: a helper added to the template joins this
+    sweep the moment it exists, which is the difference between sweeping the
+    CLASS and sweeping the one instance already found. Line comments are
+    stripped first so ordinary prose inside them ("…the run (a partial one)…")
+    does not enter the set as a name.
+    """
+    source = re.sub(r"//[^\n]*", "", _TEMPLATE.read_text(encoding="utf-8"))
+    return frozenset(re.findall(r"(?<![\w.$])([a-zA-Z_][a-zA-Z0-9_]{0,40})\s*\(", source))
+
+
+def _typst_source_hits(text: str) -> list[str]:
+    """Every template call name that appears in ``text`` as a literal call.
+
+    ``name(`` with no space, which is how Typst source reads and how rendered
+    English does not: a real sentence puts a space before a parenthesis
+    ("ACL Analysis (Heavy …)"), and every number this document prints is
+    rendered by ``num()``, never spelled with one.
+    """
+    return sorted({f"{name}(" for name in _typst_call_names() if f"{name}(" in text})
+
+
+def test_the_typst_source_sweep_catches_what_it_is_for() -> None:
+    """Planted red on synthetic pages, so a green result on the real documents
+    means something.
+
+    The first two are the defect in the shape it actually shipped and the
+    shape it would take next. The last two are the near-misses that would make
+    the sweep permanently red on honest output — a heading with a parenthesis,
+    and a count followed by one.
+    """
+    names = _typst_call_names()
+    # The harvest itself is the thing that can silently go vacuous: a regex
+    # that stopped matching leaves an empty set and a sweep that passes over
+    # anything. Pin that it found the calls the template is built out of.
+    # ``v`` is the one that shipped the defect; the rest are the calls the
+    # document is structurally built out of, Typst built-ins and this
+    # template's own helpers alike. ``h`` is deliberately NOT here: the
+    # template calls it nowhere, and requiring a name that is not in the
+    # source would only be satisfied by the comment stripping failing.
+    for required in ("v", "block", "text", "table", "num", "plural", "meter", "suppression_note"):
+        assert required in names, required
+    assert len(names) > 40, len(names)
+
+    assert _typst_source_hits("…did not deliver.\nv(4pt)\nEvery finding type") == ["v("]
+    assert _typst_source_hits("text(size: 8.5pt)[hello]") == ["text("]
+    assert _typst_source_hits("ACL Analysis (Heavy - Groups and Users)") == []
+    assert _typst_source_hits("17 checks ran (of 30). Appendix B lists them.") == []
+
+
+#: Shapes chosen to turn on every optional markup block in the template at
+#: least once: all four verdict arms, the zero branch, the incompleteness
+#: stamp on BOTH pages that carry one, the bounded-sample note, the
+#: suppression block, a boxed scope note, the by-reason list with a plugin
+#: sentence, and an appendix opener that states a reduction.
+#:
+#: The defect this sweep exists for was on Appendix A, not the executive page,
+#: and it only appeared when a run was incomplete — so a corpus of "the
+#: documents we already render" would have missed it exactly as the suite did.
+_SOURCE_SWEEP_SHAPES = (
+    "loaded",
+    "zero",
+    "incomplete",
+    "non_result",
+    "suppressed",
+    "zero_incomplete_suppressed",
+    "reduced_sample",
+)
+
+
+def _source_sweep_document(case: str, tmp_path: Path) -> Path:
+    loaded = _loaded_summary()
+    incomplete_meta = _clean_meta(
+        queries_succeeded=9,
+        queries_failed=8,
+        complete=False,
+        truncated=True,
+        plugins=("extra <- elsewhere",),
+    )
+    if case == "reduced_sample":
+        # The one shape that is not a plain ``build_payload``: the appendix
+        # opener's "that is a reduction" and "budget not met" sentences are
+        # markup too, and nothing else here renders them.
+        payload = build_payload(
+            loaded,
+            caps={"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1},
+            client="Acme GmbH",
+            meta=_DOC_META,
+            requested_caps=DEFAULT_CAPS,
+            budget_met=False,
+        )
+        target = tmp_path / "reduced.pdf"
+        target.write_bytes(engine.compile_pdf(payload))
+        return target
+    summaries = {
+        "loaded": loaded,
+        "zero": _analysed((), _clean_meta()),
+        "incomplete": dataclasses.replace(
+            loaded,
+            meta=incomplete_meta,
+            errors=(QueryError(query="rbcd", kind="statement", message="x"),),
+        ),
+        "non_result": dataclasses.replace(
+            loaded,
+            meta=_clean_meta(
+                domain_filter="ghost.corp",
+                domain_filter_state=SCOPE_STUB_ONLY,
+                population={"users_all": 0, "computers_all": 0},
+            ),
+        ),
+        "suppressed": _suppressing(loaded, matched=4, stale=5),
+        "zero_incomplete_suppressed": _suppressing(
+            _analysed((), incomplete_meta), matched=0, stale=40
+        ),
+    }
+    return _render(summaries[case], tmp_path, case)
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize("case", _SOURCE_SWEEP_SHAPES)
+def test_no_typst_call_reaches_the_page_as_text(case: str, tmp_path: Path) -> None:
+    """Every page of the document, not the front matter: the one instance of
+    this class that shipped was on Appendix A."""
+    _need_tools()
+    text = _text(_source_sweep_document(case, tmp_path))
+    assert _typst_source_hits(text) == [], (case, _typst_source_hits(text))
