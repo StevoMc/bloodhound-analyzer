@@ -84,6 +84,7 @@ from utils.findings import (
     ReportSummary,
     scope_prose,
     severity_tier,
+    type_id_of,
 )
 from utils.reporters.base import dumps_strict, strip_ansi
 
@@ -876,9 +877,14 @@ def build_payload(
     all_blocks: list[dict[str, Any]] = []
     withheld_blocks: list[dict[str, Any]] = []
 
-    ordered = sorted(summary.findings, key=lambda f: (_RANK[severity_tier(f.severity)], f.query))
+    # Sorted and grouped on the same key — the finding's TYPE, not the query
+    # that ran — because ``groupby`` only collapses ADJACENT equal keys: a
+    # block would silently split in two the day the two keys disagree.
+    ordered = sorted(
+        summary.findings, key=lambda f: (_RANK[severity_tier(f.severity)], type_id_of(f))
+    )
     for (tier, query), members in groupby(
-        ordered, key=lambda f: (severity_tier(f.severity), f.query)
+        ordered, key=lambda f: (severity_tier(f.severity), type_id_of(f))
     ):
         block = list(members)
         cap = caps.get(tier, 0)

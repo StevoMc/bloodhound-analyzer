@@ -31,6 +31,7 @@ from utils.findings import (
     QueryError,
     ReportContext,
     ReportSummary,
+    type_id_of,
 )
 from utils.reporters.base import Reporter, atomic_write_text, dumps_strict
 
@@ -266,7 +267,12 @@ class SarifReporter(Reporter):
             # plugin's), never an AD-derived value.
             add(name, title=str(getattr(cls, "title", "") or name), registered=True)
         for f in report.findings:
-            add(f.query, title=f.query, registered=False)
+            # The finding's TYPE, not the query that ran: ``_result`` below
+            # emits the same value as ``ruleId`` and indexes into this list
+            # with it, so a type id with no registered query of that name has
+            # to get its own unregistered rule or the index would not resolve.
+            type_id = type_id_of(f)
+            add(type_id, title=type_id, registered=False)
         return rules, index
 
     @staticmethod
@@ -277,9 +283,10 @@ class SarifReporter(Reporter):
         so it has no severity, no principal and no location to carry, and
         SARIF's ``absent`` state is for a result the tool *did* produce.
         """
+        type_id = type_id_of(f)
         result: dict[str, object] = {
-            "ruleId": f.query,
-            "ruleIndex": rule_index[f.query],
+            "ruleId": type_id,
+            "ruleIndex": rule_index[type_id],
             "level": _level_for(f.severity),
             "message": {"text": _message_text(f)},
             "partialFingerprints": {_FINGERPRINT_KEY: f.fingerprint},
