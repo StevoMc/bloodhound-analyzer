@@ -1461,6 +1461,115 @@ def test_terminal_action_alone_still_succeeds(monkeypatch, action_flag, attr):
 
 
 # ---------------------------------------------------------------------------
+# Guard: -o/--output-dir with no report format
+# (mechanism: cli._post_validate)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "output_dir",
+    ["somedir", ""],
+    ids=["a-named-directory", "an-empty-value"],
+)
+def test_output_dir_without_a_report_format_is_refused(monkeypatch, capsys, output_dir):
+    """Mechanism: ``want_reports`` is ``bool(args.report)``, so ``-o DIR`` with
+    no ``-r`` ran the whole scan and wrote nothing into the directory it was
+    handed, silently. ``_post_validate`` refuses that typed destination on the
+    branch where ``args.report`` is about to be normalised to ``[]``.
+
+    ``-o ''`` is the same refusal and its own pin: the guard reads ``is not
+    None``, and ``-o "$OUTDIR"`` with ``OUTDIR`` unset is a real CI invocation.
+    Relaxed to ``if args.output_dir and ...`` that one silently writes nothing
+    again, and every other test in this file stays green.
+
+    Mutation target: deleting the guard, downgrading it to a warning, or
+    weakening ``is not None`` to a truthiness test.
+    """
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-o", output_dir])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "-o/--output-dir requires -r/--report" in err
+
+
+def test_the_output_dir_refusal_never_echoes_the_directory(monkeypatch, capsys):
+    """The path is user input and may itself embed the credential
+    (``-o /tmp/bhqc-Summer2026!``). A ``parser.error`` reaches stderr before
+    ``redact`` has been given any secret to scrub, so the message must name the
+    flag and never its value.
+
+    Asserted positively as well as negatively: on a bare ``SystemExit`` an
+    earlier refusal firing for this argv would keep the test green while it
+    asserted the absence of a string from somebody else's message.
+
+    Mutation target: interpolating ``args.output_dir`` into the message.
+    """
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-o", "/tmp/bhqc-Summer2026!"])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "-o/--output-dir requires -r/--report" in err
+    assert "Summer2026" not in err
+
+
+def test_output_dir_with_a_report_format_still_parses(monkeypatch):
+    """The counterweight: the guard refuses a destination nothing writes to,
+    not ``-o`` itself.
+
+    Mutation target: refusing on ``args.output_dir`` alone.
+    """
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-o", "somedir", "-r", "json"])
+
+    args = cli.parse_args()
+
+    assert args.output_dir == "somedir"
+    assert args.report == ["json"]
+
+
+def test_output_all_still_parses(monkeypatch):
+    """Non-regression only: ``-oA`` still expands to all six formats.
+
+    No mutation target, stated plainly rather than invented: on a ``-oA`` input
+    ``args.output_dir`` is ``None`` and untyped until ``_apply_output_all``
+    sets it, so the guard cannot fire here under any placement — hoisting it
+    above the whole ``if``/``elif`` chain leaves this test passing. That
+    placement is pinned by
+    ``test_a_config_supplied_report_satisfies_a_typed_output_dir`` in
+    ``tests/test_config.py``, and its order against the terminal actions by
+    ``test_a_terminal_action_beside_output_dir_still_names_the_action`` below.
+    """
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-oA", "scan"])
+
+    args = cli.parse_args()
+
+    assert args.output_basename == "scan"
+    assert args.report == list(cli._AUTO_EXPAND_FORMATS)
+
+
+def test_a_terminal_action_beside_output_dir_still_names_the_action(monkeypatch, capsys):
+    """Ordering pin: ``_reject_reports_on_terminal_actions`` runs first, so
+    ``-l -o DIR`` must keep answering with the ``-l`` refusal. Telling that
+    operator to add ``-r`` would send them to a combination ``-l`` refuses.
+
+    Mutation target: moving the new guard above that call.
+    """
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["-l", "-o", "somedir"])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "-l/--list-domains does not produce reports" in err
+    assert "requires -r/--report" not in err
+
+
+# ---------------------------------------------------------------------------
 # 5-tier --fail-on / --min-severity flags
 # ---------------------------------------------------------------------------
 
