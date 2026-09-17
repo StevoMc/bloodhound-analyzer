@@ -30,7 +30,7 @@ arithmetic, and it names the quantity that moved;
 POSITION on a compiled page, and it is the only one that can fail on a quantity
 nobody thought to parse. Neither is redundant and neither is sufficient.
 
-Five of these eight tests need neither a compiler nor poppler, so they run
+Five of these nine tests need neither a compiler nor poppler, so they run
 wherever the suite runs.
 """
 
@@ -400,9 +400,15 @@ def test_the_cap_never_splits_a_substitution_marker() -> None:
     is one token, so the defect is closed AT THE MINT SITE and no consumer ever
     sees a character stream it has to re-parse.
 
-    A no-op today — nothing puts a marker in a payload value yet — and that is
-    exactly why it needs a pin: an invariant nothing exercises is an invariant
-    nobody notices losing.
+    No longer a no-op. It was written as a pin on an invariant nothing
+    exercised — "exactly why it needs a pin" — and the scrubber that exercises
+    it landed: ``_cap_field`` now runs ``render_safe`` ahead of the cut, so a
+    payload value CAN hold a marker. Measured on the branch that added the
+    scrubber without this cut: ``_cap_field('X' * 295 + '\u202e' * 3)`` ended
+    ``...XXX<U+20``. This test was never vacuous even before that — the value
+    below carries marker text as literal ASCII, and swapping ``_tokens`` for
+    ``list`` reddens it with the scrubber removed as well — but until now it
+    was the only thing standing between a real input and that output.
 
     Swept over EVERY cap from 1 to the value's length rather than a chosen few,
     and the value LEADS with a marker so the case where not even the first
@@ -604,6 +610,72 @@ def test_no_appendix_word_is_drawn_past_the_text_block(
     # poppler prints four decimals, so the terminal word that sits exactly ON
     # the edge reads 532.9134 against an edge of 532.91339...; 0.001 pt is that
     # rounding and nothing else. The measured defect above overruns by 24.9 pt.
+    worst = max(words)
+    assert worst[0] <= edge + 0.001, f"{worst[1]!r} ends at {worst[0]} pt, past {edge:.4f} pt"
+
+
+@pytest.mark.typst
+def test_a_cell_of_marked_code_points_is_drawn_inside_its_column(tmp_path: Path) -> None:
+    """The geometry bound, measured on a page, for the one value class that
+    can COST MORE THAN IT COUNTS.
+
+    :func:`payload.render_safe` respells a denied code point as the ten-
+    character ``<U+XXXX>``, so a cell whose value is 96 bidi overrides is 96
+    code points that draw 768 advances. ``_cap_field`` spends its budget in
+    advances for exactly that reason, and this is the pin on the page rather
+    than on the arithmetic: the two units were the same number until the
+    scrubber landed, and a merge that spent the budget in code points — the
+    unit the ``[+N more chars]`` label is correctly counted in — would put
+    768 advances into a 448.55 pt column and redraw the overflow WS-5 closed.
+
+    ``test_no_appendix_word_is_drawn_past_the_text_block`` cannot see this: its
+    fixture is 96 ASCII characters, which draw 96 advances whichever unit the
+    cap is spent in, so the case where the two units disagree is not in it.
+
+    ``-bbox``, never default mode, and every word ``html.unescape``d — the
+    ``-bbox`` document is XML and a marker's own ``<`` comes back as ``&lt;``,
+    which is not a detail here but the whole word.
+    """
+    pytest.importorskip("typst")
+    if shutil.which("pdftotext") is None:
+        pytest.skip("pdftotext not installed")
+
+    cap = payload_module._APPENDIX_CELL_CAP
+    finding = Finding(
+        query="acl_analysis",
+        severity="critical",
+        title="Overbroad control",
+        source="‮" * cap,
+        target="SRV0001.CORP.LOCAL",
+        domain="CORP.LOCAL",
+        detail="GenericAll",
+    )
+    summary = ReportSummary.from_counts([("acl_analysis", "critical", 1)], [finding])
+    raw = build_payload(summary, caps={"critical": 100}, client="Acme GmbH")
+    drawn = json.loads(raw)["findings"][0]["source"]
+    # The payload leg, stated here too because the page leg below is worthless
+    # if the value never reached it: 12 whole markers, 96 advances, and the
+    # label counts the 84 CODE POINTS that did not fit.
+    head, _, label = drawn.partition("\n")
+    assert head == "<U+202E>" * 12, head
+    assert len(head) == cap
+    assert label == "[+84 more chars]", label
+
+    pdf = tmp_path / "marked.pdf"
+    pdf.write_bytes(engine.compile_pdf(raw))
+    out = subprocess.run(
+        ["pdftotext", "-bbox", str(pdf), "-"], capture_output=True, text=True, check=True
+    ).stdout
+    words = [(float(x), html.unescape(t)) for x, t in _BBOX_WORD.findall(out)]
+    assert words, "pdftotext -bbox reported no words at all"
+    # Non-vacuous: the marked value really is on the page as one unbroken word,
+    # so the edge assertion below is about the line the bound is a bound on.
+    assert head in [t for _, t in words], (
+        "the 96-advance marked value did not reach the page as one word, so the"
+        " width assertion below has nothing to bite on"
+    )
+    assert "paper" not in json.loads(raw)["doc"], "this fixture is no longer an A4 document"
+    edge = _PAPER_WIDTHS_PT["a4"] - _page_margin_pt()
     worst = max(words)
     assert worst[0] <= edge + 0.001, f"{worst[1]!r} ends at {worst[0]} pt, past {edge:.4f} pt"
 
