@@ -655,7 +655,7 @@ def test_output_all_overrides_a_config_supplied_destination(monkeypatch, tmp_pat
     _toml(tmp_path, 'report = ["json"]\n')
     args = _parse(monkeypatch, tmp_path, ["-oA", "scan"])
     assert args.output_basename == "scan"
-    assert args.report == list(cli._AUTO_EXPAND_FORMATS)
+    assert args.report == list(cli._REPORT_FORMATS)
 
 
 def test_a_config_supplied_report_satisfies_a_typed_output_dir(monkeypatch, tmp_path):
@@ -728,7 +728,7 @@ def test_a_valid_report_list_survives_the_round_trip(monkeypatch, tmp_path):
 
 def test_the_all_shorthand_still_expands_from_a_config(monkeypatch, tmp_path):
     _toml(tmp_path, 'report = ["all"]\n')
-    assert _parse(monkeypatch, tmp_path, []).report == list(cli._AUTO_EXPAND_FORMATS)
+    assert _parse(monkeypatch, tmp_path, []).report == list(cli._REPORT_FORMATS)
 
 
 # ---------------------------------------------------------------------------

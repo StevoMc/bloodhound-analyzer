@@ -833,10 +833,15 @@ def build_payload(
     "info") to the maximum number of findings printed per ``(query,
     severity)`` block; a tier absent from ``caps`` prints none of that
     tier's findings (all withheld). ``client`` is the client name shown on
-    the document, always required, and capped through :func:`_cap_field`
-    exactly like every ``meta`` value: it is CLI-supplied, hostile in the
-    same sense an AD field is, and it renders on the cover — page 1 of the
-    document. ``meta`` is the
+    the document, and capped through :func:`_cap_field` exactly like every
+    ``meta`` value: it is CLI-supplied, hostile in the same sense an AD field
+    is, and it renders on the cover — page 1 of the document. ``""`` is a
+    legitimate value and travels as ``""``: ``--client`` is optional, and
+    every ``-r all``/``-oA`` run reaches here without one. The recipient the
+    page then names is ``report.typ``'s ``NO_CLIENT``, because the substitute
+    is prose and this module chooses arms rather than words — an empty string
+    must never reach the page AS an empty string, which is a cover whose
+    subject has been deleted. ``meta`` is the
     optional document-metadata bag (classification, document status,
     assessor, ...) — see the module docstring for the rule that an absent
     key stays absent, never defaulted.
