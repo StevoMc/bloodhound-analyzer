@@ -611,10 +611,29 @@ def test_every_bhqc_module_logger_is_a_filter_target():
         # the gate fails on phantom names (28 of them, measured) while the tree
         # itself is clean. Same reason ``dist`` and ``build`` are here: a copy of
         # the package is not another package.
-        if {"tests", ".venv", "dist", "build", ".claude"} & set(path.parts):
+        #
+        # Matched on the path RELATIVE to ``_ROOT``, never the absolute one:
+        # this checkout may itself BE an agent worktree, in which case
+        # ``.claude`` is in the prefix of every file under it and an absolute
+        # match skips all 1,306 of them. Measured from
+        # ``.claude/worktrees/wf_*``: 0 modules swept against 74, and the
+        # assertion below is the only reason that read as a failure rather
+        # than as a clean gate.
+        if {"tests", ".venv", "dist", "build", ".claude"} & set(path.relative_to(_ROOT).parts):
             continue
         if _GETLOGGER.search(path.read_text(encoding="utf-8")):
-            owners.add(".".join(path.relative_to(_ROOT).with_suffix("").parts))
+            parts = list(path.relative_to(_ROOT).with_suffix("").parts)
+            # A package's ``__init__.py`` has ``__name__ == "the.package"``, so
+            # the dotted PATH is not the logger's name there. Left uncorrected
+            # this asks for a ``...pdf.__init__`` entry in ``_BHQC_LOGGERS`` —
+            # a logger nothing ever emits through, which is precisely the
+            # "fix-shaped no-op" :class:`RedactingFilter` warns about: the gate
+            # would go green while the real ``utils.reporters.pdf`` logger sat
+            # unfiltered. ``utils/reporters/pdf/__init__.py`` is the first
+            # package ``__init__`` in this repo to own a logger.
+            if parts[-1] == "__init__":
+                parts.pop()
+            owners.add(".".join(parts))
     assert owners, "the sweep matched no module logger at all; the regex has rotted"
     assert owners <= set(_BHQC_LOGGERS), (
         f"bhqc loggers with no filter: {sorted(owners - set(_BHQC_LOGGERS))}"

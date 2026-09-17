@@ -33,10 +33,15 @@ from utils.findings import (
     scope_prose,
 )
 from utils.reporters.base import flatten_line_breaks, strip_ansi
+from utils.reporters.pdf import engine as _engine
 from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload, render_safe
 from utils.reporters.pdf.payload import _cap_field as payload_cap_field
 
 CAPS = DEFAULT_CAPS
+
+#: The template this payload is built for. Parsed by the tests that hold the
+#: payload's shape against what the document actually draws.
+_TEMPLATE = Path(_engine.__file__).resolve().parent.parent / "assets" / "report.typ"
 
 
 def _analysed(fs: Iterable[Finding]) -> ReportSummary:
@@ -1548,6 +1553,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "findings",
         "blocks",
         "withheld",
+        "abridged",
         "evidence_file",
         "checks_file",
     }
@@ -1578,6 +1584,285 @@ def test_the_payloads_top_level_key_set_is_exactly_the_documented_one(
         build_payload(_suppressing(analysed, matched=4, stale=5), caps=CAPS, client="Acme")
     )
     assert set(suppressing) == _TOP_LEVEL_KEYS | {"suppression"}
+
+
+# ---------------------------------------------------------------------------
+# WS-7: abridgement disclosure, and the units the cut label is counted in.
+# ---------------------------------------------------------------------------
+
+
+#: Three CJK code points. Chosen because the three units this label could be
+#: counted in all differ for them — one code point is three UTF-8 bytes and,
+#: under the ``<U+XXXX>`` respelling ``utils.formatting._mark_invisible``
+#: already applies on the terminal, eight rendered advances.
+_CJK = "日本語"
+
+
+def test_the_cut_label_counts_source_code_points() -> None:
+    r"""``[+N more chars]`` states N of the VALUE'S OWN CHARACTERS.
+
+    The trap this closes is a number, on a client deliverable, that is true in
+    some unit the reader has no way to know about. A 600-character Japanese
+    ``description`` cut at 300 has had 300 characters removed; it has also had
+    1,500 bytes removed, and would have had thousands of advances removed had
+    anything respelled each code point as ``<U+XXXX>`` before the cut. Only
+    the first is what "300 more chars" says, and the other two are what a
+    plausible implementation produces — ``len(value.encode())``, or a scrubber
+    placed in front of the cap instead of behind it.
+
+    Asserted on all three units at once, with a fixture where they differ by
+    construction: an ASCII fixture makes bytes and code points agree and
+    proves nothing.
+    """
+    from utils.reporters.pdf.payload import _FIELD_CHAR_CAP, _cap_parts
+
+    cap = _FIELD_CHAR_CAP
+    value = _CJK * 200  # 600 code points, 1,800 UTF-8 bytes
+    assert len(value) == 600
+    assert len(value.encode("utf-8")) == 1800
+    text, cut = _cap_parts(value)
+
+    # The count: code points, and neither of its two neighbours.
+    assert cut == 600 - cap == 300
+    assert cut != len(value.encode("utf-8")) - cap
+    assert cut != len(value) * len("<U+XXXX>") - cap
+    # ...and the label states that same number, so the page and the tally
+    # cannot drift apart.
+    assert text.endswith(f"\n[+{600 - cap:,} more chars]")
+    # The kept prefix is that many CODE POINTS of the value — not bytes, and
+    # not a prefix chosen after some expansion. ``cap`` kept plus ``cut``
+    # removed is the whole value, which is the arithmetic a reader does.
+    kept = text.split("\n")[0]
+    assert kept == value[:cap]
+    assert len(kept) + cut == len(value)
+
+
+def test_a_value_at_its_cap_is_not_abridged_and_carries_no_label() -> None:
+    """The boundary, in the same units. A value of exactly ``cap`` code points
+    renders whole: an off-by-one here would put ``[+0 more chars]`` on a
+    complete value and count it in the document's disclosure."""
+    from utils.reporters.pdf.payload import _FIELD_CHAR_CAP, _cap_parts
+
+    at_cap = _CJK[0] * _FIELD_CHAR_CAP
+    assert _cap_parts(at_cap) == (at_cap, 0)
+    text, cut = _cap_parts(at_cap + _CJK[0])
+    assert cut == 1
+    assert text.endswith("[+1 more chars]")
+
+
+def test_a_literal_marker_in_the_value_is_not_counted_as_one_char() -> None:
+    r"""The label counts SOURCE code points even when the value brings its own
+    ``<U+XXXX>`` text, and the cut still falls between whole markers.
+
+    This is the case that decided how the cut is walked when WS-6 and WS-7
+    merged. ``render_safe`` respells exactly one code point into exactly one
+    marker, so it is tempting to tokenise the EXPANDED string and call each
+    token one source character. Swept over all 1,114,112 code points — lone
+    surrogates, astral characters, combining marks and every hex-adjacent
+    neighbour included — that correspondence has no exception. It runs ONE WAY
+    ONLY: ``_tokens`` folds a ``<U+0041>`` an AD ``description`` supplied into
+    one token exactly as it folds one this module minted, and the expanded
+    string no longer remembers which is which.
+
+    Two fixtures, because they fail in opposite directions and a single one
+    certifies half a rule:
+
+    * marker TEXT, which expands not at all — the expanded-token reading
+      states 138 where 404 characters were really removed;
+    * real overrides, which expand eightfold — a budget spent in source code
+      points would draw 768 advances into a 96-advance cell.
+    """
+    from utils.reporters.pdf.payload import _APPENDIX_CELL_CAP, _cap_parts, _tokens
+
+    cap = _APPENDIX_CELL_CAP
+    assert cap == 96, "the arithmetic below is stated in this cap"
+
+    # 1. The value brings its own markers. Nothing expands, so the label is a
+    #    plain remainder — and the expanded-token reading is not.
+    literal = "<U+0041>" * 50 + "X" * 100
+    body, cut = _cap_parts(literal, cap)
+    head = body.split("\n")[0]
+    assert head == literal[:cap], head
+    assert "<U+" not in head.removesuffix("<U+0041>" * 12), "the cut split a marker"
+    assert cut == len(literal) - cap == 404
+    assert body.endswith("\n[+404 more chars]"), body[-24:]
+    assert cut != len(_tokens(render_safe(literal))) - 12, "138, the expanded-token answer"
+
+    # 2. The value brings real overrides, which expand eightfold.
+    overrides = "‮" * cap
+    body, cut = _cap_parts(overrides, cap)
+    head = body.split("\n")[0]
+    assert len(head) == cap, "the budget is drawn advances, bounded by the cell"
+    assert head == "<U+202E>" * 12, "and the cut fell between whole markers"
+    assert cut == cap - 12 == 84, "the label is the 84 code points removed"
+    assert cut != len(render_safe(overrides)) - len(head), "672, the drawn remainder"
+
+
+def _record_fields_drawn_by_the_template() -> tuple[str, ...]:
+    """The finding keys ``report.typ``'s ``record()`` actually draws, parsed
+    out of the template rather than restated here."""
+    body = _TEMPLATE.read_text(encoding="utf-8")
+    match = re.search(r"#let record\(f\) = \{.*?for \(k, tag\) in \((.*?)\) \{", body, re.S)
+    assert match is not None, "report.typ declares no record() field walk"
+    return tuple(re.findall(r'\("([a-z_]+)",\s*"[a-z]+"\)', match.group(1)))
+
+
+def test_the_abridgement_count_covers_what_the_page_draws() -> None:
+    """The counted set IS the drawn set, held from the template's own source.
+
+    ``_finding_view`` caps six fields of a finding and ``record()`` draws four
+    of them. The document states the abridgement count in a sentence that says
+    it counted what the appendix prints, so a field that is capped-and-counted
+    but never drawn makes that number larger than the abridged values a reader
+    can find — a false number on a client deliverable, which is the one thing
+    this disclosure exists to prevent.
+
+    Parsed, not restated: a test that repeated the four names could not see
+    ``record()`` grow a fifth tagged line. Add one there without adding it to
+    ``_RECORD_FIELDS`` and this fails by name.
+    """
+    from utils.reporters.pdf.payload import _RECORD_FIELDS
+
+    drawn = _record_fields_drawn_by_the_template()
+    assert drawn == ("source", "target", "domain", "detail"), drawn
+    assert _RECORD_FIELDS == drawn
+
+
+def test_the_payload_counts_every_evidence_value_it_abridged() -> None:
+    """``abridged`` is the number of cut values, arithmetically right for this
+    fixture — not merely "greater than zero".
+
+    Three cuts, spread over the two places evidence is DRAWN: two record
+    fields of the one printed finding, and the block caption's title. The
+    caption is counted because it is a rendered cell of its own. Two things
+    are cut here and deliberately not counted, and each is its own defect if
+    it is: the WITHHELD findings' long ``detail``, because a value this
+    document never prints is not a value it abridged; and the printed
+    finding's own ``title``, because ``record()`` draws a finding's four
+    tagged lines and no title — only the block caption has one.
+    """
+    over = "x" * 1000
+    # ``from_counts`` sorts by severity, query, TITLE, source, target, so a
+    # title beginning "A" is what makes this the finding the cap keeps. Named
+    # rather than assumed: hand the block a different order and the
+    # arithmetic below is about a different row.
+    printed = Finding(
+        query="acl_analysis",
+        severity="critical",
+        title="A" * 1000,
+        source=over,
+        target="T@CORP",
+        detail=over,
+    )
+    rest = [
+        Finding(
+            query="acl_analysis",
+            severity="critical",
+            title="short",
+            source=f"S{i}@CORP",
+            target="T@CORP",
+            detail=over,
+        )
+        for i in range(12)
+    ]
+    summary = ReportSummary.from_counts([("acl_analysis", "critical", 13)], (printed, *rest))
+    data = json.loads(build_payload(summary, caps={"critical": 1}, client="Acme"))
+
+    # Non-vacuity first: exactly one finding is printed and twelve are not, so
+    # "counts only what it prints" is a measurement and not 0 == 0.
+    assert data["ledger"]["critical"] == {"printed": 1, "withheld": 12, "total": 13}
+    assert data["findings"][0]["title"].startswith("A"), "the cap kept another row"
+    # source + detail on the printed finding, and the caption's title.
+    assert data["abridged"] == 3
+    # Which really is the number of cut values THE PAGE DRAWS, recounted
+    # independently of the counter under test: the four record fields of every
+    # printed finding (``report.typ``'s ``record()``), plus the check name and
+    # title of every table caption (``instance_table``'s caption, and the
+    # Reconciliation row that repeats the same two values).
+    drawn = [
+        *(f[k] for f in data["findings"] for k in _record_fields_drawn_by_the_template()),
+        *(b[k] for b in data["blocks"] for k in ("query", "title")),
+    ]
+    assert sum("more chars]" in value for value in drawn) == data["abridged"]
+    # The anchor: a value WAS cut OUTSIDE the drawn set, so the equality above
+    # is a discrimination and not a tautology over a payload where every cut
+    # happens to be drawn. The printed finding's own ``title`` is cut and
+    # ``record()`` never draws it, so a tally over everything ``_finding_view``
+    # caps — which is what this workstream shipped before the page grew its
+    # record layout — reads one higher than the page can show.
+    assert "more chars]" in data["findings"][0]["title"]
+    capped = [
+        *(value for f in data["findings"] for value in f.values()),
+        *(b[k] for b in data["blocks"] for k in ("query", "title")),
+    ]
+    assert sum("more chars]" in value for value in capped) == 4 > data["abridged"]
+
+
+def test_a_payload_that_abridged_nothing_still_carries_the_count(
+    analysed: ReportSummary,
+) -> None:
+    """``0``, present — never an absent key.
+
+    An absent count and a count of zero render as the same page, and this
+    document's whole argument is that "not measured" may not be spelled the
+    way "measured, and nothing" is.
+    """
+    data = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    assert data["abridged"] == 0
+    assert isinstance(data["abridged"], int)
+    assert not isinstance(data["abridged"], bool)
+    # Non-vacuous: this fixture does render evidence, it just renders it whole.
+    assert data["findings"]
+    assert data["blocks"]
+
+
+def test_document_furniture_is_capped_but_not_counted_as_evidence() -> None:
+    """The count carries a recoverability promise, so it counts only values
+    that can be recovered.
+
+    ``client`` and the ``doc`` metadata bag go through the same cap — they are
+    CLI-supplied and hostile in the same sense an AD field is — but no run
+    writes either of them to the evidence file. Folding them into ``abridged``
+    would attach "the complete value of every one of them is in findings.csv"
+    to values that are in no file at all.
+    """
+    over = "y" * 1000
+    summary = ReportSummary.from_counts(
+        [("laps", "info", 1)],
+        (Finding(query="laps", severity="info", title="t", source="A", target="B"),),
+    )
+    data = json.loads(
+        build_payload(
+            summary,
+            caps=CAPS,
+            client=over,
+            meta={"classification": over, "assessor": over},
+        )
+    )
+    assert data["abridged"] == 0
+    # Non-vacuous: they were capped, they just are not evidence.
+    assert "more chars]" in data["client"]
+    assert "more chars]" in data["doc"]["classification"]
+
+
+@pytest.mark.parametrize("name", ["findings.csv", "run-findings.csv", ""])
+def test_the_payload_names_the_evidence_file_it_was_handed(
+    analysed: ReportSummary, name: str
+) -> None:
+    """The cross-reference is an ARGUMENT, not a constant.
+
+    ``PdfReporter`` derives it from the output directory after every other
+    reporter has run, so ``-oA``'s ``<basename>-findings.csv`` and the run
+    that wrote no CSV at all both reach the template as the truth. ``""`` is
+    the second of those and is a value the template must be able to see: it is
+    how "this run wrote no complete evidence" is said, and it is a different
+    statement from a name that happens to be wrong.
+    """
+    data = json.loads(
+        build_payload(analysed, caps=CAPS, client="Acme", evidence_file=name, checks_file=name)
+    )
+    assert data["evidence_file"] == name
+    assert data["checks_file"] == name
 
 
 # ---------------------------------------------------------------------------
@@ -1749,14 +2034,23 @@ def test_the_scrubber_reaches_every_value_the_document_renders() -> None:
 
 
 def test_a_marked_field_is_capped_on_what_it_draws_not_on_what_arrived() -> None:
-    """``_cap_field`` stays the ONE length authority, and it counts the drawn
-    text.
+    """``_cap_field`` stays the ONE length authority; its BUDGET is the drawn
+    text and its LABEL is the value's own characters.
 
     The substitution runs before the cap, so the eight characters ``<U+202E>``
-    draws spend eight characters of the budget rather than one. 200 overrides
+    draws spend eight characters of the budget rather than one: 200 overrides
     is 1,600 drawn characters against a 300-character field cap, so the cell is
-    cut and the label states the whole remainder — kept plus cut is what was
-    drawn, with nothing unaccounted for.
+    cut. That half is this test's original claim, it is unchanged, and it is
+    what keeps the geometry bound honest.
+
+    **The second half was rewritten when WS-6 and WS-7 merged, and it is the
+    losing half of that collision.** This used to assert
+    ``len(head) + cut == 1_600`` — the remainder of the DRAWN string — which
+    states advances under a label that calls them chars. The value that
+    arrived is 200 code points, so a reader who adds the markers he can count
+    to the number the label states has to get 200, and 1,304 is the old answer.
+    Both are asserted below, the second as a refusal, so the two units cannot
+    be confused again.
 
     Where exactly the cut falls is deliberately NOT asserted here: whether it
     may land inside a marker is ``_tokens``' question, pinned in
@@ -1777,9 +2071,15 @@ def test_a_marked_field_is_capped_on_what_it_draws_not_on_what_arrived() -> None
     head, sep, label = cell.partition("\n")
     assert sep == "\n", cell
     assert "‮" not in cell
+    # The budget: drawn characters, bounded by the field cap.
     assert len(head) <= 300, len(head)
     cut = int(label.removeprefix("[+").removesuffix(" more chars]").replace(",", ""))
-    assert len(head) + cut == 1_600, (len(head), cut)
+    # The label: the value's own code points. Counted off the page rather than
+    # off the implementation — every marker a reader can see, plus the number
+    # the document states, is the whole value.
+    assert head.count("<U+202E>") + cut == 200, (head.count("<U+202E>"), cut)
+    # ...and NOT the drawn remainder, which is what this used to assert.
+    assert cut != 1_600 - len(head), "the label is counting advances again"
 
 
 def test_tab_is_the_one_control_the_pdf_spells_out() -> None:
