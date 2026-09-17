@@ -45,6 +45,7 @@ from utils.findings import (
     delta_warning_prose,
     finding_marks,
     scope_prose,
+    type_id_of,
 )
 from utils.graph import GraphProjection, graph_prose, project
 from utils.principals import PRINCIPAL_PREVIEW, source_objectid
@@ -56,6 +57,7 @@ from utils.reporters.base import (
     json_safe,
     strip_ansi,
 )
+from utils.reporters.prose import Prose, resolve
 from utils.risk import RiskScore, risk_prose
 
 # ---------------------------------------------------------------------------
@@ -201,16 +203,58 @@ def _search_blob(f: Finding) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _filter_options(report: ReportSummary) -> list[str]:
+    """Values for the toolbar's query ``<select>``, in ``report.queries`` order.
+
+    ``report.js`` matches the chosen value against each panel's
+    ``data-query``, and ``_findings_section`` writes that attribute from
+    :func:`type_id_of`. So the options have to come off the same seam, or the
+    filter breaks the day an override exists — silently, in the worst way a
+    filter can break: the analyst picks an option, no panel's ``data-query``
+    equals it, every panel hides, and the report reports "0 of N findings" as
+    though that were the answer. No error, no console warning, nothing that
+    says the control is lying.
+
+    So a query contributes the type ids of the findings it recorded, not its
+    own name, walked in ``report.queries`` order so the dropdown still reads
+    in the order the summary table and the findings nav do. A query that
+    recorded *nothing* contributes its own name instead: ``report.queries``
+    carries it at all only because ``core.py`` passes ``include_empty=True``,
+    and picking it is how a reader asks "what did this query find?" and is
+    told, truthfully, nothing. That is the one option here entitled to match
+    no panel, and it is the reason this is not simply ``_sectioned_types``.
+
+    While :data:`~utils.findings.TYPE_BY_TITLE` is empty every type id is its
+    own query's name, so each row contributes exactly ``[row.query]`` and the
+    list is ``[r.query for r in report.queries]`` — what this built before the
+    seam, to the byte. The de-duplication is a no-op for the same reason and
+    is not decoration: an override that rolls two queries into one type gives
+    them one shared panel, and one panel wants one option.
+    """
+    by_query: dict[str, list[str]] = {}
+    for f in report.findings:
+        type_ids = by_query.setdefault(f.query, [])
+        type_id = type_id_of(f)
+        if type_id not in type_ids:
+            type_ids.append(type_id)
+    values: list[str] = []
+    for row in report.queries:
+        for value in by_query.get(row.query, [row.query]):
+            if value not in values:
+                values.append(value)
+    return values
+
+
 def _toolbar(report: ReportSummary) -> str:
-    queries = [r.query for r in report.queries]
-    options = "".join(f"<option value='{_esc(q)}'>{_esc(q)}</option>" for q in queries)
+    values = _filter_options(report)
+    options = "".join(f"<option value='{_esc(v)}'>{_esc(v)}</option>" for v in values)
     select = (
         (
             "<select id='query-filter' class='btn' aria-label='Filter by query'>"
             "<option value='all'>All queries</option>"
             f"{options}</select>"
         )
-        if queries
+        if values
         else ""
     )
     return (
@@ -281,7 +325,7 @@ def _risk_hero(risk: RiskScore | None) -> str:
     )
 
 
-def _hero(report: ReportSummary) -> str:
+def _hero(report: ReportSummary, p: Prose) -> str:
     totals = report.severity_totals()
     total = report.total_findings
     cards = "".join(
@@ -312,9 +356,8 @@ def _hero(report: ReportSummary) -> str:
         "<h1>Findings overview</h1>"
         f"{_risk_hero(report.risk)}"
         "<p class='subtitle'>"
-        f"{lead} and {report.info_total} "
-        f"informational findings across {with_hits} "
-        "queries with hits.</p>"
+        f"{p.text('html.hero.subtitle', lead=lead, info=report.info_total, with_hits=with_hits)}"
+        "</p>"
         "<section class='totals' aria-label='Totals'>"
         f"{cards}"
         f"<div class='card'><div class='num'>{with_hits}</div>"
@@ -325,7 +368,7 @@ def _hero(report: ReportSummary) -> str:
     )
 
 
-def _status_banner(report: ReportSummary) -> str:
+def _status_banner(report: ReportSummary, p: Prose) -> str:
     """Banner above every table: did this run actually see the whole graph?
 
     Rendered for a clean run too — a banner that only appears when something
@@ -335,22 +378,22 @@ def _status_banner(report: ReportSummary) -> str:
     """
     status = report.run_status()
     complete = bool(status["complete"])
-    truncated = (
-        " Display was truncated; every finding is still recorded." if status["truncated"] else ""
-    )
+    truncated = f" {p.text('report.status.truncated')}" if status["truncated"] else ""
     if complete:
         headline = "Run status: complete"
-        detail = (
-            f"{status['queries_succeeded']} of {status['queries_attempted']} "
-            f"attempted queries succeeded.{truncated}"
+        detail = p.text(
+            "report.status.complete",
+            succeeded=status["queries_succeeded"],
+            attempted=status["queries_attempted"],
         )
     else:
         headline = "Run status: INCOMPLETE"
-        detail = (
-            f"{status['queries_failed']} of {status['queries_attempted']} attempted "
-            "queries could not deliver their rows, so the totals below are a floor, "
-            f"not a clean-domain result.{truncated}"
+        detail = p.text(
+            "report.status.incomplete",
+            failed=status["queries_failed"],
+            attempted=status["queries_attempted"],
         )
+    detail = f"{detail}{truncated}"
     items = "".join(
         f"<li><code>{_esc(e.query)}</code> "
         f"<span class='badge'>{_esc(e.kind)}</span> {_esc(e.message)}</li>"
@@ -472,7 +515,7 @@ def _chain_item(chain: Chain) -> str:
     return "<li>" + head + "<ol>" + hops + "</ol></li>"
 
 
-def _chains_section(report: ReportSummary) -> str:
+def _chains_section(report: ReportSummary, p: Prose) -> str:
     """Attack paths: the view a flat findings table cannot give."""
     chains = report.chains
     if chains is None or not chains.chains:
@@ -482,8 +525,8 @@ def _chains_section(report: ReportSummary) -> str:
     # module, and ``_findings_section`` has its own ``items``.
     ladders = "".join(_chain_item(c) for c in chains.chains[:CHAIN_PREVIEW])
     more = (
-        f"<p class='muted-small'>… and {len(chains.chains) - CHAIN_PREVIEW} more; "
-        "every chain is in report.json.</p>"
+        f"<p class='muted-small'>"
+        f"{p.text('html.chains.more', hidden=len(chains.chains) - CHAIN_PREVIEW)}</p>"
         if len(chains.chains) > CHAIN_PREVIEW
         else ""
     )
@@ -587,7 +630,7 @@ def _reach_table(caption: str, nodes: tuple[ReachNode, ...]) -> str:
     )
 
 
-def _reach_section(report: ReportSummary) -> str:
+def _reach_section(report: ReportSummary, p: Prose) -> str:
     """Who stands in the middle of the routes, and who only launches them.
 
     Rendered whenever a measurement EXISTS, including one that found nothing —
@@ -603,8 +646,7 @@ def _reach_section(report: ReportSummary) -> str:
     chokepoints = reach.chokepoints()
     hidden = reach.chokepoint_count - len(chokepoints)
     more = (
-        f"<p class='muted-small'>\u2026 and {hidden} more; every ranked "
-        "principal is in report.json.</p>"
+        f"<p class='muted-small'>{p.text('html.reach.more', hidden=hidden)}</p>"
         if hidden > 0
         else ""
     )
@@ -647,7 +689,7 @@ def _remediation_section(report: ReportSummary) -> str:
     )
 
 
-def _narrative(report: ReportSummary) -> str:
+def _narrative(report: ReportSummary, p: Prose) -> str:
     """The executive paragraph, templated from COUNTS ONLY.
 
     Not one Active Directory string reaches this text, and that is a rule
@@ -658,32 +700,35 @@ def _narrative(report: ReportSummary) -> str:
     """
     totals = report.severity_totals()
     lines = [
-        f"This run recorded {report.total_findings} finding(s): {totals['critical']} critical, "
-        f"{totals['high']} high, {totals['medium']} medium, {totals['low']} low and "
-        f"{totals['info']} informational, across "
-        f"{sum(1 for r in report.queries if r.count)} quer(y/ies) that produced hits."
+        p.text(
+            "html.narrative.totals",
+            total=report.total_findings,
+            critical=totals["critical"],
+            high=totals["high"],
+            medium=totals["medium"],
+            low=totals["low"],
+            info=totals["info"],
+            with_hits=sum(1 for r in report.queries if r.count),
+        )
     ]
     chains = report.chains
     if chains is not None:
         reaching = sum(1 for p in report.principals if p.reaches_tier0)
         lines.append(
-            f"{len(chains.chains)} attack path(s) were enumerated over "
-            f"{chains.node_count} principal(s) joined on objectid; {reaching} of the "
-            f"{len(report.principals)} principal(s) a finding names reach a Tier-0 asset."
+            p.text(
+                "html.narrative.chains",
+                chains=len(chains.chains),
+                nodes=chains.node_count,
+                reaching=reaching,
+                principals=len(report.principals),
+            )
         )
     if report.principals:
         shown = min(PRINCIPAL_PREVIEW, len(report.principals))
         covered = sum(p.findings for p in report.principals[:shown])
-        lines.append(
-            f"The {shown} object(s) at the top of \u201cFix first\u201d account for "
-            f"{covered} of those finding(s)."
-        )
+        lines.append(p.text("html.narrative.principals", shown=shown, covered=covered))
     if report.remediation:
-        lines.append(
-            f"{len(report.remediation)} remediation entr(y/ies) cover the queries that "
-            "produced findings; every one of them is static text, never templated "
-            "with directory data."
-        )
+        lines.append(p.text("html.narrative.remediation", entries=len(report.remediation)))
     body = "".join(f"<p>{_esc(line)}</p>" for line in lines)
     return (
         "<section class='panel' aria-labelledby='narrative-h'>"
@@ -741,7 +786,7 @@ _GRAPH_LEGEND: tuple[tuple[str, str], ...] = (
 )
 
 
-def _graph_section(graph: GraphProjection) -> str:
+def _graph_section(graph: GraphProjection, p: Prose) -> str:
     """The offline attack graph: an empty frame the inlined script fills in.
 
     Nothing here is drawn server-side, but the two sentences that matter are:
@@ -774,15 +819,15 @@ def _graph_section(graph: GraphProjection) -> str:
         "aria-label='Attack graph; the same nodes and edges are listed in the tables below'>"
         "</svg></div>"
         "<p class='muted-small' id='graph-detail' aria-live='polite'>"
-        "Click a node to show only the findings that name it.</p>"
-        "<noscript><div class='noscript-banner'>The attack graph needs JavaScript. "
-        "Every node and edge it would draw is already listed in the tables below."
+        f"{p.text('html.graph.detail')}</p>"
+        "<noscript><div class='noscript-banner'>"
+        f"{p.text('html.graph.noscript')}"
         "</div></noscript>"
         "</div></section>"
     )
 
 
-def _delta_banner(report: ReportSummary) -> str:
+def _delta_banner(report: ReportSummary, p: Prose) -> str:
     """Third banner: what changed since ``--baseline``, and what was suppressed.
 
     Reuses the run-status classes, and the ``bad`` variant for anything the
@@ -819,8 +864,12 @@ def _delta_banner(report: ReportSummary) -> str:
             "<section class='run-status run-delta bad' role='status' "
             "aria-label='Suppressed findings'><strong>"
             f"{counts['suppressed']} finding(s) suppressed</strong> <span>"
-            f"{counts['new_suppressed']} of them new; {counts['listed']} fingerprint(s) listed. "
-            "They are still listed below and excluded from --fail-on only.</span></section>"
+            + p.text(
+                "html.suppressed.note",
+                new_suppressed=counts["new_suppressed"],
+                listed=counts["listed"],
+            )
+            + "</span></section>"
         )
     if delta is not None:
         out.append(_entry_section("fixed", "Fixed since the baseline", delta.fixed))
@@ -937,19 +986,34 @@ def _meta_section(report: ReportSummary) -> str:
     )
 
 
-def _sectioned_queries(report: ReportSummary) -> frozenset[str]:
-    """Query names with a rendered ``_findings_section`` panel — i.e. an
-    ``id='q-{query}'`` anchor that actually exists in the document.
+def _sectioned_types(report: ReportSummary) -> frozenset[str]:
+    """Type ids with a rendered ``_findings_section`` panel — i.e. an
+    ``id='q-{type}'`` anchor that actually exists in the document.
 
     ``report.queries`` is built with ``include_empty=True`` (``core.py``) so
     an attempted query that found nothing still gets a
     :class:`QuerySummaryRow` — deliberately, so the report can say "this
     query ran and found nothing" instead of staying silent about it. But
-    ``_findings_section`` only opens a panel, and its anchor, for a query
-    that has at least one finding. A ``href='#q-{query}'`` for a query
-    outside this set has nothing on the page to land on.
+    ``_findings_section`` only opens a panel, and its anchor, for a type that
+    has at least one finding. A ``href='#q-…'`` for anything outside this set
+    has nothing on the page to land on.
+
+    Keyed on :func:`type_id_of` because ``_findings_section`` groups its
+    panels on that same seam, and this set is not a second opinion about the
+    document — it IS the set of anchors the document contains. Read off
+    ``f.query`` instead and the two diverge the moment an override exists:
+    the summary cell and the nav item would link ``#q-<query>`` while the
+    panel carries ``id='q-<type>'``, silently, with no error anywhere.
+
+    The other direction is not this function's to hold: a type id that is not
+    the name of any ``report.queries`` row renders a panel that no nav item
+    links, because the nav lists the queries that RAN. While
+    ``TYPE_BY_TITLE`` is empty every type id is a query name, so the nav and
+    the panels are in bijection; populating it is what would owe the nav its
+    own entry, and that cost is part of the reopen priced in
+    :data:`utils.findings.TYPE_BY_TITLE`.
     """
-    return frozenset(f.query for f in report.findings)
+    return frozenset(type_id_of(f) for f in report.findings)
 
 
 def _summary_query_cell(r: QuerySummaryRow, sectioned: frozenset[str]) -> str:
@@ -959,14 +1023,14 @@ def _summary_query_cell(r: QuerySummaryRow, sectioned: frozenset[str]) -> str:
     return f"<td data-label='Query' data-sort='{_esc(r.query)}'>{cell}</td>"
 
 
-def _summary_section(report: ReportSummary) -> str:
+def _summary_section(report: ReportSummary, p: Prose) -> str:
     if not report.queries:
         return (
             "<section class='panel'><header><h2>Summary</h2></header>"
-            "<div class='empty body'>No findings recorded.</div></section>"
+            f"<div class='empty body'>{p.text('html.summary.empty')}</div></section>"
         )
     top = max((r.count for r in report.queries), default=1) or 1
-    sectioned = _sectioned_queries(report)
+    sectioned = _sectioned_types(report)
     rows: list[str] = []
     for r in report.queries:
         pct = round(100 * r.count / top)
@@ -1098,7 +1162,7 @@ def _findings_nav(report: ReportSummary) -> str:
     """
     if not report.queries:
         return ""
-    sectioned = _sectioned_queries(report)
+    sectioned = _sectioned_types(report)
     nav_items = "".join(_findings_nav_item(row, sectioned) for row in report.queries)
     return (
         "<nav aria-label='Findings' class='panel findings-nav'>"
@@ -1107,7 +1171,7 @@ def _findings_nav(report: ReportSummary) -> str:
     )
 
 
-def _findings_section(report: ReportSummary) -> str:
+def _findings_section(report: ReportSummary, p: Prose) -> str:
     findings = report.findings
     if not findings:
         return ""
@@ -1126,7 +1190,7 @@ def _findings_section(report: ReportSummary) -> str:
     # a visible row onto its entry in the #bha-data payload.
     grouped: dict[str, list[tuple[int, Finding]]] = {}
     for position, finding in enumerate(findings):
-        grouped.setdefault(finding.query, []).append((position, finding))
+        grouped.setdefault(type_id_of(finding), []).append((position, finding))
     for query, items in grouped.items():
         sev = items[0][1].severity
         rows: list[str] = []
@@ -1219,7 +1283,7 @@ def _findings_section(report: ReportSummary) -> str:
             f"<tbody>{body}</tbody>"
             "</table>"
             "<div class='empty no-match hidden'>"
-            "No findings match the current filters.</div>"
+            f"{p.text('html.findings.no_match')}</div>"
             "</div></details></section>"
         )
     return "\n".join(parts)
@@ -1270,7 +1334,7 @@ def _data_payload(report: ReportSummary, graph: GraphProjection) -> str:
     return _safe_json(payload)
 
 
-def _render(report: ReportSummary) -> str:
+def _render(report: ReportSummary, p: Prose) -> str:
     title = "BloodHound Analyzer Report"
     graph = project(report)
     return (
@@ -1285,22 +1349,20 @@ def _render(report: ReportSummary) -> str:
         f"{_toolbar(report)}"
         "<main class='app' id='main' tabindex='-1'>"
         "<noscript><div class='noscript-banner'>"
-        "JavaScript is disabled \u2014 search, filtering, sorting and "
-        "theme switching are unavailable, but every finding is fully "
-        "rendered below.</div></noscript>"
-        f"{_hero(report)}"
-        f"{_status_banner(report)}"
-        f"{_delta_banner(report)}"
-        f"{_narrative(report)}"
+        f"{p.text('html.noscript')}</div></noscript>"
+        f"{_hero(report, p)}"
+        f"{_status_banner(report, p)}"
+        f"{_delta_banner(report, p)}"
+        f"{_narrative(report, p)}"
         f"{_exposed_section(report)}"
-        f"{_graph_section(graph)}"
+        f"{_graph_section(graph, p)}"
         f"{_meta_section(report)}"
-        f"{_summary_section(report)}"
-        f"{_chains_section(report)}"
+        f"{_summary_section(report, p)}"
+        f"{_chains_section(report, p)}"
         f"{_principals_section(report)}"
-        f"{_reach_section(report)}"
+        f"{_reach_section(report, p)}"
         f"{_findings_nav(report)}"
-        f"{_findings_section(report)}"
+        f"{_findings_section(report, p)}"
         f"{_remediation_section(report)}"
         "</main>"
         "<div id='toast' class='toast' role='status' aria-live='polite'></div>"
@@ -1317,5 +1379,5 @@ class HtmlReporter(Reporter):
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
         target = ctx.out_dir / f"{ctx.basename or 'report'}.html"
-        atomic_write_text(target, _render(report))
+        atomic_write_text(target, _render(report, resolve(ctx.report_lang).prose))
         return [target]
