@@ -89,7 +89,7 @@ from utils.findings import (
     severity_tier,
     type_id_of,
 )
-from utils.reporters.base import dumps_strict, strip_ansi
+from utils.reporters.base import dumps_strict, flatten_line_breaks, strip_ansi
 from utils.reporters.prose import canonical
 
 #: Caps validated against the real 408-finding archive
@@ -370,15 +370,32 @@ def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     reached the extracted PDF text raw.
 
     **Property 5 — the invisibles the control scrub leaves standing.**
-    ``strip_ansi`` runs first and is left exactly as it was: it DELETES the C0
-    and C1 controls and the escape sequences, which is the scrub every other
-    format applies, and marking those instead would give the PDF a different
-    answer from csv/txt/md/html for the same field. :func:`render_safe` then
-    substitutes what that class cannot see — the bidi controls above all, which
-    a PDF honours (see :data:`_DENIED_CATEGORIES`). The order is the terminal
-    path's (``utils.formatting.display_text``), and it is one-way: marking
+    The chain is ``render_safe(flatten_line_breaks(strip_ansi(value)))``, which
+    is ``utils.formatting.display_text``'s chain with its third step widened —
+    all THREE steps, not two of them. It is one-way at both joints: marking
     before stripping would turn an ANSI introducer into ``<U+001B>`` and leave
-    ``[2J`` behind it on the page as text.
+    ``[2J`` behind it on the page as text, and marking before flattening would
+    spell the line boundaries as ``<U+000A>`` on a page where csv/txt/md/html
+    all print a space.
+
+    ``strip_ansi`` DELETES the escape sequences and most of C0/C1, and
+    ``_ANSI_RE``'s class ``[\x00-\x08\x0e-\x1a\x1f\x7f-\x9f]`` leaves
+    EIGHT ``Cc`` code points standing: TAB, LF, VT, FF, CR, FS, GS, RS.
+    ``flatten_line_breaks`` then takes seven of the eight — every
+    ``str.splitlines()`` boundary — to a space, which is the answer every other
+    format gives, and which also keeps one field to one rendered line, the form
+    :data:`_APPENDIX_CELL_CAP`'s geometry is stated over.
+
+    **TAB is the one residual divergence, and it is deliberate.** It is neither
+    an escape nor a line boundary, so it reaches :func:`render_safe` and comes
+    out ``<U+0009>`` where txt/md/html print a raw TAB. A raw TAB has no mono
+    advance the bound can count — it advances to the next stop, not one em —
+    so eight ASCII characters is the form the cap can measure. Named and pinned
+    as a divergence in ``test_tab_is_the_one_control_the_pdf_spells_out``, not
+    left to be read off the code.
+
+    :func:`render_safe` last substitutes what neither scrub can see — the bidi
+    controls above all, which a PDF honours (see :data:`_DENIED_CATEGORIES`).
 
     Scrub BEFORE the cap, never after: capping first can cut an escape
     sequence in half, and scrubbing afterwards would change a length the
@@ -394,7 +411,7 @@ def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     arm that keeps the geometry bound true on that day rather than the one that
     keeps the arithmetic tidy.
     """
-    scrubbed = render_safe(strip_ansi(value))
+    scrubbed = render_safe(flatten_line_breaks(strip_ansi(value)))
     if len(scrubbed) <= cap:
         return scrubbed
     # Every offset a cut may legally fall on: 0, then the end of each token.
