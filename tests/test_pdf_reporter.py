@@ -23,7 +23,7 @@ import pytest
 from utils.findings import Finding, ReportContext, ReportSummary
 from utils.reporters import pdf as pdf_module
 from utils.reporters.pdf import PdfReporter, engine
-from utils.reporters.pdf.payload import DEFAULT_CAPS
+from utils.reporters.pdf.payload import BUDGET_FLOOR, DEFAULT_CAPS
 from utils.reporters.pdf.payload import build_payload as _real_build_payload
 from utils.reporters.writer import ReportWriter
 
@@ -217,7 +217,7 @@ def test_a_tight_budget_shrinks_caps_down_to_the_floor_of_one(
     assert paths[0].exists()
     # ...and it SAYS it could not fit, rather than leaving a reader to infer
     # from a stated reduction that the budget was met.
-    assert captured["budget_met"] is False
+    assert captured["budget_stop"] == BUDGET_FLOOR
 
 
 @pytest.mark.typst
