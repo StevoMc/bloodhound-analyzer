@@ -276,6 +276,84 @@ def test_every_typst_use_in_the_engine_module_is_whitelisted() -> None:
     assert seen == Counter({"compile": 1, "query": 1, "TypstError": 1}), seen
 
 
+def _repo_python_files() -> list[Path]:
+    """Every ``.py`` file in the repository, TESTS INCLUDED.
+
+    Skipped names are matched against the path RELATIVE to the repository
+    root, never the absolute one: a git worktree of this repo lives under
+    ``.claude/worktrees/<name>/``, so an absolute-parts match would skip every
+    file in the repository and leave the sweep silently empty.
+    """
+    skip = {".venv", ".git", ".claude", "build", "dist", "__pycache__"}
+    root = Path(__file__).resolve().parent.parent
+    return sorted(p for p in root.rglob("*.py") if not skip & set(p.relative_to(root).parts))
+
+
+def test_every_typst_call_in_the_repository_ignores_system_fonts() -> None:
+    """``ignore_system_fonts=True`` on every ``typst.compile``/``typst.query``
+    in the repository, test code included.
+
+    The kwarg is what makes a compile reproducible: with it, typst sees only
+    its own embedded faces (Libertinus Serif and DejaVu Sans Mono); without
+    it, it also sees whatever fonts the host has. ``engine.py`` passes it on
+    both call sites, so the shipped renderer is the embedded set — which means
+    any measurement taken WITHOUT it is a measurement of a different renderer.
+
+    Scoped to the repository rather than to ``engine.py`` because that is
+    exactly where it was missing, and the gap was measured rather than argued:
+    ``tests/test_pdf_appendix_bound.py``'s ``_advances`` omitted the kwarg and
+    so probed this workstation's 1,037 installed fonts. Its positive control
+    ``("中", "Ａ")`` measured 7.5 pt here and turned master RED on
+    ``ubuntu-latest``, where the only font package is
+    ``fonts-noto-color-emoji``: with no CJK coverage both code points fall back
+    to DejaVu Sans Mono's ``.notdef`` box, whose advance is 1233/2048 em — the
+    very value the control asserted it exceeded. Every gate in this repository
+    was green locally while CI was red, because the instrument and the product
+    were not looking at the same fonts.
+
+    The sibling sweep above is scoped to ``engine.py`` and keyed on the SOURCE
+    argument; this one is keyed on a keyword and scoped to every file, so
+    neither subsumes the other. Demonstrated to be capable of failing: drop
+    ``ignore_system_fonts=True`` from ``_advances`` and this test names that
+    file and line.
+    """
+    offenders: list[str] = []
+    checked: list[str] = []
+    root = Path(__file__).resolve().parent.parent
+    for path in _repo_python_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not isinstance(func, ast.Attribute) or func.attr not in {"compile", "query"}:
+                continue
+            if not isinstance(func.value, ast.Name) or func.value.id != "typst":
+                continue
+            where = f"{path.relative_to(root)}:{node.lineno}"
+            checked.append(where)
+            if not any(
+                kw.arg == "ignore_system_fonts"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True
+                for kw in node.keywords
+            ):
+                offenders.append(where)
+
+    assert not offenders, (
+        f"typst call without ignore_system_fonts=True: {offenders}. The shipped "
+        f"renderer sees only typst's embedded faces; a call that omits this "
+        f"measures the host's fonts instead and is green here, red on CI"
+    )
+
+    # Non-vacuity, by NAME rather than by count: a walk that resolved no file,
+    # or one scoped back to production, would pass the assertion above having
+    # seen nothing. Both sides have to be in the sweep for it to mean anything.
+    files = {where.split(":")[0] for where in checked}
+    assert "utils/reporters/pdf/engine.py" in files, checked
+    assert "tests/test_pdf_appendix_bound.py" in files, checked
+
+
 # ---------------------------------------------------------------------------
 # Task 8: the page-budget guard's counting mechanism (``engine.page_count``),
 # and the two guards it owns.

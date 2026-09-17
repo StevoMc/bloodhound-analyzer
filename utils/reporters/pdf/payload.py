@@ -214,12 +214,35 @@ _DOMAIN_CHAR_CAP = 32
 #:
 #: **CONDITION: this holds only while every rendered character is one advance.**
 #: The alphabet it was measured over is ASCII printable, Latin-1 Supplement,
-#: Latin Extended-A and Cyrillic — 415 code points, one advance. An East-Asian
-#: W/F code point advances 7.5 pt, 1.66x, and 96 of them would draw 720 pt into
-#: a 448.551 pt column; that class of glyph can reach an appendix value today
-#: (``_cap_field`` scrubs controls, it does not restrict script), and bounding
-#: it needs a rendered-WIDTH budget rather than a character count. That
-#: alphabet is DECLARED, as ``_APPENDIX_ALPHABET`` in
+#: Latin Extended-A and Cyrillic — 415 code points, one advance.
+#:
+#: The class that breaks the condition is **rare scripts and symbol blocks**,
+#: not East-Asian width. Swept over the BMP at ``ID_SIZE`` through the font set
+#: the product actually renders with (``ignore_system_fonts=True``: typst's
+#: embedded faces only, no host fonts), **1,737 of the 55,524 code points
+#: :func:`render_safe` admits advance wider than 4.515381 pt**. The maximum is
+#: U+2A0C QUADRUPLE INTEGRAL OPERATOR at 13.3125 pt, 2.95x. They concentrate in
+#: Braille Patterns (all 256), the four mathematical-operator blocks (422),
+#: Devanagari (110), Coptic (59), Cyrillic from U+0460 (46) and the Latin
+#: Extended-B digraphs (13) — U+01C4 ``Ǆ`` is 9.5025 pt, 2.10x. Everyday text
+#: is not exposed: ASCII, Latin-1 Supplement, Latin Extended-A and the whole
+#: arrows block U+2190..U+21FF measure exactly one mono advance.
+#:
+#: East-Asian width is the one class that is NOT a risk here, and that is a
+#: measurement: U+4E2D and U+FF21 have no glyph in any embedded face, so they
+#: draw DejaVu Sans Mono's ``.notdef`` box, whose advance IS 1233/2048 em. 96
+#: of U+4E2D is 433.48 pt, inside the column. An earlier version of this note
+#: claimed 7.5 pt and 720 pt for that code point; those are the numbers a
+#: workstation with CJK fonts installed reports, not the numbers the product
+#: draws.
+#:
+#: The wide class — those 1,737 code points, not the East-Asian ones — can
+#: reach an appendix value today (``_cap_field`` scrubs controls, it does not
+#: restrict script), and **this cap does not bound it**: bounding it needs a
+#: rendered-WIDTH budget rather than a character count. That is OPEN — tracked
+#: as the WS-5 overprint finding — and nothing here closes it.
+#:
+#: The alphabet is DECLARED, as ``_APPENDIX_ALPHABET`` in
 #: ``test_the_mono_advance_is_the_one_the_bound_assumes``, and widening what may
 #: reach these fields means widening it there — where the test then fails by
 #: name rather than the cap quietly becoming a different claim.
