@@ -38,6 +38,7 @@ from utils.config import (
 )
 from utils.export import EXPORT_KINDS
 from utils.redaction import has_ambiguous_userinfo
+from utils.reporters.prose import CANONICAL_LOCALE
 
 __all__ = ["EXIT_USAGE", "CliError", "ambient_password", "parse_args", "resolve_password"]
 
@@ -635,6 +636,19 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         action="store_true",
         help="allow --output-dir to point at a non-empty directory",
     )
+    out.add_argument(
+        "--report-lang",
+        type=str,
+        default=CANONICAL_LOCALE,
+        metavar="LANG",
+        help=(
+            "language for the sentences the reports are written in (default: "
+            f"{CANONICAL_LOCALE}). Only '{CANONICAL_LOCALE}' ships today: any "
+            "other value is NOT an error and NOT a silent default - the run "
+            "falls back to English and says so on the terminal. The client "
+            f"PDF's authored wording is {CANONICAL_LOCALE} whatever this is set to"
+        ),
+    )
 
     # -- Client PDF ---------------------------------------------------------
     pdf = parser.add_argument_group(
@@ -1060,6 +1074,30 @@ _ACTIONS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _typed_actions(args: argparse.Namespace) -> list[str]:
+    """The spellings of every top-level action this command line chose.
+
+    One derivation, read by both guards that ask the question, for exactly the
+    reason :func:`_is_offline_action`'s docstring already gives about a second
+    spelling of the same list: the gate-flag refusal below was written out one
+    action at a time, ``--serve`` was added to ``main._offline_runner`` after
+    the first three, and it is the one that was forgotten.
+
+    Only a TYPED action counts, via :func:`_was_typed`: a value that reached the
+    namespace from anywhere but the command line was not a choice the operator
+    made, and refusing it would be this parser blaming a file for a flag. No
+    action is a settable config key today (``utils.config._REFUSED`` says "an
+    action is not a default"), so that half can only be True for a value that is
+    present at all: it is forward-looking here, and keeps both guards correct
+    the day one of them becomes settable.
+    """
+    return [
+        spelling
+        for dest, spelling in _ACTIONS
+        if getattr(args, dest, None) not in (None, False) and _was_typed(args, dest)
+    ]
+
+
 def _reject_multiple_actions(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Refuse two top-level actions at once, as the ``Actions`` group promises.
 
@@ -1074,17 +1112,35 @@ def _reject_multiple_actions(args: argparse.Namespace, parser: argparse.Argument
     guard for the same reason — and in the same shape — as
     :func:`_reject_reports_on_terminal_actions`.
 
-    Only a TYPED action counts, via :func:`_was_typed`: a value that reached the
-    namespace from anywhere but the command line was not a choice the operator
-    made, and refusing it would be this parser blaming a file for a flag.
+    Which actions were chosen comes from :func:`_typed_actions`, so this guard
+    and the gate-flag one below can never disagree about what an action is.
     """
-    chosen = [
-        spelling
-        for dest, spelling in _ACTIONS
-        if getattr(args, dest, None) not in (None, False) and _was_typed(args, dest)
-    ]
+    chosen = _typed_actions(args)
     if len(chosen) > 1:
         parser.error(f"{chosen[0]} and {chosen[1]} are alternative actions; run one at a time")
+
+
+def _fail_on_tier_was_typed(args: argparse.Namespace) -> bool:
+    """True when the operator TYPED a ``--fail-on`` tier that would gate a run.
+
+    ``--diff``, ``--tui`` and ``--export`` all return from
+    ``main._offline_runner`` before ``main._exit_code_for`` is ever reached, so
+    the gate a tier asks for never runs: CI that typed ``--fail-on critical``
+    beside one of them got a silent exit 0, the failure mode
+    :func:`_validate_gate_flags` exists to refuse. ``--fail-on-new`` was already
+    refused on all three; the tier it needs was not.
+
+    ``never`` is excluded rather than refused. It is the default, and the one
+    value that asks for no gate at all — an operator who typed it got exactly
+    what they asked for, so there is no silent no-op here to catch. It is also
+    what a hand-built ``Namespace`` carries, which must keep parsing.
+
+    ``_was_typed`` is load-bearing here, not forward-looking as in the
+    ``--output-dir`` guard: ``fail_on`` IS a settable config key, and refusing
+    ``bhqc --diff old.json new.json`` inside a repository whose ``.bhqc.toml``
+    names a tier would be this parser blaming a file for a flag.
+    """
+    return args.fail_on != "never" and _was_typed(args, "fail_on")
 
 
 def _validate_export_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -1093,9 +1149,11 @@ def _validate_export_flags(args: argparse.Namespace, parser: argparse.ArgumentPa
     ``nargs=2`` cannot carry ``choices`` per position, so the kind is checked
     here rather than left to fail deep inside the exporter — a typo'd kind must
     cost a usage error naming the two that exist, not a refusal quoting a path.
-    The gate-flag refusals are the ones ``--diff`` and ``--tui`` already make,
-    for the same reason: ``--export`` returns before ``_load_gate_inputs``, so a
-    baseline or a suppression file alongside it would change nothing, silently.
+    The ``--baseline``/``--suppress`` refusal is the one ``--diff`` and ``--tui``
+    already make, for the same reason: ``--export`` returns before
+    ``_load_gate_inputs``, so either file alongside it would change nothing,
+    silently. The ``--fail-on``/``--fail-on-new`` half is not written out here —
+    :func:`_reject_gate_flags_on_actions` derives it for every action at once.
     """
     if args.export is None:
         return
@@ -1106,32 +1164,67 @@ def _validate_export_flags(args: argparse.Namespace, parser: argparse.ArgumentPa
         parser.error(f"--export KIND must be one of {', '.join(EXPORT_KINDS)}")
     if args.baseline is not None or args.suppress is not None:
         parser.error("--export reads the one report it is given; drop --baseline/--suppress")
+
+
+def _reject_gate_flags_on_actions(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> None:
+    """Refuse a gate flag typed beside a top-level action, whichever one it is.
+
+    ``main._exit_code_for`` is called from exactly one place — the tail of a
+    real run (main.py:906) — and every member of :data:`_ACTIONS` returns before
+    it: ``--list-queries`` and ``--show-config`` return from ``main`` itself,
+    ``-l/--list-domains`` returns the listing's own 0/1, and ``--diff``,
+    ``--tui``, ``--export`` and ``--serve`` return through
+    ``main._offline_runner``. So a ``--fail-on`` tier or a ``--fail-on-new``
+    typed beside ANY of them asks for a gate that is never evaluated, and CI
+    that asked for exit 2 on a critical got a silent 0.
+
+    DERIVED from ``_ACTIONS`` rather than written out per action, which is the
+    actual fix here. This refusal arrived as three hand-written clauses in
+    ``--diff``'s, ``--tui``'s and ``--export``'s arms, and ``--serve`` — the
+    fourth member of the very ``_offline_runner`` list those clauses reason
+    from — was left accepting both flags. Three refusals and one silent pass is
+    worse than four silent passes: an operator who has just been told the tier
+    is dead beside three of them will reasonably read the fourth's silence as
+    "this one gates". The messages are unchanged, because they were already
+    written in one shape with only the spelling varying.
+
+    The per-action ``--baseline``/``--suppress`` refusals stay where they are:
+    each states what that action reads instead, in words no loop can derive.
+    """
+    actions = _typed_actions(args)
+    if not actions:
+        return
+    # ``_reject_multiple_actions`` has already refused a second one, so the
+    # first is the only one.
+    spelling = actions[0]
     if args.fail_on_new:
-        parser.error("--export gates nothing and always exits 0; drop --fail-on-new")
+        parser.error(f"{spelling} gates nothing and always exits 0; drop --fail-on-new")
+    if _fail_on_tier_was_typed(args):
+        parser.error(f"{spelling} gates nothing and always exits 0; drop the --fail-on tier")
 
 
 def _validate_gate_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """Refuse the ``--fail-on-new`` / ``--diff`` combinations that do nothing.
+    """Refuse the ``--fail-on`` / ``--fail-on-new`` / ``--diff`` combinations
+    that do nothing.
 
-    Both refusals exist because the alternative is a *silent* exit 0. A gate
-    that quietly always passes is worse than no gate at all: CI goes green, and
-    nobody learns that the flag they added never had a baseline to compare
-    against, or that ``--fail-on never`` had already switched it off.
+    Every refusal here exists because the alternative is a *silent* exit 0. A
+    gate that quietly always passes is worse than no gate at all: CI goes green,
+    and nobody learns that the flag they added never had a baseline to compare
+    against, that ``--fail-on never`` had already switched it off, or that the
+    action they typed it beside returns before the gate is evaluated at all.
     """
-    if args.diff is not None:
-        if args.baseline is not None or args.suppress is not None:
-            parser.error("--diff compares the two files it is given; drop --baseline/--suppress")
-        if args.fail_on_new:
-            parser.error("--diff gates nothing and always exits 0; drop --fail-on-new")
-    if args.tui is not None:
-        # Same refusal, same reason: --tui returns before ``_load_gate_inputs``
-        # ever runs, so a baseline or a suppress file alongside it would be read
-        # by nothing and change nothing, silently.
-        if args.baseline is not None or args.suppress is not None:
-            parser.error("--tui reads the one report it is given; drop --baseline/--suppress")
-        if args.fail_on_new:
-            parser.error("--tui gates nothing and always exits 0; drop --fail-on-new")
+    narrowed = args.baseline is not None or args.suppress is not None
+    if args.diff is not None and narrowed:
+        parser.error("--diff compares the two files it is given; drop --baseline/--suppress")
+    # Same refusal, same reason: --tui returns before ``_load_gate_inputs`` ever
+    # runs, so a baseline or a suppress file alongside it would be read by
+    # nothing and change nothing, silently.
+    if args.tui is not None and narrowed:
+        parser.error("--tui reads the one report it is given; drop --baseline/--suppress")
     _validate_export_flags(args, parser)
+    _reject_gate_flags_on_actions(args, parser)
     if not args.fail_on_new:
         return
     if args.baseline is None:
@@ -1213,6 +1306,22 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     if args.output_all is not None:
         _apply_output_all(args, parser)
     elif args.report:
+        if args.output_dir == "":
+            # The guard in the ``else`` arm below reads ``is not None`` and so
+            # already refuses ``-o ''`` — but only on the branch where no format
+            # was asked for. With ``-r`` present the run comes through here
+            # instead, and the empty string reached
+            # ``writer.resolve_output_dir``, whose ``if output_dir:`` is a
+            # TRUTHINESS test: it fell through to the unnamed
+            # ./bh-report-<UTC-timestamp> fallback and the reports landed
+            # somewhere the operator never chose. ``-o "$OUTDIR" -r json`` with
+            # OUTDIR unset is exactly how the empty string arrives.
+            # No ``_was_typed``: ``output_dir`` is a refused config key with no
+            # env binding, so "" can only have been typed.
+            parser.error(
+                "-o/--output-dir requires a directory name: an empty value is "
+                "not one, and the reports would go to ./bh-report-<UTC-timestamp>"
+            )
         args.report = _expand_report_formats(args.report)
     else:
         if args.output_dir is not None and _was_typed(args, "output_dir"):

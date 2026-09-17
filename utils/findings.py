@@ -151,6 +151,61 @@ class Finding:
         return dict(items)
 
 
+# ---------------------------------------------------------------------------
+# Finding-type identity
+# ---------------------------------------------------------------------------
+
+#: Overrides for :func:`type_id_of`, keyed ``(Finding.query, Finding.title)``.
+#:
+#: **Deliberately empty, and it stays empty.** A type-level roll-up — one in
+#: which ``stale_accounts`` stops being one heading and becomes the several
+#: kinds of thing it actually reports — was measured and DROPPED: under
+#: query-name grouping the mis-heading error is 31 of 408 findings (7.6%), and
+#: 74% of that error is the one query. 12.5 engineer-days to move 7.6% is not a
+#: trade this tool makes, so the table below carries no entries and every
+#: artifact this repository writes is byte-identical to the one it wrote before
+#: :func:`type_id_of` existed.
+#:
+#: What the empty table buys is the reopen. The ruling can be revisited for the
+#: cost of the entries plus the headings they change, instead of re-keying every
+#: reporter that today reads ``f.query`` where it means "what kind of finding is
+#: this". Adding an entry here is therefore a deliberate reopening of a closed
+#: decision, not a tweak: it changes report headings, CSV file names and SARIF
+#: rule ids in the same breath.
+TYPE_BY_TITLE: dict[tuple[str, str], str] = {}
+
+
+def type_id_of(f: Finding) -> str:
+    """The identity of the *kind* of finding ``f`` is, for grouping and labelling.
+
+    The seam every reporter reads when it needs a finding's type: the key a
+    report groups under, the heading it prints, the stem of the per-type CSV,
+    the SARIF ``ruleId``. With :data:`TYPE_BY_TITLE` empty this is exactly
+    ``f.query``, which is what those call sites read directly before the seam
+    existed — that equality is what makes the change byte-identical.
+    ``tests/test_type_identity.py`` pins it two ways, because neither alone is
+    enough: a sweep of title shapes (blank, localized, separator-bearing), and
+    an assertion on the table itself, since a table with one entry still
+    answers ``f.query`` for every key a sweep did not happen to sample.
+
+    ``or f.query`` rather than a two-argument ``get``: an override mapping a
+    title to the empty string is a mistake in the table, and a report whose
+    section heading is "" is worse than one that falls back to the query name.
+
+    Three things this is NOT, because each is a query name used for something
+    other than a type identity and routing any of them here would be a defect:
+
+    * :attr:`Finding.fingerprint` — per-*instance* identity. A baseline is
+      joined on it, so a roll-up must never silently restate what a finding is.
+    * A join key into the query registry — ``QuerySummaryRow`` rows,
+      ``queries.remediation.REMEDIATIONS``, SARIF's registered-rule seeding.
+      Those are keyed on the name of the query that ran, which a type id is not.
+    * ``Finding.query`` as an emitted field (json/csv ``query`` column,
+      ``FindingSink.by_query``) — provenance: which detection produced this row.
+    """
+    return TYPE_BY_TITLE.get((f.query, f.title)) or f.query
+
+
 class FindingSink:
     """In-memory append-only collector for :class:`Finding` records.
 
@@ -691,6 +746,14 @@ class QueryError:
 #: never mistaken for a complete one.
 MAX_META_SIDS = 512
 
+#: How many characters of a ``--report-lang`` token a report records. The flag
+#: deliberately has no ``choices=`` — an unknown locale is answered with a named
+#: fallback, not refused — so the token reaching :class:`RunMeta` is arbitrary
+#: operator input, and the one bound it needs is a length. 64 is longer than any
+#: well-formed language tag (RFC 5646 caps a subtag at 8), so nothing an
+#: operator could legitimately mean is truncated.
+MAX_META_LOCALE = 64
+
 
 @dataclass(frozen=True)
 class RunMeta:
@@ -816,6 +879,30 @@ class RunMeta:
     # premise of an opt-in flag, so "off" is spelled as the absence of the row
     # rather than as a row saying "off".
     exploit_commands: bool = False
+    # WS-11. Which locale the reporters wrote this report in, what the operator
+    # asked for, and which of the two things happened.
+    #
+    # ``--report-lang de`` produced a report that is English in every byte and
+    # reads exactly like a successful translation; the only record that anything
+    # was refused was a line on the terminal, which ``--quiet`` and a CI log
+    # rotation both erase. Three fields rather than one because no two of them
+    # are derivable from the others: ``report_lang_state`` is the NAMED answer
+    # (``utils.reporters.prose.LocaleState``'s value), and it is what a consumer
+    # reads — ``report_lang == report_lang_requested`` is not the same question,
+    # since ``--report-lang EN`` resolves exactly while the two spellings
+    # differ. Spelled ``"en"``/``"exact"`` rather than imported from
+    # ``utils.reporters.prose`` for the reason ``ReportContext.report_lang``
+    # gives: ``utils.reporters`` imports this module at package-init time, so
+    # the reverse import is a cycle. Both constants are pinned equal to it in
+    # tests/test_reporters_prose.py instead.
+    #
+    # ``report_lang_requested`` is the operator's token, bounded at
+    # :data:`MAX_META_LOCALE`; the other two are this process's own answer and
+    # can only ever be a key of ``prose._CATALOGUES`` or a ``LocaleState``
+    # value.
+    report_lang: str = "en"
+    report_lang_requested: str = "en"
+    report_lang_state: str = "exact"
 
     @property
     def tier0_sids_truncated(self) -> bool:
@@ -885,6 +972,9 @@ class RunMeta:
             "plugins": list(self.plugins),
             "population": dict(self.population),
             "attempted": list(self.attempted),
+            "report_lang": self.report_lang,
+            "report_lang_requested": self.report_lang_requested,
+            "report_lang_state": self.report_lang_state,
             **armed,
         }
 
@@ -1326,3 +1416,12 @@ class ReportContext:
     # stays absent, defaulted only where it is consumed" shape as
     # ``pdf_appendix_caps`` above.
     pdf_appendix_pages: int | None = None
+    # WS-11: which locale's sentences the reporters render, from
+    # ``--report-lang``. Spelled out rather than imported from
+    # ``utils.reporters.prose.CANONICAL_LOCALE``: ``utils.reporters`` imports
+    # this module at package-init time, so the reverse import is a cycle. The
+    # two are pinned equal in tests/test_reporters_prose.py instead. Not
+    # ``None``-means-default, unlike the two fields above: every reporter
+    # resolves it through ``prose.resolve``, and an unresolvable value is a
+    # NAMED fallback rather than an absent one.
+    report_lang: str = "en"

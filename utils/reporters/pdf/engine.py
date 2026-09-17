@@ -18,6 +18,8 @@ import importlib
 import json
 from pathlib import Path
 
+from utils.reporters.prose import canonical
+
 
 class MissingTypstError(Exception):
     """The client PDF was requested on an install without the ``pdf`` extra.
@@ -31,13 +33,7 @@ class MissingTypstError(Exception):
 
 #: The sentence both the CLI's start-up refusal and :class:`MissingTypstError`
 #: carry. One string, so the install instruction cannot drift between them.
-MISSING_TYPST_HINT = (
-    "this installation cannot render the client PDF — typst is an optional "
-    "dependency and is not installed. Install the 'pdf' extra: "
-    '`uv sync --extra pdf`, `pip install "bloodhound-quickwin[pdf]"`, or '
-    '`pipx install "bloodhound-quickwin[pdf] @ '
-    'git+https://github.com/kaluche/bloodhound-analyzer.git"`.'
-)
+MISSING_TYPST_HINT = canonical().text("pdf.missing_typst")
 
 
 def typst_is_installed() -> bool:
@@ -71,7 +67,7 @@ else:
     TypstError = typst.TypstError
 
 _ASSET = Path(__file__).resolve().parent.parent / "assets" / "report.typ"
-TEMPLATE_SHA256 = "ff999152ef489a1b506b2776825234ba9d21f7bec83fe48bd1938f19387ed679"
+TEMPLATE_SHA256 = "aded6cd51406671bf62d6f1707663151dc2f361311693b960eeff4a4cda1a82d"
 
 #: The label ``report.typ`` attaches to its page-count marker (Task 8,
 #: widened by Task 9). Its value is a dictionary of three PHYSICAL page
