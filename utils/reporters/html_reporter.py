@@ -202,16 +202,58 @@ def _search_blob(f: Finding) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _filter_options(report: ReportSummary) -> list[str]:
+    """Values for the toolbar's query ``<select>``, in ``report.queries`` order.
+
+    ``report.js`` matches the chosen value against each panel's
+    ``data-query``, and ``_findings_section`` writes that attribute from
+    :func:`type_id_of`. So the options have to come off the same seam, or the
+    filter breaks the day an override exists — silently, in the worst way a
+    filter can break: the analyst picks an option, no panel's ``data-query``
+    equals it, every panel hides, and the report reports "0 of N findings" as
+    though that were the answer. No error, no console warning, nothing that
+    says the control is lying.
+
+    So a query contributes the type ids of the findings it recorded, not its
+    own name, walked in ``report.queries`` order so the dropdown still reads
+    in the order the summary table and the findings nav do. A query that
+    recorded *nothing* contributes its own name instead: ``report.queries``
+    carries it at all only because ``core.py`` passes ``include_empty=True``,
+    and picking it is how a reader asks "what did this query find?" and is
+    told, truthfully, nothing. That is the one option here entitled to match
+    no panel, and it is the reason this is not simply ``_sectioned_types``.
+
+    While :data:`~utils.findings.TYPE_BY_TITLE` is empty every type id is its
+    own query's name, so each row contributes exactly ``[row.query]`` and the
+    list is ``[r.query for r in report.queries]`` — what this built before the
+    seam, to the byte. The de-duplication is a no-op for the same reason and
+    is not decoration: an override that rolls two queries into one type gives
+    them one shared panel, and one panel wants one option.
+    """
+    by_query: dict[str, list[str]] = {}
+    for f in report.findings:
+        type_ids = by_query.setdefault(f.query, [])
+        type_id = type_id_of(f)
+        if type_id not in type_ids:
+            type_ids.append(type_id)
+    values: list[str] = []
+    for row in report.queries:
+        for value in by_query.get(row.query, [row.query]):
+            if value not in values:
+                values.append(value)
+    return values
+
+
 def _toolbar(report: ReportSummary) -> str:
-    queries = [r.query for r in report.queries]
-    options = "".join(f"<option value='{_esc(q)}'>{_esc(q)}</option>" for q in queries)
+    values = _filter_options(report)
+    options = "".join(f"<option value='{_esc(v)}'>{_esc(v)}</option>" for v in values)
     select = (
         (
             "<select id='query-filter' class='btn' aria-label='Filter by query'>"
             "<option value='all'>All queries</option>"
             f"{options}</select>"
         )
-        if queries
+        if values
         else ""
     )
     return (

@@ -313,26 +313,35 @@ def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
 def _finding_view(f: Finding) -> dict[str, str]:
     """The client-safe view of one finding.
 
-    A whitelist, not a blacklist: only these SEVEN fields are ever copied
-    out of a :class:`Finding` (``severity``, ``query``, ``title``, ``source``,
-    ``target``, ``domain``, ``detail``), and every one of them goes through
+    A whitelist, not a blacklist: only these SIX fields are ever copied out
+    of a :class:`Finding` (``severity``, ``title``, ``source``, ``target``,
+    ``domain``, ``detail``), and every one of them goes through
     :func:`_cap_field`. ``extra`` — the one field capable of carrying an
-    exploit command — is deliberately absent. The dict below has an eighth
-    key, ``tier``, and it is not a copied field: see the next paragraph. This
-    docstring is the stated basis of the no-exploit-commands guarantee, so it
-    counts what it actually copies.
+    exploit command — is deliberately absent. The dict below carries two
+    further keys, ``tier`` and ``query``, and NEITHER of them is a copied
+    field: see the next paragraph. This docstring is the stated basis of the
+    no-exploit-commands guarantee, so it counts what it actually copies.
 
-    ``tier`` is DERIVED (``severity_tier(f.severity)``), not a second copy of
-    ``severity``: the two differ for a garbled severity, and ``blocks`` is
-    keyed on the tier. Without it the template would have to match an
-    appendix table's rows against its block on ``severity``, and one
-    unrecognised value would empty the table while the block still claimed
-    the rows were printed.
+    Both derived keys exist for one reason, and it is the same reason.
+    ``report.typ``'s ``block_rows`` picks an appendix table's rows out of
+    this array by matching them against their block on ``(query, tier)``, and
+    a block's own key is ``(severity_tier(f.severity), type_id_of(f))``. So
+    ``tier`` is ``severity_tier(f.severity)`` rather than a second copy of
+    ``severity`` — the two differ for a garbled severity — and ``query`` is
+    the finding's TYPE (:func:`type_id_of`) rather than a copy of
+    ``Finding.query``, which is the name of the query that RAN. Copy either
+    one instead of deriving it and the join finds nothing the day the two
+    disagree: the table prints no rows while its caption goes on saying "All
+    N instances are listed", which is the one failure this appendix must not
+    have. ``type_id_of`` narrows the client-safety guarantee rather than
+    widening it — it answers ``f.query`` or a literal from
+    :data:`~utils.findings.TYPE_BY_TITLE`, never an AD-derived value — and it
+    is capped like everything else.
     """
     return {
         "severity": _cap_field(f.severity),
         "tier": severity_tier(f.severity),
-        "query": _cap_field(f.query),
+        "query": _cap_field(type_id_of(f)),
         "title": _cap_field(f.title),
         "source": _cap_field(f.source),
         "target": _cap_field(f.target),
