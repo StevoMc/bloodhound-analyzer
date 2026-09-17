@@ -15,13 +15,25 @@ Two halves, and they are in tension on purpose.
   while the byte-identity half keeps passing. That is the failure mode this
   file exists to make loud.
 
-A surface is a GROUPING, not a file, and counting files is how one shipped
-unrouted: ``html_reporter`` has two, the panels ``_findings_section`` renders
-and the anchor set ``_sectioned_types`` hands the summary cell and the nav
-item to gate their links on. An earlier version of this file exercised the
-first only, and asserted the panel's ``id=`` was PRESENT — which a link
-landing nowhere satisfies just as well. The html surface is therefore pinned
-as a reachability relation over the whole document, not as an id.
+A surface is a GROUPING, not a file, and counting files is how two of them
+shipped unrouted: ``html_reporter`` has THREE, because three separate things
+in it ask what kind of finding this is. The panels ``_findings_section``
+renders. The anchor set ``_sectioned_types`` hands the summary cell and the
+nav item to gate their ``href='#q-…'`` links on. And the option list
+``_filter_options`` builds for the toolbar's ``<select>``, which ``report.js``
+matches against each panel's ``data-query``. An earlier version of this file
+exercised the first only, and asserted the panel's ``id=`` was PRESENT —
+which a link landing nowhere satisfies just as well. All three are therefore
+pinned as relations over the whole rendered document rather than as ids:
+every ``href='#…'`` lands somewhere, every panel is linked by the nav, every
+option the filter offers selects something, and every panel is reachable by
+some option.
+
+The client PDF hides a fourth consumer behind a different shape. Its payload
+is two arrays with no link between them — ``blocks`` and ``findings`` — and
+``report.typ`` recovers the link by matching a row's ``query`` against its
+block's. Only the block end had been routed, so that join is pinned here as a
+relation too, recomputed the way the template computes it.
 
 The planted entry is usually ``("stale_accounts", "Stale privileged account")``
 — the query the dropped roll-up's own measurement blamed for 74% of the
@@ -266,6 +278,117 @@ def test_html_anchors_resolve_to_the_panels_the_seam_renders(
     assert linked == sections, f"nav and panels disagree: {linked ^ sections}"
 
 
+def _query_filter(text: str) -> tuple[list[str], set[str]]:
+    """The values the toolbar offers, and the values the panels answer to.
+
+    Both are read back off the RENDERED document rather than recomputed from
+    the summary, because the thing under test is a relation between two
+    strings that only ever meet in a browser: ``<option value='…'>`` and
+    ``<section … data-query='…'>``. Recomputing either from the model would
+    be a second opinion about the report instead of a reading of it, and a
+    second opinion is exactly what diverged here.
+    """
+    select = text[text.index("<select id='query-filter'") :]
+    select = select[: select.index("</select>")]
+    offered = [m.group(1) for m in re.finditer(r"<option value='([^']*)'", select)]
+    assert offered[:1] == ["all"], f"the 'All queries' escape hatch moved: {offered[:1]}"
+    return offered[1:], {m.group(1) for m in re.finditer(r"data-query='([^']*)'", text)}
+
+
+@pytest.mark.parametrize(
+    "override,panels",
+    [
+        (None, {"stale_accounts", "missing_laps"}),
+        ((_KEY, _PLANTED), {_PLANTED, "stale_accounts", "missing_laps"}),
+        ((("missing_laps", "Missing LAPS"), "stale_accounts"), {"stale_accounts"}),
+    ],
+    ids=["unrouted-table", "a-type-no-query-is-named-for", "a-query-that-heads-no-panel"],
+)
+def test_the_query_filter_offers_exactly_the_panels_the_document_holds(
+    tmp_path: Path,
+    summary: ReportSummary,
+    monkeypatch: pytest.MonkeyPatch,
+    override: tuple[tuple[str, str], str] | None,
+    panels: set[str],
+) -> None:
+    """The html reporter's THIRD grouping: the toolbar's query ``<select>``.
+
+    ``report.js`` hides a panel unless ``state.query === sec.dataset.query``,
+    so the option values and the panels' ``data-query`` are one coupling with
+    two authors. The seam moved ``data-query`` to the type id and left the
+    options reading ``r.query``, which fails in both directions at once and
+    neither of them raises anything:
+
+    * a query that gave all of its findings to another type still offers its
+      own name, and choosing it matches no panel — every section hides and
+      ``#result-count`` says "0 of N findings", which is indistinguishable
+      from an honest empty result; and
+    * a type id that is nobody's query name heads a panel no option can
+      select, so that section can never be isolated and is hidden outright
+      the moment any other option is chosen.
+
+    Asserted as the relation over the whole rendered document — offered
+    values against rendered ``data-query`` values — so it does not go stale
+    when a new kind of section or a new option appears. Each parameter is a
+    different shape of divergence, and each pins the panel set it expects
+    BEFORE reading the relation: an override that silently failed to apply
+    renders the unrouted document, which satisfies the relation perfectly.
+    """
+    if override is not None:
+        monkeypatch.setitem(TYPE_BY_TITLE, *override)
+    HtmlReporter().write(summary, _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text(encoding="utf-8")
+    offered, rendered = _query_filter(text)
+
+    assert rendered == panels, f"the fixture is not the shape under test: {rendered}"
+    assert offered, "the toolbar offers nothing; the relation would be vacuous"
+    assert len(offered) == len(set(offered)), f"one panel, two options: {offered}"
+    # Every query in this fixture recorded something, so there is no query
+    # entitled to an option without a panel and the two sets must coincide.
+    assert not set(offered) - rendered, (
+        f"option(s) that filter to nothing: {set(offered) - rendered}"
+    )
+    assert not rendered - set(offered), f"panel(s) no option reaches: {rendered - set(offered)}"
+
+
+def test_a_query_that_found_nothing_keeps_its_unmatched_option(
+    tmp_path: Path, planted: str
+) -> None:
+    """The one option allowed to match no panel, stated rather than implied.
+
+    ``core.py`` builds ``report.queries`` with ``include_empty=True``, so a
+    query that ran and recorded nothing still gets a row — and an option.
+    Choosing it hides everything, and that is the correct answer to "what did
+    this query find?", not a broken filter. Building the options from the
+    panels alone would drop it and silently take that answer away.
+
+    So the options are classified into the three states by NAME, never one by
+    complement of the others: matched a panel, named a query that ran empty,
+    or dead. A test that only subtracted the panels could not tell the middle
+    state from the last, which is the whole distinction.
+    """
+    findings = (
+        Finding(
+            query=_KEY[0],
+            severity="high",
+            title=_KEY[1],
+            source="OLDADMIN@CORP",
+            domain="CORP",
+        ),
+    )
+    rows = [(_KEY[0], "high", 1), ("kerberoastable", "high", 0)]
+    report = ReportSummary.from_counts(rows, findings, include_empty=True)
+    HtmlReporter().write(report, _ctx(tmp_path))
+    offered, panels = _query_filter((tmp_path / "report.html").read_text(encoding="utf-8"))
+
+    assert panels == {planted}, f"the entry did not rename the panel: {panels}"
+    ran_empty = {r.query for r in report.queries if r.count == 0}
+    assert ran_empty == {"kerberoastable"}, f"no empty query survived from_counts: {ran_empty}"
+    assert [v for v in offered if v in panels] == [planted]
+    assert [v for v in offered if v not in panels and v in ran_empty] == ["kerberoastable"]
+    assert [v for v in offered if v not in panels and v not in ran_empty] == []
+
+
 def test_sarif_rule_id_follows_the_seam(
     tmp_path: Path, summary: ReportSummary, planted: str
 ) -> None:
@@ -294,6 +417,44 @@ def test_pdf_appendix_block_follows_the_seam(summary: ReportSummary, planted: st
     assert (planted, "high") in keyed
     assert keyed[(planted, "high")]["total"] == 1
     assert keyed[("stale_accounts", "medium")]["total"] == 1
+
+
+def test_every_pdf_block_finds_its_own_rows(summary: ReportSummary, planted: str) -> None:
+    """The payload is TWO arrays, and ``report.typ`` joins them on the type.
+
+    ``blocks`` is one entry per ``(tier, type)``; ``findings`` is the printed
+    instances. Nothing in the payload links them — ``block_rows(b)`` in
+    ``report.typ`` recovers the link by filtering ``FINDINGS`` on
+    ``f.query == b.query and f.tier == b.severity``. So the two arrays have to
+    spell the type the same way, and only the block end of that join went
+    through the seam: the finding end copied ``Finding.query``, the name of
+    the query that RAN.
+
+    The consequence is quiet and it is the worst kind this document can have.
+    ``instance_table`` still prints its caption and its terminal row from the
+    BLOCK's counters, so an appendix table whose filter matched nothing
+    renders as a header over one blank row saying "All 1 instances are
+    listed". A client PDF asserting a count it does not print.
+
+    Asserted as the join itself, recomputed here over the whole payload
+    exactly as the template computes it, rather than as a field-by-field
+    comparison — a spot check on one block cannot see a new tier or a new
+    type appearing. ``_finding_view`` is the only producer of the second
+    array, so the relation covers every row it can emit.
+    """
+    payload = json.loads(build_payload(summary, caps=DEFAULT_CAPS, client="Acme"))
+    blocks, rows = payload["blocks"], payload["findings"]
+    assert planted in {b["query"] for b in blocks}, "the entry did not reach the blocks"
+    assert rows, "no instance is printed; the join would be vacuous"
+    for b in blocks:
+        matched = [r for r in rows if r["query"] == b["query"] and r["tier"] == b["severity"]]
+        assert len(matched) == b["printed"], (
+            f"block {b['query']}/{b['severity']} claims {b['printed']} printed "
+            f"row(s) and the template's filter finds {len(matched)}"
+        )
+    # Total, so no row can belong to two blocks or to none: the per-block
+    # equalities above would still hold if a row matched nothing at all.
+    assert sum(b["printed"] for b in blocks) == len(rows)
 
 
 def test_one_type_over_two_queries_is_one_pdf_block(monkeypatch: pytest.MonkeyPatch) -> None:
