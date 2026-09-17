@@ -1163,3 +1163,41 @@ def test_print_resets_the_fixed_table_layout() -> None:
     assert "white-space: normal" in findings_td.group(1), (
         "print keeps the desktop nowrap, so a cell still clips instead of wrapping"
     )
+
+
+def test_the_findings_table_keeps_a_scrollport_of_its_own_on_screen() -> None:
+    """``.table-wrap { overflow-x: auto }`` is the only thing that makes the
+    right-hand columns of a findings table reachable on screen, and it is the
+    declaration a sticky-header change is most tempted to delete.
+
+    ``table.findings`` is ``table-layout: fixed`` with an explicit
+    ``<colgroup>``, and fixed layout cannot shrink a column below its declared
+    ``<col>`` width, so the table has a flat intrinsic width — measured at
+    1237px, unchanged from 1440px down to 721px — while the wrapper offers
+    whatever the panel has. On a 200-finding report at 900px that is 843px:
+    394px of Target/Domain/Flags/Extra exist only behind this scroll. The
+    mobile card layout that rescues the same data by wrapping it does not
+    apply above 720px, and the print block's ``table-layout: auto`` reset
+    (pinned above) does not apply to screen.
+
+    Deleting it makes ``thead th``'s ``position: sticky`` work — that is the
+    trap. It also drops the 1237px table onto the page: at 1024px the rows
+    painted 223px past the panel's right border and the document itself gained
+    a horizontal scrollbar (scrollWidth 1257 vs clientWidth 1009), both
+    measured live. The comment on the rule records the rest.
+
+    Mutation target: delete the rule, or narrow it to ``overflow-x: clip``.
+    """
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    wrap = re.search(r"(?<!\.)\.table-wrap\s*\{([^}]*)\}", css)
+    assert wrap, "no .table-wrap rule at all; the probe is broken"
+    assert re.search(r"overflow-x:\s*auto", wrap.group(1)), (
+        "the findings table's horizontal scrollport is gone: "
+        f".table-wrap now declares {wrap.group(1).strip()!r}"
+    )
+    # Scoped to screen, not swallowed by a media query that only some viewports
+    # match: a reachability guarantee behind `@media (min-width: …)` is no
+    # guarantee at the widths that need it most.
+    assert "@media" not in css[: wrap.start()].rsplit("}", 1)[-1], (
+        ".table-wrap's overflow-x now sits inside a media block"
+    )
