@@ -72,6 +72,7 @@ through :func:`_cap_field` exactly like every other rendered string.
 from __future__ import annotations
 
 import re
+import unicodedata
 from bisect import bisect_right
 from collections.abc import Mapping
 from itertools import accumulate, groupby
@@ -88,7 +89,7 @@ from utils.findings import (
     severity_tier,
     type_id_of,
 )
-from utils.reporters.base import dumps_strict, strip_ansi
+from utils.reporters.base import dumps_strict, flatten_line_breaks, strip_ansi
 from utils.reporters.prose import canonical
 
 #: Caps validated against the real 408-finding archive
@@ -269,10 +270,12 @@ def _tokens(s: str) -> list[str]:
     HERE, at the mint site, is what keeps every consumer from having to
     re-parse a character stream it was handed.
 
-    A no-op today: nothing puts a marker into a PDF payload value yet, so on
-    every string this module has ever seen ``_tokens(s) == list(s)``. It stops
-    being a no-op the day the invisible-character scrubber reaches this
-    payload, which is exactly when nobody would be looking.
+    No longer a no-op. It was written against the day the
+    invisible-character scrubber would reach this payload, and that day is
+    this one: :func:`render_safe` runs inside :func:`_cap_field`, ahead of the
+    cut, so ``_cap_field('X' * 295 + '\u202e' * 3)`` is a string in which a cut
+    at an arbitrary offset lands inside ``<U+202E>``. Measured before this was
+    merged in, that call ended ``...XXX<U+20`` in a client cell.
     """
     out: list[str] = []
     i = 0
@@ -281,6 +284,73 @@ def _tokens(s: str) -> list[str]:
         out.append(m.group())
         i = m.end()
     return out + list(s[i:])
+
+
+#: The Unicode general categories whose code points may not reach the page as
+#: themselves. Every one of them is invisible, unassigned or unpaired — none
+#: draws a glyph a reader can attribute to a character — and two of them are
+#: actively hostile in a document that is read rather than parsed:
+#:
+#: * ``Cf`` holds the bidi controls. A PDF HONOURS them: measured on a real
+#:   compile of this template, an AD object named ``svc_<U+202E>gpj.exe`` came
+#:   back out of ``pdftotext`` as ``svc_`` + U+202B U+202E U+202C + ``exe.jpg``
+#:   and draws on the page as ``svc_exe.jpg`` — a forged filename in a client
+#:   deliverable, from a name a directory is perfectly willing to hold.
+#: * ``Cc`` is what ``strip_ansi`` already takes most of; the rest (TAB, the
+#:   line boundaries) can move a value out of the cell it belongs to.
+#:
+#: ``Cn`` and ``Co`` are here because an unassigned or private-use code point
+#: has no agreed glyph at all, and ``Cs`` because a lone surrogate is not a
+#: character. ``Zs`` is deliberately ABSENT — NBSP prints a space, and an AD
+#: name is allowed to hold one — which is the same line
+#: ``utils.formatting._MARKED_CATEGORIES`` draws for the terminal.
+_DENIED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+
+
+def render_safe(value: str) -> str:
+    """Spell every denied code point in ``value`` as ``<U+XXXX>``.
+
+    A DENY list keyed on Unicode category, not an allow list keyed on font
+    coverage. The prototype this is ported from substituted everything outside
+    a hand-written list of covered ranges, which is a stronger guarantee about
+    what the embedded faces can draw and a much worse document: it inflates a
+    legitimate CJK name 8x, into ``<U+57DF><U+7BA1>...``, and a reader cannot
+    read a name out of that. The scope decision on the record (2026-09-17) is
+    spoofing, not font coverage, so a CJK or Arabic name keeps rendering
+    exactly as it does today.
+
+    **Category first, and there is no range check to come second.** The
+    prototype's range list re-admitted U+202E, because 0x202E sits inside
+    General Punctuation; deny-by-category ran BEFORE it for exactly that
+    reason. No allow list is ported here, so the ordering is trivially
+    satisfied today — but if a font-coverage list is ever added, it goes
+    AFTER this, never before.
+
+    MARKED, never deleted: the code point survives, respelled in ASCII that no
+    viewer reorders, so the marker still names exactly what the directory
+    holds. Deleting invisibles is the move this project has already paid for.
+    The raw value is untouched in ``findings.csv`` and ``report.json``, which
+    the document names.
+
+    Pure ``str -> str`` and route-independent by construction: it runs inside
+    :func:`_cap_field`, on the payload, so what reaches typst through
+    ``sys_inputs`` is already scrubbed and the channel costs nothing.
+
+    **No cap argument** (the prototype had one): :func:`_cap_field` owns every
+    length decision in this codebase, and two independent length authorities is
+    how a marker gets cut in half.
+
+    ``str.isprintable()`` is the fast path and it is exact for this purpose —
+    it is False for every 'Other' and 'Separator' code point, a superset of
+    :data:`_DENIED_CATEGORIES`, so a string it calls printable holds nothing
+    this function would substitute.
+    """
+    if value.isprintable():
+        return value
+    return "".join(
+        f"<U+{ord(ch):04X}>" if unicodedata.category(ch) in _DENIED_CATEGORIES else ch
+        for ch in value
+    )
 
 
 def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
@@ -299,6 +369,34 @@ def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     document landed and before this was added: ``\x7f`` and ``\x01\x02\x03``
     reached the extracted PDF text raw.
 
+    **Property 5 — the invisibles the control scrub leaves standing.**
+    The chain is ``render_safe(flatten_line_breaks(strip_ansi(value)))``, which
+    is ``utils.formatting.display_text``'s chain with its third step widened —
+    all THREE steps, not two of them. It is one-way at both joints: marking
+    before stripping would turn an ANSI introducer into ``<U+001B>`` and leave
+    ``[2J`` behind it on the page as text, and marking before flattening would
+    spell the line boundaries as ``<U+000A>`` on a page where csv/txt/md/html
+    all print a space.
+
+    ``strip_ansi`` DELETES the escape sequences and most of C0/C1, and
+    ``_ANSI_RE``'s class ``[\x00-\x08\x0e-\x1a\x1f\x7f-\x9f]`` leaves
+    EIGHT ``Cc`` code points standing: TAB, LF, VT, FF, CR, FS, GS, RS.
+    ``flatten_line_breaks`` then takes seven of the eight — every
+    ``str.splitlines()`` boundary — to a space, which is the answer every other
+    format gives, and which also keeps one field to one rendered line, the form
+    :data:`_APPENDIX_CELL_CAP`'s geometry is stated over.
+
+    **TAB is the one residual divergence, and it is deliberate.** It is neither
+    an escape nor a line boundary, so it reaches :func:`render_safe` and comes
+    out ``<U+0009>`` where txt/md/html print a raw TAB. A raw TAB has no mono
+    advance the bound can count — it advances to the next stop, not one em —
+    so eight ASCII characters is the form the cap can measure. Named and pinned
+    as a divergence in ``test_tab_is_the_one_control_the_pdf_spells_out``, not
+    left to be read off the code.
+
+    :func:`render_safe` last substitutes what neither scrub can see — the bidi
+    controls above all, which a PDF honours (see :data:`_DENIED_CATEGORIES`).
+
     Scrub BEFORE the cap, never after: capping first can cut an escape
     sequence in half, and scrubbing afterwards would change a length the
     ``[+N more chars]`` label has already stated.
@@ -313,7 +411,7 @@ def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     arm that keeps the geometry bound true on that day rather than the one that
     keeps the arithmetic tidy.
     """
-    scrubbed = strip_ansi(value)
+    scrubbed = render_safe(flatten_line_breaks(strip_ansi(value)))
     if len(scrubbed) <= cap:
         return scrubbed
     # Every offset a cut may legally fall on: 0, then the end of each token.
