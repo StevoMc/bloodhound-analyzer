@@ -691,6 +691,14 @@ class QueryError:
 #: never mistaken for a complete one.
 MAX_META_SIDS = 512
 
+#: How many characters of a ``--report-lang`` token a report records. The flag
+#: deliberately has no ``choices=`` — an unknown locale is answered with a named
+#: fallback, not refused — so the token reaching :class:`RunMeta` is arbitrary
+#: operator input, and the one bound it needs is a length. 64 is longer than any
+#: well-formed language tag (RFC 5646 caps a subtag at 8), so nothing an
+#: operator could legitimately mean is truncated.
+MAX_META_LOCALE = 64
+
 
 @dataclass(frozen=True)
 class RunMeta:
@@ -816,6 +824,30 @@ class RunMeta:
     # premise of an opt-in flag, so "off" is spelled as the absence of the row
     # rather than as a row saying "off".
     exploit_commands: bool = False
+    # WS-11. Which locale the reporters wrote this report in, what the operator
+    # asked for, and which of the two things happened.
+    #
+    # ``--report-lang de`` produced a report that is English in every byte and
+    # reads exactly like a successful translation; the only record that anything
+    # was refused was a line on the terminal, which ``--quiet`` and a CI log
+    # rotation both erase. Three fields rather than one because no two of them
+    # are derivable from the others: ``report_lang_state`` is the NAMED answer
+    # (``utils.reporters.prose.LocaleState``'s value), and it is what a consumer
+    # reads — ``report_lang == report_lang_requested`` is not the same question,
+    # since ``--report-lang EN`` resolves exactly while the two spellings
+    # differ. Spelled ``"en"``/``"exact"`` rather than imported from
+    # ``utils.reporters.prose`` for the reason ``ReportContext.report_lang``
+    # gives: ``utils.reporters`` imports this module at package-init time, so
+    # the reverse import is a cycle. Both constants are pinned equal to it in
+    # tests/test_reporters_prose.py instead.
+    #
+    # ``report_lang_requested`` is the operator's token, bounded at
+    # :data:`MAX_META_LOCALE`; the other two are this process's own answer and
+    # can only ever be a key of ``prose._CATALOGUES`` or a ``LocaleState``
+    # value.
+    report_lang: str = "en"
+    report_lang_requested: str = "en"
+    report_lang_state: str = "exact"
 
     @property
     def tier0_sids_truncated(self) -> bool:
@@ -885,6 +917,9 @@ class RunMeta:
             "plugins": list(self.plugins),
             "population": dict(self.population),
             "attempted": list(self.attempted),
+            "report_lang": self.report_lang,
+            "report_lang_requested": self.report_lang_requested,
+            "report_lang_state": self.report_lang_state,
             **armed,
         }
 

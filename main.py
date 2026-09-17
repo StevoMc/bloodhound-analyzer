@@ -37,7 +37,13 @@ from utils.colors import C
 from utils.colors import configure as _configure_colors
 from utils.config import render_config_lines
 from utils.export import export_lines
-from utils.findings import MAX_META_SIDS, ReportSummary, RunMeta, count_at_or_above
+from utils.findings import (
+    MAX_META_LOCALE,
+    MAX_META_SIDS,
+    ReportSummary,
+    RunMeta,
+    count_at_or_above,
+)
 from utils.formatting import print_banner
 from utils.hardening import _LOG_FORMAT as _LOG_FORMAT
 from utils.hardening import _attach_log_file as _attach_log_file
@@ -198,6 +204,11 @@ _USER_INPUT_META_FIELDS = frozenset(
         "owned_from_file",
         "row_cap",
         "config",
+        # The ``--report-lang`` token verbatim. Free-form — the flag has no
+        # ``choices=`` — so it can embed the credential exactly as ``--domain``
+        # can, and it is scrubbed by the same by-value pass. Its two companions
+        # are this process's own answer and live in the generated set below.
+        "report_lang_requested",
         # The SID lists the operator's own files supplied. Tuples, so the
         # by-value pass below (which rewrites strings) does not reach them —
         # classified here on provenance, exactly like ``only``/``skip``, and
@@ -260,6 +271,13 @@ _GENERATED_META_FIELDS = frozenset(
         # password. Filled by ``core.summary_data`` after the scrub, exactly
         # like the other execution-record fields above.
         "attempted",
+        # ``prose.resolve``'s own answer: the resolved locale can only ever be a
+        # key of ``prose._CATALOGUES`` and the state only ever a
+        # ``LocaleState`` value, both authored in this repository. The operator's
+        # token is the separate ``report_lang_requested`` above, and that is the
+        # one the by-value pass scrubs.
+        "report_lang",
+        "report_lang_state",
     }
 )
 
@@ -310,6 +328,7 @@ def _build_run_meta(
     secrets = _resolved_secrets(args)
     overrides = gate.overrides if gate is not None else _Overrides()
     plugins = gate.plugins if gate is not None else ()
+    lang = _resolve_report_lang(getattr(args, "report_lang", CANONICAL_LOCALE))
     meta = RunMeta(
         tool_version=_CLI_VERSION,
         started_at=started.isoformat(timespec="seconds"),
@@ -336,6 +355,16 @@ def _build_run_meta(
         config=_config_record(args),
         plugins=tuple(_strip_secrets(str(p), secrets) for p in plugins),
         exploit_commands=bool(getattr(args, "exploit_commands", False)),
+        # Resolved here, not read off ``ReportContext``: the context is consumed
+        # by the reporters and discarded, so a client PDF could not say which
+        # locale produced it, nor whether the requested one had fallen back.
+        # ``prose.resolve`` is a pure function of the token, so answering it a
+        # second time here cannot disagree with the announcement — and the
+        # artefact now carries the refusal that ``--quiet`` removes from the
+        # terminal.
+        report_lang=lang.locale,
+        report_lang_requested=lang.requested[:MAX_META_LOCALE],
+        report_lang_state=lang.state.value,
     )
     return _encodable_meta(_redact_meta(meta, secrets))
 
@@ -430,7 +459,7 @@ def _pdf_doc_meta(args: argparse.Namespace) -> dict[str, str] | None:
     return meta or None
 
 
-def _announce_report_lang(requested: str) -> str:
+def _announce_report_lang(requested: str, *, quiet: bool) -> str:
     """Resolve ``--report-lang``, and say on the terminal when it could not be.
 
     Returns the locale the reporters will actually write in. "This build does
@@ -440,9 +469,19 @@ def _announce_report_lang(requested: str) -> str:
     the refusal is spoken here, in ``_announce_overrides``' voice, and is
     spoken once — the reporters below are handed the RESOLVED locale, so no
     second, silent fallback happens downstream.
+
+    ``quiet`` is not optional, and is the whole reason this takes a keyword at
+    all. Every other line :func:`_finalize_run` prints is gated on
+    ``cfg.quiet``, but this one runs AFTER ``_make_stdout_redirect``'s context
+    has closed, so there is no redirect left upstream to swallow it on this
+    function's behalf: under ``--quiet`` (and under ``--format json``, which
+    implies it, where stdout IS the report) an ungated ``print`` here is a
+    banner on a machine-read stream. Nothing is lost by staying silent — the
+    resolution is recorded in ``RunMeta.report_lang_state``, which travels into
+    every artefact the run writes.
     """
     resolution = _resolve_report_lang(requested)
-    if resolution.state is LocaleState.FALLBACK:
+    if resolution.state is LocaleState.FALLBACK and not quiet:
         print(f"{C.YELLOW}[!] {resolution.notice}{C.RESET}")
     return resolution.locale
 
@@ -453,9 +492,17 @@ def _write_reports(
     transcript: str | None,
     out_dir: Path,
     args: argparse.Namespace,
+    *,
+    quiet: bool,
 ) -> None:
-    """Dispatch to all configured reporters in the pre-validated ``out_dir``."""
-    lang = _announce_report_lang(getattr(args, "report_lang", CANONICAL_LOCALE))
+    """Dispatch to all configured reporters in the pre-validated ``out_dir``.
+
+    ``quiet`` is required rather than defaulted because a caller that forgets
+    it is exactly how the locale notice came to ignore ``--quiet`` in the first
+    place: a default would make the stdout contract depend on every future call
+    site remembering it.
+    """
+    lang = _announce_report_lang(getattr(args, "report_lang", CANONICAL_LOCALE), quiet=quiet)
     written = ReportWriter(formats).write_all(
         report,
         out_dir,
@@ -922,7 +969,7 @@ def _finalize_run(
         # everywhere else. Redacted here, at the single point the capture
         # becomes an artefact, so no second consumer can reopen it.
         transcript = redact(stdout_sink.getvalue()) if stdout_sink is not None else None
-        _write_reports(args.report, report, transcript, out_dir, args)
+        _write_reports(args.report, report, transcript, out_dir, args, quiet=cfg.quiet)
 
     return _exit_code_for(args, report)
 

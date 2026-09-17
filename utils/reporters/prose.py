@@ -21,11 +21,44 @@ sweeps every module of this package for a string literal that, with HTML tags
 stripped, still contains three or more words ending in ``.``, ``!`` or ``?``.
 Column headings, chips, severity words and markup fragments are therefore NOT
 in this table: they are labels, and a label catalogue is a bigger, separate
-piece of work. Two surfaces are outside that sweep's domain by construction,
-and are named here rather than left to be inferred: the inlined browser assets
-(``assets/report.js``, ``assets/graph.js``) hold their own user-visible
-strings in JavaScript, and ``assets/report.typ`` holds the client PDF's
-template text.
+piece of work.
+
+**What is outside the sweep, exhaustively.** This paragraph used to name three
+files "rather than leave them to be inferred", which read as the whole of the
+remainder and was not: the sweep globs ``utils/reporters/**/*.py`` and nothing
+else, while a large share of a rendered report's sentences are written
+elsewhere. ``risk_prose``, ``reach_prose``, ``chain_prose``, ``graph_prose``,
+``scope_prose``, ``delta_warning_prose`` and ``FIXED_WITHHELD_NOTE`` are
+rendered into html, md, txt and the client PDF from ``utils/`` modules the glob
+never reaches — so a report asked for in ``de`` contains "It moves no exit
+code." verbatim, straight from ``utils/risk.py``. That is measured, not
+supposed: ``test_the_gap_this_boundary_names_is_still_exactly_the_gap`` renders
+it.
+
+Routing those through this table is a separate piece of work, and a bigger one
+than it looks: the same functions are rendered by ``utils.terminal_summary``
+and by ``utils.baseline``, neither of which has a ``--report-lang`` in scope.
+What is done instead is that the boundary can no longer drift quietly. The two
+lists below are the COMPLETE set of surfaces outside the sweep, they are
+recomputed from the tree by
+``test_the_boundary_names_every_prose_surface_outside_the_sweep``, and a new
+prose-emitting module fails that gate until somebody either routes it through
+this table or names it here.
+
+*Source files outside this package that hold a sentence:* ``cli.py``,
+``core.py``, ``main.py``, ``queries/adcs.py``, ``queries/base.py``,
+``queries/exploit_commands.py``, ``queries/plugins.py``,
+``queries/remediation.py``, ``utils/chains.py``, ``utils/export.py``,
+``utils/findings.py``, ``utils/graph.py``, ``utils/neo4j.py``,
+``utils/reach.py``, ``utils/risk.py``, ``utils/row_processor.py``,
+``utils/serve.py``, ``utils/terminal_summary.py``, ``utils/tui/view.py``.
+
+*Files inside this package the AST sweep cannot read at all:*
+``assets/report.js`` and ``assets/graph.js`` hold their own user-visible
+strings in JavaScript, ``assets/report.typ`` holds the client PDF's template
+text, and ``assets/report.css`` holds styling and no sentence today. All four
+are listed because the gate enumerates the whole non-Python surface rather than
+judging which parts of it speak.
 
 **Formats may differ; locales may not.** ``html.suppressed.note`` and
 ``md.suppressed.note`` are separate keys because the rendered sentences really
