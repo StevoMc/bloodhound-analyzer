@@ -6,6 +6,10 @@ on:
   # no branch at all. Work happens on fix/…, test/…, chore/… branches.
   push:
   pull_request:
+  # Manual only — no schedule, so this adds no recurring obligation. The
+  # Dockerfile asks for a deliberate base-image refresh; without this there was
+  # no way to run the gate (and rebuild the image) by hand at all.
+  workflow_dispatch:
 
 # Least privilege: the gate only needs to read the checked-out tree.
 permissions:
@@ -68,6 +72,18 @@ jobs:
 
       - name: Strict-prod type gate (mypy --strict)
         run: uv run mypy --strict api.py cli.py core.py main.py queries utils
+
+      # The wheel's contents are a hand-maintained allowlist
+      # (`[tool.hatch.build.targets.wheel] only-include`), and it has gone stale
+      # before: the 2026-09-02 build is missing `api.py`. `report.typ` is read
+      # from disk at runtime (utils/reporters/pdf/engine.py), so a wheel that
+      # omits it installs cleanly and then renders no client PDF — the one
+      # artefact that reaches a client. Nothing had ever asserted it ships.
+      - name: The built wheel carries the client PDF's template
+        run: |
+          uv build
+          python -c "import glob, sys, zipfile; n = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist(); sys.exit(0 if 'utils/reporters/assets/report.typ' in n else 'report.typ is not in the wheel')"
+          uv run --isolated --with dist/*.whl --no-project bhqc --version
 
   container:
     name: Container image

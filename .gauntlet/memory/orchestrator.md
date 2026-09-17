@@ -1,5 +1,12 @@
 # Orchestrator memory
 
+> Captured 2026-08-28 at `48d5d28`. The "## Verified facts" block below is
+> **HISTORICAL** and false as of 2026-09-17 (`c62fbd4`): `gh` 2.100.0 is
+> installed, CI exists (`.github/workflows/ci.yml`), `make check` exits 0, and
+> the suite is 6,276 tests at 99.77% coverage. It is kept as captured because
+> its value is that it records what was true when the loop started. The
+> "## Standing rules" and "## Lessons carried in" blocks remain current.
+
 Durable notes carried across rounds and waves. The orchestrator delegates and
 tracks; it does not build and it does not judge.
 

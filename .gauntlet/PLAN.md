@@ -1,6 +1,7 @@
 # Gauntlet Loop — Plan
 
-**Status: awaiting approval. No implementation loops have started.**
+**Status: executed; superseded by the wave records in [`memory/baseline.md`](memory/baseline.md).** The method sections below are still
+cited by the round templates and are unchanged.
 
 Goal: harden `bloodhound-analyzer` until `make check` is green, enforced by CI,
 with the untested two-thirds of the codebase covered by tests that were designed
