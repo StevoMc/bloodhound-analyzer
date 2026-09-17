@@ -42,6 +42,15 @@
 // finished sentence is a cross-reference to nothing, and a promise the output
 // directory cannot keep is worse in this document than in any other.
 #let EVIDENCE_NAMED = EVIDENCE != ""
+// The same test for the OTHER cross-reference, and it needs its own: the two
+// files are written by different reporters and a run can produce either
+// without the other (a zero-findings run writes report.json and no findings
+// CSV). ``#raw("")`` renders as an empty monospace run, so an unguarded
+// ``#raw(CHECKS)`` inside a finished sentence deletes that sentence's SUBJECT
+// and leaves the grammar around it standing --- "not about the directory:
+// lists every check that was attempted". Every sentence below that names
+// CHECKS branches on this.
+#let CHECKS_NAMED = CHECKS != ""
 #let CHECK_ROWS = DATA.at("checks", default: ())
 #let OUT_OF_CATALOGUE = DATA.at("out_of_catalogue", default: ())
 #let INCOMPLETE = DATA.at("incomplete", default: (:))
@@ -1040,8 +1049,14 @@ enumeration is a sample.
 #if BLOCKS.len() == 0 [
   No check recorded a finding, so this appendix has no instance tables. That
   is a statement about the #num(coverage_count("attempted")) checks that ran,
-  not about the directory: #raw(CHECKS) lists every check that was attempted,
-  including every one that came back empty.
+  not about the directory:
+  #if CHECKS_NAMED [
+    #raw(CHECKS) lists every check that was attempted, including every one
+    that came back empty.
+  ] else [
+    Appendix B of this document lists every check that was attempted,
+    including every one that came back empty.
+  ]
 
   // Here TOO, not only in ``bound_statement``. An empty appendix is the one
   // place a reader has least to go on, and a disclosure that appears only
@@ -1132,8 +1147,13 @@ enumeration is a sample.
 This tool ships #num(coverage_count("registered")) checks. Every one of them
 is listed below with what this assessment did with it, whether it recorded
 anything or not: a list of only the checks that found something cannot answer
-"did you look at this?". #raw(CHECKS) carries the same list in machine-readable
-form.
+"did you look at this?".
+#if CHECKS_NAMED [
+  #raw(CHECKS) carries the same list in machine-readable form.
+] else [
+  This run wrote no machine-readable copy of that list, so this table is the
+  only place it exists.
+]
 
 // SHIPPED is not REGISTERED. ``--plugins`` loads out-of-tree checks into the
 // same registry, so counting them as shipped made this paragraph say "31

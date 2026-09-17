@@ -526,8 +526,26 @@ def _appendix_opener(pdf: Path) -> str:
     """
     page = _page_text(pdf, 3)
     start = page.index("Appendix A")
-    stops = [i for i in (page.find("Table A-", start), page.find("Appendix B", start)) if i != -1]
+    # The HEADING, em dash and all, not the bare words "Appendix B": the
+    # opener's own prose cross-references Appendix B by name on the branch
+    # where no checks file was written, and a bare-words delimiter cut the
+    # region off in the middle of the sentence this helper exists to read.
+    stops = [
+        i for i in (page.find("Table A-", start), page.find("Appendix B \u2014", start)) if i != -1
+    ]
     return page[start : min(stops, default=len(page))]
+
+
+def _appendix_b(pdf: Path) -> str:
+    """Appendix B alone, from its heading to the end of the document.
+
+    Bounded for the same reason :func:`_appendix_opener` is: Appendix B's
+    sentence about the checks file and Appendix A's are two different
+    sentences on two different pages, and a whole-document match would let
+    either satisfy an assertion about the other.
+    """
+    flat = _flat_text(pdf)
+    return flat[flat.index("Appendix B \u2014 Checks attempted") :]
 
 
 def _csv_cells(path: Path) -> set[str]:
@@ -699,6 +717,49 @@ def test_a_document_with_no_evidence_file_promises_no_recovery(tmp_path: Path) -
     # And it names no artifact it did not write — not the CSV, and not the
     # ``report.json`` that a ``-r pdf`` CLI run would have had beside it.
     assert not _named_files(pdf) - {path.name for path in tmp_path.iterdir()}
+
+
+@pytest.mark.typst
+def test_both_sentences_that_name_the_checks_file_branch_on_whether_it_exists(
+    tmp_path: Path,
+) -> None:
+    """``checks_file`` can be ``""`` — that is the whole point of deriving it
+    from the artifacts a run wrote — and ``#raw("")`` draws nothing at all.
+
+    Two finished client-facing sentences name that file, and an unguarded one
+    does not go missing: it loses its SUBJECT while its grammar stands.
+    Rendered from an unguarded template, the appendix opener reads "not about
+    the directory: lists every check that was attempted" and Appendix B reads
+    "cannot answer 'did you look at this?'. carries the same list". Both are
+    sentences a client reads on a deliverable, and neither says anything.
+
+    Both sites and both branches, asserted by name — including the headless
+    spellings, so a guard that merely moved the hole cannot pass.
+    """
+    if not (_PDFTOTEXT and engine.typst_is_installed()):
+        pytest.skip("pdftotext or typst not installed")
+
+    named = tmp_path / "named"
+    ReportWriter(["pdf", "json"]).write_all(_empty_summary(), named, pdf_client="Acme GmbH")
+    opener = _appendix_opener(named / "report.pdf")
+    assert "report.json lists every check that was attempted" in opener, opener
+    assert "report.json carries the same list" in _appendix_b(named / "report.pdf")
+
+    bare = tmp_path / "bare"
+    ReportWriter(["pdf"]).write_all(_empty_summary(), bare, pdf_client="Acme GmbH")
+    pdf = bare / "report.pdf"
+    opener = _appendix_opener(pdf)
+    body = _appendix_b(pdf)
+    # The headless spellings: the exact text an unguarded ``#raw(CHECKS)``
+    # leaves behind.
+    assert "directory: lists every check" not in opener, opener
+    assert ". carries the same list" not in body, body
+    # ...and in their place, a sentence that is true with no file to name.
+    assert "Appendix B of this document lists every check that was attempted" in opener, opener
+    assert "copy of that list, so this table is the only place it exists" in body, body
+    # The complement of the whole guard: no artefact name reaches the page
+    # that this run did not write.
+    assert not _named_files(pdf) - {path.name for path in bare.iterdir()}
 
 
 def test_an_unrecoverable_abridgement_warns_and_names_the_flag_that_fixes_it(

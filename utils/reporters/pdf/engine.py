@@ -67,7 +67,7 @@ else:
     TypstError = typst.TypstError
 
 _ASSET = Path(__file__).resolve().parent.parent / "assets" / "report.typ"
-TEMPLATE_SHA256 = "65207a0f028b2e67cba11b2fd83dfb548ee7c6f94a1ebbd09fba69fd4a51e122"
+TEMPLATE_SHA256 = "95f7d7ac0eb42e088e8764d3e160fbbe6f6388098896c21dec2475ed5116809f"
 
 #: The label ``report.typ`` attaches to its page-count marker (Task 8,
 #: widened by Task 9). Its value is a dictionary of three PHYSICAL page
