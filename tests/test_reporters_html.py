@@ -17,6 +17,7 @@ from typing import cast
 
 import pytest
 
+from main import _apply_analysis_blocks, _apply_gate_inputs, _GateInputs
 from queries.remediation import REMEDIATIONS
 from tests._reporter_helpers import (
     _NON_FINITE_EXTRA,
@@ -31,6 +32,7 @@ from tests._reporter_helpers import (
     _write_every_format,
 )
 from utils import findings
+from utils.baseline import Baseline
 from utils.chains import stitch
 from utils.findings import (
     BaselineEntry,
@@ -220,12 +222,178 @@ def test_html_is_self_contained(tmp_path: Path, sample_summary):
 
 _TAG_PAYLOAD = "<img src=x onerror=alert(1)>"
 
+#: The same sweep's second payload, for the quoted ATTRIBUTE sinks.
+#: ``_TAG_PAYLOAD`` carries no ``'`` and no ``"``, so it structurally cannot
+#: leave the attribute it lands in: inside ``title='…'`` a raw ``<`` is text,
+#: not a tag start, and a sink that escaped ``<``/``>``/``&`` but not the
+#: quotes (``html.escape(..., quote=False)``, the default) rendered it inert
+#: and passed. ``html_reporter`` writes 21 ``title='…'`` attributes, 18 of them
+#: data-fed (the other three are static button tooltips), and only ``severity``
+#: had ever been swept with a quote. This one closes BOTH quoting styles before
+#: it opens the handler, so it breaks out of ``'…'`` and ``"…"`` alike and
+#: shows up in the parse as an ``on*`` attribute on the host tag.
+_QUOTED_TAG_PAYLOAD = "x' onmouseover='alert(1)\" onfocus=\"alert(1)"
+
+#: Every slot the sweep drives a payload through, one slot per case. The first
+#: nine are ``Finding`` fields and reach the findings and query tables. The
+#: rest reach nothing at all from a ``Finding`` field alone: each one is the
+#: only input of a section that renders its own quoted cells.
+_SWEPT_SLOTS = (
+    "query",
+    "severity",
+    "title",
+    "source",
+    "target",
+    "domain",
+    "flags",
+    "detail",
+    "extra",
+    # ``extra``'s two identity keys. They are what the analysis views join on,
+    # so they are the objectid cells of "Fix first", of the chokepoint and
+    # launch-point tables and of the exposed-asset table — and the row's own
+    # ``data-source-id`` / ``data-target-id``. ``{"k": payload}`` reaches the
+    # Extra cell and none of those.
+    "source_objectid",
+    "target_objectid",
+    # The baseline file's own copy of a finding, which is what the delta's
+    # "Fixed since the baseline" and "superseded" tables render. Second-party
+    # data, and no field of THIS run's findings can put a byte in it.
+    "baseline_query",
+    "baseline_title",
+    "baseline_source",
+    "baseline_target",
+    # The query table's own severity, which is the registry's and not a
+    # finding's, and the run metadata's timestamp: the last two quoted sinks
+    # neither a finding nor the baseline can put a byte in.
+    "query_severity",
+    "started_at",
+)
+
+
+def _swept_report(field: str, payload: str) -> ReportSummary:
+    """A whole report with ``payload`` in exactly one slot and nothing else.
+
+    Assembled the way ``main`` assembles one (main.py:873) — ``from_counts``,
+    then ``_apply_gate_inputs``, then ``_apply_analysis_blocks`` — rather than
+    by calling ``ReportSummary(...)`` directly. That is not tidiness: a direct
+    construction carries no ``chains``, no ``principals``, no ``reach`` and no
+    ``delta``, so ``_principals_section``, the chokepoint and launch-point
+    tables, the exposed-asset table and the delta's fixed/superseded tables all
+    return ``""`` before a payload can reach them. Eleven of the eighteen
+    data-fed ``title='…'`` sinks sit behind that ``""``, and a sweep run against
+    a hand-built summary reports itself green over every one of them.
+
+    Going through the real pipeline also keeps the reach from going stale: an
+    analysis view added to ``_apply_analysis_blocks`` renders here, and is
+    swept, without this file being edited.
+
+    The two findings form the smallest graph that populates all of it:
+    ``S-1-A -> S-1-B`` as a hop row, ``S-1-B -> S-1-T0`` as a Tier-0-terminating
+    pair, so there are chains to enumerate, a principal to roll up, a node with
+    routes through it and a Tier-0 asset they end at. A ``Finding`` field is
+    written into BOTH rows — one FIELD at a time is what keeps another escaped
+    field from masking an unescaped one; one ROW at a time would leave the
+    second row's copy of the same sink unswept.
+    """
+
+    def slot(name: str, benign: str) -> str:
+        return payload if field == name else benign
+
+    def row(
+        query: str,
+        severity: str,
+        title: str,
+        source: str,
+        target: str,
+        detail: str,
+        extra: Mapping[str, object],
+    ) -> Finding:
+        return Finding(
+            query=slot("query", query),
+            severity=slot("severity", severity),
+            title=slot("title", title),
+            source=slot("source", source),
+            target=slot("target", target),
+            domain=slot("domain", "CORP.LOCAL"),
+            flags=(slot("flags", "ACTIVE"),),
+            detail=slot("detail", detail),
+            extra={"k": slot("extra", "v"), **extra},
+        )
+
+    findings = (
+        row(
+            "laps",
+            "info",
+            "LAPS ACL",
+            "READER@CORP",
+            "PC1@CORP",
+            "ReadLAPSPassword",
+            {
+                "relation": "ReadLAPSPassword",
+                "hop_index": 0,
+                "path_length": 1,
+                "hop_source_objectid": slot("source_objectid", "S-1-A"),
+                "hop_target_objectid": "S-1-B",
+            },
+        ),
+        row(
+            "acl_analysis",
+            "critical",
+            "ACL control",
+            "PC1@CORP",
+            "DA@CORP",
+            "GenericAll",
+            {
+                "relation": "GenericAll",
+                "source_objectid": "S-1-B",
+                "target_objectid": slot("target_objectid", "S-1-T0"),
+                "severity_basis": "privileged_target",
+            },
+        ),
+    )
+    # A baseline entry this run does not carry, so the delta reports it fixed.
+    # ``meta`` is not optional here: ``compute_delta`` withholds ``fixed``
+    # outright when it cannot read the run's scope, and a withheld list renders
+    # no table at all.
+    entry = BaselineEntry(
+        fingerprint="f" * 64,
+        severity="high",
+        query=slot("baseline_query", "kerberoast"),
+        title=slot("baseline_title", "SPN account"),
+        source=slot("baseline_source", "SVC@CORP"),
+        target=slot("baseline_target", "CORP.LOCAL"),
+    )
+    meta = RunMeta(
+        tool_version="1.0.0",
+        started_at=slot("started_at", "2026-01-01T00:00:00Z"),
+    )
+    # A query whose count outran its sink: with no finding to read a tier from,
+    # ``from_counts`` falls back to the severity the REGISTRY declared for that
+    # query — and an out-of-tree ``--plugins`` query declares its own. It is the
+    # only input that reaches the query table's ``data-sort='{_esc(r.severity)}'``,
+    # which a payload in ``Finding.severity`` cannot: ``from_counts`` demotes an
+    # unknown tier to ``info`` before the row is built.
+    rows = [(f.query, f.severity, 1) for f in findings]
+    rows.append(("unrecorded", slot("query_severity", "high"), 1))
+    return _apply_analysis_blocks(
+        _apply_gate_inputs(
+            ReportSummary.from_counts(rows, findings, meta=meta),
+            _GateInputs(
+                baseline=Baseline(path="baseline.json", entries={entry.fingerprint: entry})
+            ),
+        )
+    )
+
 
 @pytest.mark.parametrize(
-    "field",
-    ["query", "severity", "title", "source", "target", "domain", "flags", "detail", "extra"],
+    "payload",
+    [_TAG_PAYLOAD, _QUOTED_TAG_PAYLOAD],
+    ids=["tag", "attribute-breakout"],
 )
-def test_html_no_single_field_can_inject_a_tag_or_event_handler(tmp_path: Path, field: str):
+@pytest.mark.parametrize("field", _SWEPT_SLOTS)
+def test_html_no_single_field_can_inject_a_tag_or_event_handler(
+    tmp_path: Path, field: str, payload: str
+):
     """MEDIUM 1: one payload, one field at a time, so no other escaped field
     can mask an unescaped one.
 
@@ -233,22 +401,46 @@ def test_html_no_single_field_can_inject_a_tag_or_event_handler(tmp_path: Path, 
     at once and asserts only that no forbidden tag survives — its ``detail``
     payload yields ``tr``/``td`` and its ``extra`` payload yields no tag at all,
     so dropping ``_esc`` from either of those two sites left the suite green.
+
+    Two payloads, because the tag payload cannot fail on an attribute sink and
+    the attribute payload cannot fail on a text sink. Measured, not assumed, by
+    planting the defect the tag payload cannot see — ONE of the data-fed quoted
+    ``title='…'`` sinks left ANSI-stripped and ``<``/``>``/``&``-escaped but
+    with ``quote=False``:
+
+    * all 17 ``tag`` cases pass, and so does the whole rest of the suite —
+      6,129 of 6,130 tests were blind to it;
+    * ``[detail-attribute-breakout]`` fails on an ``onmouseover`` attribute the
+      parser really built.
+
+    Widen the plant to ``_esc`` itself and all 17 ``attribute-breakout`` cases
+    fail while all 17 ``tag`` cases still pass — so no slot in the list is dead
+    weight: every one of them reaches at least one quoted sink. Every sink in
+    tree is genuinely safe today (``_esc`` is ``html.escape(..., quote=True)``),
+    so this is a standing guard rather than a regression pin.
+
+    All 18 data-fed ``title='…'`` sinks are swept — ``html_reporter`` writes 21
+    and the other three are static button tooltips — and each one was proved
+    reachable by planting ``quote=False`` at that ONE sink and watching the slot
+    named below it go red. So are the other quoted attributes the same values
+    feed: ``data-sort``, ``data-sev``, ``data-search``,
+    ``data-source-id``/``data-target-id``, ``data-finding-key``,
+    ``data-query``/``id='q-…'``, the query filter's ``<option value='…'>`` and
+    ``<time datetime='…'>``.
+
+    What is NOT swept, measured the same way — planted, and all 34 cases stayed
+    green — and cannot be, because no input reaches it:
+
+    * every quoted attribute whose value is a literal of ``html_reporter``
+      itself: the ``class=`` attributes, the ``id=``/``aria-labelledby=``
+      section slugs, ``data-label=``;
+    * the ones whose value is a number this tool computed: ``data-sort`` on the
+      count and duration columns, ``data-finding-index``, ``style='--pct:…'``;
+    * ``data-sort='{_esc(join_stripped(marks))}'`` on the Baseline column.
+      ``finding_marks`` returns one of a closed set of slugs this repository
+      authors, plus an integer count, so no byte of it is attacker-shaped.
     """
-    kwargs: dict[str, object] = {"query": "q", "severity": "info", "title": "t"}
-    if field == "flags":
-        kwargs["flags"] = (_TAG_PAYLOAD,)
-    elif field == "extra":
-        kwargs["extra"] = {"k": _TAG_PAYLOAD}
-    else:
-        kwargs[field] = _TAG_PAYLOAD
-    finding = Finding(**kwargs)  # type: ignore[arg-type]  # field types checked above
-    summary = ReportSummary(
-        critical_total=0,
-        info_total=1,
-        queries=(QuerySummaryRow(finding.query, finding.severity, 1),),
-        findings=(finding,),
-    )
-    text = _html_for(summary, tmp_path)
+    text = _html_for(_swept_report(field, payload), tmp_path)
     for tag, attrs in _parse_html(text).tags:
         assert tag != "img", f"{field} produced a live <img>"
         for name, _value in attrs:

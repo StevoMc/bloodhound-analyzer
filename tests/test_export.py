@@ -1101,7 +1101,17 @@ def test_a_bad_triage_sidecar_exits_through_the_same_seam(tmp_path, monkeypatch)
             ["--fail-on-new", "--baseline", "old.json", "--fail-on", "critical"],
             "--export reads the one report it is given",
         ),
-        (["--fail-on-new", "--fail-on", "critical"], "--export gates nothing and always exits 0"),
+        (
+            ["--fail-on-new", "--fail-on", "critical"],
+            "--export gates nothing and always exits 0; drop --fail-on-new",
+        ),
+        # The tier on its own: --export returns from _offline_runner before
+        # main._exit_code_for is ever reached, so the gate the operator asked
+        # for never ran and the run exited 0 without a word.
+        (
+            ["--fail-on", "critical"],
+            "--export gates nothing and always exits 0; drop the --fail-on tier",
+        ),
     ],
     ids=[
         "report",
@@ -1110,6 +1120,7 @@ def test_a_bad_triage_sidecar_exits_through_the_same_seam(tmp_path, monkeypatch)
         "suppress",
         "baseline-beats-fail-on-new",
         "fail-on-new",
+        "fail-on",
     ],
 )
 def test_export_refuses_the_flags_it_would_silently_ignore(tmp_path, capsys, extra, message):
@@ -1127,6 +1138,11 @@ def test_export_refuses_the_flags_it_would_silently_ignore(tmp_path, capsys, ext
     Mutation target: delete any single clause from ``_validate_export_flags`` or
     the ``--export`` arm of ``_reject_reports_on_terminal_actions``, and the two
     cases that named it fail on the message they get instead.
+
+    The ``fail-on-new`` row names the flag in its message because the
+    ``--fail-on`` clause beside it fires on that argv too and opens with the
+    same six words: "--export gates nothing and always exits 0" alone would
+    survive deleting the clause that row is here to pin.
     """
     with pytest.raises(SystemExit) as excinfo:
         cli.parse_args(["--export", "owned", _report(tmp_path), *extra])
