@@ -777,6 +777,29 @@ def test_imply_pdf_evidence_is_a_no_op_without_pdf():
     assert imply_pdf_evidence(["json", "sarif"]) == ["json", "sarif"]
 
 
+def test_a_config_named_pdf_is_a_named_request_and_all_is_an_inherited_one(monkeypatch, tmp_path):
+    """Which file the word ``pdf`` was typed into does not change who asked for
+    it: ``report = ["pdf"]`` names the format on a line its author can delete,
+    so a missing optional extra refuses that run exactly as a typed ``-r pdf``
+    does. ``report = ["all"]`` names no format at all, and the PDF it produces
+    is inherited — the skip-with-a-warning arm.
+
+    The distinction is NOT ``_was_typed``: both of these come from a config
+    file, so both are untyped by that measure, and it is the RAW value that
+    holds the answer (``cli._pdf_was_named``). A ``-r all`` on the command line
+    is the mirror case — typed, and still inherited.
+    """
+    _toml(tmp_path, 'report = ["pdf"]\n')
+    named = _parse(monkeypatch, tmp_path, [])
+    assert named.report == ["pdf", "csv", "json"]
+    assert named.pdf_auto_expanded is False
+
+    _toml(tmp_path, 'report = ["all"]\n')
+    inherited = _parse(monkeypatch, tmp_path, [])
+    assert inherited.report == list(cli._REPORT_FORMATS)
+    assert inherited.pdf_auto_expanded is True
+
+
 def test_config_report_pdf_implies_csv_and_json_at_the_config_layer(tmp_path):
     """Proven at ``load_config`` directly, not through ``cli.parse_args``:
     the whole point is that this enforcement point does not depend on the

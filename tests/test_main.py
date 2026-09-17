@@ -3466,3 +3466,57 @@ def test_a_pdf_run_is_refused_before_it_starts_when_the_extra_is_absent(monkeypa
     # ...nor when the extra is installed, which is this environment.
     monkeypatch.undo()
     main._require_pdf_engine(argparse.Namespace(report=["pdf"]))
+
+
+def test_an_inherited_pdf_is_skipped_with_a_named_warning_not_a_refusal(monkeypatch, capsys):
+    """``-r all``/``-oA`` put ``pdf`` in the report list without anyone typing
+    it, so an install without the extra must not take the whole ``-oA``
+    surface away. The PDF is dropped, the other six formats are written and
+    the exit code is untouched by the absence.
+
+    Asserted by MESSAGE, not by "it did not raise": a silent drop and a
+    refusal are told apart by their exit codes, but a silent drop and "nothing
+    asked for a PDF" leave byte-identical output directories. The warning is
+    the only thing that distinguishes them, so it is what is pinned — that it
+    names the missing extra, names WHY this pdf was not the operator's to be
+    refused over, and goes to stderr, where ``--quiet`` and ``--json`` cannot
+    swallow it.
+    """
+    monkeypatch.setattr(main, "typst_is_installed", lambda: False)
+    args = argparse.Namespace(
+        report=["txt", "csv", "md", "json", "html", "sarif", "pdf"],
+        pdf_auto_expanded=True,
+    )
+
+    main._require_pdf_engine(args)
+
+    assert args.report == ["txt", "csv", "md", "json", "html", "sarif"]
+    err = capsys.readouterr().err
+    assert "client PDF was SKIPPED" in err
+    assert "'pdf' extra" in err and "typst" in err
+    assert "-r all/-oA" in err
+    assert "6 formats" in err, err
+    assert capsys.readouterr().out == ""
+
+
+def test_a_named_pdf_is_refused_even_when_all_would_have_supplied_it(monkeypatch):
+    """The other side of the same switch, on the same report list: what decides
+    is ``pdf_auto_expanded``, never the contents of ``report``.
+
+    ``-r all -r pdf`` produces exactly the seven formats ``-r all`` does, so a
+    guard reading the list alone cannot tell the two runs apart — and the
+    operator who typed the format is the one who must be told their deliverable
+    cannot be produced here.
+    """
+    monkeypatch.setattr(main, "typst_is_installed", lambda: False)
+    args = argparse.Namespace(
+        report=["txt", "csv", "md", "json", "html", "sarif", "pdf"],
+        pdf_auto_expanded=False,
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        main._require_pdf_engine(args)
+
+    assert str(excinfo.value).startswith("-r/--report pdf: ")
+    # The list is left alone: nothing ran, so nothing was decided about it.
+    assert args.report[-1] == "pdf"
