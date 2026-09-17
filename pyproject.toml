@@ -96,7 +96,13 @@ required-version = ">=0.5.0"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = [".venv", "build", "dist", "*.egg-info"]
+# ``.claude`` holds agent worktrees -- whole checkouts of this repo nested under
+# it. Without the exclusion ``ruff format --check`` reports a file mid-edit in
+# someone else's worktree and the gate fails on work that is not in this tree.
+# Measured: one such file took ``make check`` to exit 2 while all 160 real files
+# were clean. Same reason ``dist`` and ``build`` are here -- a copy of the
+# package is not the package.
+extend-exclude = [".venv", "build", "dist", "*.egg-info", ".claude"]
 
 [tool.ruff.lint]
 select = [
