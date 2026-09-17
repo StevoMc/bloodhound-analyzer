@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from utils.findings import Finding, ReportContext, ReportSummary
+from utils.findings import Finding, ReportContext, ReportSummary, type_id_of
 
 # Filenames are derived from query names. Restrict to a conservative
 # whitelist to defeat any path-traversal attempt that could arrive via
@@ -223,10 +223,16 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def group_by_query(findings: Iterable[Finding]) -> dict[str, list[Finding]]:
-    """Group findings by ``query`` preserving first-seen order."""
+    """Group findings by type identity, preserving first-seen order.
+
+    The key is :func:`utils.findings.type_id_of`, which answers ``f.query``
+    for every finding while its override table is empty — so this still
+    groups by query name, and the md headings, txt blocks and per-type CSV
+    file names derived from these keys are unchanged to the byte.
+    """
     grouped: dict[str, list[Finding]] = {}
     for f in findings:
-        grouped.setdefault(f.query, []).append(f)
+        grouped.setdefault(type_id_of(f), []).append(f)
     return grouped
 
 

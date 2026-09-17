@@ -36,6 +36,20 @@ jobs:
           python-version: "3.12"
           enable-cache: true
 
+      # 166 of the suite's assertions shell out to pdftotext/pdfinfo to read a
+      # COMPILED report back, and they degrade to a skip when poppler is
+      # missing rather than erroring. Poppler had never been installed here, so
+      # that is exactly what they did: measured, the suite answered
+      # "5916 passed, 166 skipped", exit 0, at a coverage total identical to
+      # three decimals — the typst compile under those assertions still runs
+      # every production line, so no fail_under could ever have caught it. CI
+      # had never once read a rendered PDF, for the artefact that goes to
+      # clients. Ordered BEFORE `make check`: installed afterwards, this step
+      # succeeds and changes nothing. tests/test_ci_environment.py pins both
+      # the ordering and, on CI, the binaries' actual presence.
+      - name: Install poppler-utils (pdftotext/pdfinfo)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+
       # --locked fails the gate on a drifted uv.lock instead of quietly
       # regenerating it, so CI resolves exactly what was reviewed.
       - name: Install dependencies
@@ -54,3 +68,27 @@ jobs:
 
       - name: Strict-prod type gate (mypy --strict)
         run: uv run mypy --strict api.py cli.py core.py main.py queries utils
+
+  container:
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Nothing built this image before. Every Dockerfile pin in
+      # test_project_gates.py — the digest pins, the non-root USER, the
+      # --locked install — was a claim about a FILE: true of the text, and
+      # untested against an image, because no job had ever run `docker build`.
+      # A Dockerfile that no longer builds would have shipped green.
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        run: docker build --tag bhqc:ci .
+
+      # `docker build` exiting 0 proves the Dockerfile parses and the layers
+      # ran; it says nothing about whether the result starts. This does, and
+      # through the real ENTRYPOINT, so a broken one fails here.
+      - name: Smoke-test the entrypoint
+        run: docker run --rm bhqc:ci --version

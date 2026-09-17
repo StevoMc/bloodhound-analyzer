@@ -36,6 +36,7 @@ from utils.findings import ReportContext, ReportSummary
 from utils.reporters.base import Reporter, atomic_write_bytes
 from utils.reporters.pdf.engine import compile_pdf, page_counts
 from utils.reporters.pdf.payload import DEFAULT_APPENDIX_PAGES, DEFAULT_CAPS, build_payload
+from utils.reporters.prose import canonical
 
 logger = logging.getLogger(__name__)
 
@@ -201,12 +202,14 @@ def _warn_unrecoverable(target: Path, evidence_file: str, abridged: int) -> None
     """
     if not abridged or evidence_file:
         return
+    # From the prose table, like every other diagnostic this package raises
+    # outside a report render (``prose._EN``'s "diagnostics" block): the sweep
+    # in ``tests/test_reporters_prose.py`` forbids a rendered sentence living
+    # as a literal in a reporter, and an operator-facing warning is a rendered
+    # sentence. ``canonical()`` and not ``resolve()``: this is built after the
+    # document, on the operator's terminal, where no ``--report-lang`` applies.
     logger.warning(
-        "%s abridged %d value(s) and this run wrote no complete findings file, "
-        "so the untruncated values are in no artifact beside it. Re-run with "
-        "-r csv to write one.",
-        target.name,
-        abridged,
+        "%s", canonical().text("pdf.unrecoverable_abridgement", target=target.name, count=abridged)
     )
 
 

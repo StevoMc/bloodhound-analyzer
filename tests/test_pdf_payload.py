@@ -31,9 +31,14 @@ from utils.findings import (
     RunMeta,
     scope_prose,
 )
+from utils.reporters.pdf import engine as _engine
 from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
 
 CAPS = DEFAULT_CAPS
+
+#: The template this payload is built for. Parsed by the tests that hold the
+#: payload's shape against what the document actually draws.
+_TEMPLATE = Path(_engine.__file__).resolve().parent.parent / "assets" / "report.typ"
 
 
 def _analysed(fs: Iterable[Finding]) -> ReportSummary:
@@ -1642,15 +1647,48 @@ def test_a_value_at_its_cap_is_not_abridged_and_carries_no_label() -> None:
     assert text.endswith("[+1 more chars]")
 
 
+def _record_fields_drawn_by_the_template() -> tuple[str, ...]:
+    """The finding keys ``report.typ``'s ``record()`` actually draws, parsed
+    out of the template rather than restated here."""
+    body = _TEMPLATE.read_text(encoding="utf-8")
+    match = re.search(r"#let record\(f\) = \{.*?for \(k, tag\) in \((.*?)\) \{", body, re.S)
+    assert match is not None, "report.typ declares no record() field walk"
+    return tuple(re.findall(r'\("([a-z_]+)",\s*"[a-z]+"\)', match.group(1)))
+
+
+def test_the_abridgement_count_covers_what_the_page_draws() -> None:
+    """The counted set IS the drawn set, held from the template's own source.
+
+    ``_finding_view`` caps six fields of a finding and ``record()`` draws four
+    of them. The document states the abridgement count in a sentence that says
+    it counted what the appendix prints, so a field that is capped-and-counted
+    but never drawn makes that number larger than the abridged values a reader
+    can find — a false number on a client deliverable, which is the one thing
+    this disclosure exists to prevent.
+
+    Parsed, not restated: a test that repeated the four names could not see
+    ``record()`` grow a fifth tagged line. Add one there without adding it to
+    ``_RECORD_FIELDS`` and this fails by name.
+    """
+    from utils.reporters.pdf.payload import _RECORD_FIELDS
+
+    drawn = _record_fields_drawn_by_the_template()
+    assert drawn == ("source", "target", "domain", "detail"), drawn
+    assert _RECORD_FIELDS == drawn
+
+
 def test_the_payload_counts_every_evidence_value_it_abridged() -> None:
     """``abridged`` is the number of cut values, arithmetically right for this
     fixture — not merely "greater than zero".
 
-    Four cuts, spread over the two places evidence is rendered: three fields
-    of the one printed finding, and the block caption's title. The caption is
-    counted because it is a rendered cell of its own; the WITHHELD findings'
-    long ``detail`` is not counted, because a value this document never prints
-    is not a value this document abridged.
+    Three cuts, spread over the two places evidence is DRAWN: two record
+    fields of the one printed finding, and the block caption's title. The
+    caption is counted because it is a rendered cell of its own. Two things
+    are cut here and deliberately not counted, and each is its own defect if
+    it is: the WITHHELD findings' long ``detail``, because a value this
+    document never prints is not a value it abridged; and the printed
+    finding's own ``title``, because ``record()`` draws a finding's four
+    tagged lines and no title — only the block caption has one.
     """
     over = "x" * 1000
     # ``from_counts`` sorts by severity, query, TITLE, source, target, so a
@@ -1683,17 +1721,30 @@ def test_the_payload_counts_every_evidence_value_it_abridged() -> None:
     # "counts only what it prints" is a measurement and not 0 == 0.
     assert data["ledger"]["critical"] == {"printed": 1, "withheld": 12, "total": 13}
     assert data["findings"][0]["title"].startswith("A"), "the cap kept another row"
-    # title + source + detail on the printed finding, and the caption's title.
-    assert data["abridged"] == 4
-    # Which really is the number of cut values the payload carries, counted
-    # independently of the counter under test.
-    rendered = [
-        value
-        for bag in (*data["findings"], *data["blocks"])
-        for value in bag.values()
-        if isinstance(value, str)
+    # source + detail on the printed finding, and the caption's title.
+    assert data["abridged"] == 3
+    # Which really is the number of cut values THE PAGE DRAWS, recounted
+    # independently of the counter under test: the four record fields of every
+    # printed finding (``report.typ``'s ``record()``), plus the check name and
+    # title of every table caption (``instance_table``'s caption, and the
+    # Reconciliation row that repeats the same two values).
+    drawn = [
+        *(f[k] for f in data["findings"] for k in _record_fields_drawn_by_the_template()),
+        *(b[k] for b in data["blocks"] for k in ("query", "title")),
     ]
-    assert sum("more chars]" in value for value in rendered) == 4
+    assert sum("more chars]" in value for value in drawn) == data["abridged"]
+    # The anchor: a value WAS cut OUTSIDE the drawn set, so the equality above
+    # is a discrimination and not a tautology over a payload where every cut
+    # happens to be drawn. The printed finding's own ``title`` is cut and
+    # ``record()`` never draws it, so a tally over everything ``_finding_view``
+    # caps — which is what this workstream shipped before the page grew its
+    # record layout — reads one higher than the page can show.
+    assert "more chars]" in data["findings"][0]["title"]
+    capped = [
+        *(value for f in data["findings"] for value in f.values()),
+        *(b[k] for b in data["blocks"] for k in ("query", "title")),
+    ]
+    assert sum("more chars]" in value for value in capped) == 4 > data["abridged"]
 
 
 def test_a_payload_that_abridged_nothing_still_carries_the_count(
