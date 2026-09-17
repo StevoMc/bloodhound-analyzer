@@ -1326,3 +1326,12 @@ class ReportContext:
     # stays absent, defaulted only where it is consumed" shape as
     # ``pdf_appendix_caps`` above.
     pdf_appendix_pages: int | None = None
+    # WS-11: which locale's sentences the reporters render, from
+    # ``--report-lang``. Spelled out rather than imported from
+    # ``utils.reporters.prose.CANONICAL_LOCALE``: ``utils.reporters`` imports
+    # this module at package-init time, so the reverse import is a cycle. The
+    # two are pinned equal in tests/test_reporters_prose.py instead. Not
+    # ``None``-means-default, unlike the two fields above: every reporter
+    # resolves it through ``prose.resolve``, and an unresolvable value is a
+    # NAMED fallback rather than an absent one.
+    report_lang: str = "en"

@@ -38,6 +38,7 @@ from utils.config import (
 )
 from utils.export import EXPORT_KINDS
 from utils.redaction import has_ambiguous_userinfo
+from utils.reporters.prose import CANONICAL_LOCALE
 
 __all__ = ["EXIT_USAGE", "CliError", "ambient_password", "parse_args", "resolve_password"]
 
@@ -633,6 +634,19 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         "--force",
         action="store_true",
         help="allow --output-dir to point at a non-empty directory",
+    )
+    out.add_argument(
+        "--report-lang",
+        type=str,
+        default=CANONICAL_LOCALE,
+        metavar="LANG",
+        help=(
+            "language for the sentences the reports are written in (default: "
+            f"{CANONICAL_LOCALE}). Only '{CANONICAL_LOCALE}' ships today: any "
+            "other value is NOT an error and NOT a silent default - the run "
+            "falls back to English and says so on the terminal. The client "
+            f"PDF's authored wording is {CANONICAL_LOCALE} whatever this is set to"
+        ),
     )
 
     # -- Client PDF ---------------------------------------------------------
