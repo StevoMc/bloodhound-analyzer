@@ -1545,6 +1545,7 @@ _TOP_LEVEL_KEYS = frozenset(
         "findings",
         "blocks",
         "withheld",
+        "abridged",
         "evidence_file",
         "checks_file",
     }
@@ -1575,3 +1576,188 @@ def test_the_payloads_top_level_key_set_is_exactly_the_documented_one(
         build_payload(_suppressing(analysed, matched=4, stale=5), caps=CAPS, client="Acme")
     )
     assert set(suppressing) == _TOP_LEVEL_KEYS | {"suppression"}
+
+
+# ---------------------------------------------------------------------------
+# WS-7: abridgement disclosure, and the units the cut label is counted in.
+# ---------------------------------------------------------------------------
+
+
+#: Three CJK code points. Chosen because the three units this label could be
+#: counted in all differ for them — one code point is three UTF-8 bytes and,
+#: under the ``<U+XXXX>`` respelling ``utils.formatting._mark_invisible``
+#: already applies on the terminal, eight rendered advances.
+_CJK = "日本語"
+
+
+def test_the_cut_label_counts_source_code_points() -> None:
+    r"""``[+N more chars]`` states N of the VALUE'S OWN CHARACTERS.
+
+    The trap this closes is a number, on a client deliverable, that is true in
+    some unit the reader has no way to know about. A 600-character Japanese
+    ``description`` cut at 300 has had 300 characters removed; it has also had
+    1,500 bytes removed, and would have had thousands of advances removed had
+    anything respelled each code point as ``<U+XXXX>`` before the cut. Only
+    the first is what "300 more chars" says, and the other two are what a
+    plausible implementation produces — ``len(value.encode())``, or a scrubber
+    placed in front of the cap instead of behind it.
+
+    Asserted on all three units at once, with a fixture where they differ by
+    construction: an ASCII fixture makes bytes and code points agree and
+    proves nothing.
+    """
+    from utils.reporters.pdf.payload import _FIELD_CHAR_CAP, _cap_parts
+
+    cap = _FIELD_CHAR_CAP
+    value = _CJK * 200  # 600 code points, 1,800 UTF-8 bytes
+    assert len(value) == 600
+    assert len(value.encode("utf-8")) == 1800
+    text, cut = _cap_parts(value)
+
+    # The count: code points, and neither of its two neighbours.
+    assert cut == 600 - cap == 300
+    assert cut != len(value.encode("utf-8")) - cap
+    assert cut != len(value) * len("<U+XXXX>") - cap
+    # ...and the label states that same number, so the page and the tally
+    # cannot drift apart.
+    assert text.endswith(f"\n[+{600 - cap:,} more chars]")
+    # The kept prefix is that many CODE POINTS of the value — not bytes, and
+    # not a prefix chosen after some expansion. ``cap`` kept plus ``cut``
+    # removed is the whole value, which is the arithmetic a reader does.
+    kept = text.split("\n")[0]
+    assert kept == value[:cap]
+    assert len(kept) + cut == len(value)
+
+
+def test_a_value_at_its_cap_is_not_abridged_and_carries_no_label() -> None:
+    """The boundary, in the same units. A value of exactly ``cap`` code points
+    renders whole: an off-by-one here would put ``[+0 more chars]`` on a
+    complete value and count it in the document's disclosure."""
+    from utils.reporters.pdf.payload import _FIELD_CHAR_CAP, _cap_parts
+
+    at_cap = _CJK[0] * _FIELD_CHAR_CAP
+    assert _cap_parts(at_cap) == (at_cap, 0)
+    text, cut = _cap_parts(at_cap + _CJK[0])
+    assert cut == 1
+    assert text.endswith("[+1 more chars]")
+
+
+def test_the_payload_counts_every_evidence_value_it_abridged() -> None:
+    """``abridged`` is the number of cut values, arithmetically right for this
+    fixture — not merely "greater than zero".
+
+    Four cuts, spread over the two places evidence is rendered: three fields
+    of the one printed finding, and the block caption's title. The caption is
+    counted because it is a rendered cell of its own; the WITHHELD findings'
+    long ``detail`` is not counted, because a value this document never prints
+    is not a value this document abridged.
+    """
+    over = "x" * 1000
+    # ``from_counts`` sorts by severity, query, TITLE, source, target, so a
+    # title beginning "A" is what makes this the finding the cap keeps. Named
+    # rather than assumed: hand the block a different order and the
+    # arithmetic below is about a different row.
+    printed = Finding(
+        query="acl_analysis",
+        severity="critical",
+        title="A" * 1000,
+        source=over,
+        target="T@CORP",
+        detail=over,
+    )
+    rest = [
+        Finding(
+            query="acl_analysis",
+            severity="critical",
+            title="short",
+            source=f"S{i}@CORP",
+            target="T@CORP",
+            detail=over,
+        )
+        for i in range(12)
+    ]
+    summary = ReportSummary.from_counts([("acl_analysis", "critical", 13)], (printed, *rest))
+    data = json.loads(build_payload(summary, caps={"critical": 1}, client="Acme"))
+
+    # Non-vacuity first: exactly one finding is printed and twelve are not, so
+    # "counts only what it prints" is a measurement and not 0 == 0.
+    assert data["ledger"]["critical"] == {"printed": 1, "withheld": 12, "total": 13}
+    assert data["findings"][0]["title"].startswith("A"), "the cap kept another row"
+    # title + source + detail on the printed finding, and the caption's title.
+    assert data["abridged"] == 4
+    # Which really is the number of cut values the payload carries, counted
+    # independently of the counter under test.
+    rendered = [
+        value
+        for bag in (*data["findings"], *data["blocks"])
+        for value in bag.values()
+        if isinstance(value, str)
+    ]
+    assert sum("more chars]" in value for value in rendered) == 4
+
+
+def test_a_payload_that_abridged_nothing_still_carries_the_count(
+    analysed: ReportSummary,
+) -> None:
+    """``0``, present — never an absent key.
+
+    An absent count and a count of zero render as the same page, and this
+    document's whole argument is that "not measured" may not be spelled the
+    way "measured, and nothing" is.
+    """
+    data = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
+    assert data["abridged"] == 0
+    assert isinstance(data["abridged"], int)
+    assert not isinstance(data["abridged"], bool)
+    # Non-vacuous: this fixture does render evidence, it just renders it whole.
+    assert data["findings"]
+    assert data["blocks"]
+
+
+def test_document_furniture_is_capped_but_not_counted_as_evidence() -> None:
+    """The count carries a recoverability promise, so it counts only values
+    that can be recovered.
+
+    ``client`` and the ``doc`` metadata bag go through the same cap — they are
+    CLI-supplied and hostile in the same sense an AD field is — but no run
+    writes either of them to the evidence file. Folding them into ``abridged``
+    would attach "the complete value of every one of them is in findings.csv"
+    to values that are in no file at all.
+    """
+    over = "y" * 1000
+    summary = ReportSummary.from_counts(
+        [("laps", "info", 1)],
+        (Finding(query="laps", severity="info", title="t", source="A", target="B"),),
+    )
+    data = json.loads(
+        build_payload(
+            summary,
+            caps=CAPS,
+            client=over,
+            meta={"classification": over, "assessor": over},
+        )
+    )
+    assert data["abridged"] == 0
+    # Non-vacuous: they were capped, they just are not evidence.
+    assert "more chars]" in data["client"]
+    assert "more chars]" in data["doc"]["classification"]
+
+
+@pytest.mark.parametrize("name", ["findings.csv", "run-findings.csv", ""])
+def test_the_payload_names_the_evidence_file_it_was_handed(
+    analysed: ReportSummary, name: str
+) -> None:
+    """The cross-reference is an ARGUMENT, not a constant.
+
+    ``PdfReporter`` derives it from the output directory after every other
+    reporter has run, so ``-oA``'s ``<basename>-findings.csv`` and the run
+    that wrote no CSV at all both reach the template as the truth. ``""`` is
+    the second of those and is a value the template must be able to see: it is
+    how "this run wrote no complete evidence" is said, and it is a different
+    statement from a name that happens to be wrong.
+    """
+    data = json.loads(
+        build_payload(analysed, caps=CAPS, client="Acme", evidence_file=name, checks_file=name)
+    )
+    assert data["evidence_file"] == name
+    assert data["checks_file"] == name

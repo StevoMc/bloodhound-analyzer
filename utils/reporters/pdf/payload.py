@@ -29,9 +29,12 @@ a per-severity appendix) never has to reconstruct the grouping from the flat
 over ``blocks`` computed in the same pass at no extra cost, because it is
 the direct answer to "what did you leave out" — the one property 2 exists
 to guarantee — without a consumer having to filter ``blocks`` itself just to
-say so. ``payload["evidence_file"]`` names where the complete set lives:
-``findings.csv``, the rolled-up CSV every run already writes (see
-``utils.reporters.csv_reporter``).
+say so. ``payload["evidence_file"]`` names where the complete set lives —
+``findings.csv``, the rolled-up CSV of ``utils.reporters.csv_reporter`` — and
+is **the name of a file this run wrote, or ``""``**, never a constant: see
+:func:`build_payload`. The page is where a client is told the complete
+evidence is recoverable, so the name has to be enforced against the output
+directory rather than promised by a literal.
 
 **Property 3 — an oversized field is capped WITH A LABEL, never a bare
 ellipsis.** Measured: a single 2,000,000-character field rendered through a
@@ -161,8 +164,11 @@ _EVIDENCE_FILE = "findings.csv"
 #: :data:`_EVIDENCE_FILE`'s, and one it cannot answer: a check that found
 #: nothing writes no row to ``findings.csv``. ``report.json`` carries
 #: ``summary.queries``, which has enumerated every attempted query (zero-finding
-#: rows included) since schema v4. Safe to name unconditionally: ``-r pdf``
-#: implies csv+json (Task 7), so this file is always written beside the PDF.
+#: rows included) since schema v4. ``-r pdf`` implies csv+json (Task 7), so a
+#: CLI run always writes it beside the PDF — but "a reporter runs" is not "a
+#: file exists" and ``-oA`` calls it ``<basename>.json``, so like
+#: :data:`_EVIDENCE_FILE` this is only the DEFAULT name; ``PdfReporter``
+#: passes the one it finds on disk.
 _CHECKS_FILE = "report.json"
 
 # Local rank so this module can sort ``ReportSummary.findings`` into
@@ -302,20 +308,85 @@ def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     sequence in half, and scrubbing afterwards would change a length the
     ``[+N more chars]`` label has already stated.
     """
+    return _cap_parts(value, cap)[0]
+
+
+def _cap_parts(value: str, cap: int = _FIELD_CHAR_CAP) -> tuple[str, int]:
+    r"""What :func:`_cap_field` renders, and HOW MUCH IT CUT.
+
+    Split out so one function owns both halves of the cut: the text that goes
+    on the page and the number the page states about it. A second
+    implementation of "was this abridged" — anywhere — is a second answer to
+    the same question, and the document prints both.
+
+    **The cut is counted in SOURCE CODE POINTS, one per code point, and is
+    measured before anything expands.** ``cap``, ``scrubbed[:cap]`` and
+    ``len(scrubbed) - cap`` are all ``str`` operations, so ``[+216 more
+    chars]`` means 216 of the value's own characters and nothing else. Two
+    other units are available here and both would put a false number on a
+    client deliverable:
+
+    * **Bytes.** ``len(value.encode())`` is three times the code-point count
+      for CJK and twice it for Cyrillic, so a Japanese ``description`` would
+      report three times what was removed.
+    * **Post-substitution units.** ``strip_ansi`` only DELETES, so today
+      ``len(scrubbed) <= len(value)`` and a character costs at most one
+      advance. The moment a scrubber that RESPELLS lands — ``utils.formatting``
+      already has one, ``_mark_invisible``, which writes a code point as the
+      ten-character ``<U+XXXX>`` — a substitution applied before this cap
+      would make one source character cost eight to ten, and the label would
+      state advances while calling them chars. Any such scrubber belongs on
+      the KEPT prefix, after the count, never in front of it.
+
+    ``tests/test_pdf_payload.py::test_the_cut_label_counts_source_code_points``
+    holds this with a CJK fixture, where all three units differ.
+    """
     scrubbed = strip_ansi(value)
-    if len(scrubbed) <= cap:
-        return scrubbed
     cut = len(scrubbed) - cap
-    return f"{scrubbed[:cap]}\n[+{cut:,} more chars]"
+    if cut <= 0:
+        return scrubbed, 0
+    return f"{scrubbed[:cap]}\n[+{cut:,} more chars]", cut
 
 
-def _finding_view(f: Finding) -> dict[str, str]:
+class _Abridged:
+    """The running count of EVIDENCE values this payload cut.
+
+    The document discloses the number (``report.typ``'s
+    ``abridgement_statement``), so it is counted where the cut is made rather
+    than recovered afterwards by looking for ``[+N more chars]`` in the
+    finished payload: an AD ``description`` is free to contain that literal
+    text, and a count read back off the rendering would be inflated by
+    whatever an attacker chose to put in a field.
+
+    **What it counts, exactly**: the values ``findings.csv`` holds in full —
+    every field of every printed finding (:func:`_finding_view`) and the
+    query and title of every block caption (:func:`_block_entry`). It does
+    NOT count ``client``, the ``doc`` metadata bag, the scope domain or an
+    Appendix B check name: those are operator- or registry-supplied document
+    furniture, no run writes them to ``findings.csv``, and folding them into
+    a number the page attaches a recoverability promise to would make that
+    promise false. The sentence on the page says what it counted.
+    """
+
+    def __init__(self) -> None:
+        self.values = 0
+
+    def cap(self, value: str, cap: int = _FIELD_CHAR_CAP) -> str:
+        """:func:`_cap_field`, plus one on the counter when it cut."""
+        text, cut = _cap_parts(value, cap)
+        if cut:
+            self.values += 1
+        return text
+
+
+def _finding_view(f: Finding, tally: _Abridged) -> dict[str, str]:
     """The client-safe view of one finding.
 
     A whitelist, not a blacklist: only these SEVEN fields are ever copied
     out of a :class:`Finding` (``severity``, ``query``, ``title``, ``source``,
     ``target``, ``domain``, ``detail``), and every one of them goes through
-    :func:`_cap_field`. ``extra`` — the one field capable of carrying an
+    ``tally.cap`` — :func:`_cap_field` plus the abridgement count the document
+    discloses. ``extra`` — the one field capable of carrying an
     exploit command — is deliberately absent. The dict below has an eighth
     key, ``tier``, and it is not a copied field: see the next paragraph. This
     docstring is the stated basis of the no-exploit-commands guarantee, so it
@@ -329,14 +400,14 @@ def _finding_view(f: Finding) -> dict[str, str]:
     the rows were printed.
     """
     return {
-        "severity": _cap_field(f.severity),
+        "severity": tally.cap(f.severity),
         "tier": severity_tier(f.severity),
-        "query": _cap_field(f.query),
-        "title": _cap_field(f.title),
-        "source": _cap_field(f.source),
-        "target": _cap_field(f.target),
-        "domain": _cap_field(f.domain),
-        "detail": _cap_field(f.detail),
+        "query": tally.cap(f.query),
+        "title": tally.cap(f.title),
+        "source": tally.cap(f.source),
+        "target": tally.cap(f.target),
+        "domain": tally.cap(f.domain),
+        "detail": tally.cap(f.detail),
     }
 
 
@@ -345,7 +416,13 @@ def _empty_tier_ledger() -> dict[str, int]:
 
 
 def _block_entry(
-    query: str, tier: str, title: str, printed: int, withheld: int, total: int
+    query: str,
+    tier: str,
+    title: str,
+    printed: int,
+    withheld: int,
+    total: int,
+    tally: _Abridged,
 ) -> dict[str, Any]:
     """One row of ``payload["blocks"]`` / ``payload["withheld"]``.
 
@@ -359,9 +436,13 @@ def _block_entry(
         # Scrubbed and capped exactly as ``_finding_view`` does it, so a
         # block's key still equals its own rows' ``(query, tier)`` and the
         # appendix table cannot come out empty while the block claims rows.
-        "query": _cap_field(query),
+        "query": tally.cap(query),
         "severity": tier,
-        "title": title,
+        # Capped HERE rather than by the caller, so the caption's two values
+        # are counted on the same terms as the row values beneath them: the
+        # caption is a rendered cell of its own, and one abridged there is one
+        # the reader has to recover from ``findings.csv`` like any other.
+        "title": tally.cap(title),
         "printed": printed,
         "withheld": withheld,
         "total": total,
@@ -822,6 +903,8 @@ def build_payload(
     meta: Mapping[str, str] | None = None,
     requested_caps: Mapping[str, int] | None = None,
     budget_met: bool = True,
+    evidence_file: str = _EVIDENCE_FILE,
+    checks_file: str = _CHECKS_FILE,
 ) -> str:
     """Build the bounded client-PDF payload as a JSON string.
 
@@ -863,10 +946,33 @@ def build_payload(
     ``requested_caps`` exists to close. A separate flag and not "caps are all
     1", because the floor can also be where the operator ASKED to be.
 
+    ``evidence_file`` and ``checks_file`` name the sibling artifacts the
+    document cross-references, and **the caller passes what this run actually
+    WROTE** — ``utils.reporters.pdf.PdfReporter`` derives both from the output
+    directory, after the other reporters have run. Either may be ``""``, which
+    means "this run wrote no such file" and is what the template branches on;
+    the defaults are the names a CLI run produces, kept so a library caller
+    building a payload with no directory behind it gets today's behaviour.
+    The document may name only a file that exists: a cross-reference in a
+    client deliverable is a promise about the directory it ships in, and
+    ``-oA`` mode renames the rolled-up CSV to ``<basename>-findings.csv``, so
+    the constant was already false there.
+
+    ``abridged`` is how many EVIDENCE values this payload cut — see
+    :class:`_Abridged` for the exact set, which is the set the evidence file
+    holds in full. It is an ``int``, not a preformatted string: the template
+    renders it through ``num()`` behind its own ``int_of()`` guard, so no
+    payload value can widen the page by arriving as a long string where a
+    number was expected. **It is present on every payload, including ``0``** —
+    an absent count and a count of zero read identically on the page, and
+    "nothing was abridged" must never be spelled the same way as "nothing
+    counted".
+
     Returns a JSON string shaped ``{"client", "doc", "verdict", "scope",
     "coverage", "run_date", "ledger", "caps", "caps_requested",
-    "caps_budget_met", "findings", "blocks", "withheld", "evidence_file",
-    "checks_file"}`` — see the module docstring for what each key promises.
+    "caps_budget_met", "findings", "blocks", "withheld", "abridged",
+    "evidence_file", "checks_file"}`` — see the module docstring for what
+    each key promises.
     Plus ``"suppression"``, the one OPTIONAL key: present only for a run that
     was given a suppression list, on the same "absent stays absent" terms as
     a ``doc`` field (see :func:`_suppression_view`).
@@ -876,6 +982,7 @@ def build_payload(
     all_blocks: list[dict[str, Any]] = []
     withheld_blocks: list[dict[str, Any]] = []
 
+    tally = _Abridged()
     ordered = sorted(summary.findings, key=lambda f: (_RANK[severity_tier(f.severity)], f.query))
     for (tier, query), members in groupby(
         ordered, key=lambda f: (severity_tier(f.severity), f.query)
@@ -883,14 +990,12 @@ def build_payload(
         block = list(members)
         cap = caps.get(tier, 0)
         keep, drop = block[:cap], block[cap:]
-        printed_findings.extend(_finding_view(f) for f in keep)
+        printed_findings.extend(_finding_view(f, tally) for f in keep)
         counts = tiers[tier]
         counts["printed"] += len(keep)
         counts["withheld"] += len(drop)
         counts["total"] += len(block)
-        entry = _block_entry(
-            query, tier, _cap_field(block[0].title), len(keep), len(drop), len(block)
-        )
+        entry = _block_entry(query, tier, block[0].title, len(keep), len(drop), len(block), tally)
         all_blocks.append(entry)
         if drop:
             withheld_blocks.append(entry)
@@ -932,8 +1037,11 @@ def build_payload(
         "findings": printed_findings,
         "blocks": all_blocks,
         "withheld": withheld_blocks,
-        "evidence_file": _EVIDENCE_FILE,
-        "checks_file": _CHECKS_FILE,
+        # Read AFTER the loop above, which is what fills it. Never optional:
+        # see the "present on every payload, including 0" paragraph.
+        "abridged": tally.values,
+        "evidence_file": evidence_file,
+        "checks_file": checks_file,
     }
     # Added after the literal, never inside it with a ``None``: a run given no
     # suppression list leaves the key OUT, and a ``"suppression": null`` would

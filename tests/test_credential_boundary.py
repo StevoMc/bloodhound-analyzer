@@ -608,7 +608,18 @@ def test_every_bhqc_module_logger_is_a_filter_target():
         if {"tests", ".venv", "dist", "build"} & set(path.parts):
             continue
         if _GETLOGGER.search(path.read_text(encoding="utf-8")):
-            owners.add(".".join(path.relative_to(_ROOT).with_suffix("").parts))
+            parts = list(path.relative_to(_ROOT).with_suffix("").parts)
+            # A package's ``__init__.py`` has ``__name__ == "the.package"``, so
+            # the dotted PATH is not the logger's name there. Left uncorrected
+            # this asks for a ``...pdf.__init__`` entry in ``_BHQC_LOGGERS`` —
+            # a logger nothing ever emits through, which is precisely the
+            # "fix-shaped no-op" :class:`RedactingFilter` warns about: the gate
+            # would go green while the real ``utils.reporters.pdf`` logger sat
+            # unfiltered. ``utils/reporters/pdf/__init__.py`` is the first
+            # package ``__init__`` in this repo to own a logger.
+            if parts[-1] == "__init__":
+                parts.pop()
+            owners.add(".".join(parts))
     assert owners, "the sweep matched no module logger at all; the regex has rotted"
     assert owners <= set(_BHQC_LOGGERS), (
         f"bhqc loggers with no filter: {sorted(owners - set(_BHQC_LOGGERS))}"
