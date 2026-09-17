@@ -1283,10 +1283,13 @@ Exit codes:
      dir, or a TYPED -r/--report pdf on an install without the optional
      'pdf' extra - one that arrived only through -r all/-oA is skipped
      with a warning instead, and the other six formats are written)
-     - or the client PDF was requested and the PDF failed
-     to compile. Outranks 2: findings.csv/report.json are on disk (pdf
-     always implies both, and is written last), but the run produced
-     nothing that was asked for.
+     - or a TYPED -r/--report pdf failed to compile. Outranks 2:
+     findings.csv/report.json are on disk (pdf always implies both, and
+     is written last), but the deliverable asked for by name was not
+     produced. A pdf that arrived only through -r all/-oA and failed to
+     compile is a warning on stderr instead: the other six formats are
+     written and the exit code stays whatever the rest of the run
+     answered, so a --fail-on gate keeps its verdict.
   2  complete run, in scope, findings met the --fail-on threshold
   3  the totals are not an answer: a query could not execute, or --domain
      matched no domain in this database - or named one this database holds no

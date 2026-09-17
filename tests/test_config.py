@@ -800,6 +800,34 @@ def test_a_config_named_pdf_is_a_named_request_and_all_is_an_inherited_one(monke
     assert inherited.pdf_auto_expanded is True
 
 
+def test_a_config_named_pdf_is_still_named_when_the_run_is_an_output_all_one(monkeypatch, tmp_path):
+    """``-oA`` does not un-name a format the config file names.
+
+    ``cli._pdf_was_named`` carried an ``args.output_all is None`` carve-out,
+    justified by "``-oA`` has no report list at all — it is command-line-only
+    and has no config key". ``report`` HAS a config key, and a config-supplied
+    list is exactly what ``args.report`` holds at that line, so the carve-out
+    made ``bhqc -oA scan`` skip-with-a-warning where README's rule for
+    ``report = ["pdf"]`` is "refused at start-up ... exit 1". Removing it broke
+    nothing in the suite — 6,266 tests, zero failures — which is why it needs
+    this.
+
+    Both halves in one test, on the SAME resulting format list: ``-oA`` has
+    already overwritten ``args.report`` with the seven by the time either run
+    is looked at, so the list cannot tell them apart and ``pdf_auto_expanded``
+    is the only thing that can. A collapse in either direction fails here.
+    """
+    _toml(tmp_path, 'report = ["pdf"]\n')
+    named = _parse(monkeypatch, tmp_path, ["-oA", "scan"])
+    assert named.report == list(cli._REPORT_FORMATS)
+    assert named.pdf_auto_expanded is False
+
+    _toml(tmp_path, "")
+    inherited = _parse(monkeypatch, tmp_path, ["-oA", "scan"])
+    assert inherited.report == named.report, "the two runs write the same seven files"
+    assert inherited.pdf_auto_expanded is True
+
+
 def test_config_report_pdf_implies_csv_and_json_at_the_config_layer(tmp_path):
     """Proven at ``load_config`` directly, not through ``cli.parse_args``:
     the whole point is that this enforcement point does not depend on the

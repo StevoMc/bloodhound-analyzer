@@ -357,10 +357,13 @@ Exit codes:
      dir, or a TYPED -r/--report pdf on an install without the optional
      'pdf' extra - one that arrived only through -r all/-oA is skipped
      with a warning instead, and the other six formats are written)
-     - or the client PDF was requested and the PDF failed
-     to compile. Outranks 2: findings.csv/report.json are on disk (pdf
-     always implies both, and is written last), but the run produced
-     nothing that was asked for.
+     - or a TYPED -r/--report pdf failed to compile. Outranks 2:
+     findings.csv/report.json are on disk (pdf always implies both, and
+     is written last), but the deliverable asked for by name was not
+     produced. A pdf that arrived only through -r all/-oA and failed to
+     compile is a warning on stderr instead: the other six formats are
+     written and the exit code stays whatever the rest of the run
+     answered, so a --fail-on gate keeps its verdict.
   2  complete run, in scope, findings met the --fail-on threshold
   3  the totals are not an answer: a query could not execute, or --domain
      matched no domain in this database - or named one this database holds no
@@ -632,9 +635,20 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         default=None,
         metavar="BASENAME",
         help=(
-            "nmap-style: write all six formats as <BASENAME>.{txt,md,json,"
-            "html,sarif} and <BASENAME>-*.csv. BASENAME may be a path. "
-            "Mutually exclusive with -r/--report and -o/--output-dir."
+            # The count and the extension list are DERIVED from
+            # ``_REPORT_FORMATS``, not spelled out. Spelled out, this sentence
+            # went on saying "all six ... {txt,md,json,html,sarif}" after
+            # ``pdf`` joined the set, and nothing could catch it: the doc gate
+            # compares the ``--report`` CHOICE string, which that change left
+            # byte-identical. ``tests/test_project_gates`` now reads the count
+            # and the extensions back out of this help and out of README, and
+            # compares both against the same tuple.
+            f"nmap-style: write all {len(_REPORT_FORMATS)} formats as "
+            f"<BASENAME>.{{{','.join(f for f in _REPORT_FORMATS if f != 'csv')}}}"
+            " and <BASENAME>-*.csv. The pdf is a client-facing deliverable and "
+            "is written with no --client: an unnamed run renders the recipient "
+            "as 'not specified'. BASENAME may be a path. Mutually exclusive "
+            "with -r/--report and -o/--output-dir."
         ),
     )
     out.add_argument(
@@ -1266,20 +1280,29 @@ def _pdf_was_named(args: argparse.Namespace) -> bool:
 
     Read off the RAW ``-r`` values, because that is the only place the answer
     lives: ``_was_typed`` says where the report list came from, and a typed
-    ``-r all`` is a typed list whose ``pdf`` nobody named. ``-oA`` has no
-    report list at all — it is command-line-only and has no config key, as
-    :func:`_report_was_typed` documents — so everything it produces arrived by
-    expansion, ``pdf`` included.
+    ``-r all`` is a typed list whose ``pdf`` nobody named.
 
-    A ``report = ["pdf"]`` in a config file counts as named: the operator
-    wrote the format down, on a line they can delete. Only ``all``/``-oA``
-    add the client PDF to a run that never spelled it.
+    A ``report = ["pdf"]`` in a config file counts as named, and counts under
+    ``-oA`` exactly as it does beside any other flag: the operator wrote the
+    format down, on a line they can delete, and WHICH file they wrote it in
+    does not change who asked. README's rule for that line — "refused at
+    start-up ... exit 1" on an install without the extra — is stated over the
+    config key and not over the flags standing next to it, so a carve-out for
+    ``-oA`` would make it false there. There was one, justified by "``-oA`` has
+    no report list at all": ``report`` does have a config key, and a
+    config-supplied list is exactly what ``args.report`` holds at this line.
+    ``-oA`` names no FORMAT — that is the true half — and
+    :func:`_apply_output_all`, one step below in :func:`_post_validate`, is
+    what overwrites the list with all seven.
+
+    Only ``all`` and ``-oA`` add the client PDF to a run that never spelled it.
 
     Called BEFORE ``args.report`` is normalised; its answer is stored on the
-    namespace as ``pdf_auto_expanded`` for ``main._require_pdf_engine``, the
-    one consumer that has to tell an inherited PDF from a requested one.
+    namespace as ``pdf_auto_expanded`` for ``main._require_pdf_engine`` and
+    ``main._write_reports``, the two consumers that have to tell an inherited
+    PDF from a requested one.
     """
-    return args.output_all is None and bool(args.report) and "pdf" in args.report
+    return bool(args.report) and "pdf" in args.report
 
 
 def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
