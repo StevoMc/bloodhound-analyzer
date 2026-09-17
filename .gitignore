@@ -59,3 +59,10 @@ bh-report-*/
 !.gauntlet/rounds/README.md
 !.gauntlet/rounds/*-critic.md
 .gauntlet/tmp/
+
+# Agent scratch. `.superpowers/` is invisible to git today only by accident, via
+# a nested `.superpowers/sdd/.gitignore` containing `*`; anything written beside
+# `sdd/` shows up as untracked noise. Narrow to `worktrees/` rather than all of
+# `.claude/`, so a future tracked `.claude/settings.json` still works.
+/.claude/worktrees/
+/.superpowers/

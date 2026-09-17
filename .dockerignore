@@ -16,6 +16,13 @@ build/
 dist/
 *.egg-info/
 
+# Editor and agent scratch. These are transfer cost only — the Dockerfile's COPY
+# set is explicit, so no image layer changes — but they are ~22 MB of the 25 MB
+# context.
+.vscode/
+.superpowers/
+.claude/
+
 # History and tooling.
 .git/
 .github/

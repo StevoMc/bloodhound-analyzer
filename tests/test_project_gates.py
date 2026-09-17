@@ -184,23 +184,38 @@ def test_ci_runs_on_the_branches_where_work_actually_happens():
 
 
 def test_ci_checks_out_without_persisting_the_token():
-    """Left on, the token sits in .git/config for every later step of the job."""
-    steps = _workflow()["jobs"]["check"]["steps"]
-    checkouts = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout")]
+    """Left on, the token sits in .git/config for every later step of the job.
+
+    Swept over EVERY job, not just ``check``. The property is a property of a
+    checkout step; a job named anything at all has the same one, and a gate
+    that enumerates the jobs that exist today stops guarding the moment a job
+    is added. ``container`` was added after this test was written.
+    """
+    checkouts = [
+        (job, step)
+        for job, body in _workflow()["jobs"].items()
+        for step in body["steps"]
+        if str(step.get("uses", "")).startswith("actions/checkout")
+    ]
     assert checkouts, "no checkout step to judge"
-    for step in checkouts:
-        assert step.get("with", {}).get("persist-credentials") is False
+    for job, step in checkouts:
+        assert step.get("with", {}).get("persist-credentials") is False, job
 
 
 def test_ci_pins_every_third_party_action_to_a_commit_sha():
-    """A tag an upstream owner can move is not a pin; fork PRs run these."""
-    steps = _workflow()["jobs"]["check"]["steps"]
-    for step in steps:
-        uses = str(step.get("uses", ""))
-        if not uses:
-            continue
-        ref = uses.partition("@")[2]
-        assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref), uses
+    """A tag an upstream owner can move is not a pin; fork PRs run these.
+
+    Every job, for the same reason as the checkout gate above: pinned to
+    ``jobs["check"]`` this guarded 1 job of 2, and a third job using
+    ``actions/checkout@v4`` would have passed every gate in this suite.
+    """
+    for job, body in _workflow()["jobs"].items():
+        for step in body["steps"]:
+            uses = str(step.get("uses", ""))
+            if not uses:
+                continue
+            ref = uses.partition("@")[2]
+            assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref), f"{job}: {uses}"
 
 
 def test_ci_runs_the_gate_of_record():
