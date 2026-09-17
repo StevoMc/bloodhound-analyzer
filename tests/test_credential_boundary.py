@@ -605,7 +605,21 @@ def test_every_bhqc_module_logger_is_a_filter_target():
     """
     owners = set()
     for path in _ROOT.rglob("*.py"):
-        if {"tests", ".venv", "dist", "build"} & set(path.parts):
+        # ``.claude`` holds agent worktrees -- whole checkouts of this repo nested
+        # under it. Without the skip, every worktree's copy of core/main/queries/
+        # utils is discovered as a NEW bhqc module with an unfiltered logger, and
+        # the gate fails on phantom names (28 of them, measured) while the tree
+        # itself is clean. Same reason ``dist`` and ``build`` are here: a copy of
+        # the package is not another package.
+        #
+        # Matched on the path RELATIVE to ``_ROOT``, never the absolute one:
+        # this checkout may itself BE an agent worktree, in which case
+        # ``.claude`` is in the prefix of every file under it and an absolute
+        # match skips all 1,306 of them. Measured from
+        # ``.claude/worktrees/wf_*``: 0 modules swept against 74, and the
+        # assertion below is the only reason that read as a failure rather
+        # than as a clean gate.
+        if {"tests", ".venv", "dist", "build", ".claude"} & set(path.relative_to(_ROOT).parts):
             continue
         if _GETLOGGER.search(path.read_text(encoding="utf-8")):
             parts = list(path.relative_to(_ROOT).with_suffix("").parts)

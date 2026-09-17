@@ -17,6 +17,7 @@ import logging
 import re
 import shutil
 import subprocess
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -817,3 +818,47 @@ def test_the_pdf_logger_is_a_redaction_target() -> None:
 
     assert "utils.reporters.pdf" in _BHQC_LOGGERS
     assert pdf_module.logger.name == "utils.reporters.pdf"
+
+
+# ---------------------------------------------------------------------------
+# WS-6: the bidi override, read off a real compiled page.
+#
+# The payload-level pins live in ``tests/test_pdf_payload.py``; this is the one
+# that answers "and what does the DOCUMENT say", because the defect was never
+# in the payload — it was that a PDF reorders what it is given.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.typst
+def test_a_bidi_override_cannot_forge_a_filename_on_the_page(tmp_path: Path) -> None:
+    """Measured before this landed, on this template, with this fixture:
+    ``svc_‮gpj.exe`` extracted as ``svc_`` + U+202B U+202E U+202C +
+    ``exe.jpg`` and drew as ``svc_exe.jpg``. The reader of a client PDF has no
+    way to tell that the directory holds a ``.exe``.
+
+    Read off the compiled page rather than the payload for exactly that reason:
+    a payload that carries the right code points and a page that draws them in
+    the wrong order is precisely the shape of this defect, and no payload
+    assertion can see it. ``-layout`` is not used here — the claim is about the
+    text stream, not the columns — but the raw code point sweep below is what
+    makes the assertion independent of how ``pdftotext`` chose to lay it out.
+    """
+    if not (_PDFTOTEXT and engine.typst_is_installed()):
+        pytest.skip("pdftotext not installed")
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="MARKA",
+        source="svc_‮gpj.exe",
+        target="TGT",
+        domain="CORP.LOCAL",
+        detail="MARKB",
+    )
+    summary = ReportSummary.from_counts([("q", "critical", 1)], [finding])
+    PdfReporter().write(summary, ReportContext(out_dir=tmp_path, pdf_client="Acme"))
+
+    text = _flat_text(tmp_path / "report.pdf")
+    assert "MARKA" in text, "the fixture reached the page at all"
+    assert "svc_<U+202E>gpj.exe" in text
+    invisible = sorted({ch for ch in text if unicodedata.category(ch) in {"Cf", "Cc", "Cs"}})
+    assert invisible == [], [hex(ord(c)) for c in invisible]
