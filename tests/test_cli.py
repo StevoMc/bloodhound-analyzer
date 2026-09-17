@@ -1280,8 +1280,10 @@ Configuration (strongest first):
 Exit codes:
   0  complete run, in scope, nothing met the --fail-on threshold
   1  could not start (connection refused, bad credentials, unusable output
-     dir, or -r/--report pdf on an install without the optional 'pdf' extra)
-     - or -r/--report pdf was explicitly requested and the PDF failed
+     dir, or a TYPED -r/--report pdf on an install without the optional
+     'pdf' extra - one that arrived only through -r all/-oA is skipped
+     with a warning instead, and the other six formats are written)
+     - or the client PDF was requested and the PDF failed
      to compile. Outranks 2: findings.csv/report.json are on disk (pdf
      always implies both, and is written last), but the run produced
      nothing that was asked for.
