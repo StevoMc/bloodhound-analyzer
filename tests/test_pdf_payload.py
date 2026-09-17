@@ -32,7 +32,9 @@ from utils.findings import (
     RunMeta,
     scope_prose,
 )
+from utils.reporters.base import flatten_line_breaks, strip_ansi
 from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload, render_safe
+from utils.reporters.pdf.payload import _cap_field as payload_cap_field
 
 CAPS = DEFAULT_CAPS
 
@@ -1614,6 +1616,18 @@ def test_render_safe_substitutes_every_denied_code_point_and_leaves_the_rest() -
     alphabet is not empty — so a ``render_safe`` that returned its argument
     unchanged, or one that substituted everything, fails rather than passing on
     a sweep that proved nothing.
+
+    **Swept in TWO SHAPES per code point, and the second is the reason this
+    test catches anything about the fast path.** A 4,096-character block is
+    never pure ASCII, so a sweep that only ever passes blocks exercises
+    ``if value.isprintable()`` in exactly one combination — the one where it
+    cannot be wrong. Measured: mutating that predicate to ``value.isascii()``,
+    so every ASCII control returns unmarked, left the whole suite green at
+    6,217 passed. The same code point passed ALONE closes it, because
+    ``render_safe('\t')`` then takes the fast path and returns a raw TAB while
+    the block form still marks it. Pure-ASCII strings longer than one character
+    are swept by
+    ``test_the_printable_fast_path_never_answers_for_an_ascii_control``.
     """
     seen: Counter[str] = Counter()
     for start in range(0, 0x110000, 0x1000):
@@ -1623,7 +1637,12 @@ def test_render_safe_substitutes_every_denied_code_point_and_leaves_the_rest() -
             category = unicodedata.category(ch)
             denied = category in _DENIED_CATEGORIES
             seen[category if denied else "kept"] += 1
-            expected.append(f"<U+{ord(ch):04X}>" if denied else ch)
+            want = f"<U+{ord(ch):04X}>" if denied else ch
+            expected.append(want)
+            # Shape 2: this code point on its own. Same expectation, different
+            # string, and the only shape in which a one-character ASCII value
+            # ever reaches the predicate.
+            assert render_safe(ch) == want, hex(ord(ch))
         out = render_safe(chunk)
         assert out == "".join(expected), f"block U+{start:04X}"
         survivors = sorted({c for c in out if unicodedata.category(c) in _DENIED_CATEGORIES})
@@ -1634,6 +1653,40 @@ def test_render_safe_substitutes_every_denied_code_point_and_leaves_the_rest() -
     for category in sorted(_DENIED_CATEGORIES):
         assert seen[category] > 0, f"the sweep never reached a {category} code point"
     assert seen["kept"] > 100_000, seen["kept"]
+
+
+def test_the_printable_fast_path_never_answers_for_an_ascii_control() -> None:
+    """``if value.isprintable()`` is an optimisation, so it must agree with the
+    slow path on every input — including the ones the block sweep cannot build.
+
+    The block sweep passes 4,096-character chunks and the marker sweep passes
+    strings holding U+202E; neither is ever ``isascii()``. So the arm where a
+    wrong predicate actually shows — a MULTI-character string made only of
+    ASCII, one character of which is a control — was unreachable from either.
+    ``render_safe('a\tb')`` is the whole finding in one call: it is
+    ``'a<U+0009>b'``, and under ``value.isascii()`` it is ``'a\tb'``, a raw TAB
+    on a client page.
+
+    Swept over the full ASCII range rather than pinned on TAB alone, and the
+    expectation is rebuilt character by character from
+    :data:`_DENIED_CATEGORIES` — the slow path's own rule, written out here
+    rather than imported — so this fails for ANY predicate that answers
+    ``True`` for a string the deny list has something to say about, not only
+    for ``isascii``.
+    """
+    marked = 0
+    for cp in range(0x80):
+        ch = chr(cp)
+        denied = unicodedata.category(ch) in _DENIED_CATEGORIES
+        marked += denied
+        want = f"<U+{cp:04X}>" if denied else ch
+        value = f"a{ch}b"
+        assert value.isascii(), hex(cp)
+        assert render_safe(value) == f"a{want}b", hex(cp)
+    # The anchor: an ASCII sweep that reached no control at all would pass
+    # against a predicate that never marks anything. ASCII holds 33 ``Cc`` code
+    # points (0x00-0x1F and DEL), and every one of them is denied.
+    assert marked == 33, marked
 
 
 def test_render_safe_marks_the_bidi_override_that_forges_a_filename() -> None:
@@ -1727,3 +1780,76 @@ def test_a_marked_field_is_capped_on_what_it_draws_not_on_what_arrived() -> None
     assert len(head) <= 300, len(head)
     cut = int(label.removeprefix("[+").removesuffix(" more chars]").replace(",", ""))
     assert len(head) + cut == 1_600, (len(head), cut)
+
+
+def test_tab_is_the_one_control_the_pdf_spells_out() -> None:
+    r"""The residual divergence between the PDF and every other format, stated
+    by NAME rather than left to be derived from the code.
+
+    ``_ANSI_RE``'s class is ``[\x00-\x08\x0e-\x1a\x1f\x7f-\x9f]``, so eight
+    ``Cc`` code points walk through ``strip_ansi`` untouched: TAB, LF, VT, FF,
+    CR, FS, GS, RS. All eight are in :data:`_DENIED_CATEGORIES`, so before
+    ``flatten_line_breaks`` was put between the two steps, all eight were
+    spelled out on the client page — ``_cap_field('admin acct\nservice: SQL')``
+    gave ``'admin acct<U+000A>service: SQL'`` where txt, md and html all give a
+    space. That contradicted the ordering's own stated reason.
+
+    Seven of the eight are ``str.splitlines()`` boundaries, and this asserts
+    they now match the other formats exactly. **TAB is the eighth and it does
+    NOT match**: it is neither an escape nor a line boundary, so it reaches
+    ``render_safe`` and comes out ``<U+0009>``. That is deliberate — a raw TAB
+    advances to the next stop rather than one em, and
+    ``_APPENDIX_CELL_CAP``'s bound counts one mono advance per character — and
+    it is asserted here so the divergence is a decision on the record.
+
+    Both halves are enumerated by name and the set is closed against
+    ``strip_ansi`` itself, so a future widening of ``_ANSI_RE`` that changed
+    which controls survive fails here rather than silently moving a code point
+    from one half to the other.
+    """
+    survivors = [cp for cp in range(0xA0) if not chr(cp).isprintable() and strip_ansi(chr(cp))]
+    assert survivors == [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E], [
+        hex(c) for c in survivors
+    ]
+
+    flattened = [0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E]
+    for cp in flattened:
+        value = f"admin acct{chr(cp)}service: SQL"
+        assert payload_cap_field(value) == "admin acct service: SQL", hex(cp)
+        assert payload_cap_field(value) == flatten_line_breaks(strip_ansi(value)), hex(cp)
+
+    assert payload_cap_field("admin acct\tservice: SQL") == "admin acct<U+0009>service: SQL"
+    assert sorted([*flattened, 0x09]) == survivors, "every survivor is accounted for by name"
+
+
+def test_a_line_break_cannot_reach_a_cell_as_a_line_break() -> None:
+    """The appendix geometry is stated over ONE rendered line per value, and
+    the only newline a capped field may hold is the one ``_cap_field`` itself
+    mints for the ``[+N more chars]`` label.
+
+    Before ``flatten_line_breaks`` joined the chain the PDF had it both ways:
+    an LF was never raw — ``render_safe`` marked it — but it was marked at a
+    cost of eight characters of a 96-character cell budget for a code point
+    every other format prints as one space. Now it is a space, and this pins
+    the property the cell actually needs: whatever a directory holds, the drawn
+    value is one line.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="t",
+        source="A",
+        target="B",
+        detail="line one\nline two\r\nline three line four",
+    )
+    view = json.loads(build_payload(_analysed((finding,)), caps=CAPS, client="Acme"))["findings"][0]
+    assert view["detail"] == "line one line two  line three line four"
+    assert "\n" not in view["detail"]
+
+    long_finding = dataclasses.replace(finding, detail="x\ny" * 400)
+    capped = json.loads(build_payload(_analysed((long_finding,)), caps=CAPS, client="Acme"))[
+        "findings"
+    ][0]["detail"]
+    head, sep, label = capped.partition("\n")
+    assert sep == "\n" and label.startswith("[+"), capped
+    assert "\n" not in head, head
