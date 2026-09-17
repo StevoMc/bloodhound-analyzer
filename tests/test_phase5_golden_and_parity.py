@@ -649,10 +649,17 @@ def _pdf_identities(pdf_path: Path) -> list[_Identity]:
     instance tables: ``(title, query, severity)`` from each table's caption,
     ``source``/``target`` from its rows.
 
-    Read with ``-layout``, which preserves the table's column positions; the
-    header row then gives the x offset of each column, so a row is sliced
-    rather than split on whitespace (a target may legitimately be empty, and
-    splitting would silently shift ``domain`` into it).
+    WS-5 replaced the five-column grid with one labelled record per finding,
+    so there is no header row to take column offsets from and no column to
+    slice: each field is its own line, tagged ``src``/``dst``/``dom``/``det``,
+    and a field that is empty prints NO line at all. Read with ``-raw``, which
+    keeps a tag and its value on one line, and never with default-mode
+    ``pdftotext``, which de-hyphenates U+00AD silently.
+
+    A finding therefore starts at each ``src`` line and takes the ``dst`` line
+    that follows it before the next ``src``; a finding whose target is empty
+    contributes no ``dst`` and recovers ``""``, which is the same distinction
+    the sliced-column reader was written to preserve.
 
     **The ``title`` this recovers is the block's REPRESENTATIVE title**, not
     the finding's own: Appendix A has no per-finding title column, and
@@ -665,40 +672,43 @@ def _pdf_identities(pdf_path: Path) -> list[_Identity]:
     column; it is not evidence that the PDF dropped or mangled a finding.
     """
     text = subprocess.run(
-        ["pdftotext", "-layout", str(pdf_path), "-"],
+        ["pdftotext", "-raw", str(pdf_path), "-"],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
-    lines = text.splitlines()
     found: list[_Identity] = []
-    index = 0
-    while index < len(lines):
-        caption = _PDF_CAPTION_RE.search(lines[index])
-        index += 1
-        if caption is None:
-            continue
-        while index < len(lines) and "Source" not in lines[index]:
-            index += 1
-        header = lines[index]
-        source_at, target_at, domain_at = (header.index(c) for c in ("Source", "Target", "Domain"))
-        index += 1
-        while index < len(lines):
-            row = lines[index]
-            if not row.strip() or row.strip().startswith(_PDF_TERMINAL_ROW):
-                break
-            source = row[source_at:target_at].strip()
-            if source:
-                found.append(
-                    (
-                        caption["query"],
-                        _PDF_TIER_WORDS[caption["severity"]],
-                        caption["title"],
-                        source,
-                        row[target_at:domain_at].strip(),
-                    )
+    caption: re.Match[str] | None = None
+    pending: str | None = None
+
+    def flush(target: str) -> None:
+        nonlocal pending
+        if pending is not None and caption is not None:
+            found.append(
+                (
+                    caption["query"],
+                    _PDF_TIER_WORDS[caption["severity"]],
+                    caption["title"],
+                    pending,
+                    target,
                 )
-            index += 1
+            )
+        pending = None
+
+    for line in text.splitlines():
+        hit = _PDF_CAPTION_RE.search(line)
+        if hit is not None:
+            flush("")
+            caption = hit
+            continue
+        if line.startswith("src "):
+            flush("")
+            pending = line[4:]
+        elif line.startswith("dst "):
+            flush(line[4:])
+        elif line.strip().startswith(_PDF_TERMINAL_ROW):
+            flush("")
+    flush("")
     return found
 
 
