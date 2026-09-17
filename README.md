@@ -93,14 +93,15 @@ Key flags:
 - `--pdf-paper {letter,a4}` Paper size for the client PDF. Unset unless given
 - `--pdf-appendix-n C:H:M:L:I` Max findings printed per `(query, severity)` block in the client PDF, as `critical:high:medium:low:info` (default `10:10:5:3:3`); each value must be `1..100` — `0` and `all` are refused, exit `64`
 - `--pdf-appendix-pages N` Page budget for the client PDF's findings appendix (default `14`, `1..500`). A second, independent guard on top of `--pdf-appendix-n`: if the compiled appendix would exceed it, the caps are shrunk uniformly across all types of the same severity tier — never per-type — until it fits, or until every tier is down to 1 finding
-- `--output-dir DIR`    Where to write reports (default `./bh-report-<UTC>`). **Requires `-r/--report`**: with no format nothing is written, so `-o DIR` alone is a usage error (exit `64`), not a run whose directory is silently ignored
+- `--output-dir DIR`    Where to write reports (default `./bh-report-<UTC>`). **Requires `-r/--report`**: with no format nothing is written, so `-o DIR` alone is a usage error (exit `64`), not a run whose directory is silently ignored. An **empty** `DIR` is refused the same way, with or without `-r`: `bhqc -o "$OUTDIR" -r json` with `OUTDIR` unset used to write to `./bh-report-<UTC>` instead, silently
 - `-f/--force`          Allow `--output-dir` to point at a non-empty directory
 - `-oA/--output-all BASENAME` Write **all six** formats under one basename (`BASENAME.txt`, `BASENAME-summary.csv`, …). Mutually exclusive with a typed `-r`/`-o`
+- `--report-lang LANG`  Language for the sentences the reports are written in (default `en`). Every rendered sentence lives in one table (`utils/reporters/prose.py`) rather than as a literal at the point it is printed, so adding a locale is a data change; **only `en` ships today**, and a second one is a separate decision involving domain prose and an unresolved licence question. An unrecognised value is neither an error nor a silent default: the run writes English **and says so** on the terminal (`[!] --report-lang de is not available; this report is written in en.`), because a report that fell back reads exactly like one that did not. The client PDF's authored wording — its template text and its out-of-catalogue list — is `en` whatever this is set to
 - `--quiet`             Suppress stdout (reports still written)
-- `--fail-on {never,critical,high,medium,low,any}` Exit-code policy for CI. A named tier trips on a finding **at that tier or above** (`critical` on critical only; `low` on anything low-or-worse); `any` trips on any finding at all including `info`; `never` never trips on findings (default)
+- `--fail-on {never,critical,high,medium,low,any}` Exit-code policy for CI. A named tier trips on a finding **at that tier or above** (`critical` on critical only; `low` on anything low-or-worse); `any` trips on any finding at all including `info`; `never` never trips on findings (default). A tier typed beside **any** top-level action (`-l`, `--list-queries`, `--show-config`, `--diff`, `--tui`, `--export`, `--serve`) is a usage error (exit `64`): every one of them returns before the gate is evaluated, so the gate would never run and the exit code would be a silent `0`
 - `--min-severity {critical,high,medium,low,info}` Hide rows below this tier in the **end-of-run Summary roll-up** (default `info` = show every tier). The live per-query finding lines printed during the scan are *not* filtered — this is the only call site. On-disk reports and `--fail-on` always see every finding, so it can never change the exit code
 - `--baseline FILE`     A previous `report.json` to compare this run against by finding fingerprint. Every format then reports new / escalated / persisting / fixed / superseded counts
-- `--fail-on-new`       Evaluate `--fail-on` over only what the baseline did not already carry. Requires `--baseline` **and** a `--fail-on` tier other than `never`
+- `--fail-on-new`       Evaluate `--fail-on` over only what the baseline did not already carry. Requires `--baseline` **and** a `--fail-on` tier other than `never`, and is refused beside a top-level action for the same reason a tier is
 - `--suppress FILE`     Fingerprints to drop from the `--fail-on` gate (one sha256 per line, `#` comments). Suppressed findings stay in every report, flagged
 - `--diff OLD NEW`      Compare two `report.json` files offline and exit; no database connection, no report files
 - `--tui REPORT`        Browse and triage a `report.json` in a full-screen terminal UI and exit; offline, needs an interactive terminal
@@ -352,7 +353,11 @@ not "do not fail on blindness". Every report format names the failed queries
 (`run_status` + `errors[]` in JSON, a banner in Markdown/HTML, a header line in
 text, `run_status` rows plus `errors.csv` in CSV) and any unmatched `--domain`
 filter (`meta.domain_filter_state` in JSON, a banner in Markdown/HTML, a
-header line in text, a `run_scope` row in `summary.csv`).
+header line in text, a `run_scope` row in `summary.csv`). SARIF states both, in
+the one place a code-scanning dashboard reads: `executionSuccessful` is bound to
+the same `complete and scope_matched` that decides exit `3`, so a run that could
+not look everywhere — or looked at a domain this database does not hold — never
+arrives as a clean scan that resolves the previous run's alerts.
 
 ### The `domain` column is populated on every finding
 
@@ -832,10 +837,17 @@ load failure aborts the run before it connects rather than degrading to
   the same command line different runs. `meta` keys are additive under v5 —
   read the ones you know, tolerate the ones you do not.
 - **SARIF gained `runs[0].invocations[0]`**, carrying
-  `executionSuccessful` (bound to the same `complete` that decides exit `3`) and
-  one `toolExecutionNotifications` entry per recorded error. Before it, a run
-  whose queries failed produced a shorter results list and no other signal, so a
-  code-scanning dashboard read the incompleteness as an improvement.
+  `executionSuccessful` (bound to the same `complete and scope_matched` that
+  decides exit `3`) and one `toolExecutionNotifications` entry per recorded
+  error. Before it, a run whose queries failed produced a shorter results list
+  and no other signal, so a code-scanning dashboard read the incompleteness as
+  an improvement. A scope miss adds a `toolConfigurationNotifications` entry
+  carrying the same wording every other format prints: nothing *failed* — every
+  query succeeded against an empty slice — so it is a configuration condition,
+  not an execution one. `runs[0].properties.bhqcRunStatus` carries the numbers
+  behind the verdict (the `run_status` counts plus `scope_state` /
+  `scope_matched`), always present, because an absent status block reads exactly
+  like a complete run.
 - **A top-level `delta` block**, emitted only for a run given `--baseline`:
   `counts`, the `new`/`escalated`/`persisting` fingerprint lists, the `fixed`
   and `superseded` entries, `fixed_withheld`, and any `warnings`. `meta.json`, the HTML

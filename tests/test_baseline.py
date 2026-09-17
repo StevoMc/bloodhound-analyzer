@@ -1952,10 +1952,55 @@ def test_main_short_circuits_on_diff_without_touching_the_database(
 def test_diff_alongside_fail_on_new_is_refused_before_the_baseline_pairing(
     capsys: pytest.CaptureFixture[str],
 ):
-    """The --diff branch must reject --fail-on-new on its own terms."""
+    """The --diff branch must reject --fail-on-new on its own terms.
+
+    The message is asserted down to the flag it names. "gates nothing" alone
+    was satisfied by the ``--fail-on`` clause added beside this one, which
+    fires on the same argv: with this clause deleted the input still exits 64
+    on a message starting with the same six words, so the shorter assertion
+    stopped being a pin the moment that clause existed.
+    """
     with pytest.raises(SystemExit):
         cli.parse_args(["--diff", "a", "b", "--fail-on-new", "--fail-on", "critical"])
-    assert "gates nothing" in capsys.readouterr().err
+    assert "gates nothing and always exits 0; drop --fail-on-new" in capsys.readouterr().err
+
+
+def test_diff_alongside_a_fail_on_tier_is_refused_by_message(
+    capsys: pytest.CaptureFixture[str],
+):
+    """``--diff`` returns from ``_offline_runner`` long before
+    ``main._exit_code_for`` runs, so a gate tier typed beside it was read by
+    nothing: CI asked for exit 2 on a critical and got a silent 0. Every other
+    flag ``--diff`` would ignore is refused by name; this one evaporated.
+
+    The message is asserted, not the code alone — 64 is what the
+    ``--baseline``/``--suppress`` and ``--fail-on-new`` clauses of the same
+    branch answer with too.
+
+    Mutation target: delete the ``--fail-on`` clause of ``--diff``'s arm in
+    ``cli._validate_gate_flags``.
+    """
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(["--diff", "a", "b", "--fail-on", "critical"])
+    assert excinfo.value.code == cli.EXIT_USAGE
+    assert "--diff gates nothing and always exits 0; drop the --fail-on tier" in (
+        capsys.readouterr().err
+    )
+
+
+def test_diff_alongside_fail_on_never_still_parses():
+    """The counterweight, and the reason the clause reads ``!= "never"``.
+
+    ``never`` is the default and the one value that asks for no gate at all:
+    an operator who typed it got exactly what they asked for, so there is no
+    silent no-op to refuse. Refusing it would also refuse every hand-built
+    ``Namespace`` whose ``fail_on`` was never set.
+
+    Mutation target: dropping the ``!= "never"`` half of the clause.
+    """
+    args = cli.parse_args(["--diff", "a", "b", "--fail-on", "never"])
+    assert args.diff == ["a", "b"]
+    assert args.fail_on == "never"
 
 
 # ---------------------------------------------------------------------------
