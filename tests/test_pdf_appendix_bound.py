@@ -72,26 +72,39 @@ _MONO_ADVANCE_EM = 1233.0 / 2048.0
 #: points, one advance.
 #:
 #: Greek is deliberately absent and its absence is a measurement, not an
-#: oversight: 28 of U+0370..U+03FF have no glyph in this face and fall back to
-#: one that advances 3.75 pt at 7.5 pt. Narrower, so the bound still holds
-#: there — but the single-advance claim does not, and a claim that is false in
-#: a corner is not a bound.
+#: oversight: of the 135 code points in U+0370..U+03FF that ``render_safe``
+#: admits, 19 have no glyph in this face. Re-measured under the SHIPPED font
+#: set, eight of those nineteen fall back WIDER — U+03E2 COPTIC CAPITAL LETTER
+#: SHEI advances 7.365 pt at ``ID_SIZE``, 1.63x — and eleven narrower. The
+#: single-advance claim is false in that corner, and a claim that is false in a
+#: corner is not a bound. (This note used to read "3.75 pt, narrower, so the
+#: bound still holds there". That was measured with the host's fonts visible;
+#: it is not what the product draws.)
 #:
 #: **Widening what can reach an appendix value means widening this tuple**, and
-#: an East-Asian-width W/F code point added to it fails
+#: a code point that falls back to a wider glyph added to it fails
 #: :func:`test_the_mono_advance_is_the_one_the_bound_assumes` by name. See
-#: ``_EAW_CONTROL``.
+#: ``_WIDE_CONTROL``.
 _APPENDIX_ALPHABET = tuple(
     chr(c)
     for lo, hi in ((0x20, 0x7F), (0xA0, 0x100), (0x100, 0x180), (0x400, 0x460))
     for c in range(lo, hi)
 )
 
-#: The positive control for the alphabet pin. U+4E2D is East-Asian Wide, U+FF21
-#: is Fullwidth; both render at a DIFFERENT advance from the alphabet's. They
-#: are asserted wider, so "every advance is equal" is known to be a statement
-#: this measurement could have falsified rather than one it cannot see.
-_EAW_CONTROL = ("中", "Ａ")
+#: The positive control for the alphabet pin, measured by :func:`_advances`
+#: through the SHIPPED font set. U+01C4 LATIN CAPITAL LETTER DZ WITH CARON
+#: advances 9.5025 pt at ``ID_SIZE`` — 2.10x the alphabet's — and U+03E2 COPTIC
+#: CAPITAL LETTER SHEI 7.365 pt, 1.63x. They are asserted wider, so "every
+#: advance is equal" is known to be a statement this measurement could have
+#: falsified rather than one it cannot see.
+#:
+#: This tuple was U+4E2D and U+FF21, and those controlled nothing. Under
+#: ``ignore_system_fonts=True`` neither code point has a glyph in any embedded
+#: face: both draw DejaVu Sans Mono's ``.notdef`` box, and that box's advance
+#: IS 1233/2048 em. The control measured exactly the value it asserted it
+#: exceeded, which is how this went red on a runner with no fonts installed
+#: while staying green on a workstation with 1,037 of them.
+_WIDE_CONTROL = ("Ǆ", "Ϣ")
 
 #: A measuring instrument, not a document. It takes the font and size the
 #: TEMPLATE declares (parsed out of it, passed as DATA — never interpolated
@@ -264,7 +277,17 @@ def _value_column_pt() -> float:
 
 def _advances(chars: tuple[str, ...]) -> list[float]:
     """One advance width in points per character, measured through typst at the
-    template's own font and size."""
+    template's own font and size.
+
+    ``ignore_system_fonts=True`` because :func:`engine.compile_pdf` and
+    :func:`engine.page_counts` both pass it: the shipped renderer sees only
+    typst's embedded faces, so an instrument that sees the host's as well is
+    not measuring the pipeline it certifies. Omitted, it measured this
+    workstation's 1,037 installed fonts — which covered U+4E2D, made the
+    positive control look like a control, and let the alphabet pin pass here
+    and fail on a runner whose only font package is ``fonts-noto-color-emoji``.
+    ``tests/test_pdf_engine.py`` sweeps the repository for any ``typst.`` call
+    that omits it."""
     typst = pytest.importorskip("typst")
     request = json.dumps(
         {
@@ -273,7 +296,7 @@ def _advances(chars: tuple[str, ...]) -> list[float]:
             "size": _typ_length("ID_SIZE"),
         }
     )
-    result = typst.query(_PROBE, "<adv>", sys_inputs={"payload": request})
+    result = typst.query(_PROBE, "<adv>", sys_inputs={"payload": request}, ignore_system_fonts=True)
     return [float(v) for v in json.loads(result)[0]["value"]]
 
 
@@ -319,10 +342,10 @@ def test_the_mono_advance_is_the_one_the_bound_assumes() -> None:
     advances = set(_advances(_APPENDIX_ALPHABET))
     assert len(advances) == 1, sorted(advances)
     assert advances.pop() == pytest.approx(_MONO_ADVANCE_EM * size)
-    # Non-vacuous: the measurement can tell these apart. An East-Asian W/F code
-    # point is 1.66x the advance the bound assumes, so 96 of them would draw
-    # 720 pt into a 448.55 pt column.
-    for wide in _advances(_EAW_CONTROL):
+    # Non-vacuous: the measurement can tell these apart. U+01C4 advances 2.10x
+    # the value the bound assumes, so 96 of them would draw 912.24 pt into a
+    # 448.55 pt column.
+    for wide in _advances(_WIDE_CONTROL):
         assert wide > _MONO_ADVANCE_EM * size
 
 
