@@ -360,6 +360,12 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
 - **Docs match code:** `-r all` / `-oA` write all **six** formats (txt,csv,md,json,html,sarif); help +
   README say so.
 
+  > SUPERSEDED 2026-09-17 (`0af75bc`): the set is now **seven** — `pdf` joined `all`/`-oA` when
+  > `--client` became optional. `cli.py:70` (`_REPORT_FORMATS`). The figure above stays as captured:
+  > this file's premise is that every number in it was produced by execution on 2026-08-28 at
+  > `48d5d28`, so editing one in place would falsify its own header. The *rule* — docs match code —
+  > is unchanged, and is what this line now points at.
+
 ## Wave 7 — Tier-Zero reachability detection (do not regress)
 
 - **`tier_zero_reach` (`84508df`) is a critical detection.** Enabled non-Tier-0 User/Group principals
@@ -2301,3 +2307,114 @@ anchor, and the natural repair is to update the recorded list — which would si
 defect. **The missing piece is a BEHAVIOUR pin on the order**: register a credential carrying a
 character `display_text` respells, request it, and assert the log line is masked. Recorded rather
 than written here so the next wave adds it deliberately.
+
+---
+
+## Wave PDF (WS-1…WS-11, 2026-09-15 → 2026-09-17) — do not regress
+
+The client PDF is the only artefact this tool produces that reaches a client, and until now it had
+**no entries in this file at all**. The standing rule — never weaken a defence recorded here — was
+intact and inert with respect to it. Every line below is a property a passing test holds today; the
+test is named so a future wave can see what it would be breaking.
+
+- **The appendix geometry bound is computed, not eyeballed.** No appendix value can be drawn outside
+  its column, and the mono advance the bound assumes is the one the font actually has.
+  `tests/test_pdf_appendix_bound.py` (9 tests) — including
+  `test_the_mono_advance_is_the_one_the_bound_assumes`, which is the only thing standing between the
+  bound and a font substitution that silently invalidates it.
+- **The token-aware cap never splits a `<U+XXXX>` marker.** A cut in the middle of a substitution
+  marker produces a value that reads as different data rather than as truncated data.
+  `test_the_cap_never_splits_a_substitution_marker` and
+  `test_the_cut_keeps_every_whole_token_that_fits_when_the_marker_straddles_the_slice`.
+- **Category-first scrubbing, and scrub BEFORE cap.** Marking is driven by Unicode category
+  (`_DENIED_CATEGORIES`, `utils/reporters/pdf/payload.py:356`) rather than by a list of known-bad
+  characters, and the cap counts what is *drawn*, not what arrived —
+  `test_a_marked_field_is_capped_on_what_it_draws_not_on_what_arrived`, and
+  `test_a_literal_marker_in_the_value_is_not_counted_as_one_char`. Order is the whole defence: a cap
+  applied before the scrub can cut a value so that the scrubber never sees the character it exists
+  to mark.
+- **The shrink loop may not stop on a free halving.** A halving that drops no findings buys nothing
+  and must not end the search; a halving that drops findings and buys no page must not be shipped in
+  place of the larger sample. `tests/test_pdf_shrink_loop.py::test_a_halving_that_drops_nothing_may_not_end_the_loop`
+  and `::test_the_loop_stops_halving_once_halving_stops_making_the_appendix_shorter`.
+- **Implied-vs-explicit PDF exit-code precedence.** A `pdf` the operator typed that fails to compile
+  costs exit 1; a `pdf` that arrived only by `-r all`/`-oA` expansion does not take the run's exit
+  code away from it. `main.py:406` (`_require_pdf_engine`), `main.py:122` (`_exit_code_for`),
+  `tests/test_main.py::test_a_failed_pdf_compile_costs_exit_1_only_when_the_pdf_was_named` and
+  `::test_main_still_exits_two_on_findings_when_pdf_compiles_successfully`. An optional dependency
+  nobody asked for may not outrank the finding the run was for.
+- **A cover recipient may never render blank.** A run naming no client renders `Recipient not
+  specified` — a stated state. A cover whose subject is empty reads as a document that *lost* its
+  recipient. `tests/test_pdf_document.py::test_a_document_with_no_client_names_the_recipient_on_the_cover`.
+- **No undercount: printed + withheld == total.** A sample that does not say what it omitted is
+  indistinguishable from a complete set. `tests/test_pdf_payload.py::test_printed_plus_withheld_equals_total`
+  and `::test_withheld_is_stated_with_where_the_complete_set_lives`.
+- **Atomic binary write.** `utils/reporters/base.py:211` (`atomic_write_bytes`), pinned 0600 by
+  `tests/test_reporters_base.py::test_atomic_write_bytes_writes_0600`. A half-written PDF in an
+  operator's report directory is a deliverable that looks finished.
+
+### Blind spots in the above (recorded, not fixed)
+
+Following the convention of the RECORD blocks earlier in this file: a pin that certifies shape
+rather than property is worth writing down before someone trusts it.
+
+- `tests/test_pdf_payload.py:2086` (`test_the_scrubber_reaches_every_value_the_document_renders`) is
+  a **planted-fixture sweep, not a source-derived one**. It asserts the scrub reaches every value in
+  a payload built from a fixture the test itself constructs. A field added to the real payload that
+  the fixture does not carry is not swept, and the test stays green. It proves route independence —
+  the scrub is in the payload, not in the template — which is what it is for; it does not prove
+  totality over the shipped field set.
+
+- **`utils/reporters/pdf/__init__.py:356-357` — the "adopt a strictly shorter free rung" branch
+  appears to be UNREACHABLE, not merely untested.** It is the only uncovered statement in the `pdf`
+  package. A test for it was attempted 2026-09-17 and deliberately NOT written, because the shape it
+  needs may not exist. Measured:
+
+  - Swept 22 shapes (`n` blocks of 2 critical instances, `n` = 2…44 — the sizes the ladder leaves
+    free). The free rung is **never shorter** than the rung in force: equal in 20, strictly LONGER in
+    2 (`n=12`: 2 → 3 pages; `n=26`: 4 → 5).
+  - Isolated the cause. Holding the sample and the caps fixed and varying only `requested_caps`:
+    `caps == requested` renders 2 pages, `requested > caps` renders 3. The difference is the
+    reduction paragraph.
+  - That is structural, not incidental. `_fit_appendix_budget` sets `requested = dict(caps)` before
+    the initial payload, so the **full** rendering never carries the reduction paragraph while
+    **every** trial rung does (`requested_caps=requested`). A free rung is therefore the same sample
+    plus strictly more prose. And `pages` is reassigned **only at line 357 itself**, so the
+    comparison is always against that prose-free full rendering.
+
+  The comment at :340-355 justifies the branch from a 40-blocks-of-2 measurement of `6,7,7,6 →
+  7,7,7,5`. Those are the **costly** floor rungs, not free ones; "a free rung really can be the
+  shorter one" does not follow from them, and nothing re-runs that measurement.
+
+  **Do not close this by writing a test that passes by construction** — a fixture built until it goes
+  green here would certify the shape and not the property, which is the failure mode this file exists
+  to record. The real question is whether the branch should be deleted or the template changed, and
+  that is the owner's call, not a housekeeping edit.
+
+### RECORD — `redact()` is blind to a compiled PDF (measured this wave, deliberately NOT fixed)
+
+The Wave O RECORD above establishes that `redact()` does not survive an *encoding*. A compiled PDF
+is the strongest case of that, and it belongs in the same table. Measured 2026-09-17 on this tree:
+one registered credential (`Gauntlet F5&Secret! 2026`) written literally into a Typst source,
+compiled through the shipped `typst` binding, then put through exactly what `utils/serve.py:192-197`
+does (`decode(surrogateescape)` → `redact()` → `encode`):
+
+| artefact | bytes | changed by `redact()` | literal present in bytes | recovered by `pdftotext` |
+| --- | --- | --- | --- | --- |
+| compiled Typst PDF | 10,509 | **0** | no | **yes** |
+
+**The mechanism is not the one it looks like.** The content streams *are* Flate-compressed (8 of 9
+streams, `/FlateDecode`), but decompressing them does not recover the credential either: Typst
+subsets the font and writes text as **glyph indices**, so the decompressed content stream holds
+`[(\000\001\000\002\000\003)-7(...)]TJ`, not the characters. The string is reconstructable only by
+walking the font's ToUnicode CMap, which is what `pdftotext` does — and does successfully.
+
+Two consequences, both load-bearing:
+
+1. **Do not "fix" this by decompressing before redacting.** That is the obvious repair and it is a
+   fix-shaped no-op: the literal is not in the decompressed bytes. Masking a PDF means re-authoring
+   the document, not filtering its serialisation.
+2. **`--serve` serving a `.pdf` is serving unredacted content.** The 0-byte result is not evidence of
+   a clean file; it is evidence that the defence could not see it. Every earlier encoding in the Wave
+   O table was at least *present* in the bytes. This one is not, and the extraction path is a tool
+   every reader already has.

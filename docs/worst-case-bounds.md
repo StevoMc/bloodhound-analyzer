@@ -7,7 +7,9 @@ half of that question: not *can a hostile value change the meaning of an
 output*, but **how much work can a hostile value make this tool (or its server)
 do**.
 
-Every surface that walks attacker-controlled data is enumerated below:
+Every surface that walks attacker-controlled data **as of 2026-09-04** is
+enumerated below; the PDF/Typst path added after that date is not yet
+analysed here.
 
 | Surface | Sites | Verdict |
 | --- | --- | --- |

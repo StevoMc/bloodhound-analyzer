@@ -37,7 +37,11 @@ pdf = ["typst>=0.15,<0.16"]
 # Build backend
 # ---------------------------------------------------------------------------
 [build-system]
-requires = ["hatchling"]
+# Upper-bounded like every other input to the artefact (the base image by
+# digest, uv by version, every Action by SHA). Unpinned, `uv build` resolved
+# whatever hatchling was current at build time, and nothing else covered it:
+# the backend is not in uv.lock (`grep -c hatchling uv.lock` -> 0).
+requires = ["hatchling>=1.24,<2"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

@@ -1,7 +1,12 @@
 # Live progress
 
-**Status: Wave 0 merged. Wave 1 in flight — timestamp MERGED, neo4j and
-reporters in round 2 after a CHANGES REQUIRED each.**
+**Status: HISTORICAL.** This was the live progress log for waves 0 through the
+perf wave, 2026-08-28 → 2026-09-03; the line below is where it stopped being
+live. Later waves are recorded in [`memory/baseline.md`](memory/baseline.md) and
+in the handoff corpus, not here.
+
+*As it stood when this log was last written:* Wave 0 merged; Wave 1 in flight —
+timestamp MERGED, neo4j and reporters in round 2 after a CHANGES REQUIRED each.
 
 `chore/gauntlet-wave0-gate` — 38 commits, tree clean, every gate green, and the
 round-5 blind critic returned `VERDICT: PASS` (0 Critical, 0 High, 2 Medium,

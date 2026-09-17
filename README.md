@@ -16,8 +16,9 @@ client-facing **pdf** report from the optional `pdf` extra.
 - Python **3.12+**
 - A reachable Neo4j instance with BloodHound data (`bolt://...`)
 - [`uv`](https://docs.astral.sh/uv/) for environment & dependency management
-- **Only for `-r pdf`:** the optional `pdf` extra (`typst`). Everything else —
-  every other report format, `--version`, `--list-queries` — works without it.
+- **Only for the client PDF (`-r pdf`, and the PDF that `-r all`/`-oA`
+  include):** the optional `pdf` extra (`typst`). Everything else — every other
+  report format, `--version`, `--list-queries` — works without it.
   Install it with `uv sync --extra pdf` (the `dev` group installs it too, so a
   `uv sync` clone already has it)
 
@@ -64,8 +65,8 @@ pinned by `.python-version` and downloaded automatically by `uv` if missing.
 | Build wheel + sdist                     | `uv build`                                       |
 
 A [`Makefile`](Makefile) wraps the most common targets (`make install`,
-`make test`, `make lint`, `make fmt`, `make typecheck`, `make build`,
-`make clean`).
+`make test`, `make lint`, `make fmt`, `make typecheck`, `make check`,
+`make build`, `make clean`).
 
 ## Usage
 
@@ -1359,9 +1360,9 @@ What it does and does not do:
 - **Token in the URL**, fresh every run, compared in constant time. A wrong or
   absent token answers `404`, never `401` — the report files are `0600` on
   disk and an answer that says "wrong token" republishes their names.
-- **Names are refused.** Only `Host: 127.0.0.1:<port>` is served; a `Host`
-  naming a domain — or `localhost` — answers `421`. DNS rebinding needs a name,
-  so refusing names ends the class.
+- **Names are refused.** Only the loopback literals `127.0.0.1:<port>` and
+  `[::1]:<port>` are served; a `Host` naming a domain — or `localhost` —
+  answers `421`. DNS rebinding needs a name, so refusing names ends the class.
 - **`GET` and `HEAD` only.** Every other method answers `501`, `TRACE`
   included.
 - **A fixed route table of in-memory bytes.** Symlinks are refused, files added
@@ -1398,6 +1399,13 @@ queries/          The detections: 30 registered across 26 modules (adcs.py
 utils/            Shared helpers: neo4j client, formatting, findings, reporters,
                   baseline/overrides (untrusted operator files), config (.bhqc.toml),
                   tui/ (the offline --tui triage screen)
+  serve.py        The loopback, token-gated report server behind --serve
+  reporters/pdf/  The client PDF: payload, Typst engine, appendix budget
+  reporters/prose.py
+                  Every rendered sentence, in one table (--report-lang)
+  reporters/assets/
+                  The shipped templates: report.typ (client PDF), report.css,
+                  report.js, graph.js (HTML report)
 Dockerfile        Digest-pinned, non-root container image
 docs/plugins.md   How to write, load and distribute an out-of-tree query
 docs/worst-case-bounds.md
@@ -1416,6 +1424,10 @@ uv run pytest --cov                         # with coverage
 uv run ruff check . && uv run ruff format . # lint + format
 uv run mypy .                               # type-check
 ```
+
+`make check` is the full gate — `lint fmt-check typecheck typecheck-strict
+complexity cov` — and it is what CI runs. The individual commands above are
+convenient while you work; only `make check` is what "green" means.
 
 The repo is configured for **ruff** (lint + format, replacing black/isort/flake8),
 **pytest** with coverage, and **mypy**. All tool configuration lives in

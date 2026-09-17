@@ -90,7 +90,9 @@ names, descriptions and SPNs are **untrusted input**.
 - Conventional commit subjects: `fix(scope): …`, `test(scope): …`.
 - Never use `git push`, `--force`, `git reset --hard`, `git rebase`, or
   `--no-verify` without explicit human approval.
-- No GitHub CLI is installed; there is no PR automation. Integration is local.
+- The GitHub CLI **is** installed (`gh` 2.100.0), so PR automation is possible.
+  It is still covered by the rule two lines above: opening a PR pushes a branch,
+  and no push happens without explicit human approval.
 
 ## Quality gates
 
@@ -99,6 +101,18 @@ ratchet enforced by `--cov-fail-under`: it may only ever increase.
 
 Do not go green by deleting tests, marking them `xfail`, lowering the coverage
 floor, or adding blanket `# pragma: no cover` / `# type: ignore`. Fix the cause.
+
+CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml); it runs the same
+`make check`, so a gate that only passes locally is not passing.
+
+`poppler-utils` (`pdftotext`, `pdfinfo`) must be installed locally. CI installs
+it; without it 166 PDF assertions **skip instead of failing**, so `make check`
+still exits 0 on a tree they would have caught.
+
+[`.gauntlet/memory/baseline.md`](.gauntlet/memory/baseline.md) is the
+do-not-regress record and `.gauntlet/rounds/` is its evidence. Never weaken a
+defence recorded there; if one is genuinely superseded, append a dated line
+saying so rather than editing the captured figure.
 
 ## Style
 

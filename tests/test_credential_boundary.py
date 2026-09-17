@@ -203,8 +203,14 @@ def test_every_report_format_is_swept_for_the_credential(secret, tmp_path):
 
 
 def _modules_under_test() -> list[pathlib.Path]:
-    skip = {"tests", ".venv", "build", "dist", "__pycache__", ".git"}
-    return sorted(p for p in _ROOT.rglob("*.py") if not skip & set(p.parts))
+    # ``.claude`` holds agent worktrees: whole checkouts of this repo nested
+    # under it, whose copies of core/main/queries/utils are not other modules.
+    # Matched on the path RELATIVE to ``_ROOT``, never the absolute one, for the
+    # reason spelled out at the sibling walk below: this checkout may itself BE
+    # an agent worktree, and an absolute match then skips every file in it
+    # (measured from ``.claude/worktrees/wf_*``: 0 swept against 74).
+    skip = {"tests", ".venv", "build", "dist", "__pycache__", ".git", ".claude"}
+    return sorted(p for p in _ROOT.rglob("*.py") if not skip & set(p.relative_to(_ROOT).parts))
 
 
 def _is_logging_call(node: ast.Call) -> bool:
@@ -576,7 +582,18 @@ def test_a_type_name_that_is_not_a_string_is_not_interpolated_either():
 # asserting "a Filter is attached" certifies the shape and not the property.
 # ---------------------------------------------------------------------------
 
-_GETLOGGER = re.compile(r"^logger = logging\.getLogger\(__name__\)$", re.M)
+# One spelling is not totality. The owner sweep below claims to find EVERY
+# module that owns a logger, so it matches any binding — a different name, an
+# annotation, an indented one — not just the ``logger = ...`` at column 0 that
+# every module happens to use today. Widening is a measured no-op right now
+# (the same 8 modules, matching ``_BHQC_LOGGERS`` exactly) and a real guard the
+# first time someone writes ``log = logging.getLogger(__name__)``.
+#
+# Do NOT loosen this to a call-only ``getLogger\(__name__\)``: that also
+# matches the prose at ``api.py:50`` and ``utils/redaction.py:403``, which adds
+# two phantom owners and reddens the gate on documentation. Anchor on the
+# assignment.
+_GETLOGGER = re.compile(r"^\s*\w+\s*(?::\s*[\w.\[\]]+\s*)?=\s*logging\.getLogger\(__name__\)", re.M)
 
 
 @pytest.fixture
