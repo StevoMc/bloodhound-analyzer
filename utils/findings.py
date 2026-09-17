@@ -151,6 +151,61 @@ class Finding:
         return dict(items)
 
 
+# ---------------------------------------------------------------------------
+# Finding-type identity
+# ---------------------------------------------------------------------------
+
+#: Overrides for :func:`type_id_of`, keyed ``(Finding.query, Finding.title)``.
+#:
+#: **Deliberately empty, and it stays empty.** A type-level roll-up — one in
+#: which ``stale_accounts`` stops being one heading and becomes the several
+#: kinds of thing it actually reports — was measured and DROPPED: under
+#: query-name grouping the mis-heading error is 31 of 408 findings (7.6%), and
+#: 74% of that error is the one query. 12.5 engineer-days to move 7.6% is not a
+#: trade this tool makes, so the table below carries no entries and every
+#: artifact this repository writes is byte-identical to the one it wrote before
+#: :func:`type_id_of` existed.
+#:
+#: What the empty table buys is the reopen. The ruling can be revisited for the
+#: cost of the entries plus the headings they change, instead of re-keying every
+#: reporter that today reads ``f.query`` where it means "what kind of finding is
+#: this". Adding an entry here is therefore a deliberate reopening of a closed
+#: decision, not a tweak: it changes report headings, CSV file names and SARIF
+#: rule ids in the same breath.
+TYPE_BY_TITLE: dict[tuple[str, str], str] = {}
+
+
+def type_id_of(f: Finding) -> str:
+    """The identity of the *kind* of finding ``f`` is, for grouping and labelling.
+
+    The seam every reporter reads when it needs a finding's type: the key a
+    report groups under, the heading it prints, the stem of the per-type CSV,
+    the SARIF ``ruleId``. With :data:`TYPE_BY_TITLE` empty this is exactly
+    ``f.query``, which is what those call sites read directly before the seam
+    existed — that equality is what makes the change byte-identical.
+    ``tests/test_type_identity.py`` pins it two ways, because neither alone is
+    enough: a sweep of title shapes (blank, localized, separator-bearing), and
+    an assertion on the table itself, since a table with one entry still
+    answers ``f.query`` for every key a sweep did not happen to sample.
+
+    ``or f.query`` rather than a two-argument ``get``: an override mapping a
+    title to the empty string is a mistake in the table, and a report whose
+    section heading is "" is worse than one that falls back to the query name.
+
+    Three things this is NOT, because each is a query name used for something
+    other than a type identity and routing any of them here would be a defect:
+
+    * :attr:`Finding.fingerprint` — per-*instance* identity. A baseline is
+      joined on it, so a roll-up must never silently restate what a finding is.
+    * A join key into the query registry — ``QuerySummaryRow`` rows,
+      ``queries.remediation.REMEDIATIONS``, SARIF's registered-rule seeding.
+      Those are keyed on the name of the query that ran, which a type id is not.
+    * ``Finding.query`` as an emitted field (json/csv ``query`` column,
+      ``FindingSink.by_query``) — provenance: which detection produced this row.
+    """
+    return TYPE_BY_TITLE.get((f.query, f.title)) or f.query
+
+
 class FindingSink:
     """In-memory append-only collector for :class:`Finding` records.
 
