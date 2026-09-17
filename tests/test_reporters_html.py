@@ -12,11 +12,13 @@ import importlib.resources
 import json
 import re
 from collections.abc import Mapping
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+from main import _apply_analysis_blocks, _apply_gate_inputs, _GateInputs
 from queries.remediation import REMEDIATIONS
 from tests._reporter_helpers import (
     _NON_FINITE_EXTRA,
@@ -31,6 +33,7 @@ from tests._reporter_helpers import (
     _write_every_format,
 )
 from utils import findings
+from utils.baseline import Baseline
 from utils.chains import stitch
 from utils.findings import (
     BaselineEntry,
@@ -220,12 +223,178 @@ def test_html_is_self_contained(tmp_path: Path, sample_summary):
 
 _TAG_PAYLOAD = "<img src=x onerror=alert(1)>"
 
+#: The same sweep's second payload, for the quoted ATTRIBUTE sinks.
+#: ``_TAG_PAYLOAD`` carries no ``'`` and no ``"``, so it structurally cannot
+#: leave the attribute it lands in: inside ``title='…'`` a raw ``<`` is text,
+#: not a tag start, and a sink that escaped ``<``/``>``/``&`` but not the
+#: quotes (``html.escape(..., quote=False)``, the default) rendered it inert
+#: and passed. ``html_reporter`` writes 21 ``title='…'`` attributes, 18 of them
+#: data-fed (the other three are static button tooltips), and only ``severity``
+#: had ever been swept with a quote. This one closes BOTH quoting styles before
+#: it opens the handler, so it breaks out of ``'…'`` and ``"…"`` alike and
+#: shows up in the parse as an ``on*`` attribute on the host tag.
+_QUOTED_TAG_PAYLOAD = "x' onmouseover='alert(1)\" onfocus=\"alert(1)"
+
+#: Every slot the sweep drives a payload through, one slot per case. The first
+#: nine are ``Finding`` fields and reach the findings and query tables. The
+#: rest reach nothing at all from a ``Finding`` field alone: each one is the
+#: only input of a section that renders its own quoted cells.
+_SWEPT_SLOTS = (
+    "query",
+    "severity",
+    "title",
+    "source",
+    "target",
+    "domain",
+    "flags",
+    "detail",
+    "extra",
+    # ``extra``'s two identity keys. They are what the analysis views join on,
+    # so they are the objectid cells of "Fix first", of the chokepoint and
+    # launch-point tables and of the exposed-asset table — and the row's own
+    # ``data-source-id`` / ``data-target-id``. ``{"k": payload}`` reaches the
+    # Extra cell and none of those.
+    "source_objectid",
+    "target_objectid",
+    # The baseline file's own copy of a finding, which is what the delta's
+    # "Fixed since the baseline" and "superseded" tables render. Second-party
+    # data, and no field of THIS run's findings can put a byte in it.
+    "baseline_query",
+    "baseline_title",
+    "baseline_source",
+    "baseline_target",
+    # The query table's own severity, which is the registry's and not a
+    # finding's, and the run metadata's timestamp: the last two quoted sinks
+    # neither a finding nor the baseline can put a byte in.
+    "query_severity",
+    "started_at",
+)
+
+
+def _swept_report(field: str, payload: str) -> ReportSummary:
+    """A whole report with ``payload`` in exactly one slot and nothing else.
+
+    Assembled the way ``main`` assembles one (main.py:873) — ``from_counts``,
+    then ``_apply_gate_inputs``, then ``_apply_analysis_blocks`` — rather than
+    by calling ``ReportSummary(...)`` directly. That is not tidiness: a direct
+    construction carries no ``chains``, no ``principals``, no ``reach`` and no
+    ``delta``, so ``_principals_section``, the chokepoint and launch-point
+    tables, the exposed-asset table and the delta's fixed/superseded tables all
+    return ``""`` before a payload can reach them. Eleven of the eighteen
+    data-fed ``title='…'`` sinks sit behind that ``""``, and a sweep run against
+    a hand-built summary reports itself green over every one of them.
+
+    Going through the real pipeline also keeps the reach from going stale: an
+    analysis view added to ``_apply_analysis_blocks`` renders here, and is
+    swept, without this file being edited.
+
+    The two findings form the smallest graph that populates all of it:
+    ``S-1-A -> S-1-B`` as a hop row, ``S-1-B -> S-1-T0`` as a Tier-0-terminating
+    pair, so there are chains to enumerate, a principal to roll up, a node with
+    routes through it and a Tier-0 asset they end at. A ``Finding`` field is
+    written into BOTH rows — one FIELD at a time is what keeps another escaped
+    field from masking an unescaped one; one ROW at a time would leave the
+    second row's copy of the same sink unswept.
+    """
+
+    def slot(name: str, benign: str) -> str:
+        return payload if field == name else benign
+
+    def row(
+        query: str,
+        severity: str,
+        title: str,
+        source: str,
+        target: str,
+        detail: str,
+        extra: Mapping[str, object],
+    ) -> Finding:
+        return Finding(
+            query=slot("query", query),
+            severity=slot("severity", severity),
+            title=slot("title", title),
+            source=slot("source", source),
+            target=slot("target", target),
+            domain=slot("domain", "CORP.LOCAL"),
+            flags=(slot("flags", "ACTIVE"),),
+            detail=slot("detail", detail),
+            extra={"k": slot("extra", "v"), **extra},
+        )
+
+    findings = (
+        row(
+            "laps",
+            "info",
+            "LAPS ACL",
+            "READER@CORP",
+            "PC1@CORP",
+            "ReadLAPSPassword",
+            {
+                "relation": "ReadLAPSPassword",
+                "hop_index": 0,
+                "path_length": 1,
+                "hop_source_objectid": slot("source_objectid", "S-1-A"),
+                "hop_target_objectid": "S-1-B",
+            },
+        ),
+        row(
+            "acl_analysis",
+            "critical",
+            "ACL control",
+            "PC1@CORP",
+            "DA@CORP",
+            "GenericAll",
+            {
+                "relation": "GenericAll",
+                "source_objectid": "S-1-B",
+                "target_objectid": slot("target_objectid", "S-1-T0"),
+                "severity_basis": "privileged_target",
+            },
+        ),
+    )
+    # A baseline entry this run does not carry, so the delta reports it fixed.
+    # ``meta`` is not optional here: ``compute_delta`` withholds ``fixed``
+    # outright when it cannot read the run's scope, and a withheld list renders
+    # no table at all.
+    entry = BaselineEntry(
+        fingerprint="f" * 64,
+        severity="high",
+        query=slot("baseline_query", "kerberoast"),
+        title=slot("baseline_title", "SPN account"),
+        source=slot("baseline_source", "SVC@CORP"),
+        target=slot("baseline_target", "CORP.LOCAL"),
+    )
+    meta = RunMeta(
+        tool_version="1.0.0",
+        started_at=slot("started_at", "2026-01-01T00:00:00Z"),
+    )
+    # A query whose count outran its sink: with no finding to read a tier from,
+    # ``from_counts`` falls back to the severity the REGISTRY declared for that
+    # query — and an out-of-tree ``--plugins`` query declares its own. It is the
+    # only input that reaches the query table's ``data-sort='{_esc(r.severity)}'``,
+    # which a payload in ``Finding.severity`` cannot: ``from_counts`` demotes an
+    # unknown tier to ``info`` before the row is built.
+    rows = [(f.query, f.severity, 1) for f in findings]
+    rows.append(("unrecorded", slot("query_severity", "high"), 1))
+    return _apply_analysis_blocks(
+        _apply_gate_inputs(
+            ReportSummary.from_counts(rows, findings, meta=meta),
+            _GateInputs(
+                baseline=Baseline(path="baseline.json", entries={entry.fingerprint: entry})
+            ),
+        )
+    )
+
 
 @pytest.mark.parametrize(
-    "field",
-    ["query", "severity", "title", "source", "target", "domain", "flags", "detail", "extra"],
+    "payload",
+    [_TAG_PAYLOAD, _QUOTED_TAG_PAYLOAD],
+    ids=["tag", "attribute-breakout"],
 )
-def test_html_no_single_field_can_inject_a_tag_or_event_handler(tmp_path: Path, field: str):
+@pytest.mark.parametrize("field", _SWEPT_SLOTS)
+def test_html_no_single_field_can_inject_a_tag_or_event_handler(
+    tmp_path: Path, field: str, payload: str
+):
     """MEDIUM 1: one payload, one field at a time, so no other escaped field
     can mask an unescaped one.
 
@@ -233,22 +402,46 @@ def test_html_no_single_field_can_inject_a_tag_or_event_handler(tmp_path: Path, 
     at once and asserts only that no forbidden tag survives — its ``detail``
     payload yields ``tr``/``td`` and its ``extra`` payload yields no tag at all,
     so dropping ``_esc`` from either of those two sites left the suite green.
+
+    Two payloads, because the tag payload cannot fail on an attribute sink and
+    the attribute payload cannot fail on a text sink. Measured, not assumed, by
+    planting the defect the tag payload cannot see — ONE of the data-fed quoted
+    ``title='…'`` sinks left ANSI-stripped and ``<``/``>``/``&``-escaped but
+    with ``quote=False``:
+
+    * all 17 ``tag`` cases pass, and so does the whole rest of the suite —
+      6,129 of 6,130 tests were blind to it;
+    * ``[detail-attribute-breakout]`` fails on an ``onmouseover`` attribute the
+      parser really built.
+
+    Widen the plant to ``_esc`` itself and all 17 ``attribute-breakout`` cases
+    fail while all 17 ``tag`` cases still pass — so no slot in the list is dead
+    weight: every one of them reaches at least one quoted sink. Every sink in
+    tree is genuinely safe today (``_esc`` is ``html.escape(..., quote=True)``),
+    so this is a standing guard rather than a regression pin.
+
+    All 18 data-fed ``title='…'`` sinks are swept — ``html_reporter`` writes 21
+    and the other three are static button tooltips — and each one was proved
+    reachable by planting ``quote=False`` at that ONE sink and watching the slot
+    named below it go red. So are the other quoted attributes the same values
+    feed: ``data-sort``, ``data-sev``, ``data-search``,
+    ``data-source-id``/``data-target-id``, ``data-finding-key``,
+    ``data-query``/``id='q-…'``, the query filter's ``<option value='…'>`` and
+    ``<time datetime='…'>``.
+
+    What is NOT swept, measured the same way — planted, and all 34 cases stayed
+    green — and cannot be, because no input reaches it:
+
+    * every quoted attribute whose value is a literal of ``html_reporter``
+      itself: the ``class=`` attributes, the ``id=``/``aria-labelledby=``
+      section slugs, ``data-label=``;
+    * the ones whose value is a number this tool computed: ``data-sort`` on the
+      count and duration columns, ``data-finding-index``, ``style='--pct:…'``;
+    * ``data-sort='{_esc(join_stripped(marks))}'`` on the Baseline column.
+      ``finding_marks`` returns one of a closed set of slugs this repository
+      authors, plus an integer count, so no byte of it is attacker-shaped.
     """
-    kwargs: dict[str, object] = {"query": "q", "severity": "info", "title": "t"}
-    if field == "flags":
-        kwargs["flags"] = (_TAG_PAYLOAD,)
-    elif field == "extra":
-        kwargs["extra"] = {"k": _TAG_PAYLOAD}
-    else:
-        kwargs[field] = _TAG_PAYLOAD
-    finding = Finding(**kwargs)  # type: ignore[arg-type]  # field types checked above
-    summary = ReportSummary(
-        critical_total=0,
-        info_total=1,
-        queries=(QuerySummaryRow(finding.query, finding.severity, 1),),
-        findings=(finding,),
-    )
-    text = _html_for(summary, tmp_path)
+    text = _html_for(_swept_report(field, payload), tmp_path)
     for tag, attrs in _parse_html(text).tags:
         assert tag != "img", f"{field} produced a live <img>"
         for name, _value in attrs:
@@ -1163,3 +1356,330 @@ def test_print_resets_the_fixed_table_layout() -> None:
     assert "white-space: normal" in findings_td.group(1), (
         "print keeps the desktop nowrap, so a cell still clips instead of wrapping"
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Rule:
+    """One style rule and the at-rules it is nested inside.
+
+    ``at_context`` is the rule's real cascade context — the stack of ``@media``
+    / ``@supports`` preludes open around it — not the text that happens to
+    precede its selector. A substring window before the selector reads as
+    unconditioned the moment one sibling rule sits between the ``@media {`` and
+    the rule under test, which is how anybody would actually write that change.
+    """
+
+    at_context: tuple[str, ...]
+    selector: str
+    body: str
+
+
+def _css_rules(css: str) -> list[_Rule]:
+    """Every style rule in ``css``, in document order, each carrying the
+    at-rules open around it.
+
+    A brace walker, not a regex: the question every caller here asks is "under
+    what conditions does this rule apply", and that is a nesting property.
+    report.css has no CSS Nesting in it — declaration blocks contain no braces —
+    so the first ``}`` after a selector's ``{`` closes it.
+    """
+    css = re.sub(r"/\*.*?\*/", " ", css, flags=re.DOTALL)
+    rules: list[_Rule] = []
+    context: list[str] = []
+    prelude_start = 0
+    i = 0
+    while i < len(css):
+        if css[i] == "{":
+            prelude = css[prelude_start:i].strip()
+            if prelude.startswith("@"):
+                context.append(" ".join(prelude.split()))
+                i += 1
+            else:
+                end = css.index("}", i)
+                rules.append(_Rule(tuple(context), " ".join(prelude.split()), css[i + 1 : end]))
+                i = end + 1
+            prelude_start = i
+        elif css[i] == "}":
+            if context:
+                context.pop()
+            i += 1
+            prelude_start = i
+        else:
+            i += 1
+    return rules
+
+
+def _targets_class(selector: str, class_name: str) -> bool:
+    """True when any comma arm of ``selector`` styles the element carrying
+    ``class_name`` itself — so ``.panel .table-wrap`` and ``.table-wrap.body``
+    count and ``.table-wrap > table`` (which styles the table) does not.
+    """
+    wanted = re.compile(rf"(?<![\w.#-])\.{re.escape(class_name)}(?![\w-])")
+    return any(
+        wanted.search(re.split(r"[\s>+~]+", arm.strip())[-1])
+        for arm in selector.split(",")
+        if arm.strip()
+    )
+
+
+def _overflow_x_values(body: str) -> list[str]:
+    """Every value ``body`` gives the ``overflow-x`` axis, in source order.
+
+    The shorthand counts: ``overflow: hidden`` and ``overflow: hidden auto``
+    both set the x axis from the shorthand's FIRST value, and a pin that only
+    looked for the longhand would call either of them absent.
+    """
+    values: list[str] = []
+    for prop, raw in re.findall(r"(?<![\w-])(overflow(?:-x)?)\s*:\s*([^;}]+)", body):
+        parts = raw.replace("!important", "").split()
+        if parts:
+            values.append(parts[0].lower() if prop == "overflow" else " ".join(parts).lower())
+    return values
+
+
+def test_the_findings_table_keeps_a_scrollport_of_its_own_on_screen() -> None:
+    """``.table-wrap { overflow-x: auto }`` is the only thing that makes the
+    right-hand columns of a findings table reachable on screen, and it is the
+    declaration a sticky-header change is most tempted to delete.
+
+    ``table.findings`` is ``table-layout: fixed`` with an explicit
+    ``<colgroup>``, and fixed layout cannot shrink a column below its declared
+    ``<col>`` width, so the table has a flat intrinsic width — measured at
+    1237px, unchanged from 1440px down to 721px — while the wrapper offers
+    whatever the panel has. On a 200-finding report at 900px that is 843px:
+    394px of Target/Domain/Flags/Extra exist only behind this scroll. The
+    mobile card layout that rescues the same data by wrapping it does not
+    apply above 720px, and the print block's ``table-layout: auto`` reset
+    (pinned above) does not apply to screen.
+
+    Deleting it makes ``thead th``'s ``position: sticky`` work — that is the
+    trap. It also drops the 1237px table onto the page: at 1024px the rows
+    painted 223px past the panel's right border and the document itself gained
+    a horizontal scrollbar (scrollWidth 1257 vs clientWidth 1009), both
+    measured live. The comment on the rule records the rest.
+
+    This is half the property. The other half — that the emitted DOM still puts
+    a ``.table-wrap`` around the tables — is
+    :func:`test_every_findings_table_is_emitted_inside_its_scrollport`, because
+    a stylesheet rule for a class no element carries protects nothing. Renaming
+    the class in BOTH places keeps both pins green, which is correct: the
+    scrollport survives a rename, and only a rename.
+
+    Mutation target: delete the rule, narrow it to ``overflow-x: clip``, move it
+    into a media block, or override it later in the cascade.
+    """
+    css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
+    rules = _css_rules(css)
+    assert "body" in {r.selector for r in rules}, (
+        "the rule walker parsed report.css into something with no `body` rule "
+        "in it; the probe is broken, and nothing below was checked"
+    )
+
+    wrappers = [r for r in rules if _targets_class(r.selector, "table-wrap")]
+    # Print is allowed its own answer: the print block resets the table to auto
+    # layout (pinned above), so there is nothing left to scroll to on paper.
+    declared = [
+        (r, value)
+        for r in wrappers
+        if not any("print" in at for at in r.at_context)
+        for value in _overflow_x_values(r.body)
+    ]
+    assert declared, (
+        "the findings table's horizontal scrollport is gone: no screen rule "
+        f"gives .table-wrap an overflow-x at all (rules seen: "
+        f"{[(r.at_context, r.selector) for r in wrappers]})"
+    )
+
+    # Last-wins, over the rules that apply at EVERY screen width. `re.search`
+    # over the first textual match asserts on a declaration a later one may
+    # already have overridden — in a second rule or in the same body — and CSS
+    # never reads it that way. Specificity and `!important` are not modelled:
+    # both can only make this stricter than the cascade, never laxer, so the
+    # failure it can invent is a red, not a green.
+    unconditional = [(r, v) for r, v in declared if not r.at_context]
+    assert unconditional, (
+        "the findings table's horizontal scrollport now applies only "
+        "conditionally, so it is no guarantee at the widths that need it most: "
+        f"{[(r.at_context, r.selector, v) for r, v in declared]}"
+    )
+    effective_rule, effective = unconditional[-1]
+    assert effective == "auto", (
+        "the findings table's horizontal scrollport is gone: the last "
+        f"unconditional overflow-x that reaches .table-wrap is {effective!r}, "
+        f"from {effective_rule.selector!r}"
+    )
+
+    # …and nothing inside a media block takes it back at some viewport.
+    overridden = [
+        (r.at_context, r.selector, v) for r, v in declared if r.at_context and v != "auto"
+    ]
+    assert not overridden, (
+        f"a media block drops .table-wrap's scrollport at some width: {overridden}"
+    )
+
+
+# Caption -> the ``html_reporter`` function that emits it. Six captions for the
+# six sites that write ``class='table-wrap'``; the fixture below is built to
+# reach every one of them, and the pin says by NAME which one stopped rendering
+# rather than counting tables and calling a missing section a passing run.
+_SCROLLPORT_TABLES = {
+    "Fixed since the baseline": "_entry_section",
+    "Principals ranked by findings and chains": "_principals_section",
+    "Chokepoints": "_reach_table",
+    "Tier-0 assets ranked by inbound attack paths": "_exposed_section",
+    "Per-query finding counts by severity": "_summary_section",
+    "Findings for acl_analysis": "_findings_section",
+}
+
+
+class _TableScrollports(HTMLParser):
+    """Every ``<table>`` the document emits, by its ``<caption>``, with whether
+    a ``.table-wrap`` element actually encloses it.
+
+    Ancestry, not adjacency: a substring search for ``table-wrap`` anywhere in
+    the page is satisfied by one surviving wrapper somewhere else (the inlined
+    stylesheet alone would satisfy it), and the property is per table.
+    """
+
+    # HTML void elements never get an end tag, so pushing them would drift the
+    # ancestor stack for everything that follows.
+    _VOID = frozenset(
+        "area base br col embed hr img input link meta param source track wbr".split()
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._stack: list[tuple[str, frozenset[str]]] = []
+        self._caption_for: int | None = None
+        self.tables: list[tuple[str, bool]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        classes = frozenset((dict(attrs).get("class") or "").split())
+        if tag == "table":
+            self.tables.append(("", any("table-wrap" in seen for _t, seen in self._stack)))
+        elif tag == "caption" and self.tables:
+            self._caption_for = len(self.tables) - 1
+        if tag not in self._VOID:
+            self._stack.append((tag, classes))
+
+    def handle_data(self, data: str) -> None:
+        if self._caption_for is not None:
+            caption, wrapped = self.tables[self._caption_for]
+            self.tables[self._caption_for] = (caption + data, wrapped)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "caption":
+            self._caption_for = None
+        for i in range(len(self._stack) - 1, -1, -1):
+            if self._stack[i][0] == tag:
+                del self._stack[i:]
+                return
+
+
+def _every_section_report() -> ReportSummary:
+    """A report that reaches all six ``table-wrap`` emission sites.
+
+    Built through ``from_counts`` — the constructor ``main`` uses — and never
+    ``ReportSummary(...)`` by hand: the hand-built form fabricates the totals
+    and the ordering, and a section whose gate it gets wrong silently does not
+    render, which here would read as a table that needs no wrapper.
+    ``dataclasses.replace`` only attaches the analysis blocks ``from_counts``
+    does not take, exactly as ``main`` attaches them.
+    """
+    hop = Finding(
+        query="laps",
+        severity="info",
+        title="LAPS ACL",
+        source="READER@CORP",
+        target="ADMIN@CORP",
+        detail="GenericAll",
+        extra={
+            "relation": "GenericAll",
+            "hop_index": 0,
+            "path_length": 1,
+            "hop_source_objectid": "S-1-A",
+            "hop_target_objectid": "S-1-B",
+        },
+    )
+    tier0 = Finding(
+        query="acl_analysis",
+        severity="critical",
+        title="ACL control",
+        source="ADMIN@CORP",
+        target="DA@CORP",
+        detail="GenericAll",
+        extra={
+            "relation": "GenericAll",
+            "source_objectid": "S-1-B",
+            "target_objectid": "S-1-T0",
+            "severity_basis": "privileged_target",
+        },
+    )
+    rows = (hop, tier0)
+    chains = stitch(rows)
+    report = ReportSummary.from_counts([("laps", "info", 1), ("acl_analysis", "critical", 1)], rows)
+    return dataclasses.replace(
+        report,
+        chains=chains,
+        principals=roll_up(rows, chains),
+        reach=measure(rows),
+        delta=Delta(
+            fixed=(
+                BaselineEntry(
+                    fingerprint="f1",
+                    severity="high",
+                    query="acl_analysis",
+                    title="removed since the baseline",
+                    source="OLD@CORP",
+                    target="DA@CORP",
+                ),
+            ),
+            baseline_path="baseline.json",
+            baseline_total=1,
+        ),
+    )
+
+
+def test_every_findings_table_is_emitted_inside_its_scrollport(tmp_path: Path) -> None:
+    """The DOM half of the scrollport, and the half the stylesheet pin above
+    cannot see.
+
+    ``.table-wrap { overflow-x: auto }`` reaches a findings table only through
+    the ``class='table-wrap'`` the reporter writes around it, at six separate
+    string literals in ``html_reporter.py``. Renaming the class at all six —
+    ``table-wrap`` to ``tablewrap`` — deletes the scrollport from every table in
+    every report, and the CSS-text pin above stays green through all of it,
+    because the rule it reads is still there and is now simply dead.
+
+    So this renders a report and asks each table whether a ``.table-wrap``
+    ancestor still encloses it. The fixture reaches every one of the six sites
+    and the assertions name the section that failed, so a fixture that stops
+    exercising a site reports that — it does not quietly shrink to the tables it
+    can still see.
+
+    Mutation target: rename the class at any one of the six emission sites, or
+    drop the wrapper ``<div>`` from one of them.
+    """
+    text = _html_for(_every_section_report(), tmp_path)
+    probe = _TableScrollports()
+    probe.feed(text)
+    probe.close()
+    tables = {caption.strip(): wrapped for caption, wrapped in probe.tables}
+
+    missing = sorted(set(_SCROLLPORT_TABLES) - set(tables))
+    assert not missing, (
+        "the fixture no longer renders "
+        f"{[(c, _SCROLLPORT_TABLES[c]) for c in missing]}, so those emission "
+        f"sites went unchecked; captions seen: {sorted(tables)}"
+    )
+
+    unwrapped = sorted(c for c in _SCROLLPORT_TABLES if not tables[c])
+    assert not unwrapped, (
+        "these tables are emitted with no .table-wrap around them, so their "
+        "right-hand columns are unreachable on screen: "
+        f"{[(c, _SCROLLPORT_TABLES[c]) for c in unwrapped]}"
+    )
+
+    # Every other table the document grows gets the same guarantee for free.
+    others = sorted(c for c, wrapped in tables.items() if not wrapped)
+    assert not others, f"tables emitted outside a .table-wrap: {others}"

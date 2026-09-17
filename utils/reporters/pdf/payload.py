@@ -71,9 +71,11 @@ through :func:`_cap_field` exactly like every other rendered string.
 
 from __future__ import annotations
 
+import re
 import unicodedata
+from bisect import bisect_right
 from collections.abc import Mapping
-from itertools import groupby
+from itertools import accumulate, groupby
 from typing import Any
 
 from utils.findings import (
@@ -85,8 +87,10 @@ from utils.findings import (
     ReportSummary,
     scope_prose,
     severity_tier,
+    type_id_of,
 )
 from utils.reporters.base import dumps_strict, strip_ansi
+from utils.reporters.prose import canonical
 
 #: Caps validated against the real 408-finding archive
 #: (``handoff/histogram-2026-09-14-report.json``): 30 ``(query, severity)``
@@ -146,6 +150,34 @@ _FIELD_CHAR_CAP = 300
 #: thing that was unbounded, and `_FIELD_CHAR_CAP`'s 300 was a legal cap that
 #: this page could never take.
 _DOMAIN_CHAR_CAP = 32
+
+#: Character budget for the four values Appendix A draws as records
+#: (``source``, ``target``, ``domain``, ``detail``). Derived from the page, the
+#: way :data:`_DOMAIN_CHAR_CAP` was, and not chosen.
+#:
+#: The appendix value column is **448.551 pt** — the A4 text block of 470.551
+#: (595.276 less two 2.2 cm margins) less ``report.typ``'s ``TAG_W`` of 18 and
+#: ``TAG_GAP`` of 4. DejaVu Sans Mono at that file's ``ID_SIZE`` of 7.5 pt
+#: advances **4.515381 pt for every character** (1233/2048 em, measured, not
+#: read off the font). 99 is the arithmetic ceiling; **96 keeps three
+#: characters in hand**, and a value cut here still names what it cut.
+#:
+#: US Letter is wider (612 pt), so A4 is the binding paper; a third paper name
+#: in ``report.typ``'s whitelist fails
+#: ``test_no_appendix_value_can_be_drawn_outside_its_column``.
+#:
+#: **CONDITION: this holds only while every rendered character is one advance.**
+#: The alphabet it was measured over is ASCII printable, Latin-1 Supplement,
+#: Latin Extended-A and Cyrillic — 415 code points, one advance. An East-Asian
+#: W/F code point advances 7.5 pt, 1.66x, and 96 of them would draw 720 pt into
+#: a 448.551 pt column; that class of glyph can reach an appendix value today
+#: (``_cap_field`` scrubs controls, it does not restrict script), and bounding
+#: it needs a rendered-WIDTH budget rather than a character count. That
+#: alphabet is DECLARED, as ``_APPENDIX_ALPHABET`` in
+#: ``test_the_mono_advance_is_the_one_the_bound_assumes``, and widening what may
+#: reach these fields means widening it there — where the test then fails by
+#: name rather than the cap quietly becoming a different claim.
+_APPENDIX_CELL_CAP = 96
 
 #: Where the untruncated value of every field, and every withheld finding,
 #: can be found. Named consistently with ``utils.reporters.csv_reporter``,
@@ -209,69 +241,7 @@ _NON_RESULT_STATES = frozenset({SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED, SCOPE_UNKNOW
 #: Plain noun phrases, no attack-tooling names: the reader is an IT manager,
 #: not an operator. Adding to it is always safe; REMOVING an entry is a claim
 #: that the tool now covers it, and needs the detection to exist first.
-OUT_OF_CATALOGUE: tuple[str, ...] = (
-    "Password quality: whether any account's password is guessable, shared "
-    "with another account, or already in a public breach list.",
-    "Credentials left behind in logon scripts, file shares, policy "
-    "preference files or the directory's own replicated share.",
-    "Whether the weaknesses listed in this report can be reached from where "
-    "an attacker would actually stand: network segmentation, host firewalls "
-    "and remote-access paths.",
-    "Which security updates are installed on the domain controllers and the "
-    "member servers the directory depends on. This assessment reads the "
-    "operating system a computer reports, never its update state.",
-    "Kerberos policy as the domain sets it: ticket lifetimes and the "
-    "encryption types the domain permits.",
-    "The domain's own password policy: minimum length, complexity, history "
-    "and account lockout. This assessment reads per-account settings such as "
-    "password-never-expires, never the policy those accounts sit under.",
-    "How the certificate infrastructure is put together: which authority "
-    "issued and signed which, which of them sit in the forest's trust stores, "
-    "and where each template is published. This assessment reports the "
-    "certificate weaknesses it recognises \u2014 an escalation pattern, "
-    "control over an authority or a template, a right to enrol on one, an "
-    "authority able to mint a certificate for any principal \u2014 but never "
-    "maps the structure those findings sit in.",
-    "Trust relationships between domains and forests, including identifier "
-    "filtering and selective authentication.",
-    "DNS zone permissions, dynamic-update settings and stale records. This "
-    "assessment reads who administers DNS, never what the zones themselves "
-    "allow.",
-    "What each Group Policy object actually configures on the machines it "
-    "applies to. This assessment reads who can change policy, not what the "
-    "policy does.",
-    "A full inventory of who holds local administrator rights on each server "
-    "and workstation. Those rights are read only where they form part of a "
-    "path this report already describes.",
-    "Security event logging: whether it is switched on, how long it is kept, "
-    "and whether anyone reads it.",
-    "Backup and recovery of the directory, including whether a recent "
-    "restorable copy exists and has ever been tested.",
-    "Whether replication between the domain controllers is actually working. "
-    "This assessment reads who holds replication rights, never whether the "
-    "replication itself is up to date.",
-    "Physical and virtual-host access to the domain controllers.",
-    "Administrative practice: whether separate administrative workstations "
-    "exist, and whether any rule stops privileged accounts signing in "
-    "elsewhere. This assessment reports privileged sessions it observed on "
-    "ordinary computers; it cannot tell you what the rules were meant to be.",
-    "Multi-factor authentication on privileged accounts and on remote access.",
-    "Cloud identity and directory synchronisation, and anything that lives "
-    "outside the on-premises directory.",
-    "What service and application accounts actually do at run time, and which "
-    "services run under them.",
-    "Endpoint protection, application allow-listing and script-execution "
-    "policy on the machines in the directory.",
-    "Mail, web and remote-access gateways, and every route into the estate "
-    "that does not begin in the directory.",
-    "Whether any weakness in this report has already been used against this organisation.",
-    "How accounts are created, reviewed and removed when people join, move "
-    "and leave. Dormant privileged accounts, service accounts and computers "
-    "are reported; ordinary dormant user accounts are not, and neither is the "
-    "process that should have closed any of them.",
-    "Anything the collector did not gather: objects, attributes and "
-    "relationships absent from the collected data set are absent here too.",
-)
+OUT_OF_CATALOGUE: tuple[str, ...] = canonical().lines("pdf.out_of_catalogue")
 
 #: Per-registered-check outcomes, in the vocabulary Appendix B prints and the
 #: coverage panel counts. ``not_run`` is the one that matters: a registered
@@ -281,6 +251,39 @@ _CHECK_FOUND = "found"
 _CHECK_CLEAN = "clean"
 _CHECK_FAILED = "failed"
 _CHECK_NOT_RUN = "not_run"
+
+
+#: The substitution marker ``utils.formatting._mark_invisible`` mints for a
+#: zero-width format character or a lone surrogate — ``<U+202E>``, MARKED and
+#: never deleted. ``04X`` is a minimum width, so an astral code point spells six
+#: hex digits.
+_MARKER_RE = re.compile(r"<U\+[0-9A-F]{4,6}>")
+
+
+def _tokens(s: str) -> list[str]:
+    """``s`` split into the units a cut may fall between: one character, except
+    that a whole substitution marker is ONE token.
+
+    A cap that cuts at an arbitrary character offset produces ``<U+20`` in a
+    client document — a mangled token naming no code point. Measured on the
+    layout this replaced: **7 of 8 prefix offsets cut mid-marker.** Closing it
+    HERE, at the mint site, is what keeps every consumer from having to
+    re-parse a character stream it was handed.
+
+    No longer a no-op. It was written against the day the
+    invisible-character scrubber would reach this payload, and that day is
+    this one: :func:`render_safe` runs inside :func:`_cap_field`, ahead of the
+    cut, so ``_cap_field('X' * 295 + '\u202e' * 3)`` is a string in which a cut
+    at an arbitrary offset lands inside ``<U+202E>``. Measured before this was
+    merged in, that call ended ``...XXX<U+20`` in a client cell.
+    """
+    out: list[str] = []
+    i = 0
+    for m in _MARKER_RE.finditer(s):
+        out += list(s[i : m.start()])
+        out.append(m.group())
+        i = m.end()
+    return out + list(s[i:])
 
 
 #: The Unicode general categories whose code points may not reach the page as
@@ -380,42 +383,87 @@ def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     Scrub BEFORE the cap, never after: capping first can cut an escape
     sequence in half, and scrubbing afterwards would change a length the
     ``[+N more chars]`` label has already stated.
+
+    **The cut falls between tokens, never inside one** (:func:`_tokens`), while
+    the budget stays a count of RENDERED characters — which is what
+    :data:`_APPENDIX_CELL_CAP`'s geometry is stated in, and what ``more chars``
+    has always meant. So a marker is never split, and it also never spends ONE
+    character of budget for the eight it actually draws. Those two rules agree
+    exactly on every string this module can see today, where a token is a
+    character; they part company the day a marker can appear, and this is the
+    arm that keeps the geometry bound true on that day rather than the one that
+    keeps the arithmetic tidy.
     """
     scrubbed = render_safe(strip_ansi(value))
     if len(scrubbed) <= cap:
         return scrubbed
-    cut = len(scrubbed) - cap
-    return f"{scrubbed[:cap]}\n[+{cut:,} more chars]"
+    # Every offset a cut may legally fall on: 0, then the end of each token.
+    # ``bisect_right`` picks the largest one that is still within ``cap``, which
+    # is the character count the geometry is stated in. Written this way rather
+    # than as a loop with a ``break`` because the loop's other exit is
+    # unreachable here (the string is longer than the cap, so some token must
+    # overrun it) and an unreachable branch is a branch nobody can test.
+    #
+    # Tokenised over a PREFIX, not the whole value, and the prefix bound is the
+    # reason this is O(cap) rather than O(len(value)) on a field the module
+    # docstring designs for at 2,000,000 characters: ``_tokens`` mints one
+    # ``str`` per character and ``accumulate`` an int per token, so the whole
+    # value would build two lists the length of a field that is then cut to 96.
+    # ``cap + 10`` is not a margin, it is the arithmetic: the cut offset is
+    # always <= cap, and :data:`_MARKER_RE`'s longest match is the ten
+    # characters of ``<U+10FFFF>``, so a marker that begins before ``cap`` ends
+    # by ``cap + 9`` and lies wholly inside the slice. A marker beginning at or
+    # after ``cap`` may be truncated into single characters by the slice, and
+    # that is harmless: every stop it could contribute is already > ``cap`` and
+    # discarded. ``len(scrubbed)`` below still measures the WHOLE value, so the
+    # ``more chars`` count is the real remainder.
+    stops = [0, *accumulate(len(token) for token in _tokens(scrubbed[: cap + 10]))]
+    kept = stops[bisect_right(stops, cap) - 1]
+    return f"{scrubbed[:kept]}\n[+{len(scrubbed) - kept:,} more chars]"
 
 
 def _finding_view(f: Finding) -> dict[str, str]:
     """The client-safe view of one finding.
 
-    A whitelist, not a blacklist: only these SEVEN fields are ever copied
-    out of a :class:`Finding` (``severity``, ``query``, ``title``, ``source``,
-    ``target``, ``domain``, ``detail``), and every one of them goes through
+    A whitelist, not a blacklist: only these SIX fields are ever copied out
+    of a :class:`Finding` (``severity``, ``title``, ``source``, ``target``,
+    ``domain``, ``detail``), and every one of them goes through
     :func:`_cap_field`. ``extra`` — the one field capable of carrying an
-    exploit command — is deliberately absent. The dict below has an eighth
-    key, ``tier``, and it is not a copied field: see the next paragraph. This
-    docstring is the stated basis of the no-exploit-commands guarantee, so it
-    counts what it actually copies.
+    exploit command — is deliberately absent. The dict below carries two
+    further keys, ``tier`` and ``query``, and NEITHER of them is a copied
+    field: see the next paragraph. This docstring is the stated basis of the
+    no-exploit-commands guarantee, so it counts what it actually copies.
 
-    ``tier`` is DERIVED (``severity_tier(f.severity)``), not a second copy of
-    ``severity``: the two differ for a garbled severity, and ``blocks`` is
-    keyed on the tier. Without it the template would have to match an
-    appendix table's rows against its block on ``severity``, and one
-    unrecognised value would empty the table while the block still claimed
-    the rows were printed.
+    Both derived keys exist for one reason, and it is the same reason.
+    ``report.typ``'s ``block_rows`` picks an appendix table's rows out of
+    this array by matching them against their block on ``(query, tier)``, and
+    a block's own key is ``(severity_tier(f.severity), type_id_of(f))``. So
+    ``tier`` is ``severity_tier(f.severity)`` rather than a second copy of
+    ``severity`` — the two differ for a garbled severity — and ``query`` is
+    the finding's TYPE (:func:`type_id_of`) rather than a copy of
+    ``Finding.query``, which is the name of the query that RAN. Copy either
+    one instead of deriving it and the join finds nothing the day the two
+    disagree: the table prints no rows while its caption goes on saying "All
+    N instances are listed", which is the one failure this appendix must not
+    have. ``type_id_of`` narrows the client-safety guarantee rather than
+    widening it — it answers ``f.query`` or a literal from
+    :data:`~utils.findings.TYPE_BY_TITLE`, never an AD-derived value — and it
+    is capped like everything else.
     """
     return {
         "severity": _cap_field(f.severity),
         "tier": severity_tier(f.severity),
-        "query": _cap_field(f.query),
+        "query": _cap_field(type_id_of(f)),
         "title": _cap_field(f.title),
-        "source": _cap_field(f.source),
-        "target": _cap_field(f.target),
-        "domain": _cap_field(f.domain),
-        "detail": _cap_field(f.detail),
+        # The four fields Appendix A draws as records, and the only four held
+        # to the geometry cap: one of them is one rendered LINE, so each has to
+        # fit the value column on its own. ``severity``, ``query`` and ``title``
+        # keep :data:`_FIELD_CHAR_CAP` — they are drawn as running prose in the
+        # table caption, which wraps.
+        "source": _cap_field(f.source, _APPENDIX_CELL_CAP),
+        "target": _cap_field(f.target, _APPENDIX_CELL_CAP),
+        "domain": _cap_field(f.domain, _APPENDIX_CELL_CAP),
+        "detail": _cap_field(f.detail, _APPENDIX_CELL_CAP),
     }
 
 
@@ -955,9 +1003,14 @@ def build_payload(
     all_blocks: list[dict[str, Any]] = []
     withheld_blocks: list[dict[str, Any]] = []
 
-    ordered = sorted(summary.findings, key=lambda f: (_RANK[severity_tier(f.severity)], f.query))
+    # Sorted and grouped on the same key — the finding's TYPE, not the query
+    # that ran — because ``groupby`` only collapses ADJACENT equal keys: a
+    # block would silently split in two the day the two keys disagree.
+    ordered = sorted(
+        summary.findings, key=lambda f: (_RANK[severity_tier(f.severity)], type_id_of(f))
+    )
     for (tier, query), members in groupby(
-        ordered, key=lambda f: (severity_tier(f.severity), f.query)
+        ordered, key=lambda f: (severity_tier(f.severity), type_id_of(f))
     ):
         block = list(members)
         cap = caps.get(tier, 0)
