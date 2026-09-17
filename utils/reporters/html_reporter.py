@@ -45,6 +45,7 @@ from utils.findings import (
     delta_warning_prose,
     finding_marks,
     scope_prose,
+    type_id_of,
 )
 from utils.graph import GraphProjection, graph_prose, project
 from utils.principals import PRINCIPAL_PREVIEW, source_objectid
@@ -201,16 +202,58 @@ def _search_blob(f: Finding) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _filter_options(report: ReportSummary) -> list[str]:
+    """Values for the toolbar's query ``<select>``, in ``report.queries`` order.
+
+    ``report.js`` matches the chosen value against each panel's
+    ``data-query``, and ``_findings_section`` writes that attribute from
+    :func:`type_id_of`. So the options have to come off the same seam, or the
+    filter breaks the day an override exists — silently, in the worst way a
+    filter can break: the analyst picks an option, no panel's ``data-query``
+    equals it, every panel hides, and the report reports "0 of N findings" as
+    though that were the answer. No error, no console warning, nothing that
+    says the control is lying.
+
+    So a query contributes the type ids of the findings it recorded, not its
+    own name, walked in ``report.queries`` order so the dropdown still reads
+    in the order the summary table and the findings nav do. A query that
+    recorded *nothing* contributes its own name instead: ``report.queries``
+    carries it at all only because ``core.py`` passes ``include_empty=True``,
+    and picking it is how a reader asks "what did this query find?" and is
+    told, truthfully, nothing. That is the one option here entitled to match
+    no panel, and it is the reason this is not simply ``_sectioned_types``.
+
+    While :data:`~utils.findings.TYPE_BY_TITLE` is empty every type id is its
+    own query's name, so each row contributes exactly ``[row.query]`` and the
+    list is ``[r.query for r in report.queries]`` — what this built before the
+    seam, to the byte. The de-duplication is a no-op for the same reason and
+    is not decoration: an override that rolls two queries into one type gives
+    them one shared panel, and one panel wants one option.
+    """
+    by_query: dict[str, list[str]] = {}
+    for f in report.findings:
+        type_ids = by_query.setdefault(f.query, [])
+        type_id = type_id_of(f)
+        if type_id not in type_ids:
+            type_ids.append(type_id)
+    values: list[str] = []
+    for row in report.queries:
+        for value in by_query.get(row.query, [row.query]):
+            if value not in values:
+                values.append(value)
+    return values
+
+
 def _toolbar(report: ReportSummary) -> str:
-    queries = [r.query for r in report.queries]
-    options = "".join(f"<option value='{_esc(q)}'>{_esc(q)}</option>" for q in queries)
+    values = _filter_options(report)
+    options = "".join(f"<option value='{_esc(v)}'>{_esc(v)}</option>" for v in values)
     select = (
         (
             "<select id='query-filter' class='btn' aria-label='Filter by query'>"
             "<option value='all'>All queries</option>"
             f"{options}</select>"
         )
-        if queries
+        if values
         else ""
     )
     return (
@@ -937,19 +980,34 @@ def _meta_section(report: ReportSummary) -> str:
     )
 
 
-def _sectioned_queries(report: ReportSummary) -> frozenset[str]:
-    """Query names with a rendered ``_findings_section`` panel — i.e. an
-    ``id='q-{query}'`` anchor that actually exists in the document.
+def _sectioned_types(report: ReportSummary) -> frozenset[str]:
+    """Type ids with a rendered ``_findings_section`` panel — i.e. an
+    ``id='q-{type}'`` anchor that actually exists in the document.
 
     ``report.queries`` is built with ``include_empty=True`` (``core.py``) so
     an attempted query that found nothing still gets a
     :class:`QuerySummaryRow` — deliberately, so the report can say "this
     query ran and found nothing" instead of staying silent about it. But
-    ``_findings_section`` only opens a panel, and its anchor, for a query
-    that has at least one finding. A ``href='#q-{query}'`` for a query
-    outside this set has nothing on the page to land on.
+    ``_findings_section`` only opens a panel, and its anchor, for a type that
+    has at least one finding. A ``href='#q-…'`` for anything outside this set
+    has nothing on the page to land on.
+
+    Keyed on :func:`type_id_of` because ``_findings_section`` groups its
+    panels on that same seam, and this set is not a second opinion about the
+    document — it IS the set of anchors the document contains. Read off
+    ``f.query`` instead and the two diverge the moment an override exists:
+    the summary cell and the nav item would link ``#q-<query>`` while the
+    panel carries ``id='q-<type>'``, silently, with no error anywhere.
+
+    The other direction is not this function's to hold: a type id that is not
+    the name of any ``report.queries`` row renders a panel that no nav item
+    links, because the nav lists the queries that RAN. While
+    ``TYPE_BY_TITLE`` is empty every type id is a query name, so the nav and
+    the panels are in bijection; populating it is what would owe the nav its
+    own entry, and that cost is part of the reopen priced in
+    :data:`utils.findings.TYPE_BY_TITLE`.
     """
-    return frozenset(f.query for f in report.findings)
+    return frozenset(type_id_of(f) for f in report.findings)
 
 
 def _summary_query_cell(r: QuerySummaryRow, sectioned: frozenset[str]) -> str:
@@ -966,7 +1024,7 @@ def _summary_section(report: ReportSummary) -> str:
             "<div class='empty body'>No findings recorded.</div></section>"
         )
     top = max((r.count for r in report.queries), default=1) or 1
-    sectioned = _sectioned_queries(report)
+    sectioned = _sectioned_types(report)
     rows: list[str] = []
     for r in report.queries:
         pct = round(100 * r.count / top)
@@ -1098,7 +1156,7 @@ def _findings_nav(report: ReportSummary) -> str:
     """
     if not report.queries:
         return ""
-    sectioned = _sectioned_queries(report)
+    sectioned = _sectioned_types(report)
     nav_items = "".join(_findings_nav_item(row, sectioned) for row in report.queries)
     return (
         "<nav aria-label='Findings' class='panel findings-nav'>"
@@ -1126,7 +1184,7 @@ def _findings_section(report: ReportSummary) -> str:
     # a visible row onto its entry in the #bha-data payload.
     grouped: dict[str, list[tuple[int, Finding]]] = {}
     for position, finding in enumerate(findings):
-        grouped.setdefault(finding.query, []).append((position, finding))
+        grouped.setdefault(type_id_of(finding), []).append((position, finding))
     for query, items in grouped.items():
         sev = items[0][1].severity
         rows: list[str] = []
