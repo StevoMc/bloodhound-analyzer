@@ -20,6 +20,7 @@ import json
 import shutil
 import subprocess
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -41,12 +42,24 @@ _PDFTOTEXT = shutil.which("pdftotext")
 #: always ended up, and what this module exists to stop it doing for nothing.
 _FLOOR = dict.fromkeys(DEFAULT_CAPS, 1)
 
+#: The first two rungs of the default cap ladder, spelled out rather than
+#: computed with the loop's own ``_shrink``: a fixture that halves with the
+#: code under test cannot show that the ladder's first step is free.
+_ONE_HALVING = {"critical": 5, "high": 5, "medium": 2, "low": 1, "info": 1}
+_TWO_HALVINGS = {"critical": 2, "high": 2, "medium": 1, "low": 1, "info": 1}
 
-def _blocks_summary(n_blocks: int, per_block: int, severity: str = "critical") -> ReportSummary:
-    """``n_blocks`` distinct ``(query, severity)`` blocks of ``per_block``
-    findings each, built through ``from_counts`` — the real constructor, which
-    is the only place the sorting, the per-tier totals and the zero-row drop
-    happen."""
+
+def _varied_summary(sizes: Sequence[int], severity: str = "critical") -> ReportSummary:
+    """One ``(query, severity)`` block per entry in ``sizes``, holding that
+    many instances — built through ``from_counts``, the real constructor,
+    which is the only place the sorting, the per-tier totals and the zero-row
+    drop happen.
+
+    Block sizes vary independently because the quantities this module pins do
+    not: ``caps_dropped`` clamps at ``min(instances, requested cap)``, and a
+    fixture whose every block sits on one side of that clamp cannot say which
+    side the code computes.
+    """
     findings = [
         Finding(
             query=f"q{i}",
@@ -56,13 +69,19 @@ def _blocks_summary(n_blocks: int, per_block: int, severity: str = "critical") -
             target=f"TGT{i}-{j}@CORP.LOCAL",
             detail="representative detail text, padded to a realistic length",
         )
-        for i in range(n_blocks)
-        for j in range(per_block)
+        for i, size in enumerate(sizes)
+        for j in range(size)
     ]
     counts = Counter(f.query for f in findings)
     return ReportSummary.from_counts(
         [(query, severity, n) for query, n in counts.items()], findings
     )
+
+
+def _blocks_summary(n_blocks: int, per_block: int, severity: str = "critical") -> ReportSummary:
+    """``n_blocks`` distinct ``(query, severity)`` blocks of ``per_block``
+    findings each."""
+    return _varied_summary([per_block] * n_blocks, severity)
 
 
 def _spy_on_build_payload(monkeypatch: pytest.MonkeyPatch) -> dict:
@@ -140,16 +159,21 @@ def test_the_loop_stops_halving_once_halving_stops_making_the_appendix_shorter(
     """Run H's shape, reproduced small: 40 blocks of 2 instances against a
     1-page budget.
 
-    Every block holds fewer instances than any cap the loop will reach, so the
-    page count is driven by per-block chrome, not by the sample — measured,
-    the appendix stays at 7 pages through ``10:10:5:3:3``, ``5:5:2:1:1`` and
-    ``2:2:1:1:1``. The old loop ran all the way to the floor regardless and
-    shipped 40 of the 80 findings, still 6x over its budget. It deleted half
-    the client's evidence to save one page it never got.
+    The page count here is driven by per-block chrome, not by the sample —
+    measured, the appendix runs 6, 7, 7 and 6 pages across ``10:10:5:3:3``,
+    ``5:5:2:1:1``, ``2:2:1:1:1`` and ``1:1:1:1:1``. Only the last of those
+    rungs removes an instance at all (a block of 2 is untouched by any cap
+    above 2), and it lands back on the 6 pages the run started with. The old
+    loop ran all the way to the floor regardless and shipped 40 of the 80
+    findings, still 6x over its budget. It deleted half the client's evidence
+    to save one page it never got.
 
     The assertions are the property, not the trajectory: nothing was shrunk,
-    every finding is still printed, the document says it is over budget, and
-    exactly one trial halving was paid for before the loop gave up.
+    every finding is still printed, and the document says it is over budget.
+    The call count is here as a bound, not as a shape — the loop walks the
+    free rungs (they cost no finding, so there is nothing for them to have
+    bought) and stops at the first rung that does cost something and buys no
+    page.
     """
     captured = _spy_on_build_payload(monkeypatch)
     summary = _blocks_summary(40, 2)
@@ -162,10 +186,10 @@ def test_the_loop_stops_halving_once_halving_stops_making_the_appendix_shorter(
     # The instrument, on the payload that actually shipped: the appendix is
     # over its budget and says so.
     assert _appendix_pages(captured["payload"]) > 1
-    # One trial, not a walk to the floor: the initial payload, the single
-    # half-sized trial that came back no shorter, and the rebuild that states
-    # the overshoot. The old loop built five.
-    assert captured["calls"] == 3
+    # The initial payload, the three trials the ladder holds, and the rebuild
+    # that states the overshoot: one compile per rung and no more, which is
+    # the O(log2(max cap)) bound this loop is allowed to cost.
+    assert captured["calls"] == 5
 
     # ...and the non-vacuity that makes this a reproduction of run H rather
     # than a description of it: the floor — where the old loop always ended —
@@ -174,6 +198,53 @@ def test_the_loop_stops_halving_once_halving_stops_making_the_appendix_shorter(
     floor_payload = _real_build_payload(summary, caps=_FLOOR, client="Acme")
     assert _printed(floor_payload) < 80
     assert _appendix_pages(floor_payload) > 1
+
+
+def test_a_halving_that_drops_nothing_may_not_end_the_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plateau-then-drop shape: the stop rule must ask what a halving
+    COST, not only what it bought.
+
+    A page-count-only stop rule fires on a halving that removed nothing —
+    and its justification ("every finding it drops buys nothing") is empty
+    there, because it dropped nothing. The default ladder makes that the
+    modal first step, not an edge case: ``10:10:5:3:3 -> 5:5:2:1:1`` cannot
+    remove an instance from any block holding 5 or fewer, so the page count
+    is necessarily identical and the loop gives up on its first, free rung.
+
+    40 blocks of 4 instances against an 8-page budget. The anchors are
+    measured here rather than asserted of the loop, so this test states the
+    shape it is about: the free rung prints the same 160 findings in the same
+    9 pages, 9 is over the budget, and the rung after it prints 80 findings in
+    7 pages — inside it. A loop that stops on the free rung therefore ships an
+    over-budget appendix it could have fitted, having dropped nothing to earn
+    the overshoot.
+    """
+    summary = _blocks_summary(40, 4)
+    full = _real_build_payload(summary, caps=DEFAULT_CAPS, client="Acme")
+    free = _real_build_payload(
+        summary, caps=_ONE_HALVING, client="Acme", requested_caps=DEFAULT_CAPS
+    )
+    costly = _real_build_payload(
+        summary, caps=_TWO_HALVINGS, client="Acme", requested_caps=DEFAULT_CAPS
+    )
+    assert _printed(free) == _printed(full) == 160, "anchor: the first halving drops nothing"
+    assert _appendix_pages(free) == _appendix_pages(full) > 8, (
+        "anchor: it buys no page either, and the appendix is over its budget"
+    )
+    assert _printed(costly) < 160 and _appendix_pages(costly) <= 8, (
+        "anchor: the NEXT rung is the one that costs findings, and it fits"
+    )
+
+    captured = _spy_on_build_payload(monkeypatch)
+    ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme", pdf_appendix_pages=8)
+    PdfReporter().write(summary, ctx)
+
+    assert captured["caps"] == _TWO_HALVINGS, "the free rung must be taken, not treated as a stop"
+    assert _stop(captured["payload"]) == BUDGET_MET
+    assert _appendix_pages(captured["payload"]) <= 8
+    assert _printed(captured["payload"]) == _printed(costly)
 
 
 def test_the_loop_still_shrinks_for_as_long_as_shrinking_helps(
@@ -209,24 +280,79 @@ def test_a_budget_the_floor_cannot_meet_still_reports_the_floor_state(
     assert _stop(captured["payload"]) == BUDGET_FLOOR
 
 
+def test_a_ladder_that_is_free_all_the_way_down_still_reports_the_floor_it_reached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other end of the free rung: every rung free, from the top to the
+    floor.
+
+    40 blocks of ONE instance each. No cap on the ladder reaches a block of
+    one, so every rung prints the same 40 findings — the sample never changes
+    and the page count never moves (measured: 5 pages at all four rungs). The
+    loop therefore descends the whole ladder without ever adopting a smaller
+    sample, because there is no smaller sample to adopt.
+
+    What that makes falsifiable is the SENTENCE. The floor state's wording is
+    "every bound above is already at its floor of one instance per check", and
+    the bounds the page prints are the ones the over-budget rebuild is handed.
+    Hand it the sample's caps rather than the rung the ladder reached and the
+    page claims a floor beside a printed bound of ``10:10:5:3:3``.
+    """
+    summary = _blocks_summary(40, 1)
+    rungs = [
+        _real_build_payload(summary, caps=c, client="Acme", requested_caps=DEFAULT_CAPS)
+        for c in (DEFAULT_CAPS, _ONE_HALVING, _TWO_HALVINGS, _FLOOR)
+    ]
+    assert {_printed(r) for r in rungs} == {40}, "anchor: no rung on this ladder drops anything"
+    assert {_appendix_pages(r) for r in rungs} == {5}, "anchor: and none of them moves a page"
+
+    captured = _spy_on_build_payload(monkeypatch)
+    PdfReporter().write(
+        summary, ReportContext(out_dir=tmp_path, pdf_client="Acme", pdf_appendix_pages=1)
+    )
+
+    assert _stop(captured["payload"]) == BUDGET_FLOOR
+    assert captured["caps"] == _FLOOR, "the page states the bound the ladder actually reached"
+    assert _printed(captured["payload"]) == 40, "and it cost the client nothing to get there"
+
+
 # ---------------------------------------------------------------------------
 # 2. The cut is stated on the page, in findings.
 # ---------------------------------------------------------------------------
 
 
 def test_the_payload_counts_the_findings_the_budget_cost(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``caps_dropped`` is per block, never a difference of two totals: a
-    block holding fewer instances than either cap contributes nothing to it.
+    """``caps_dropped`` is what the PAGE BUDGET cost, per block, and it is
+    three different numbers that a uniform fixture collapses into one.
 
-    20 blocks of 3 instances, cut from ``10:10:5:3:3`` to the floor: each
-    block loses 2 of its 3, so 40 — not ``20 * (10 - 1)``.
+    Ten blocks of 12 instances and ten of 3, cut from ``10:10:5:3:3`` to the
+    floor. Each of the three spellings of "what did the budget cost" gives a
+    different answer on it, which is the point:
+
+    * ``min(instances, requested) - printed`` — **the client-facing one, and
+      the only true one.** 110. A block of 12 was never going to print more
+      than the 10 the operator asked for; the two beyond that were withheld
+      by ``--pdf-appendix-n``, and charging them to ``--pdf-appendix-pages``
+      would bill the budget for a cut it did not make.
+    * ``instances - printed`` — 130. Every withheld instance, whoever
+      withheld it. This is what the ledger's ``withheld`` already says, and
+      saying it again under the budget's name is the misattribution above.
+    * ``requested - printed`` — 180. Charges the budget for blocks that never
+      had 10 instances to lose.
+
+    A fixture of uniform blocks smaller than the requested cap (the 20x3 this
+    replaced) makes the first two identical, so it pins neither.
     """
-    summary = _blocks_summary(20, 3)
+    summary = _varied_summary([12] * 10 + [3] * 10)
     data = json.loads(
         _real_build_payload(summary, caps=_FLOOR, client="Acme", requested_caps=DEFAULT_CAPS)
     )
-    assert data["caps_dropped"] == 40
+    assert data["caps_dropped"] == 110
     assert data["ledger"]["printed"] == 20
+    # The anchor that keeps the number above from being read as a coincidence:
+    # the two rejected spellings really are different numbers on this fixture.
+    assert data["ledger"]["withheld"] == 130
+    assert sum(DEFAULT_CAPS["critical"] - 1 for _ in range(20)) == 180
 
     # Nothing reduced, nothing dropped — stated as a zero, never as a missing
     # key: "no findings were dropped" and "the drop was not measured" are
@@ -282,7 +408,13 @@ def test_the_two_overshoots_read_differently_on_the_page(tmp_path: Path) -> None
         pytest.skip("pdftotext or typst not installed")
     over = "This appendix is still longer than the page budget it was given."
     floor = "Every bound above is already at its floor of one instance per check"
-    stalled = "A smaller sample was compiled and came out no shorter"
+    stalled = "A smaller sample was compiled: it dropped findings and still came out no shorter"
+    # The clause that used to close the stalled sentence. It is a
+    # counterfactual about a rung the loop never compiled, and on a halving
+    # that dropped nothing BOTH of its halves were false on the page. Pinned
+    # as an absence because that is what the defect was: a true-sounding
+    # sentence, selected by data that did not establish it.
+    guessed = "would have dropped findings without saving a page"
 
     stop = tmp_path / "stalled"
     stop.mkdir()
@@ -293,6 +425,7 @@ def test_the_two_overshoots_read_differently_on_the_page(tmp_path: Path) -> None
     assert over in opener
     assert stalled in opener
     assert floor not in opener
+    assert guessed not in opener
 
     bottom = tmp_path / "floor"
     bottom.mkdir()
@@ -304,6 +437,7 @@ def test_the_two_overshoots_read_differently_on_the_page(tmp_path: Path) -> None
     assert over in opener
     assert floor in opener
     assert stalled not in opener
+    assert guessed not in opener
 
 
 # ---------------------------------------------------------------------------

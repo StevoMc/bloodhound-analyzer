@@ -130,9 +130,13 @@ BUDGET_MET = "met"
 #: check and the appendix still over ``--pdf-appendix-pages``.
 BUDGET_FLOOR = "floor"
 
-#: The shrink loop stopped because shrinking stopped helping: the next, half-
-#: sized sample came out no shorter than the one in force, so the LARGER
-#: sample was kept and the budget was not met. Distinct from
+#: The shrink loop stopped because shrinking stopped helping: the next
+#: half-sized sample dropped findings AND came out no shorter than the one in
+#: force, so the LARGER sample was kept and the budget was not met. Both
+#: halves are load-bearing — a halving no block reaches drops nothing and
+#: cannot buy a page either, and reading "shrinking stopped helping" off one
+#: of those put a counterfactual the loop never compiled on a client page.
+#: Distinct from
 #: :data:`BUDGET_FLOOR` on the page as well as here — "there is no smaller
 #: sample" and "a smaller sample would not have been shorter" are different
 #: facts about the same overshoot, and the appendix states which one applies.
@@ -945,7 +949,8 @@ def build_payload(
     pages, 150% over budget, with the opener stating the reduction and nothing
     about the overshoot — a reader would reasonably infer the budget was met.
     :data:`BUDGET_NO_PROGRESS` is the state the loop repair added: a halving
-    that did not make the appendix shorter, so the larger sample was kept.
+    that removed instances and still did not make the appendix shorter, so the
+    larger sample was kept.
     Both are "over budget", and they carry a different sentence, because "no
     smaller sample exists" and "a smaller sample would not have helped" are
     different claims and only one of them is true on any given run. A state

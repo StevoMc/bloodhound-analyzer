@@ -19,12 +19,17 @@ Task 8 adds ``ReportContext.pdf_appendix_pages``: a second, independent
 guard on top of ``pdf_appendix_caps``. :func:`_fit_appendix_budget` shrinks
 the caps (never the set of finding types printed) until Task 2's engine
 (:func:`utils.reporters.pdf.engine.page_counts`) reports that APPENDIX A
-fits, the caps cannot shrink further, or a halving stops making the appendix
-shorter — the last of those is what keeps this loop from deleting a client's
-evidence sample for a budget it cannot reach. Appendix A, not the document: Task
-9 put a cover and an executive page in front of it, and ``--pdf-appendix-
-pages`` is a budget for the appendix — ``cli.py``'s own help says so — so
-measuring the document would spend the operator's budget on front matter.
+fits, the caps cannot shrink further, or a halving that actually dropped
+findings stops making the appendix shorter — the last of those is what keeps
+this loop from deleting a client's evidence sample for a budget it cannot
+reach, and "actually dropped findings" is not a qualifier: a halving no block
+reaches drops nothing, buys nothing by construction, and must be descended
+through rather than treated as the end of the ladder.
+
+Appendix A, not the document: Task 9 put a cover and an executive page in
+front of it, and ``--pdf-appendix-pages`` is a budget for the appendix —
+``cli.py``'s own help says so — so measuring the document would spend the
+operator's budget on front matter.
 """
 
 from __future__ import annotations
@@ -108,6 +113,22 @@ def _shrink(caps: Mapping[str, int]) -> dict[str, int]:
     return {tier: max(1, n // 2) for tier, n in caps.items()}
 
 
+def _printed_instances(payload: str) -> int:
+    """How many finding instances ``payload`` prints, summed over its blocks.
+
+    Read off the payload the caller has already built and is already about to
+    compile — ``build_payload``'s property 2 states every block's own
+    ``printed`` count — so the grouping is never re-derived here, exactly as
+    :func:`appendix_pages_ceiling` reads it.
+
+    This is what separates a halving that COST something from one that did
+    not, and the two have to be told apart: a cap that no block reaches
+    removes no instance at all, so a rule that watches only the page count
+    reads "shrinking stopped helping" off a step that never shrank anything.
+    """
+    return sum(int(b["printed"]) for b in json.loads(payload)["blocks"])
+
+
 def _over_budget(
     report: ReportSummary,
     caps: Mapping[str, int],
@@ -122,9 +143,12 @@ def _over_budget(
     infer from a stated reduction that the budget was met.
 
     Costs one extra compile, only on the run that overshoots. The caps are
-    the ones in force at the moment the loop gave up, never the ones it was
+    always ones whose sample was measured and kept, never ones the loop was
     about to try: on the ``no_progress`` path the trial sample was measured
-    and rejected, and shipping it would drop findings for nothing.
+    and REJECTED, and shipping it would drop findings for nothing. On the
+    ``floor`` path they are the rung the ladder ran out at, which prints the
+    same sample (everything between it and the caps in force was free) and is
+    the bound the floor sentence on the page is about.
     """
     payload = build_payload(
         report,
@@ -148,18 +172,31 @@ def _fit_appendix_budget(
     ``max_pages`` physical pages, or shrinking stops being worth it.
     Returns the final compiled PDF bytes.
 
-    **Every halving is measured, and a halving that does not help is undone.**
-    This loop is the system's largest evidence-loss channel — it deletes whole
-    findings, not characters — and until this control existed nothing checked
-    that the deletions bought anything. Two ways out other than fitting, both
-    named on the page (``payload.BUDGET_FLOOR`` / ``BUDGET_NO_PROGRESS``):
-    every tier at the floor of 1, or a half-sized sample that compiled to no
-    fewer pages than the sample in force, in which case the larger sample is
-    the one that ships. The trade this makes is deliberate: a run whose page
-    count plateaus and would have fallen again two halvings later now ships
-    over budget with its evidence intact, rather than under budget having
-    deleted most of it. The budget is a page count; the sample is the
-    deliverable.
+    **Every halving is measured against what it COST as well as what it
+    bought, and a halving that costs findings without buying a page is
+    undone.** This loop is the system's largest evidence-loss channel — it
+    deletes whole findings, not characters — and until this control existed
+    nothing checked that the deletions bought anything. Two ways out other
+    than fitting, both named on the page (``payload.BUDGET_FLOOR`` /
+    ``BUDGET_NO_PROGRESS``): the ladder exhausted at a cap of 1 per tier, or a
+    smaller sample that dropped instances and still compiled to no fewer pages
+    than the sample in force, in which case the larger sample is the one that
+    ships. The trade this makes is deliberate: a run whose page count plateaus
+    and would have fallen again two halvings later now ships over budget with
+    its evidence intact, rather than under budget having deleted most of it.
+    The budget is a page count; the sample is the deliverable.
+
+    **The cost half of that is not optional, because a halving can cost
+    nothing.** ``caps`` bounds the instances printed per block, so a rung the
+    blocks do not reach removes nothing and necessarily compiles to the same
+    page count — and the shipped ladder opens with exactly such a rung for
+    every block of 5 or fewer (``10:10:5:3:3 -> 5:5:2:1:1``). A stop rule
+    reading page counts alone therefore gives up on its first, free step, on
+    the modal shape, and asserts on the client's page that shrinking further
+    would have cost findings for nothing — a claim about a rung it never
+    compiled. So a free rung is descended through (``cursor``) without
+    changing the sample in force, and only a rung that actually removes
+    instances can end the loop.
 
     The appendix's own page count, never the document's: the cover and the
     executive page are front matter the operator did not budget for, and
@@ -203,30 +240,55 @@ def _fit_appendix_budget(
     payload = build_payload(report, caps=caps, client=client, meta=meta, requested_caps=requested)
     pdf = compile_pdf(payload)
     pages = page_counts(payload)[1]
+    printed = _printed_instances(payload)
+    cursor = dict(caps)
     while pages > max_pages:
-        shrunk = _shrink(caps)
-        if shrunk == caps:
-            # Every tier already at the floor of 1 and the appendix is STILL
-            # over budget. It ships anyway — the alternative is dropping a
-            # finding type, which this appendix never does — but it says so.
-            return _over_budget(report, caps, client, meta, requested, BUDGET_FLOOR)
+        shrunk = _shrink(cursor)
+        if shrunk == cursor:
+            # The ladder is exhausted and the appendix is STILL over budget.
+            # It ships anyway — the alternative is dropping a finding type,
+            # which this appendix never does — but it says so. ``cursor``, not
+            # ``caps``: every rung between them was free (a costly one either
+            # ends the loop or becomes ``caps``), so the floor prints exactly
+            # the sample in force, and stating the bound the loop reached
+            # keeps the page's "already at its floor" sentence true.
+            return _over_budget(report, cursor, client, meta, requested, BUDGET_FLOOR)
+        cursor = shrunk
         trial = build_payload(
-            report, caps=shrunk, client=client, meta=meta, requested_caps=requested
+            report, caps=cursor, client=client, meta=meta, requested_caps=requested
         )
         trial_pdf = compile_pdf(trial)
         trial_pages = page_counts(trial)[1]
+        trial_printed = _printed_instances(trial)
+        if trial_printed == printed:
+            # A FREE rung: a smaller bound that removed no instance, because
+            # every block already held fewer than both caps. The default
+            # ladder opens with one — ``10:10:5:3:3 -> 5:5:2:1:1`` cannot
+            # touch a block of 5 — so a stop rule that only compared page
+            # counts gave up here, on a step that cost nothing, with the rung
+            # below it still able to fit the budget. Nothing was dropped, so
+            # there is nothing to have bought: descend, and take this
+            # rendering of the same sample only if it is STRICTLY shorter. The
+            # reduction paragraph a smaller bound adds is three lines and can
+            # itself cost a page (measured: 40 blocks of 2 run 6, 7, 7, 6
+            # pages down the ladder), and on a tie the bound already in force
+            # is the one that claims no reduction — which is the truth, since
+            # nothing was dropped.
+            if trial_pages < pages:
+                caps, pdf, pages = cursor, trial_pdf, trial_pages
+            continue
         if trial_pages >= pages:
-            # Halving stopped helping. The smaller sample is not shorter, so
-            # every finding it drops buys nothing — keep the LARGER one, in
-            # force, and report the overshoot. Measured on the shape this
-            # repair exists for (40 blocks of 2 instances, budget 1 page):
-            # the appendix stayed at 7 pages through 10:10:5:3:3 -> 5:5:2:1:1
-            # -> 2:2:1:1:1, and the old loop ran on to the floor anyway,
-            # printing 40 of 80 findings instead of 80 to save ONE page it
-            # still did not have. Run H is the same shape at scale: 111 of
-            # 408 cut to 30, still 150% over budget.
+            # A COSTLY rung that bought nothing: the smaller sample really did
+            # drop findings and still came out no shorter — keep the LARGER
+            # one, in force, and report the overshoot. Measured on the shape
+            # this repair exists for (40 blocks of 2 instances, budget 1
+            # page): the appendix ran 6, 7, 7, 6 pages across 10:10:5:3:3 ->
+            # 5:5:2:1:1 -> 2:2:1:1:1 -> 1:1:1:1:1, and only the last rung cost
+            # anything — 40 of the 80 findings, for a page it already had.
+            # Run H is the same shape at scale: 111 of 408 cut to 30, still
+            # 150% over budget.
             return _over_budget(report, caps, client, meta, requested, BUDGET_NO_PROGRESS)
-        caps, pdf, pages = shrunk, trial_pdf, trial_pages
+        caps, pdf, pages, printed = cursor, trial_pdf, trial_pages, trial_printed
     return pdf
 
 
