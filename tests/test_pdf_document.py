@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import html
 import json
 import re
 import shutil
@@ -2767,3 +2768,177 @@ def test_no_typst_call_reaches_the_page_as_text(case: str, tmp_path: Path) -> No
     with _plugin_registered():
         text = _text(_source_sweep_document(case, tmp_path))
     assert _typst_source_hits(text) == [], (case, _typst_source_hits(text))
+
+
+# ---------------------------------------------------------------------------
+# The recipient slot on the cover. ``--client`` is optional, so the run that
+# names nobody is now the DEFAULT run -- every ``-r all``/``-oA`` invocation
+# reaches this template without a client name.
+# ---------------------------------------------------------------------------
+
+#: The cover's title, as the words ``pdftotext`` emits for it. The upper edge
+#: of the recipient slot.
+_COVER_TITLE = ("Active", "Directory", "Security", "Assessment")
+
+
+def _cover_recipient(pdf: Path) -> str:
+    """The text drawn in the cover's recipient slot, and nothing else.
+
+    Bounded to the REGION rather than read off the page: the cover carries the
+    classification band, the assessor line and the run date too, and a
+    whole-page ``in`` would let any of them answer for the recipient. The slot
+    is what sits between the title block's rule and the document-status line
+    (``report.typ``'s cover section, in that order).
+
+    ``-bbox``, never default mode -- default ``pdftotext`` reports no
+    coordinates, and coordinates are the only thing that can bound a region --
+    and every word ``html.unescape``d, because the ``-bbox`` document is XML
+    and a ``&`` in a client's legal name comes back as ``&amp;``.
+    """
+    out = subprocess.run(
+        ["pdftotext", "-bbox", "-f", "1", "-l", "1", str(pdf), "-"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    words = [
+        (float(m.group(2)), float(m.group(4)), html.unescape(m.group(5)))
+        for line in out.splitlines()
+        if (m := _WORD_BOX.search(line))
+    ]
+    assert words, "pdftotext -bbox reported no words on the cover at all"
+    # Both anchors are asserted BEFORE the slice: an edit that deleted the
+    # title, or one that never reached the template at all, must fail here
+    # rather than hand the assertion below an empty region that happens to
+    # compare equal to whatever it was expecting.
+    title = [y_max for _y_min, y_max, word in words if word == _COVER_TITLE[0]]
+    assert title, ("the cover title is gone, so there is no upper edge", words)
+    status = [y_min for y_min, _y_max, word in words if word == _DOC_META["doc_status"]]
+    assert status, ("the cover status line is gone, so there is no lower edge", words)
+    top, bottom = max(title), min(status)
+    assert top < bottom, (top, bottom)
+    return " ".join(w for y_min, y_max, w in words if top < y_min and y_max < bottom)
+
+
+@pytest.mark.typst
+def test_a_document_with_no_client_names_the_recipient_on_the_cover(tmp_path: Path) -> None:
+    """A run that named no client renders a NAMED state, not a blank line.
+
+    ``--client`` used to be refused when absent, so this page could not be
+    built; it is now the page every ``-r all``/``-oA`` run without the flag
+    produces. An empty ``#text(size: 15pt)[#CLIENT]`` renders as a cover whose
+    subject has been deleted -- the reader cannot tell a report addressed to
+    nobody from one whose recipient was lost -- which is the defect shape the
+    ``#raw(CHECKS)`` guard closed elsewhere in this template.
+
+    Measured on the drawn page, inside the recipient slot alone: a whole-cover
+    match would be satisfied by the words appearing anywhere, including in a
+    line this test is not about.
+    """
+    _need_tools()
+    payload = build_payload(_loaded_summary(), caps=DEFAULT_CAPS, client="", meta=_DOC_META)
+    assert json.loads(payload)["client"] == "", "the payload carries the absence, not a substitute"
+    pdf = tmp_path / "no-client.pdf"
+    pdf.write_bytes(engine.compile_pdf(payload))
+
+    assert _cover_recipient(pdf) == "Recipient not specified"
+    # The front matter is unchanged by it: still one cover, still one
+    # executive page, still an appendix starting on page 3.
+    assert _pages_containing(pdf, "Executive summary") == [2]
+    assert _pages_containing(pdf, "Bounded evidence sample")[0] == 3
+
+
+@pytest.mark.typst
+def test_a_named_client_still_renders_its_own_name_in_that_slot(tmp_path: Path) -> None:
+    """The counterweight, on the same instrument: the substitute must never
+    reach a document that HAS a recipient.
+
+    Without this, ``#let CLIENT = NO_CLIENT`` unconditionally -- a one-token
+    edit -- renders "Recipient not specified" on every client deliverable this
+    tool produces and leaves the pin above green.
+    """
+    _need_tools()
+    pdf = _render(_loaded_summary(), tmp_path, "named-client")
+
+    assert _cover_recipient(pdf) == "Acme GmbH"
+    assert "Recipient" not in _text(pdf, 1, 1)
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize(("client", "label"), [(" ", "one space"), ("\t", "a tab")])
+def test_a_whitespace_only_client_draws_the_same_cover_as_an_absent_one(
+    client: str, label: str, tmp_path: Path
+) -> None:
+    r"""``--client " "`` reaches this page the way ``--client ""`` does — a
+    blank or space-padded shell variable, the story README tells for
+    ``-o "$OUTDIR"`` — and it used to draw the cover this whole change exists
+    to prevent.
+
+    Measured before the fix, in this same slot: ``" "`` and ``"   "`` returned
+    ``""``, byte-identical to what the ``#let CLIENT = CLIENT_GIVEN`` mutation
+    produces, and ``"\t"`` drew the literal token ``<U+0009>`` as the
+    recipient. Neither is a name, so both must render the named state.
+
+    Two spellings and not one because they fail at DIFFERENT points:
+    ``_cap_field`` leaves a space a space, and turns a TAB into the visible
+    ASCII ``<U+0009>``. A fix that only trims in the template passes the first
+    and still draws the second — measured.
+    """
+    _need_tools()
+    payload = build_payload(_loaded_summary(), caps=DEFAULT_CAPS, client=client, meta=_DOC_META)
+    pdf = tmp_path / "whitespace-client.pdf"
+    pdf.write_bytes(engine.compile_pdf(payload))
+
+    assert _cover_recipient(pdf) == "Recipient not specified", label
+
+
+def _exec_page_lowest_content(pdf: Path) -> float:
+    """The y of the lowest word the executive page draws above its footer.
+
+    How close that page came to spilling onto a third one, in points, which is
+    the quantity ``--client`` could in principle move.
+    """
+    footer_top = _footer_top(pdf)
+    return max(y_max for y_min, y_max, _w in _page_word_boxes(pdf, 2) if y_min < footer_top)
+
+
+@pytest.mark.typst
+def test_the_recipient_substitute_costs_the_executive_page_nothing(tmp_path: Path) -> None:
+    """The page bound's premise: the substitute cannot spend the executive
+    page's remaining space, because it is not drawn on that page's body at all.
+
+    ``test_the_worst_executive_page_that_can_be_built_still_fits`` maximises
+    every string this document can carry, the client included, and at its worst
+    shape that page has 6.22 pt of room left against the footer band — less
+    than one rendered line (11.46 pt measured here). The client name is the one
+    string on it authored in the template rather than capped by
+    ``payload._cap_field``, so it is the one the payload sweep cannot bound.
+
+    What makes it safe is not its length but WHERE it renders: the cover, whose
+    two ``#v(1fr)`` spacers absorb it, and the running header, which Typst lays
+    out inside the top margin. Neither is executive-page body. That is asserted
+    as an EQUALITY on the drawn page rather than argued: measured over the
+    maximal shapes, the substitute moves the lowest content on page 2 by
+    0.00 pt.
+
+    Length is pinned too, because "shorter than any name the flag could have
+    put there" is the claim that keeps the cover slot a single line.
+    """
+    _need_tools()
+    substitute = "Recipient not specified"
+    assert len(substitute) < payload_module._FIELD_CHAR_CAP
+
+    absent = tmp_path / "absent.pdf"
+    absent.write_bytes(
+        engine.compile_pdf(
+            build_payload(_loaded_summary(), caps=DEFAULT_CAPS, client="", meta=_DOC_META)
+        )
+    )
+    named = _render(_loaded_summary(), tmp_path, "named")
+
+    assert _cover_recipient(absent) == substitute
+    assert _cover_recipient(named) == "Acme GmbH"
+    # The executive page is drawn to the same point in both documents, so
+    # whatever slack it has is slack the substitute did not spend.
+    assert _exec_page_lowest_content(absent) == _exec_page_lowest_content(named)
+    assert _pages(absent) == _pages(named)

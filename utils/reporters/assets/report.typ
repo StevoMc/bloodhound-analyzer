@@ -19,7 +19,23 @@
 
 #let render(value) = if type(value) == str { value } else { repr(value) }
 
-#let CLIENT = DATA.at("client", default: "")
+// Spec 5.6's recipient, on the cover and in the running header. A run that
+// named no client -- ``--client`` is optional, and every ``-r all``/``-oA``
+// run has one -- must still SAY so: an empty string renders as a title block
+// whose subject has been deleted, and no reader can tell a document with no
+// named recipient from one whose recipient was lost on the way to the page.
+// The same defect shape as an unguarded ``#raw(CHECKS)``, and refused here for
+// the same reason.
+//
+// The substitute is PROSE and therefore lives here, not in ``payload.py``:
+// that module chooses which arm applies, this file owns the words (see the
+// header of this file). It is bounded by being a constant, exactly as
+// ``OUT_OF_CATALOGUE`` is; the payload's own ``client`` stays bounded by
+// ``payload._cap_field``, which is what keeps the NAMED case inside the
+// measured page bound.
+#let NO_CLIENT = "Recipient not specified"
+#let CLIENT_GIVEN = DATA.at("client", default: "")
+#let CLIENT = if CLIENT_GIVEN != "" { CLIENT_GIVEN } else { NO_CLIENT }
 #let DOC = DATA.at("doc", default: (:))
 #let VERDICT = DATA.at("verdict", default: (:))
 #let SCOPE = DATA.at("scope", default: (:))

@@ -404,27 +404,59 @@ def _resolve_report_dir(args: argparse.Namespace) -> Path:
 
 
 def _require_pdf_engine(args: argparse.Namespace) -> None:
-    """Refuse ``-r/--report pdf`` before the run starts when the optional
-    ``pdf`` extra is not installed.
+    """Settle what a requested ``pdf`` costs when the optional ``pdf`` extra
+    is not installed: a refusal when it was asked for by name, a warning and
+    six other formats when ``-r all``/``-oA`` included it.
 
-    Exit 1, the ladder's "could not start", and NOT 64: the command line is
-    valid — the identical invocation renders a PDF wherever the extra is
-    installed — so what failed is the environment, exactly as it is for an
-    unusable ``--output-dir``, which answers 1 from this same stage. 64 would
-    tell a CI consumer to fix an invocation that has nothing wrong with it.
-    Exit 1 is also already what ``-r pdf`` answers when the PDF cannot be
-    produced (the ``TypstError`` arm in :func:`main`): a compiler that is not
-    installed is the limiting case of a compile that did not deliver.
+    **Named by the operator — exit 1**, the ladder's "could not start", and
+    NOT 64: the command line is valid — the identical invocation renders a PDF
+    wherever the extra is installed — so what failed is the environment,
+    exactly as it is for an unusable ``--output-dir``, which answers 1 from
+    this same stage. 64 would tell a CI consumer to fix an invocation that has
+    nothing wrong with it. Exit 1 is also already what ``-r pdf`` answers when
+    the PDF cannot be produced (the ``TypstError`` arm in :func:`main`): a
+    compiler that is not installed is the limiting case of a compile that did
+    not deliver.
+
+    **Inherited from ``all``/``-oA`` — a warning, and the run continues.**
+    ``pdf`` is in the auto-expansion (``cli._REPORT_FORMATS``), so a bare
+    ``bhqc -oA scan`` on an install without the extra would otherwise stop
+    working entirely wherever the extra is absent — the whole ``-oA`` surface
+    taken away by an optional dependency nobody asked for. The six formats
+    that predate the PDF are written and the exit code is untouched by the
+    absence.
+
+    The warning is NOT optional and NOT a log line that a quiet run drops: an
+    operator has to be able to tell "no report.pdf because the extra is
+    missing" from "no report.pdf because nothing asked for one", and those two
+    directories are otherwise identical. stderr, for the same reason
+    :func:`_warn_interrupted` uses it — it survives ``--quiet`` and ``--json``,
+    the modes in which a silent omission reads as a complete deliverable set.
+
+    ``pdf_auto_expanded`` is set by ``cli._post_validate`` off the RAW ``-r``
+    values (see ``cli._pdf_was_named``). Absent — a hand-built ``Namespace``
+    from a library caller or a gate test — it reads False and this function
+    refuses exactly as it always did.
 
     Checked here rather than at the first ``typst.compile`` for the same
     reason as :func:`_resolve_report_dir`: the condition is knowable in the
     first millisecond, and discovering it after a full sweep discards every
     finding of a run that can never produce what was asked for.
     """
-    if "pdf" in getattr(args, "report", ()) and not typst_is_installed():
+    if "pdf" not in getattr(args, "report", ()) or typst_is_installed():
+        return
+    if not getattr(args, "pdf_auto_expanded", False):
         # SystemExit(str) prints the message to stderr with no traceback and
         # exits 1 — the same shape _resolve_report_dir uses for OutputDirError.
         raise SystemExit(f"-r/--report pdf: {MISSING_TYPST_HINT}")
+    args.report = [fmt for fmt in args.report if fmt != "pdf"]
+    print(
+        f"[!] The client PDF was SKIPPED: {MISSING_TYPST_HINT} It was included "
+        f"by -r all/-oA rather than asked for by name, so the run continues and "
+        f"writes the other {len(args.report)} formats; a typed -r/--report pdf "
+        f"is refused instead.",
+        file=sys.stderr,
+    )
 
 
 #: The ``--classification``/``--doc-status``/``--assessor``/``--pdf-paper``
@@ -501,22 +533,73 @@ def _write_reports(
     it is exactly how the locale notice came to ignore ``--quiet`` in the first
     place: a default would make the stdout contract depend on every future call
     site remembering it.
+
+    **A failed PDF compile is caught HERE when nobody named the PDF**, and the
+    reason is the position and not the exception: ``pdf`` is written last, so
+    by the time ``TypstError`` is raised every other format is already on disk,
+    and returning normally lets :func:`_finalize_run` go on to compute
+    ``_exit_code_for`` — the ``--fail-on`` gate's answer, which unwinding to
+    ``main``'s ``except TypstError`` arm would replace with 1. The same
+    provenance value the missing-extra path uses decides it
+    (``args.pdf_auto_expanded``, from ``cli._pdf_was_named``): a second answer
+    to "was the PDF asked for?" is how these two paths would drift apart. A
+    NAMED pdf re-raises and still exits 1 — the operator asked for that
+    deliverable and did not get it.
     """
     lang = _announce_report_lang(getattr(args, "report_lang", CANONICAL_LOCALE), quiet=quiet)
-    written = ReportWriter(formats).write_all(
-        report,
-        out_dir,
-        transcript=transcript,
-        basename=getattr(args, "output_basename", None),
-        pdf_client=getattr(args, "client", None) or "",
-        pdf_doc_meta=_pdf_doc_meta(args),
-        pdf_appendix_caps=getattr(args, "pdf_appendix_n", None),
-        pdf_appendix_pages=getattr(args, "pdf_appendix_pages", None),
-        report_lang=lang,
-    )
+    try:
+        written = ReportWriter(formats).write_all(
+            report,
+            out_dir,
+            transcript=transcript,
+            basename=getattr(args, "output_basename", None),
+            pdf_client=getattr(args, "client", None) or "",
+            pdf_doc_meta=_pdf_doc_meta(args),
+            pdf_appendix_caps=getattr(args, "pdf_appendix_n", None),
+            pdf_appendix_pages=getattr(args, "pdf_appendix_pages", None),
+            report_lang=lang,
+        )
+    except TypstError as e:
+        # Absent from a hand-built ``Namespace`` this reads False and the
+        # exception propagates exactly as it always did.
+        if not getattr(args, "pdf_auto_expanded", False):
+            raise
+        _warn_pdf_compile_failed(e, formats)
+        return
     logger.info("Wrote %d report file(s) to %s", len(written), out_dir)
     for p in written:
         logger.info("  - %s", p)
+
+
+def _warn_pdf_compile_failed(error: Exception, formats: list[str]) -> None:
+    """Say on stderr that the client PDF's COMPILE failed, for a PDF nobody named.
+
+    Three states leave an output directory with no ``report.pdf`` in it, and
+    the directory is byte-identical in all three: nothing asked for a PDF, the
+    optional ``pdf`` extra is not installed (:func:`_require_pdf_engine`), and
+    the compiler ran and failed (here). The sentence is the only thing that
+    tells them apart, so each state has its own and they share no wording —
+    "was SKIPPED" plus the install hint names the missing extra, "FAILED TO
+    COMPILE" names this one, and silence names the run that asked for no PDF.
+
+    stderr, for the same reason :func:`_require_pdf_engine` and
+    :func:`_warn_interrupted` use it: it survives ``--quiet`` and ``--json``,
+    the modes in which a silent omission reads as a complete deliverable set.
+
+    The diagnostic goes to the log and is redacted on the way: a typst error
+    quotes template source and can quote a path, and neither belongs on the
+    one line an operator reads to learn the state.
+    """
+    logger.error("PDF compile failed\n%s", redact(str(error)))
+    print(
+        f"[!] The client PDF FAILED TO COMPILE and was not written; the other "
+        f"{sum(1 for fmt in formats if fmt != 'pdf')} formats are on disk. It "
+        f"was included by -r all/-oA rather than asked for by name, so the exit "
+        f"code stays whatever the rest of this run answered - a --fail-on gate "
+        f"keeps its verdict. A typed -r/--report pdf is exit 1 instead. Run "
+        f"with --debug for details.",
+        file=sys.stderr,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1120,20 +1203,26 @@ def main() -> int:
         # Caught BY NAME, ahead of the generic handler below: typst.TypstError
         # subclasses RuntimeError, so a bare ``except RuntimeError`` anywhere
         # up this stack would silently swallow a failed compile and the
-        # caller would believe the PDF was written. ``pdf`` is never
-        # auto-included by ``all``/``-oA`` (cli._AUTO_EXPAND_FORMATS), so this
-        # can only fire when ``-r/--report pdf`` was explicitly requested.
-        # Exit 1, outranking whatever --fail-on would have answered: the run
-        # produced nothing that was asked for. findings.csv and report.json
-        # are on disk regardless — ``pdf`` implies both and is always written
-        # last (cli._expand_report_formats, utils.reporters.writer.ReportWriter).
+        # caller would believe the PDF was written.
+        # Only a NAMED pdf reaches here: ``_write_reports`` returns normally
+        # for one that arrived by ``-r all``/``-oA``, after warning on stderr,
+        # so the rest of that run still answers (see
+        # ``_warn_pdf_compile_failed``). The same split, and the same
+        # provenance value, as the missing-extra path — an optional dependency
+        # nobody asked for may not take ``-oA`` away, and neither may a compile
+        # nobody asked for.
+        # Exit 1, outranking whatever --fail-on would have answered: the
+        # deliverable this operator asked for BY NAME was not produced.
+        # findings.csv and report.json are on disk regardless — ``pdf`` implies
+        # both and is always written last (cli._expand_report_formats,
+        # utils.reporters.writer.ReportWriter).
         # Imported from ``utils.reporters.pdf.engine`` (a re-export) rather
         # than ``import typst`` directly, so ``engine`` stays the only module
         # in the codebase that touches the ``typst`` package.
         logger.error("PDF compile failed\n%s", redact(str(e)))
         print(
-            f"\n{C.RED}[!] --report pdf could not be compiled: the run "
-            f"produced nothing that was asked for. Run with --debug for "
+            f"\n{C.RED}[!] -r/--report pdf could not be compiled: the client "
+            f"PDF you named was not written. Run with --debug for "
             f"details.{C.RESET}",
             file=sys.stderr,
         )

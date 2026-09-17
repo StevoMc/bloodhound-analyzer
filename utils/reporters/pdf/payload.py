@@ -1180,10 +1180,17 @@ def build_payload(
     "info") to the maximum number of findings printed per ``(query,
     severity)`` block; a tier absent from ``caps`` prints none of that
     tier's findings (all withheld). ``client`` is the client name shown on
-    the document, always required, and capped through :func:`_cap_field`
-    exactly like every ``meta`` value: it is CLI-supplied, hostile in the
-    same sense an AD field is, and it renders on the cover — page 1 of the
-    document. ``meta`` is the
+    the document, and capped through :func:`_cap_field` exactly like every
+    ``meta`` value: it is CLI-supplied, hostile in the same sense an AD field
+    is, and it renders on the cover — page 1 of the document. ``""`` is a
+    legitimate value and travels as ``""``: ``--client`` is optional, and
+    every ``-r all``/``-oA`` run reaches here without one. A client made only
+    of whitespace is the same absence and is normalised to ``""`` here — see
+    the comment at the payload below for why here and not in the template.
+    The recipient the page then names is ``report.typ``'s ``NO_CLIENT``,
+    because the substitute is prose and this module chooses arms rather than
+    words — an empty string must never reach the page AS an empty string,
+    which is a cover whose subject has been deleted. ``meta`` is the
     optional document-metadata bag (classification, document status,
     assessor, ...) — see the module docstring for the rule that an absent
     key stays absent, never defaulted.
@@ -1305,6 +1312,28 @@ def build_payload(
     doc: dict[str, str] = {}
     if meta is not None:
         doc = {k: _cap_field(v) for k, v in meta.items()}
+
+    # A recipient with no visible characters is not a name, and ``--client " "``
+    # is exactly how one arrives: a space-padded or blank shell variable, the
+    # same story README tells for ``-o "$OUTDIR"`` and the reason ``-o ""`` is
+    # refused. Normalised to the absence HERE, so ``report.typ``'s recipient arm
+    # — which tests ``!= ""`` — names the state instead of setting
+    # ``#text(size: 15pt)[ ]``: a 15 pt title block whose SUBJECT has been
+    # deleted, which is byte-identical on the drawn page to what the
+    # ``#let CLIENT = CLIENT_GIVEN`` mutation produces.
+    #
+    # ABOVE ``_cap_field`` rather than inside the template, and the ORDER is the
+    # whole reason. ``_cap_field`` runs ``flatten_line_breaks`` (a lone ``\n``
+    # becomes a SPACE) and then ``render_safe`` (a TAB becomes the literal
+    # ``<U+0009>``); after that scrub the whitespace is visible ASCII and no
+    # ``.trim()`` in the template can still see it. Measured with the trim in
+    # the template instead: ``--client " "`` names the state and ``--client
+    # "\t"`` still draws ``<U+0009>`` in the recipient slot. This function is
+    # also the ONE route every PDF takes to that slot — ``main._write_reports``,
+    # ``PdfReporter`` and a library caller all build their payload here — so the
+    # normalisation is stated once. The WORDS stay in the template: this module
+    # still sends ``""`` and still chooses no wording.
+    client = client.strip()
 
     run = summary.meta
     checks = _check_states(summary)

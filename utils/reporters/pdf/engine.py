@@ -26,8 +26,10 @@ class MissingTypstError(Exception):
 
     Raised by :func:`compile_pdf` and :func:`page_counts` rather than letting
     ``ModuleNotFoundError`` escape, so a library caller gets the same
-    actionable sentence the CLI prints. ``main.main`` never sees it: it
-    refuses ``-r pdf`` before the run starts (``main._require_pdf_engine``).
+    actionable sentence the CLI prints. ``main.main`` never sees it:
+    ``main._require_pdf_engine`` settles the question before the run starts,
+    refusing a ``pdf`` the operator named and dropping one that only
+    ``-r all``/``-oA`` put there, so no reporter is ever reached without it.
     """
 
 
@@ -67,7 +69,7 @@ else:
     TypstError = typst.TypstError
 
 _ASSET = Path(__file__).resolve().parent.parent / "assets" / "report.typ"
-TEMPLATE_SHA256 = "ce9441b7b8f2d92097be2cd59ec261dc19589f7af4f1f40c0d99a8fde0841f60"
+TEMPLATE_SHA256 = "a1a54a00a312675dbe06aa3d7db2e3d088fe9861a6cae39cba9b30b70418afe1"
 
 #: The label ``report.typ`` attaches to its page-count marker (Task 8,
 #: widened by Task 9). Its value is a dictionary of three PHYSICAL page
