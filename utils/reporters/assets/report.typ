@@ -823,10 +823,17 @@ enumeration is a sample.
   #if not BUDGET_MET [
     #v(2pt)
     This appendix is still *longer than the page budget* it was given.
+    // Each clause is one of the two facts the loop MEASURED before it
+    // stopped: the smaller sample it compiled printed fewer findings, and it
+    // came out no shorter. The sentence used to close on "shrinking it
+    // further would have dropped findings without saving a page" -- a
+    // counterfactual about a rung nothing had compiled, on a client
+    // deliverable, and false on the runs where the rejected sample had
+    // dropped nothing at all. A page may state what was measured; it may not
+    // narrate what would have happened.
     #if BUDGET_STOP == "no_progress" [
-      A smaller sample was compiled and came out no shorter, so the larger
-      sample --- the one above --- was kept: shrinking it further would have
-      dropped findings without saving a page.
+      A smaller sample was compiled: it dropped findings and still came out no
+      shorter, so the larger sample --- the one above --- was kept.
     ] else [
       Every bound above is already at its floor of one instance per check, and
       the only way to shorten it further would be to drop a finding *type* ---
