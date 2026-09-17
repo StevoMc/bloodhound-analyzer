@@ -63,6 +63,8 @@ from utils.redaction import (
 )
 from utils.redaction import sanitize_url as _sanitize_bolt_url
 from utils.reporters.pdf.engine import MISSING_TYPST_HINT, TypstError, typst_is_installed
+from utils.reporters.prose import CANONICAL_LOCALE, LocaleState
+from utils.reporters.prose import resolve as _resolve_report_lang
 from utils.reporters.writer import OutputDirError, ReportWriter, resolve_output_dir
 from utils.risk import score as risk_score
 from utils.serve import ServeError, serve_report_dir
@@ -428,6 +430,23 @@ def _pdf_doc_meta(args: argparse.Namespace) -> dict[str, str] | None:
     return meta or None
 
 
+def _announce_report_lang(requested: str) -> str:
+    """Resolve ``--report-lang``, and say on the terminal when it could not be.
+
+    Returns the locale the reporters will actually write in. "This build does
+    not carry that locale" and "you asked for the one it does" are different
+    events, and the report cannot tell them apart for the reader: it is written
+    in English either way, and reads exactly like a successful translation. So
+    the refusal is spoken here, in ``_announce_overrides``' voice, and is
+    spoken once — the reporters below are handed the RESOLVED locale, so no
+    second, silent fallback happens downstream.
+    """
+    resolution = _resolve_report_lang(requested)
+    if resolution.state is LocaleState.FALLBACK:
+        print(f"{C.YELLOW}[!] {resolution.notice}{C.RESET}")
+    return resolution.locale
+
+
 def _write_reports(
     formats: list[str],
     report: ReportSummary,
@@ -436,6 +455,7 @@ def _write_reports(
     args: argparse.Namespace,
 ) -> None:
     """Dispatch to all configured reporters in the pre-validated ``out_dir``."""
+    lang = _announce_report_lang(getattr(args, "report_lang", CANONICAL_LOCALE))
     written = ReportWriter(formats).write_all(
         report,
         out_dir,
@@ -445,6 +465,7 @@ def _write_reports(
         pdf_doc_meta=_pdf_doc_meta(args),
         pdf_appendix_caps=getattr(args, "pdf_appendix_n", None),
         pdf_appendix_pages=getattr(args, "pdf_appendix_pages", None),
+        report_lang=lang,
     )
     logger.info("Wrote %d report file(s) to %s", len(written), out_dir)
     for p in written:
