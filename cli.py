@@ -52,18 +52,21 @@ _DEFAULT_USERNAME = "neo4j"
 _DEFAULT_LIMIT = 50
 _DEFAULT_TIMEOUT = 10.0
 
-#: Every format ``all``/``-oA`` auto-expand to. Deliberately NOT every
-#: registered format: ``pdf`` is a client-report format that will require its
-#: own ``--client`` flag, so including it here would make that flag
-#: mandatory for every existing bare ``-r all``/``-oA`` invocation in the
-#: field.
-_AUTO_EXPAND_FORMATS: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif")
-
-#: Every format ``utils.reporters.REPORTERS`` registers. Pinned equal to it
-#: by ``tests/test_cli.py::test_every_registered_reporter_is_offered_by_the_cli``,
+#: Every format ``utils.reporters.REPORTERS`` registers, and — the same
+#: tuple, because ``all`` means all — every format ``-r all``/``-oA``
+#: expand to. Pinned equal to the registry by
+#: ``tests/test_cli.py::test_every_registered_reporter_is_offered_by_the_cli``,
 #: so a reporter that is registered but never offered through ``-r`` cannot
-#: ship silently. NOT the auto-expand set — see ``_AUTO_EXPAND_FORMATS``.
-_REPORT_FORMATS: tuple[str, ...] = (*_AUTO_EXPAND_FORMATS, "pdf")
+#: ship silently, and pinned as the expansion by
+#: ``test_expand_report_formats_all_is_every_registered_format``.
+#:
+#: ``pdf`` used to be held out of the expansion (a second constant,
+#: ``_AUTO_EXPAND_FORMATS``, carried the other six) because it required
+#: ``--client``. That requirement is gone — a run that names no client
+#: renders a named "not specified" recipient instead of a blank one — so the
+#: two sets coincide and are one constant: two names for one tuple is a
+#: drift waiting to happen.
+_REPORT_FORMATS: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif", "pdf")
 _REPORT_CHOICES: tuple[str, ...] = (*_REPORT_FORMATS, "all")
 
 #: ``--pdf-appendix-n``'s tiers, in the order the ``C:H:M:L:I`` value names
@@ -603,9 +606,11 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         help=(
             f"write a report file. Repeatable. choices: "
             f"{{{','.join(_REPORT_CHOICES)}}} "
-            f"('all' = {'+'.join(_AUTO_EXPAND_FORMATS)}; 'pdf' is never auto-included, "
-            f"but requesting 'pdf' always implies 'csv'+'json': its ledger "
-            "cites findings.csv as the complete evidence set)"
+            f"('all' = {'+'.join(_REPORT_FORMATS)}; requesting 'pdf' always "
+            "implies 'csv'+'json': its ledger cites findings.csv as the "
+            "complete evidence set. On an install without the optional pdf "
+            "extra a 'pdf' that arrived only through 'all'/-oA is skipped "
+            "with a warning, while a typed -r pdf is refused)"
         ),
     )
     out.add_argument(
@@ -639,10 +644,9 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
     pdf = parser.add_argument_group(
         "Client PDF",
         (
-            "Cover-page metadata for -r/--report pdf. --client is required "
-            "whenever pdf is requested; the rest never default (an unset value "
-            "reads as 'the caller did not choose one', never as this tool's "
-            "assumption)."
+            "Cover-page metadata for -r/--report pdf. None of these default "
+            "(an unset value reads as 'the caller did not choose one', never "
+            "as this tool's assumption)."
         ),
     )
     pdf.add_argument(
@@ -651,11 +655,10 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         default=None,
         metavar="NAME",
         help=(
-            "the client name shown on the client PDF. REQUIRED whenever pdf "
-            "is requested via -r/--report pdf, alone or repeated alongside "
-            "other -r values (never through a bare -r all/-oA, which never "
-            "auto-include pdf - see --report's own help); a run that never "
-            "asks for pdf may leave this unset"
+            "the client name shown on the client PDF's cover and running "
+            "header. Optional: a run that leaves it unset renders the "
+            "recipient as 'not specified' - a named state, never a blank "
+            "line where a name should be"
         ),
     )
     pdf.add_argument(
@@ -938,16 +941,16 @@ def _expand_report_formats(values: list[str]) -> list[str]:
     """Expand ``all`` shorthand, dedupe while preserving order, and add
     whatever ``pdf`` implies.
 
-    ``all`` expands to ``_AUTO_EXPAND_FORMATS``, not every registered format:
-    ``pdf`` requires ``--client``, so it never rides along with a bare
-    ``all``. Explicit ``-r pdf`` still works — that is ``_REPORT_CHOICES``'s
-    job, not this function's.
+    ``all`` expands to ``_REPORT_FORMATS``, every registered format, ``pdf``
+    included: "all" means all. The client PDF used to be held out because it
+    required ``--client``; it no longer does.
 
     ``-r pdf`` alone used to write only the PDF, whose reconciliation ledger
     cites ``findings.csv`` as the complete evidence set — a file that run
     never produced. ``utils.config.imply_pdf_evidence`` adds ``csv``/``json``
     whenever ``pdf`` is present; called here so it also covers ``pdf``
-    arriving via ``all``/``-oA`` (never, by construction) and via a typed
+    arriving via ``all``/``-oA`` — where both are already in the expansion, so
+    the implication adds nothing and cannot duplicate — and via a typed
     ``-r pdf`` alongside other explicit formats. A config-installed ``report``
     list gets the same treatment independently, in ``utils.config`` itself —
     see that function's docstring for why one enforcement point is not enough.
@@ -955,7 +958,7 @@ def _expand_report_formats(values: list[str]) -> list[str]:
     expanded: list[str] = []
     for fmt in values:
         if fmt == "all":
-            expanded.extend(_AUTO_EXPAND_FORMATS)
+            expanded.extend(_REPORT_FORMATS)
         else:
             expanded.append(fmt)
     seen: set[str] = set()
@@ -970,9 +973,11 @@ def _expand_report_formats(values: list[str]) -> list[str]:
 def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Translate ``-oA BASENAME`` into the equivalent ``--report``/``--output-dir``.
 
-    Expands to ``_AUTO_EXPAND_FORMATS``, the same set ``all`` does and for
-    the same reason: ``pdf`` requires ``--client``, so ``-oA`` must not
-    start requiring it for every existing invocation.
+    Expands to ``_REPORT_FORMATS``, the same set ``all`` does and for the same
+    reason: both spell "everything this tool can write". Nothing here has to
+    be typed for the client PDF to be included, which is exactly why
+    ``_post_validate`` records that this ``pdf`` was never named — see
+    ``args.pdf_auto_expanded``.
     """
     # Only a TYPED conflict is an error. A config-supplied ``report`` /
     # ``output_dir`` is a default, and -oA is an explicit override of one.
@@ -988,7 +993,7 @@ def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser)
     args.output_basename = target.name
     parent = str(target.parent)
     args.output_dir = parent if parent not in ("", ".") else "."
-    args.report = list(_AUTO_EXPAND_FORMATS)
+    args.report = list(_REPORT_FORMATS)
 
 
 def _was_typed(args: argparse.Namespace, dest: str) -> bool:
@@ -1158,21 +1163,25 @@ def _validate_plugin_flags(args: argparse.Namespace, parser: argparse.ArgumentPa
         )
 
 
-def _validate_pdf_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """``pdf`` in the (already-expanded) report list requires ``--client``.
+def _pdf_was_named(args: argparse.Namespace) -> bool:
+    """Whether ``pdf`` was asked for BY NAME, before any expansion adds it.
 
-    Runs after ``args.report`` is normalised, so it sees ``pdf`` exactly when
-    the run will actually invoke ``PdfReporter`` — from an explicit ``-r
-    pdf``, alone or repeated alongside other ``-r`` values (``-r pdf -r
-    all``). It can never fire for a bare ``-r all``/``-oA``:
-    ``_AUTO_EXPAND_FORMATS`` deliberately excludes ``pdf`` (see its own
-    comment), so neither expands to it.
+    Read off the RAW ``-r`` values, because that is the only place the answer
+    lives: ``_was_typed`` says where the report list came from, and a typed
+    ``-r all`` is a typed list whose ``pdf`` nobody named. ``-oA`` has no
+    report list at all — it is command-line-only and has no config key, as
+    :func:`_report_was_typed` documents — so everything it produces arrived by
+    expansion, ``pdf`` included.
+
+    A ``report = ["pdf"]`` in a config file counts as named: the operator
+    wrote the format down, on a line they can delete. Only ``all``/``-oA``
+    add the client PDF to a run that never spelled it.
+
+    Called BEFORE ``args.report`` is normalised; its answer is stored on the
+    namespace as ``pdf_auto_expanded`` for ``main._require_pdf_engine``, the
+    one consumer that has to tell an inherited PDF from a requested one.
     """
-    if "pdf" in args.report and not args.client:
-        parser.error(
-            "-r/--report pdf requires --client: a client PDF's cover page "
-            "names who it is for, and nothing here may guess that"
-        )
+    return args.output_all is None and bool(args.report) and "pdf" in args.report
 
 
 def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -1206,6 +1215,9 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
             "as one. For a report on stdout use --json; otherwise name a directory"
         )
 
+    # Read off the raw values: one line below, expansion makes the two cases
+    # indistinguishable.
+    named_pdf = _pdf_was_named(args)
     args.output_basename = None
     if args.output_all is not None:
         _apply_output_all(args, parser)
@@ -1226,7 +1238,12 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
                 "is written, so the directory would be silently ignored"
             )
         args.report = []
-    _validate_pdf_flags(args, parser)
+    # "The client PDF was inherited from 'all'/-oA, not asked for." The one
+    # fact ``main._require_pdf_engine`` needs to tell a missing optional extra
+    # that must stop the run from one that costs a warning and six other
+    # formats. False for a run with no PDF at all: the flag answers HOW this
+    # pdf got here, and there is no pdf to have got here.
+    args.pdf_auto_expanded = "pdf" in args.report and not named_pdf
 
     if args.json:
         # The documented spelling. Same payload, same implied --quiet, no
