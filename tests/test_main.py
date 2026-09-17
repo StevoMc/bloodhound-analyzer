@@ -1753,7 +1753,7 @@ def test_write_reports_writes_every_requested_format(tmp_path, caplog):
     args = _report_args(tmp_path)
     out_dir = main._resolve_report_dir(args)
     with caplog.at_level(logging.INFO, logger="main"):
-        main._write_reports(["json", "md"], _report(critical=1), None, out_dir, args)
+        main._write_reports(["json", "md"], _report(critical=1), None, out_dir, args, quiet=False)
     written = sorted(p.name for p in (tmp_path / "out").iterdir())
     assert any(name.endswith(".json") for name in written)
     assert any(name.endswith(".md") for name in written)
@@ -1762,7 +1762,9 @@ def test_write_reports_writes_every_requested_format(tmp_path, caplog):
 
 def test_write_reports_honours_output_basename(tmp_path):
     args = _report_args(tmp_path, output_basename="scan-1")
-    main._write_reports(["json"], _report(), None, main._resolve_report_dir(args), args)
+    main._write_reports(
+        ["json"], _report(), None, main._resolve_report_dir(args), args, quiet=False
+    )
     assert (tmp_path / "out" / "scan-1.json").exists()
 
 
@@ -1779,7 +1781,9 @@ def test_write_reports_escapes_hostile_object_names(tmp_path):
         meta=None,
     )
     args = _report_args(tmp_path)
-    main._write_reports(["html", "csv"], report, None, main._resolve_report_dir(args), args)
+    main._write_reports(
+        ["html", "csv"], report, None, main._resolve_report_dir(args), args, quiet=False
+    )
     html = (tmp_path / "out" / "report.html").read_text(encoding="utf-8")
     assert "<script>alert(1)</script>" not in html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
@@ -1830,7 +1834,9 @@ def test_write_reports_force_overwrites_a_non_empty_dir(tmp_path):
     out.mkdir()
     (out / "existing.txt").write_text("x", encoding="utf-8")
     args = _report_args(tmp_path, force=True)
-    main._write_reports(["json"], _report(), None, main._resolve_report_dir(args), args)
+    main._write_reports(
+        ["json"], _report(), None, main._resolve_report_dir(args), args, quiet=False
+    )
     assert list(out.glob("*.json"))
 
 
@@ -1897,7 +1903,7 @@ def test_write_reports_pdf_defaults_when_the_cli_never_set_any_pdf_flag(tmp_path
 
     captured = _spy_on_build_payload(monkeypatch)
     args = _report_args(tmp_path)
-    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args)
+    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args, quiet=False)
     assert captured["client"] == ""
     assert captured["meta"] is None
     assert captured["caps"] == DEFAULT_CAPS
@@ -1914,7 +1920,7 @@ def test_write_reports_threads_the_cli_pdf_flags_into_the_payload(tmp_path, monk
         pdf_paper="a4",
         pdf_appendix_n={"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1},
     )
-    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args)
+    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args, quiet=False)
     assert captured["client"] == "Acme Corp"
     assert captured["meta"] == {
         "classification": "CONFIDENTIAL",
@@ -1962,7 +1968,9 @@ def test_write_reports_threads_pdf_appendix_pages_into_the_budget_guard(tmp_path
         pdf_appendix_n=caps,
         pdf_appendix_pages=1,
     )
-    main._write_reports(["pdf"], _many_blocks_report(), None, main._resolve_report_dir(args), args)
+    main._write_reports(
+        ["pdf"], _many_blocks_report(), None, main._resolve_report_dir(args), args, quiet=False
+    )
     assert captured["caps"] != caps
     assert captured["caps"] == {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
 
@@ -1975,7 +1983,7 @@ def test_write_reports_pdf_appendix_pages_defaults_when_the_cli_never_set_it(tmp
 
     captured = _spy_on_build_payload(monkeypatch)
     args = _report_args(tmp_path)
-    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args)
+    main._write_reports(["pdf"], _report(), None, main._resolve_report_dir(args), args, quiet=False)
     assert captured["caps"] == DEFAULT_CAPS
 
 
@@ -2016,7 +2024,9 @@ def test_write_reports_pdf_alone_also_writes_the_implied_evidence_files(tmp_path
     )
     formats = cli._expand_report_formats(["pdf"])
     out_dir = main._resolve_report_dir(args)
-    main._write_reports(formats, _one_critical_finding_report(None), None, out_dir, args)
+    main._write_reports(
+        formats, _one_critical_finding_report(None), None, out_dir, args, quiet=False
+    )
     assert (out_dir / "findings.csv").exists()
     assert (out_dir / "report.json").exists()
     assert (out_dir / "report.pdf").exists()

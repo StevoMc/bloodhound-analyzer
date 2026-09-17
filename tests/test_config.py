@@ -614,6 +614,25 @@ def test_a_typed_report_flag_is_still_refused_beside_a_terminal_action(monkeypat
             cli.parse_args([action, "-r", "json", "-p", "pw"])
 
 
+def test_a_config_supplied_fail_on_is_not_refused_beside_an_offline_action(monkeypatch, tmp_path):
+    """The ``_was_typed`` half of the ``--fail-on`` clauses, and the one that is
+    load-bearing rather than forward-looking: ``fail_on`` IS a settable config
+    key (unlike ``output_dir``), and a repository whose ``.bhqc.toml`` names the
+    tier is the documented way to configure its scans. Keying the refusal on the
+    effective value would make ``bhqc --diff old.json new.json`` a usage error
+    inside every such repository — a false refusal of a working command, for a
+    tier the operator never typed here.
+
+    Mutation target: dropping ``_was_typed(args, "fail_on")`` from the
+    ``--diff``/``--tui``/``--export`` clauses in ``cli._validate_gate_flags``
+    and ``cli._validate_export_flags``.
+    """
+    _toml(tmp_path, 'fail_on = "critical"\n')
+    args = _parse(monkeypatch, tmp_path, ["--diff", "a.json", "b.json"])
+    assert args.diff == ["a.json", "b.json"]
+    assert args.fail_on == "critical"
+
+
 def test_the_provenance_fallback_fails_closed():
     """``_post_validate`` is reachable with a hand-built ``Namespace`` (library
     callers, and the suite's own gate tests). Without provenance the guard must

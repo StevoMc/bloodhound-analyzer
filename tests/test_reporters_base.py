@@ -872,6 +872,7 @@ def test_no_reporter_strips_after_joining_unstripped_fields():
         "html_reporter.py",
         "json_reporter.py",
         "md_reporter.py",
+        "prose.py",
         "sarif_reporter.py",
         "txt_reporter.py",
         "writer.py",
