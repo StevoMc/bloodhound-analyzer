@@ -30,7 +30,7 @@ arithmetic, and it names the quantity that moved;
 POSITION on a compiled page, and it is the only one that can fail on a quantity
 nobody thought to parse. Neither is redundant and neither is sufficient.
 
-Five of these eight tests need neither a compiler nor poppler, so they run
+Five of these nine tests need neither a compiler nor poppler, so they run
 wherever the suite runs.
 """
 
@@ -610,6 +610,72 @@ def test_no_appendix_word_is_drawn_past_the_text_block(
     # poppler prints four decimals, so the terminal word that sits exactly ON
     # the edge reads 532.9134 against an edge of 532.91339...; 0.001 pt is that
     # rounding and nothing else. The measured defect above overruns by 24.9 pt.
+    worst = max(words)
+    assert worst[0] <= edge + 0.001, f"{worst[1]!r} ends at {worst[0]} pt, past {edge:.4f} pt"
+
+
+@pytest.mark.typst
+def test_a_cell_of_marked_code_points_is_drawn_inside_its_column(tmp_path: Path) -> None:
+    """The geometry bound, measured on a page, for the one value class that
+    can COST MORE THAN IT COUNTS.
+
+    :func:`payload.render_safe` respells a denied code point as the ten-
+    character ``<U+XXXX>``, so a cell whose value is 96 bidi overrides is 96
+    code points that draw 768 advances. ``_cap_field`` spends its budget in
+    advances for exactly that reason, and this is the pin on the page rather
+    than on the arithmetic: the two units were the same number until the
+    scrubber landed, and a merge that spent the budget in code points — the
+    unit the ``[+N more chars]`` label is correctly counted in — would put
+    768 advances into a 448.55 pt column and redraw the overflow WS-5 closed.
+
+    ``test_no_appendix_word_is_drawn_past_the_text_block`` cannot see this: its
+    fixture is 96 ASCII characters, which draw 96 advances whichever unit the
+    cap is spent in, so the case where the two units disagree is not in it.
+
+    ``-bbox``, never default mode, and every word ``html.unescape``d — the
+    ``-bbox`` document is XML and a marker's own ``<`` comes back as ``&lt;``,
+    which is not a detail here but the whole word.
+    """
+    pytest.importorskip("typst")
+    if shutil.which("pdftotext") is None:
+        pytest.skip("pdftotext not installed")
+
+    cap = payload_module._APPENDIX_CELL_CAP
+    finding = Finding(
+        query="acl_analysis",
+        severity="critical",
+        title="Overbroad control",
+        source="‮" * cap,
+        target="SRV0001.CORP.LOCAL",
+        domain="CORP.LOCAL",
+        detail="GenericAll",
+    )
+    summary = ReportSummary.from_counts([("acl_analysis", "critical", 1)], [finding])
+    raw = build_payload(summary, caps={"critical": 100}, client="Acme GmbH")
+    drawn = json.loads(raw)["findings"][0]["source"]
+    # The payload leg, stated here too because the page leg below is worthless
+    # if the value never reached it: 12 whole markers, 96 advances, and the
+    # label counts the 84 CODE POINTS that did not fit.
+    head, _, label = drawn.partition("\n")
+    assert head == "<U+202E>" * 12, head
+    assert len(head) == cap
+    assert label == "[+84 more chars]", label
+
+    pdf = tmp_path / "marked.pdf"
+    pdf.write_bytes(engine.compile_pdf(raw))
+    out = subprocess.run(
+        ["pdftotext", "-bbox", str(pdf), "-"], capture_output=True, text=True, check=True
+    ).stdout
+    words = [(float(x), html.unescape(t)) for x, t in _BBOX_WORD.findall(out)]
+    assert words, "pdftotext -bbox reported no words at all"
+    # Non-vacuous: the marked value really is on the page as one unbroken word,
+    # so the edge assertion below is about the line the bound is a bound on.
+    assert head in [t for _, t in words], (
+        "the 96-advance marked value did not reach the page as one word, so the"
+        " width assertion below has nothing to bite on"
+    )
+    assert "paper" not in json.loads(raw)["doc"], "this fixture is no longer an A4 document"
+    edge = _PAPER_WIDTHS_PT["a4"] - _page_margin_pt()
     worst = max(words)
     assert worst[0] <= edge + 0.001, f"{worst[1]!r} ends at {worst[0]} pt, past {edge:.4f} pt"
 

@@ -29,9 +29,12 @@ a per-severity appendix) never has to reconstruct the grouping from the flat
 over ``blocks`` computed in the same pass at no extra cost, because it is
 the direct answer to "what did you leave out" — the one property 2 exists
 to guarantee — without a consumer having to filter ``blocks`` itself just to
-say so. ``payload["evidence_file"]`` names where the complete set lives:
-``findings.csv``, the rolled-up CSV every run already writes (see
-``utils.reporters.csv_reporter``).
+say so. ``payload["evidence_file"]`` names where the complete set lives —
+``findings.csv``, the rolled-up CSV of ``utils.reporters.csv_reporter`` — and
+is **the name of a file this run wrote, or ``""``**, never a constant: see
+:func:`build_payload`. The page is where a client is told the complete
+evidence is recoverable, so the name has to be enforced against the output
+directory rather than promised by a literal.
 
 **Property 3 — an oversized field is capped WITH A LABEL, never a bare
 ellipsis.** Measured: a single 2,000,000-character field rendered through a
@@ -194,8 +197,11 @@ _EVIDENCE_FILE = "findings.csv"
 #: :data:`_EVIDENCE_FILE`'s, and one it cannot answer: a check that found
 #: nothing writes no row to ``findings.csv``. ``report.json`` carries
 #: ``summary.queries``, which has enumerated every attempted query (zero-finding
-#: rows included) since schema v4. Safe to name unconditionally: ``-r pdf``
-#: implies csv+json (Task 7), so this file is always written beside the PDF.
+#: rows included) since schema v4. ``-r pdf`` implies csv+json (Task 7), so a
+#: CLI run always writes it beside the PDF — but "a reporter runs" is not "a
+#: file exists" and ``-oA`` calls it ``<basename>.json``, so like
+#: :data:`_EVIDENCE_FILE` this is only the DEFAULT name; ``PdfReporter``
+#: passes the one it finds on disk.
 _CHECKS_FILE = "report.json"
 
 # Local rank so this module can sort ``ReportSummary.findings`` into
@@ -401,45 +407,175 @@ def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     sequence in half, and scrubbing afterwards would change a length the
     ``[+N more chars]`` label has already stated.
 
-    **The cut falls between tokens, never inside one** (:func:`_tokens`), while
-    the budget stays a count of RENDERED characters — which is what
-    :data:`_APPENDIX_CELL_CAP`'s geometry is stated in, and what ``more chars``
-    has always meant. So a marker is never split, and it also never spends ONE
-    character of budget for the eight it actually draws. Those two rules agree
-    exactly on every string this module can see today, where a token is a
-    character; they part company the day a marker can appear, and this is the
-    arm that keeps the geometry bound true on that day rather than the one that
-    keeps the arithmetic tidy.
+    **Two units, and the resolution of the collision between them.** The cut
+    falls between tokens, never inside one (:func:`_tokens`); the BUDGET is a
+    count of rendered advances, which is what :data:`_APPENDIX_CELL_CAP`'s
+    geometry is stated in; and the ``more chars`` LABEL is a count of source
+    code points, which is what a client reads it as. Those two were the same
+    number until :func:`render_safe` landed, and keeping only one of them
+    ships a defect either way: scrub AFTER the cut and 96 kept characters
+    redraw as 960, overflowing the column this cap exists to fit; scrub before
+    it and count what comes out, and ``[+216 more chars]`` states advances
+    while calling them chars. :func:`_cap_parts` holds both off ONE walk — see
+    its docstring for why that walk is over the source and not the expansion.
     """
-    scrubbed = render_safe(flatten_line_breaks(strip_ansi(value)))
+    return _cap_parts(value, cap)[0]
+
+
+def _cap_parts(value: str, cap: int = _FIELD_CHAR_CAP) -> tuple[str, int]:
+    r"""What :func:`_cap_field` renders, and HOW MUCH IT CUT.
+
+    Split out so one function owns both halves of the cut: the text that goes
+    on the page and the number the page states about it. A second
+    implementation of "was this abridged" — anywhere — is a second answer to
+    the same question, and the document prints both.
+
+    **The label is counted in SOURCE CODE POINTS**, one per code point of the
+    value as every other reporter would print it, so ``[+216 more chars]``
+    means 216 of the value's own characters and nothing else. It is the
+    remainder of the WHOLE value measured against the prefix actually drawn,
+    not ``len(value) - cap``: the cut falls on a token boundary
+    (:func:`_tokens`) and one kept code point can draw as ten, so the label
+    has to state what was really removed. Two other units are available here
+    and both would put a false number on a client deliverable:
+
+    * **Bytes.** ``len(value.encode())`` is three times the code-point count
+      for CJK and twice it for Cyrillic, so a Japanese ``description`` would
+      report three times what was removed.
+    * **Rendered advances.** :func:`render_safe` RESPELLS a denied code point
+      as the ten-character ``<U+XXXX>``, so counting the expansion makes one
+      source character cost eight to ten and the label states advances while
+      calling them chars.
+
+    **The budget is that other unit, and it has no choice.**
+    :data:`_APPENDIX_CELL_CAP` is 96 because 96 x 4.5153809 pt <= 448.551 pt,
+    arithmetic about what is DRAWN. Spend the budget in source code points and
+    96 denied code points draw 960 advances and overflow the column.
+
+    **One walk serves both, over the SOURCE and not over the expansion.**
+    :func:`_tokens` cuts the pre-expansion value into units; each unit is
+    priced at ``len(render_safe(unit))``, its advances; ``bisect_right`` takes
+    the longest run of units whose advances fit ``cap``. ``kept`` is then an
+    offset into the drawn string and ``cap`` bounds it, while the units not
+    taken are counted in the value's own characters. Because a unit is a whole
+    marker or a whole character, the cut can land inside neither.
+
+    **Why not walk the EXPANSION and count its tokens.** It reads like the
+    same thing — :func:`render_safe` respells exactly one code point into
+    exactly one marker, so a token of the expansion looks like one source code
+    point, and a sweep of all 1,114,112 code points finds no exception (lone
+    surrogates, astral characters, combining marks and every hex-adjacent
+    neighbour included). The identity holds ONE WAY ONLY. :func:`_tokens`
+    folds a ``<U+0041>`` that was ALREADY IN THE VALUE into one token too, and
+    nothing in the expansion tells the marker this module minted from the one
+    an AD ``description`` supplied. Measured: on ``'<U+0041>' * 50 + 'X' *
+    100`` at ``cap`` 96, 404 code points are really removed and counting the
+    expansion's tokens states 138. Walking the source cannot make that
+    mistake, because the source is where the difference still exists.
+
+    ``tests/test_pdf_payload.py::test_the_cut_label_counts_source_code_points``
+    holds the unit with a CJK fixture, where all three units differ;
+    ``::test_a_literal_marker_in_the_value_is_not_counted_as_one_char`` holds
+    the walk against the value that supplies its own markers.
+    """
+    # ``strip_ansi`` and ``flatten_line_breaks`` only delete and fold, so
+    # ``cleaned`` is still the value in the units the other reporters print,
+    # and it is what the label counts. ``render_safe`` is the one step that
+    # GROWS a string, so ``scrubbed`` — what is drawn — is what the cap bounds.
+    cleaned = flatten_line_breaks(strip_ansi(value))
+    scrubbed = render_safe(cleaned)
     if len(scrubbed) <= cap:
-        return scrubbed
-    # Every offset a cut may legally fall on: 0, then the end of each token.
-    # ``bisect_right`` picks the largest one that is still within ``cap``, which
-    # is the character count the geometry is stated in. Written this way rather
-    # than as a loop with a ``break`` because the loop's other exit is
-    # unreachable here (the string is longer than the cap, so some token must
-    # overrun it) and an unreachable branch is a branch nobody can test.
+        return scrubbed, 0
+    # Every offset a cut may legally fall on: 0, then the running advances of
+    # each source token. ``bisect_right`` picks the largest one still within
+    # ``cap``, which is the unit the geometry is stated in. Written this way
+    # rather than as a loop with a ``break`` because the loop's other exit is
+    # unreachable here (the drawn string is longer than the cap, so some token
+    # must overrun it) and an unreachable branch is a branch nobody can test.
     #
     # Tokenised over a PREFIX, not the whole value, and the prefix bound is the
     # reason this is O(cap) rather than O(len(value)) on a field the module
     # docstring designs for at 2,000,000 characters: ``_tokens`` mints one
     # ``str`` per character and ``accumulate`` an int per token, so the whole
     # value would build two lists the length of a field that is then cut to 96.
-    # ``cap + 10`` is not a margin, it is the arithmetic: the cut offset is
-    # always <= cap, and :data:`_MARKER_RE`'s longest match is the ten
-    # characters of ``<U+10FFFF>``, so a marker that begins before ``cap`` ends
-    # by ``cap + 9`` and lies wholly inside the slice. A marker beginning at or
-    # after ``cap`` may be truncated into single characters by the slice, and
-    # that is harmless: every stop it could contribute is already > ``cap`` and
-    # discarded. ``len(scrubbed)`` below still measures the WHOLE value, so the
-    # ``more chars`` count is the real remainder.
-    stops = [0, *accumulate(len(token) for token in _tokens(scrubbed[: cap + 10]))]
-    kept = stops[bisect_right(stops, cap) - 1]
-    return f"{scrubbed[:kept]}\n[+{len(scrubbed) - kept:,} more chars]"
+    # ``cap + 10`` is not a margin, it is the arithmetic: expansion never
+    # shrinks, so a token whose ADVANCES end within ``cap`` also ends within
+    # ``cap`` source characters, and :data:`_MARKER_RE`'s longest match is the
+    # ten characters of ``<U+10FFFF>``, so such a token begins before ``cap``
+    # and lies wholly inside the slice. A token beginning at or after ``cap``
+    # may be truncated into single characters by the slice, and that is
+    # harmless: it starts at ``cap`` advances or more, so every stop it could
+    # contribute is already > ``cap`` and discarded.
+    source = _tokens(cleaned[: cap + 10])
+    stops = [0, *accumulate(len(render_safe(token)) for token in source)]
+    taken = bisect_right(stops, cap) - 1
+    kept = stops[taken]
+    # ``len(cleaned)`` measures the WHOLE value and the sum measures the source
+    # characters actually drawn, so the remainder is the real one.
+    cut = len(cleaned) - sum(len(token) for token in source[:taken])
+    return f"{scrubbed[:kept]}\n[+{cut:,} more chars]", cut
 
 
-def _finding_view(f: Finding) -> dict[str, str]:
+class _Abridged:
+    """The running count of EVIDENCE values this payload cut.
+
+    The document discloses the number (``report.typ``'s
+    ``abridgement_statement``), so it is counted where the cut is made rather
+    than recovered afterwards by looking for ``[+N more chars]`` in the
+    finished payload: an AD ``description`` is free to contain that literal
+    text, and a count read back off the rendering would be inflated by
+    whatever an attacker chose to put in a field.
+
+    **What it counts, exactly**: the values this document DRAWS that
+    ``findings.csv`` holds in full — the four record fields of every printed
+    finding (:data:`_RECORD_FIELDS`, via :func:`_finding_view`) and the check
+    name and title of every block caption (:func:`_block_entry`). Two
+    exclusions, for two different reasons, and both are load-bearing:
+
+    * **Not what the page does not draw.** ``_finding_view`` also caps a
+      finding's own ``severity``, ``query`` and ``title``, and ``record()``
+      renders none of them. Counting a cut the reader cannot see would make
+      the stated number exceed the abridged values on the page — a number
+      that is false about the document carrying it, which is worse than no
+      number at all.
+    * **Not what no file holds in full.** ``client``, the ``doc`` metadata
+      bag, the scope domain and an Appendix B check name are capped too, and
+      they are operator- or registry-supplied document furniture that no run
+      writes to ``findings.csv``. Folding them into a number the page
+      attaches a recoverability promise to would make that promise false.
+
+    The sentence on the page says what it counted, in the same words.
+    """
+
+    def __init__(self) -> None:
+        self.values = 0
+
+    def cap(self, value: str, cap: int = _FIELD_CHAR_CAP) -> str:
+        """:func:`_cap_field`, plus one on the counter when it cut.
+
+        One per VALUE, not per character: the page states how many values it
+        abridged, and each of them carries its own ``[+N more chars]``.
+        """
+        text, cut = _cap_parts(value, cap)
+        if cut:
+            self.values += 1
+        return text
+
+
+#: The finding fields Appendix A DRAWS: ``report.typ``'s ``record()`` walks
+#: exactly these four keys, one tagged line each, and draws no other value of
+#: a printed finding anywhere on the document. So these are the four held to
+#: :data:`_APPENDIX_CELL_CAP`'s geometry — and they are also, exactly, the
+#: values :class:`_Abridged` counts out of a finding, because the number the
+#: page states has to be a number of cuts the reader can SEE.
+#:
+#: ``tests/test_pdf_payload.py::test_the_abridgement_count_covers_what_the_
+#: page_draws`` parses ``record()`` out of ``report.typ`` and fails by name if
+#: the two lists ever part.
+_RECORD_FIELDS = ("source", "target", "domain", "detail")
+
+
+def _finding_view(f: Finding, tally: _Abridged) -> dict[str, str]:
     """The client-safe view of one finding.
 
     A whitelist, not a blacklist: only these SIX fields are ever copied out
@@ -450,6 +586,17 @@ def _finding_view(f: Finding) -> dict[str, str]:
     further keys, ``tier`` and ``query``, and NEITHER of them is a copied
     field: see the next paragraph. This docstring is the stated basis of the
     no-exploit-commands guarantee, so it counts what it actually copies.
+
+    **Only the four of them the page DRAWS go through ``tally.cap``**
+    (:data:`_RECORD_FIELDS`). Every one of the six is capped; the other two,
+    ``severity`` and ``title``, are never rendered for an individual finding —
+    a block's caption draws the block's title, not its members' — and
+    ``query`` is drawn only as the caption's check name, which
+    :func:`_block_entry` counts once for the whole block. Counting all six
+    here would make ``payload["abridged"]`` larger than the number of abridged
+    values on the page, under a sentence that says it is the number on the
+    page. A false number on a client deliverable is worse than no number, and
+    that is the one thing the disclosure exists to prevent.
 
     Both derived keys exist for one reason, and it is the same reason.
     ``report.typ``'s ``block_rows`` picks an appendix table's rows out of
@@ -476,11 +623,12 @@ def _finding_view(f: Finding) -> dict[str, str]:
         # to the geometry cap: one of them is one rendered LINE, so each has to
         # fit the value column on its own. ``severity``, ``query`` and ``title``
         # keep :data:`_FIELD_CHAR_CAP` — they are drawn as running prose in the
-        # table caption, which wraps.
-        "source": _cap_field(f.source, _APPENDIX_CELL_CAP),
-        "target": _cap_field(f.target, _APPENDIX_CELL_CAP),
-        "domain": _cap_field(f.domain, _APPENDIX_CELL_CAP),
-        "detail": _cap_field(f.detail, _APPENDIX_CELL_CAP),
+        # table caption, which wraps. They are also the four that go through
+        # ``tally.cap``: see the docstring's second paragraph.
+        "source": tally.cap(f.source, _APPENDIX_CELL_CAP),
+        "target": tally.cap(f.target, _APPENDIX_CELL_CAP),
+        "domain": tally.cap(f.domain, _APPENDIX_CELL_CAP),
+        "detail": tally.cap(f.detail, _APPENDIX_CELL_CAP),
     }
 
 
@@ -489,7 +637,13 @@ def _empty_tier_ledger() -> dict[str, int]:
 
 
 def _block_entry(
-    query: str, tier: str, title: str, printed: int, withheld: int, total: int
+    query: str,
+    tier: str,
+    title: str,
+    printed: int,
+    withheld: int,
+    total: int,
+    tally: _Abridged,
 ) -> dict[str, Any]:
     """One row of ``payload["blocks"]`` / ``payload["withheld"]``.
 
@@ -503,9 +657,13 @@ def _block_entry(
         # Scrubbed and capped exactly as ``_finding_view`` does it, so a
         # block's key still equals its own rows' ``(query, tier)`` and the
         # appendix table cannot come out empty while the block claims rows.
-        "query": _cap_field(query),
+        "query": tally.cap(query),
         "severity": tier,
-        "title": title,
+        # Capped HERE rather than by the caller, so the caption's two values
+        # are counted on the same terms as the row values beneath them: the
+        # caption is a rendered cell of its own, and one abridged there is one
+        # the reader has to recover from ``findings.csv`` like any other.
+        "title": tally.cap(title),
         "printed": printed,
         "withheld": withheld,
         "total": total,
@@ -966,6 +1124,8 @@ def build_payload(
     meta: Mapping[str, str] | None = None,
     requested_caps: Mapping[str, int] | None = None,
     budget_met: bool = True,
+    evidence_file: str = _EVIDENCE_FILE,
+    checks_file: str = _CHECKS_FILE,
 ) -> str:
     """Build the bounded client-PDF payload as a JSON string.
 
@@ -1007,10 +1167,33 @@ def build_payload(
     ``requested_caps`` exists to close. A separate flag and not "caps are all
     1", because the floor can also be where the operator ASKED to be.
 
+    ``evidence_file`` and ``checks_file`` name the sibling artifacts the
+    document cross-references, and **the caller passes what this run actually
+    WROTE** — ``utils.reporters.pdf.PdfReporter`` derives both from the output
+    directory, after the other reporters have run. Either may be ``""``, which
+    means "this run wrote no such file" and is what the template branches on;
+    the defaults are the names a CLI run produces, kept so a library caller
+    building a payload with no directory behind it gets today's behaviour.
+    The document may name only a file that exists: a cross-reference in a
+    client deliverable is a promise about the directory it ships in, and
+    ``-oA`` mode renames the rolled-up CSV to ``<basename>-findings.csv``, so
+    the constant was already false there.
+
+    ``abridged`` is how many EVIDENCE values this payload cut — see
+    :class:`_Abridged` for the exact set, which is the set the document draws
+    AND the evidence file holds in full. It is an ``int``, not a preformatted string: the template
+    renders it through ``num()`` behind its own ``int_of()`` guard, so no
+    payload value can widen the page by arriving as a long string where a
+    number was expected. **It is present on every payload, including ``0``** —
+    an absent count and a count of zero read identically on the page, and
+    "nothing was abridged" must never be spelled the same way as "nothing
+    counted".
+
     Returns a JSON string shaped ``{"client", "doc", "verdict", "scope",
     "coverage", "run_date", "ledger", "caps", "caps_requested",
-    "caps_budget_met", "findings", "blocks", "withheld", "evidence_file",
-    "checks_file"}`` — see the module docstring for what each key promises.
+    "caps_budget_met", "findings", "blocks", "withheld", "abridged",
+    "evidence_file", "checks_file"}`` — see the module docstring for what
+    each key promises.
     Plus ``"suppression"``, the one OPTIONAL key: present only for a run that
     was given a suppression list, on the same "absent stays absent" terms as
     a ``doc`` field (see :func:`_suppression_view`).
@@ -1020,6 +1203,7 @@ def build_payload(
     all_blocks: list[dict[str, Any]] = []
     withheld_blocks: list[dict[str, Any]] = []
 
+    tally = _Abridged()
     # Sorted and grouped on the same key — the finding's TYPE, not the query
     # that ran — because ``groupby`` only collapses ADJACENT equal keys: a
     # block would silently split in two the day the two keys disagree.
@@ -1032,14 +1216,12 @@ def build_payload(
         block = list(members)
         cap = caps.get(tier, 0)
         keep, drop = block[:cap], block[cap:]
-        printed_findings.extend(_finding_view(f) for f in keep)
+        printed_findings.extend(_finding_view(f, tally) for f in keep)
         counts = tiers[tier]
         counts["printed"] += len(keep)
         counts["withheld"] += len(drop)
         counts["total"] += len(block)
-        entry = _block_entry(
-            query, tier, _cap_field(block[0].title), len(keep), len(drop), len(block)
-        )
+        entry = _block_entry(query, tier, block[0].title, len(keep), len(drop), len(block), tally)
         all_blocks.append(entry)
         if drop:
             withheld_blocks.append(entry)
@@ -1081,8 +1263,11 @@ def build_payload(
         "findings": printed_findings,
         "blocks": all_blocks,
         "withheld": withheld_blocks,
-        "evidence_file": _EVIDENCE_FILE,
-        "checks_file": _CHECKS_FILE,
+        # Read AFTER the loop above, which is what fills it. Never optional:
+        # see the "present on every payload, including 0" paragraph.
+        "abridged": tally.values,
+        "evidence_file": evidence_file,
+        "checks_file": checks_file,
     }
     # Added after the literal, never inside it with a ``None``: a run given no
     # suppression list leaves the key OUT, and a ``"suppression": null`` would

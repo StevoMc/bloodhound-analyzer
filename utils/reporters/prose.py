@@ -139,7 +139,7 @@ _EN_TEXT: dict[str, str] = {
         "They are still listed below; they are excluded from `--fail-on` only."
     ),
     # -- diagnostics raised outside any report render -----------------------
-    # These three reach the operator before (or instead of) a report, so there
+    # These four reach the operator before (or instead of) a report, so there
     # is no ``--report-lang`` in scope when they are built: they are read from
     # the canonical locale by :func:`canonical`, never resolved. They live here
     # anyway so their wording cannot drift from the rest, and so the sweep that
@@ -150,6 +150,16 @@ _EN_TEXT: dict[str, str] = {
     "writer.output_dir.uncreatable": (
         "--output-dir {target} could not be created [errno {errno}: {reason}]. "
         "Point -o at a writable directory."
+    ),
+    # The one of the four that is raised AFTER a report is written, and about
+    # it: the client PDF states on its own page that it abridged values and
+    # that no file beside it holds them whole, which is all the page can do.
+    # Re-running is the fix and only the operator can do it, so the flag that
+    # writes the missing file is named where they are standing.
+    "pdf.unrecoverable_abridgement": (
+        "{target} abridged {count} value(s) and this run wrote no complete "
+        "findings file, so the untruncated values are in no artifact beside "
+        "it. Re-run with -r csv to write one."
     ),
     "pdf.missing_typst": (
         "this installation cannot render the client PDF — typst is an optional "
