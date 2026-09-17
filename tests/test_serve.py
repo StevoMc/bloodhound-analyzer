@@ -1758,3 +1758,98 @@ def test_the_set_of_redaction_ordered_call_sites_is_exactly_the_recorded_one():
     assert decode_before_redact(source)[0] == sorted(_DECODE_BEFORE_REDACT_SITES)
     assert len(_ESCAPE_AFTER_REDACT_SITES) == 5
     assert len(_DECODE_BEFORE_REDACT_SITES) == 1
+
+
+# ---------------------------------------------------------------------------
+# ``_INDEX_CSS`` is a SECOND stylesheet. It must not drift from report.css.
+# ---------------------------------------------------------------------------
+
+
+def _rule_body(css: str, selector: str, *, after: int = 0) -> str:
+    """The balanced ``{ ... }`` body of ``selector``'s first rule at/after
+    ``after``.
+
+    Brace-balanced rather than a scan to the first ``}``. Neither palette
+    nests today, so this is not load-bearing yet; it is what keeps the helper
+    honest the day one of them does — an ``@media`` wrapper, or a ``:root``
+    rule that grows a nested rule. A first-closing-brace scan does not raise on
+    that, it returns a fragment, and a fragment is the shape that parses to a
+    few tokens and still passes.
+    """
+    start = css.index(selector, after)
+    open_at = css.index("{", start + len(selector) - 1)
+    depth = 0
+    for i in range(open_at, len(css)):
+        if css[i] == "{":
+            depth += 1
+        elif css[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return css[open_at + 1 : i]
+    raise AssertionError(f"unbalanced braces after {selector!r}")
+
+
+def _custom_properties(block: str) -> dict[str, str]:
+    """Every custom property a rule body declares, whitespace/case normalised.
+
+    Found by pattern, never read off a list of names. The drift this guards
+    against is a token that one of the two stylesheets grew on its own, and a
+    hand-kept list of names is blind to exactly that: it can only compare the
+    names somebody remembered to add to it.
+    """
+    return {
+        name: " ".join(value.split()).lower()
+        for name, value in re.findall(r"(--[a-z0-9-]+)\s*:\s*([^;}]+)", block)
+    }
+
+
+def _report_css() -> str:
+    return (REPO / "utils" / "reporters" / "assets" / "report.css").read_text(encoding="utf-8")
+
+
+def _index_css_palette(theme: str) -> dict[str, str]:
+    """``_INDEX_CSS``'s light or dark token table."""
+    css = serve._INDEX_CSS
+    after = 0 if theme == "light" else css.index("@media (prefers-color-scheme: dark)")
+    return _custom_properties(_rule_body(css, ":root", after=after))
+
+
+@pytest.mark.parametrize(
+    ("theme", "report_selector"),
+    [("light", ":root {"), ("dark", ':root[data-theme="dark"]')],
+)
+def test_index_css_design_tokens_do_not_drift_from_report_css(theme: str, report_selector: str):
+    """``--serve``'s landing page is styled by a stylesheet hand-duplicated
+    into a Python string literal, so it and the ``report.html`` it links to
+    share a palette by convention only — and the two have drifted before.
+
+    The comparison is over the token SET the two files actually declare, both
+    sides parsed out of their own source, so a token added to ``_INDEX_CSS``
+    tomorrow is compared tomorrow without anybody editing this test. A
+    hardcoded list of names would let precisely that case through, which is the
+    failure mode the pin exists for.
+
+    Subset-with-equal-values, not set equality: ``_INDEX_CSS`` is a deliberate
+    subset — the index has no severity tiers, no ``--shadow`` and no
+    ``--content-max`` — so a token only report.css declares is not drift, while
+    every token the index does declare must carry report.css's value for it.
+    """
+    index_tokens = _index_css_palette(theme)
+    report_tokens = _custom_properties(_rule_body(_report_css(), report_selector))
+
+    assert len(index_tokens) >= 7, f"parsed {index_tokens} out of _INDEX_CSS; the probe is broken"
+    assert len(report_tokens) >= 20, (
+        f"parsed {report_tokens} out of report.css; the probe is broken"
+    )
+
+    undefined = sorted(set(index_tokens) - set(report_tokens))
+    assert not undefined, (
+        f"_INDEX_CSS {theme} declares tokens report.css never defines: {undefined}"
+    )
+
+    drifted = {
+        name: (value, report_tokens[name])
+        for name, value in index_tokens.items()
+        if report_tokens[name] != value
+    }
+    assert not drifted, f"{theme} token drift (serve, report): {drifted}"

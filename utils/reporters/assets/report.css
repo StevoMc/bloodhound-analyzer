@@ -304,6 +304,14 @@ details.panel-block[open] > summary > header::before { transform: rotate(90deg);
 }
 
 /* -- Tables ------------------------------------------------------------ */
+/* Load-bearing, and the reason is not visible from this line. table.findings
+   below is table-layout: fixed with an explicit column group, and fixed layout
+   cannot shrink a column below its declared col width — so the table has a
+   flat intrinsic width of 1237px at EVERY viewport width. Measured on a
+   200-finding report at 900px: the wrapper offers 843px and the table asks for
+   1237, i.e. 394px of Target/Domain/Flags/Extra that this declaration, and
+   nothing else on the page, lets a reader reach. The mobile card layout that
+   rescues the same data below 720px does not apply here. */
 .table-wrap { overflow-x: auto; }
 table {
   width: 100%; border-collapse: collapse; font-size: .92rem;
@@ -322,6 +330,33 @@ th, td {
   padding: .55rem .75rem; text-align: left; vertical-align: top;
   border-bottom: 1px solid var(--border);
 }
+/* position: sticky here is INERT on screen today, and the cause is two
+   ancestors up rather than in this rule. A sticky box resolves against its
+   nearest scrollport, and a findings <thead> has two of them between it and
+   the viewport:
+
+     section.panel  overflow: hidden  (-- rounded-corner clipping)
+     .table-wrap    overflow-x: auto  (-- the 394px above; overflow-y computes
+                                         from visible to auto whenever the
+                                         other axis is not visible, so one
+                                         declared axis makes both scroll)
+
+   .table-wrap's scrollport is exactly as tall as the table inside it, so the
+   header has nothing to stick within. Measured on a 200-finding report at
+   1280x900 (Chromium, document.visibilityState 'visible' and rAF confirmed
+   firing first — a headless tab that never paints reports a blank page, not a
+   defect), scrolled 300px into a table: th.top was -278px as shipped, -278px
+   with .panel's overflow removed, -278px with .table-wrap's removed, and 0px
+   only once BOTH were gone.
+
+   Removing both is not a free win, which is why neither is removed here.
+   Without .table-wrap's scrollport the 1237px table overflows its panel
+   instead: at 1024px the rows painted 223px past the panel's right border and
+   the whole document gained a horizontal scrollbar (scrollWidth 1257 vs
+   clientWidth 1009). The change that does work is to bound this scrollport's
+   height (max-height off the sticky toolbar's measured height) so that it can
+   scroll vertically, which keeps the horizontal scroll local — a layout
+   decision, not a cleanup, so it is left to be taken deliberately. */
 thead th {
   position: sticky; top: 0;
   background: var(--bg-alt); color: var(--fg);
