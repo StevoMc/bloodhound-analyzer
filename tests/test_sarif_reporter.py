@@ -473,16 +473,25 @@ def test_could_not_check_and_checked_and_empty_are_different_sarif(tmp_path):
     "state",
     [SCOPE_UNKNOWN, SCOPE_UNCOLLECTED, SCOPE_STUB_ONLY, SCOPE_UNVERIFIED],
 )
-def test_every_out_of_scope_state_refuses_execution_successful(tmp_path, state):
+def test_every_out_of_scope_state_refuses_green_and_says_why(tmp_path, state):
     """Enumerated by name, never as "not matched": each of the four states is
     its own answer, and one of them silently rejoining the clean branch is the
     regression this parametrisation exists to catch.
 
     Binds to the same ``scope_matched`` that ``main._exit_code_for`` turns into
     exit 3, so the dashboard and the pipeline cannot disagree.
+
+    Both halves of the claim are checked per state, because they are emitted by
+    two different expressions. The tests below read the notification for
+    ``unknown`` and ``unverified`` only; without the second assertion here a
+    state could keep its red verdict and quietly lose its reason, leaving a
+    consumer told that the run is not an answer and never told what to fix.
     """
     doc = _write(tmp_path, _scoped(state))
     assert doc["runs"][0]["invocations"][0]["executionSuccessful"] is False
+    notifications = _config_notifications(doc)
+    assert len(notifications) == 1
+    assert notifications[0]["properties"]["scope_state"] == state
 
 
 @pytest.mark.parametrize("state", [SCOPE_MATCHED, SCOPE_UNFILTERED])
@@ -546,6 +555,41 @@ def test_the_run_status_counts_ride_in_the_run_property_bag(tmp_path):
     # than collapsing them into the one bit executionSuccessful carries.
     assert status["scope_state"] == SCOPE_UNKNOWN
     assert status["scope_matched"] is False
+
+
+def test_the_run_status_block_is_there_on_a_clean_in_scope_run(tmp_path):
+    """The load-bearing half of that claim, pinned on the run it is ABOUT.
+
+    ``bhqcRunStatus`` is emitted unconditionally for one reason: an absent
+    status block reads exactly like a complete run. So the case that has to be
+    pinned is the boring one — complete, in scope, no findings, no baseline
+    delta, no suppress file — because that is the run whose property bag was
+    EMPTY and which the old ``if properties:`` guard therefore dropped whole.
+    The test above builds a ``SCOPE_UNKNOWN`` run, which is already not clean;
+    it certifies the block's CONTENTS while leaving unconditionality — the
+    property the docstring, ``README.md`` and the exit-code contract all lean
+    on — free to regress the moment someone "optimises" the emission down to
+    the interesting runs.
+
+    Asserted as one whole dict rather than key by key, so a future field that
+    quietly stops being emitted on the clean branch shows up here too.
+    """
+    doc = _write(tmp_path, _scoped(SCOPE_MATCHED))
+    run = doc["runs"][0]
+    # The anchor: this really is the green, empty-bag run, so a failure below
+    # is the missing block and not a fixture that drifted into some other case.
+    assert run["invocations"][0]["executionSuccessful"] is True
+    assert run["results"] == []
+    assert set(run["properties"]) == {"bhqcRunStatus"}
+    assert run["properties"]["bhqcRunStatus"] == {
+        "complete": True,
+        "truncated": False,
+        "queries_attempted": 18,
+        "queries_succeeded": 18,
+        "queries_failed": 0,
+        "scope_state": SCOPE_MATCHED,
+        "scope_matched": True,
+    }
 
 
 def test_a_successful_run_with_findings_is_unchanged_in_spirit(tmp_path):
