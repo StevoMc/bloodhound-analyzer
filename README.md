@@ -352,7 +352,11 @@ not "do not fail on blindness". Every report format names the failed queries
 (`run_status` + `errors[]` in JSON, a banner in Markdown/HTML, a header line in
 text, `run_status` rows plus `errors.csv` in CSV) and any unmatched `--domain`
 filter (`meta.domain_filter_state` in JSON, a banner in Markdown/HTML, a
-header line in text, a `run_scope` row in `summary.csv`).
+header line in text, a `run_scope` row in `summary.csv`). SARIF states both, in
+the one place a code-scanning dashboard reads: `executionSuccessful` is bound to
+the same `complete and scope_matched` that decides exit `3`, so a run that could
+not look everywhere — or looked at a domain this database does not hold — never
+arrives as a clean scan that resolves the previous run's alerts.
 
 ### The `domain` column is populated on every finding
 
@@ -832,10 +836,17 @@ load failure aborts the run before it connects rather than degrading to
   the same command line different runs. `meta` keys are additive under v5 —
   read the ones you know, tolerate the ones you do not.
 - **SARIF gained `runs[0].invocations[0]`**, carrying
-  `executionSuccessful` (bound to the same `complete` that decides exit `3`) and
-  one `toolExecutionNotifications` entry per recorded error. Before it, a run
-  whose queries failed produced a shorter results list and no other signal, so a
-  code-scanning dashboard read the incompleteness as an improvement.
+  `executionSuccessful` (bound to the same `complete and scope_matched` that
+  decides exit `3`) and one `toolExecutionNotifications` entry per recorded
+  error. Before it, a run whose queries failed produced a shorter results list
+  and no other signal, so a code-scanning dashboard read the incompleteness as
+  an improvement. A scope miss adds a `toolConfigurationNotifications` entry
+  carrying the same wording every other format prints: nothing *failed* — every
+  query succeeded against an empty slice — so it is a configuration condition,
+  not an execution one. `runs[0].properties.bhqcRunStatus` carries the numbers
+  behind the verdict (the `run_status` counts plus `scope_state` /
+  `scope_matched`), always present, because an absent status block reads exactly
+  like a complete run.
 - **A top-level `delta` block**, emitted only for a run given `--baseline`:
   `counts`, the `new`/`escalated`/`persisting` fingerprint lists, the `fixed`
   and `superseded` entries, `fixed_withheld`, and any `warnings`. `meta.json`, the HTML
