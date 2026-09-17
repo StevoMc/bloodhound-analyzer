@@ -1807,18 +1807,92 @@ def _report_css() -> str:
     return (REPO / "utils" / "reporters" / "assets" / "report.css").read_text(encoding="utf-8")
 
 
+# Which table pairs with which, and why. report.css declares THREE token
+# tables and ``_INDEX_CSS`` declares two:
+#
+#   report.css  :root                                       light, the base table
+#               @media (prefers-color-scheme: dark)
+#                 :root[data-theme="auto"]                  a default report, dark-mode OS
+#               :root[data-theme="dark"]                    the reader clicked the toggle
+#   _INDEX_CSS  :root                                       light
+#               @media (prefers-color-scheme: dark) :root   dark-mode OS
+#
+# Every report ``HtmlReporter`` writes ships ``<html data-theme='auto'>``, and
+# the index has no theme control at all, so the two palettes a reader sees side
+# by side in one browser are light-with-light and the index's
+# prefers-color-scheme block with report.css's ``[data-theme="auto"]`` one.
+# ``:root[data-theme="dark"]`` is reached only through a control ``_INDEX_CSS``
+# does not have: it and the index's dark palette never apply under the same
+# condition, so comparing them compares two tables that never paint together —
+# it can pass while the pair that does co-apply has drifted, and fail over a
+# difference nobody can see. (It is not otherwise unguarded: it and the
+# ``[data-theme="auto"]`` table are the report's own two dark tables, which is
+# report.css's business, not this pin's.)
+_REPORT_PALETTE = {
+    "light": ":root {",
+    "dark": ':root[data-theme="auto"]',
+}
+
+# The tokens each ``_INDEX_CSS`` table is expected to declare, BY NAME. A count
+# floor cannot tell "a token was deleted" from "the parse returned nothing":
+# the dark table has exactly 7, so a floor of 7 reports a deleted token as a
+# broken probe, and the light table has 8, so the same floor never sees a
+# deletion there at all. The set below is not the comparison — that is still
+# computed from the two files — it is the answer to "did this run check what it
+# claims to have checked", and it answers by name.
+_INDEX_PALETTE_TOKENS = {
+    "light": frozenset(
+        {"--bg", "--bg-elev", "--fg", "--fg-muted", "--border", "--accent", "--code-bg", "--radius"}
+    ),
+    "dark": frozenset(
+        {"--bg", "--bg-elev", "--fg", "--fg-muted", "--border", "--accent", "--code-bg"}
+    ),
+}
+
+# The severity tiers. Every palette table in report.css declares all five and no
+# other ``:root`` rule in the file declares any of them, so they are how this
+# pin knows the walk landed on a palette table rather than on one of the
+# ``:root .chip...`` rules that follow each one.
+_REPORT_PALETTE_ANCHORS = frozenset({"--crit", "--high", "--med", "--low", "--info"})
+
+
 def _index_css_palette(theme: str) -> dict[str, str]:
     """``_INDEX_CSS``'s light or dark token table."""
     css = serve._INDEX_CSS
-    after = 0 if theme == "light" else css.index("@media (prefers-color-scheme: dark)")
+    if theme == "light":
+        after = 0
+    else:
+        marker = "@media (prefers-color-scheme: dark)"
+        assert marker in css, (
+            f"_INDEX_CSS has no {marker!r} block any more, so its dark palette "
+            "was not located and nothing about it was checked"
+        )
+        after = css.index(marker)
     return _custom_properties(_rule_body(css, ":root", after=after))
 
 
-@pytest.mark.parametrize(
-    ("theme", "report_selector"),
-    [("light", ":root {"), ("dark", ':root[data-theme="dark"]')],
-)
-def test_index_css_design_tokens_do_not_drift_from_report_css(theme: str, report_selector: str):
+def _report_css_palette(theme: str) -> dict[str, str]:
+    """report.css's counterpart table — the one that co-applies with the
+    index's, per the table above."""
+    css = _report_css()
+    selector = _REPORT_PALETTE[theme]
+    after = 0
+    if theme == "dark":
+        marker = "@media (prefers-color-scheme: dark)"
+        assert marker in css, (
+            f"report.css has no {marker!r} block any more, so the table a "
+            "default report paints on a dark-mode OS was not located"
+        )
+        after = css.index(marker)
+    assert selector in css[after:], (
+        f"report.css no longer has a {selector!r} rule after offset {after}, so "
+        "its palette was not located and nothing about it was checked"
+    )
+    return _custom_properties(_rule_body(css, selector, after=after))
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_index_css_design_tokens_do_not_drift_from_report_css(theme: str):
     """``--serve``'s landing page is styled by a stylesheet hand-duplicated
     into a Python string literal, so it and the ``report.html`` it links to
     share a palette by convention only — and the two have drifted before.
@@ -1833,13 +1907,32 @@ def test_index_css_design_tokens_do_not_drift_from_report_css(theme: str, report
     subset — the index has no severity tiers, no ``--shadow`` and no
     ``--content-max`` — so a token only report.css declares is not drift, while
     every token the index does declare must carry report.css's value for it.
-    """
-    index_tokens = _index_css_palette(theme)
-    report_tokens = _custom_properties(_rule_body(_report_css(), report_selector))
 
-    assert len(index_tokens) >= 7, f"parsed {index_tokens} out of _INDEX_CSS; the probe is broken"
-    assert len(report_tokens) >= 20, (
-        f"parsed {report_tokens} out of report.css; the probe is broken"
+    Which table is compared with which, and why, is written out above
+    ``_REPORT_PALETTE``: the pin is only worth anything if the two tables can
+    paint in the same browser at the same time.
+    """
+    # "Could not check", stated first and on its own branch: a parser that
+    # returns nothing would make every assertion below vacuous, and the check
+    # is on a literal, so it can never be a regression in either stylesheet.
+    assert _custom_properties("--probe: 1px;") == {"--probe": "1px"}, (
+        "_custom_properties no longer parses a declaration; the probe is "
+        "broken and nothing below was checked"
+    )
+
+    index_tokens = _index_css_palette(theme)
+    report_tokens = _report_css_palette(theme)
+
+    absent = sorted(_INDEX_PALETTE_TOKENS[theme] - set(index_tokens))
+    assert not absent, (
+        f"_INDEX_CSS's {theme} palette no longer declares {absent}, so the "
+        f"comparison below no longer covers them. Declared: {sorted(index_tokens)}"
+    )
+    unanchored = sorted(_REPORT_PALETTE_ANCHORS - set(report_tokens))
+    assert not unanchored, (
+        f"the rule {_REPORT_PALETTE[theme]!r} does not declare {unanchored}, so "
+        "it is not report.css's palette table for this theme and the "
+        f"comparison below did not happen. Declared: {sorted(report_tokens)}"
     )
 
     undefined = sorted(set(index_tokens) - set(report_tokens))
