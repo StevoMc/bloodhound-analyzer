@@ -10,20 +10,31 @@ Two halves, and they are in tension on purpose.
   SARIF rule ids, which is a closed 12.5-engineer-day decision being reopened
   by accident.
 * A seam nothing routes through is worse than no seam, because it reads as
-  done. So every routed surface is exercised with ONE planted entry and must
-  move: if a reporter still reads ``f.query`` directly, its test here fails
+  done. So every routed surface is exercised with a planted entry and must
+  move: if a surface still reads ``f.query`` directly, its test here fails
   while the byte-identity half keeps passing. That is the failure mode this
   file exists to make loud.
 
-The planted entry is always ``("stale_accounts", "Stale privileged account")``
+A surface is a GROUPING, not a file, and counting files is how one shipped
+unrouted: ``html_reporter`` has two, the panels ``_findings_section`` renders
+and the anchor set ``_sectioned_types`` hands the summary cell and the nav
+item to gate their links on. An earlier version of this file exercised the
+first only, and asserted the panel's ``id=`` was PRESENT — which a link
+landing nowhere satisfies just as well. The html surface is therefore pinned
+as a reachability relation over the whole document, not as an id.
+
+The planted entry is usually ``("stale_accounts", "Stale privileged account")``
 — the query the dropped roll-up's own measurement blamed for 74% of the
 mis-heading error — and the fixture keeps a second, differently-titled
 ``stale_accounts`` finding so each test can say the OTHER one did not move.
+Two tests need a different entry to see the defect they exist for, and each
+says which shape and why.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -198,6 +209,61 @@ def test_html_section_follows_the_seam(
     assert f"id='q-{planted}'" in text
     assert f"<h3 id='qh-{planted}'><code>{planted}</code>" in text
     assert "<h3 id='qh-stale_accounts'><code>stale_accounts</code>" in text
+
+
+def test_html_anchors_resolve_to_the_panels_the_seam_renders(
+    tmp_path: Path, summary: ReportSummary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The html reporter's OTHER grouping: the anchor set, not the panels.
+
+    The test above asserts the panel's ``id=`` is present, which is exactly
+    what a link landing nowhere also satisfies. ``_sectioned_types`` is the
+    set the summary cell and the nav item gate their ``href='#q-…'`` on, and
+    while it read ``f.query`` the two sets diverged the moment an override
+    existed: the link named the query, the panel carried the type. Silent —
+    no error, no invalid document, just a link into empty space and a panel
+    nothing points at.
+
+    So this asserts the relation, over the whole document, which cannot go
+    stale when a new panel or a new link appears:
+
+    * every ``href='#…'`` resolves to an ``id`` the document contains, and
+    * the ``q-`` panel ids and the ``#q-`` targets inside the findings nav
+      are the same set, so no panel is unreachable either.
+
+    The entry is the only shape that can see it: ``missing_laps`` gives up
+    ALL of its findings to another type, so its name stops heading a panel
+    while its summary row and its nav entry — built from ``report.queries``,
+    the queries that RAN — stay. Keyed on ``f.query`` the anchor set still
+    holds ``missing_laps`` and both link ``#q-missing_laps`` into a document
+    that no longer contains it.
+
+    It rolls into another query's NAME on purpose. The nav lists queries, so
+    a type id that is nobody's query name renders a panel the nav cannot
+    link — the nav's own share of the reopen cost, which routing the anchor
+    set does not pay and does not pretend to. While ``TYPE_BY_TITLE`` is
+    empty, every type id is a query name and no run can produce that shape.
+    """
+    monkeypatch.setitem(TYPE_BY_TITLE, ("missing_laps", "Missing LAPS"), "stale_accounts")
+    HtmlReporter().write(summary, _ctx(tmp_path))
+    text = (tmp_path / "report.html").read_text(encoding="utf-8")
+
+    ids = {m.group(1) for m in re.finditer(r"id='([^']*)'", text)}
+    hrefs = {m.group(1) for m in re.finditer(r"href='#([^']*)'", text)}
+    assert hrefs, "the fixture renders no in-page links; the pin would be vacuous"
+    assert not hrefs - ids, f"dead anchor(s), nothing on the page to land on: {hrefs - ids}"
+
+    nav = text[text.index("<nav aria-label='Findings'") :]
+    nav = nav[: nav.index("</nav>")]
+    sections = {i for i in ids if i.startswith("q-")}
+    linked = {m.group(1) for m in re.finditer(r"href='#(q-[^']*)'", nav)}
+    # The fixture is the dangerous shape, asserted before the relation is
+    # read, so a planted entry that did not apply cannot pass as compliance:
+    # one panel, for the type both queries now share, and a nav that still
+    # lists the query which no longer heads one.
+    assert sections == {"q-stale_accounts"}, f"the entry did not roll the panels up: {sections}"
+    assert "<code>missing_laps</code>" in nav, "no query lost all of its findings"
+    assert linked == sections, f"nav and panels disagree: {linked ^ sections}"
 
 
 def test_sarif_rule_id_follows_the_seam(

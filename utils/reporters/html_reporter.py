@@ -938,19 +938,34 @@ def _meta_section(report: ReportSummary) -> str:
     )
 
 
-def _sectioned_queries(report: ReportSummary) -> frozenset[str]:
-    """Query names with a rendered ``_findings_section`` panel — i.e. an
-    ``id='q-{query}'`` anchor that actually exists in the document.
+def _sectioned_types(report: ReportSummary) -> frozenset[str]:
+    """Type ids with a rendered ``_findings_section`` panel — i.e. an
+    ``id='q-{type}'`` anchor that actually exists in the document.
 
     ``report.queries`` is built with ``include_empty=True`` (``core.py``) so
     an attempted query that found nothing still gets a
     :class:`QuerySummaryRow` — deliberately, so the report can say "this
     query ran and found nothing" instead of staying silent about it. But
-    ``_findings_section`` only opens a panel, and its anchor, for a query
-    that has at least one finding. A ``href='#q-{query}'`` for a query
-    outside this set has nothing on the page to land on.
+    ``_findings_section`` only opens a panel, and its anchor, for a type that
+    has at least one finding. A ``href='#q-…'`` for anything outside this set
+    has nothing on the page to land on.
+
+    Keyed on :func:`type_id_of` because ``_findings_section`` groups its
+    panels on that same seam, and this set is not a second opinion about the
+    document — it IS the set of anchors the document contains. Read off
+    ``f.query`` instead and the two diverge the moment an override exists:
+    the summary cell and the nav item would link ``#q-<query>`` while the
+    panel carries ``id='q-<type>'``, silently, with no error anywhere.
+
+    The other direction is not this function's to hold: a type id that is not
+    the name of any ``report.queries`` row renders a panel that no nav item
+    links, because the nav lists the queries that RAN. While
+    ``TYPE_BY_TITLE`` is empty every type id is a query name, so the nav and
+    the panels are in bijection; populating it is what would owe the nav its
+    own entry, and that cost is part of the reopen priced in
+    :data:`utils.findings.TYPE_BY_TITLE`.
     """
-    return frozenset(f.query for f in report.findings)
+    return frozenset(type_id_of(f) for f in report.findings)
 
 
 def _summary_query_cell(r: QuerySummaryRow, sectioned: frozenset[str]) -> str:
@@ -967,7 +982,7 @@ def _summary_section(report: ReportSummary) -> str:
             "<div class='empty body'>No findings recorded.</div></section>"
         )
     top = max((r.count for r in report.queries), default=1) or 1
-    sectioned = _sectioned_queries(report)
+    sectioned = _sectioned_types(report)
     rows: list[str] = []
     for r in report.queries:
         pct = round(100 * r.count / top)
@@ -1099,7 +1114,7 @@ def _findings_nav(report: ReportSummary) -> str:
     """
     if not report.queries:
         return ""
-    sectioned = _sectioned_queries(report)
+    sectioned = _sectioned_types(report)
     nav_items = "".join(_findings_nav_item(row, sectioned) for row in report.queries)
     return (
         "<nav aria-label='Findings' class='panel findings-nav'>"
