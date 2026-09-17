@@ -812,6 +812,52 @@ enumeration is a sample.
     and f.at("tier", default: "") == b.at("severity", default: "")
 ))
 
+// ---------------------------------------------------------------------------
+// One finding as a full-width labelled record (spec 5.8).
+//
+// Appendix A used to draw its instances in a five-column grid, and measured
+// end to end through the shipped pipeline a 43-character AD identifier needed
+// 83.47 mm in a column that gave 36.37 mm: it drew from x=104 pt to x=341 pt,
+// across two neighbouring OCCUPIED cells at the same y. No wrap, no
+// hyphenation, no clip, and no compile warning. 85.1% of real AD identifier
+// strings hold no space, so that was the majority case.
+//
+// One payload field is ONE rendered line here, never fused with another, and
+// there is NO break mechanism at all. That absence is the point: it makes
+// marker-splitting, chunker ordering and East-Asian-width hazards
+// INAPPLICABLE rather than solved, and a client who double-clicks a DN gets
+// the DN. What is left to guard is arithmetic -- the field cap has to be small
+// enough that the widest line it can mint still fits the value column -- and
+// ``tests/test_pdf_appendix_bound.py`` holds that inequality over constants
+// parsed out of this file.
+//
+// TAG_W and TAG_GAP are read by that test. Changing either without changing
+// ``payload._APPENDIX_CELL_CAP`` fails it by name.
+#let ID_FONT = "DejaVu Sans Mono"
+#let ID_SIZE = 7.5pt
+#let TAG_W = 18pt
+#let TAG_GAP = 4pt
+#let idtag(t) = text(size: 6.5pt, fill: luma(35%), smallcaps(t))
+#let idval(v) = text(font: ID_FONT, size: ID_SIZE, v)
+#let record(f) = {
+  let rs = ()
+  for (k, tag) in (("source", "src"), ("target", "dst"), ("domain", "dom"), ("detail", "det")) {
+    let v = str_of(k, f)
+    // An absent field prints NO line, rather than an empty one: a blank line
+    // under a tag says the field was collected and was empty, which is a
+    // different statement from "this finding has no target".
+    if v != "" { rs += (idtag(tag), idval(v)) }
+  }
+  if rs.len() == 0 { return [] }
+  grid(
+    columns: (TAG_W, 1fr),
+    column-gutter: TAG_GAP,
+    row-gutter: 1.5pt,
+    align: (right + top, left + top),
+    ..rs,
+  )
+}
+
 #let instance_table(index, b) = {
   let query = str_of("query", b)
   let tier = b.at("severity", default: "")
@@ -833,35 +879,41 @@ enumeration is a sample.
     ]
   ]
 
-  // (2) Margin column, beside the first row. Driven off the TABLE, never off
-  // ``rows``: a block whose cap is 0 prints no rows, and hanging the margin
-  // cell off row zero then silently drops the second of the three statements
-  // -- leaving a bare header over a terminal row. ``calc.max(1, ...)`` gives
-  // the table a first row whatever the sample size is, so the margin cell
-  // always exists and an empty table says so in the margin as well.
-  let cells = ()
-  for i in range(calc.max(1, rows.len())) {
-    let f = if i < rows.len() { rows.at(i) } else { (:) }
-    cells += (
-      if i == 0 {
-        text(size: 7pt)[
-          #num(printed) of #num(total) \
-          #smallcaps(if bounded { "Sample" } else { "Complete" })
-        ]
-      } else { [] },
-      [#str_of("source", f)],
-      [#str_of("target", f)],
-      [#str_of("domain", f)],
-      [#str_of("detail", f)],
-    )
-  }
+  // (2) The second of the three statements, in the HEADER line. It used to sit
+  // in a margin column beside the first row, which the record layout has no
+  // room for; the header is the one place in the table that exists whatever
+  // the sample size is, so a block whose cap is 0 still states its bound three
+  // times rather than showing a bare rule over a terminal row.
+  //
+  // ``repeat: false`` is load-bearing, not tidiness: a typst header repeats on
+  // every page its table covers, so one bounded block would state its sample
+  // once per page. Measured with it removed: the 408-finding archive printed
+  // 14 sample statements for 12 blocks, and a single 120-instance block
+  // printed 5. That is the three-times rule turned into a claim a reader has
+  // to reconcile -- on a photocopied page, a second sample statement with no
+  // table under it. The existing three-times tests do NOT see this (their
+  // tables are too short to break); ``test_a_table_that_spans_a_page_break_
+  // states_its_sample_once`` is the pin that does.
+  let cells = rows.map(f => table.cell(colspan: 2, record(f)))
 
   table(
-    columns: (auto, 1fr, 1fr, auto, 1.3fr),
-    align: (left + top, left + top, left + top, left + top, left + top),
-    inset: (x: 4pt, y: 3pt),
+    columns: (TAG_W, 1fr),
+    column-gutter: TAG_GAP,
+    // x: 0pt so the value column is exactly the width the bound computes
+    // (text block less TAG_W less TAG_GAP). The terminal row overrides it
+    // below.
+    inset: (x: 0pt, y: 2.5pt),
     stroke: (x, y) => if y == 0 { (bottom: 0.5pt + luma(20%)) } else { none },
-    table.header([], [*Source*], [*Target*], [*Domain*], [*Detail*]),
+    table.header(
+      repeat: false,
+      table.cell(
+        colspan: 2,
+        text(size: 7pt)[
+          #num(printed) of #num(total)
+          #smallcaps(if bounded { "Sample" } else { "Complete" })
+        ],
+      ),
+    ),
     ..cells,
     // (3) Terminal row: part of the table BODY, not a caption and not a
     // footnote, so a crop or a page break cannot separate it from the data.
@@ -869,7 +921,14 @@ enumeration is a sample.
     // document uses, so a truncated table is identifiable from a bad
     // photocopy of one page.
     table.hline(stroke: (paint: luma(20%), thickness: 1pt, dash: "dashed")),
-    table.cell(colspan: 5, text(size: 8pt, if bounded [
+    // The one cell that keeps a horizontal inset, and it is TYPOGRAPHY, not a
+    // guard: it sets this sentence in from the records above it so a reader
+    // sees where the data stops. The design this came from justified it as an
+    // overflow fix; measured here, on the real 408-finding archive, the
+    // terminal row reaches xMax 528.97 at x: 0pt and 508.82 at x: 4pt, against
+    // a 532.9134 pt text block -- inside the block either way. Stated as what
+    // it is, so nobody defends it as a bound it is not.
+    table.cell(colspan: 2, inset: (x: 4pt), text(size: 8pt, if bounded [
       Showing #num(printed) of #num(total) #plural(total, "instance", "instances").
       The remaining #num(omitted) #plural(omitted, "is", "are") not listed in
       this document. Complete set: #raw(EVIDENCE), rows filtered on query =

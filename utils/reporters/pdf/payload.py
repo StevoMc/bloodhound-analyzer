@@ -71,8 +71,10 @@ through :func:`_cap_field` exactly like every other rendered string.
 
 from __future__ import annotations
 
+import re
+from bisect import bisect_right
 from collections.abc import Mapping
-from itertools import groupby
+from itertools import accumulate, groupby
 from typing import Any
 
 from utils.findings import (
@@ -145,6 +147,34 @@ _FIELD_CHAR_CAP = 300
 #: thing that was unbounded, and `_FIELD_CHAR_CAP`'s 300 was a legal cap that
 #: this page could never take.
 _DOMAIN_CHAR_CAP = 32
+
+#: Character budget for the four values Appendix A draws as records
+#: (``source``, ``target``, ``domain``, ``detail``). Derived from the page, the
+#: way :data:`_DOMAIN_CHAR_CAP` was, and not chosen.
+#:
+#: The appendix value column is **448.551 pt** — the A4 text block of 470.551
+#: (595.276 less two 2.2 cm margins) less ``report.typ``'s ``TAG_W`` of 18 and
+#: ``TAG_GAP`` of 4. DejaVu Sans Mono at that file's ``ID_SIZE`` of 7.5 pt
+#: advances **4.515381 pt for every character** (1233/2048 em, measured, not
+#: read off the font). 99 is the arithmetic ceiling; **96 keeps three
+#: characters in hand**, and a value cut here still names what it cut.
+#:
+#: US Letter is wider (612 pt), so A4 is the binding paper; a third paper name
+#: in ``report.typ``'s whitelist fails
+#: ``test_no_appendix_value_can_be_drawn_outside_its_column``.
+#:
+#: **CONDITION: this holds only while every rendered character is one advance.**
+#: The alphabet it was measured over is ASCII printable, Latin-1 Supplement,
+#: Latin Extended-A and Cyrillic — 415 code points, one advance. An East-Asian
+#: W/F code point advances 7.5 pt, 1.66x, and 96 of them would draw 720 pt into
+#: a 448.551 pt column; that class of glyph can reach an appendix value today
+#: (``_cap_field`` scrubs controls, it does not restrict script), and bounding
+#: it needs a rendered-WIDTH budget rather than a character count. That
+#: alphabet is DECLARED, as ``_APPENDIX_ALPHABET`` in
+#: ``test_the_mono_advance_is_the_one_the_bound_assumes``, and widening what may
+#: reach these fields means widening it there — where the test then fails by
+#: name rather than the cap quietly becoming a different claim.
+_APPENDIX_CELL_CAP = 96
 
 #: Where the untruncated value of every field, and every withheld finding,
 #: can be found. Named consistently with ``utils.reporters.csv_reporter``,
@@ -282,6 +312,37 @@ _CHECK_FAILED = "failed"
 _CHECK_NOT_RUN = "not_run"
 
 
+#: The substitution marker ``utils.formatting._mark_invisible`` mints for a
+#: zero-width format character or a lone surrogate — ``<U+202E>``, MARKED and
+#: never deleted. ``04X`` is a minimum width, so an astral code point spells six
+#: hex digits.
+_MARKER_RE = re.compile(r"<U\+[0-9A-F]{4,6}>")
+
+
+def _tokens(s: str) -> list[str]:
+    """``s`` split into the units a cut may fall between: one character, except
+    that a whole substitution marker is ONE token.
+
+    A cap that cuts at an arbitrary character offset produces ``<U+20`` in a
+    client document — a mangled token naming no code point. Measured on the
+    layout this replaced: **7 of 8 prefix offsets cut mid-marker.** Closing it
+    HERE, at the mint site, is what keeps every consumer from having to
+    re-parse a character stream it was handed.
+
+    A no-op today: nothing puts a marker into a PDF payload value yet, so on
+    every string this module has ever seen ``_tokens(s) == list(s)``. It stops
+    being a no-op the day the invisible-character scrubber reaches this
+    payload, which is exactly when nobody would be looking.
+    """
+    out: list[str] = []
+    i = 0
+    for m in _MARKER_RE.finditer(s):
+        out += list(s[i : m.start()])
+        out.append(m.group())
+        i = m.end()
+    return out + list(s[i:])
+
+
 def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     r"""Return ``value`` scrubbed of non-printing controls, then capped with a
     label at ``cap`` (:data:`_FIELD_CHAR_CAP` unless the caller says otherwise
@@ -301,12 +362,43 @@ def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     Scrub BEFORE the cap, never after: capping first can cut an escape
     sequence in half, and scrubbing afterwards would change a length the
     ``[+N more chars]`` label has already stated.
+
+    **The cut falls between tokens, never inside one** (:func:`_tokens`), while
+    the budget stays a count of RENDERED characters — which is what
+    :data:`_APPENDIX_CELL_CAP`'s geometry is stated in, and what ``more chars``
+    has always meant. So a marker is never split, and it also never spends ONE
+    character of budget for the eight it actually draws. Those two rules agree
+    exactly on every string this module can see today, where a token is a
+    character; they part company the day a marker can appear, and this is the
+    arm that keeps the geometry bound true on that day rather than the one that
+    keeps the arithmetic tidy.
     """
     scrubbed = strip_ansi(value)
     if len(scrubbed) <= cap:
         return scrubbed
-    cut = len(scrubbed) - cap
-    return f"{scrubbed[:cap]}\n[+{cut:,} more chars]"
+    # Every offset a cut may legally fall on: 0, then the end of each token.
+    # ``bisect_right`` picks the largest one that is still within ``cap``, which
+    # is the character count the geometry is stated in. Written this way rather
+    # than as a loop with a ``break`` because the loop's other exit is
+    # unreachable here (the string is longer than the cap, so some token must
+    # overrun it) and an unreachable branch is a branch nobody can test.
+    #
+    # Tokenised over a PREFIX, not the whole value, and the prefix bound is the
+    # reason this is O(cap) rather than O(len(value)) on a field the module
+    # docstring designs for at 2,000,000 characters: ``_tokens`` mints one
+    # ``str`` per character and ``accumulate`` an int per token, so the whole
+    # value would build two lists the length of a field that is then cut to 96.
+    # ``cap + 10`` is not a margin, it is the arithmetic: the cut offset is
+    # always <= cap, and :data:`_MARKER_RE`'s longest match is the ten
+    # characters of ``<U+10FFFF>``, so a marker that begins before ``cap`` ends
+    # by ``cap + 9`` and lies wholly inside the slice. A marker beginning at or
+    # after ``cap`` may be truncated into single characters by the slice, and
+    # that is harmless: every stop it could contribute is already > ``cap`` and
+    # discarded. ``len(scrubbed)`` below still measures the WHOLE value, so the
+    # ``more chars`` count is the real remainder.
+    stops = [0, *accumulate(len(token) for token in _tokens(scrubbed[: cap + 10]))]
+    kept = stops[bisect_right(stops, cap) - 1]
+    return f"{scrubbed[:kept]}\n[+{len(scrubbed) - kept:,} more chars]"
 
 
 def _finding_view(f: Finding) -> dict[str, str]:
@@ -333,10 +425,15 @@ def _finding_view(f: Finding) -> dict[str, str]:
         "tier": severity_tier(f.severity),
         "query": _cap_field(f.query),
         "title": _cap_field(f.title),
-        "source": _cap_field(f.source),
-        "target": _cap_field(f.target),
-        "domain": _cap_field(f.domain),
-        "detail": _cap_field(f.detail),
+        # The four fields Appendix A draws as records, and the only four held
+        # to the geometry cap: one of them is one rendered LINE, so each has to
+        # fit the value column on its own. ``severity``, ``query`` and ``title``
+        # keep :data:`_FIELD_CHAR_CAP` — they are drawn as running prose in the
+        # table caption, which wraps.
+        "source": _cap_field(f.source, _APPENDIX_CELL_CAP),
+        "target": _cap_field(f.target, _APPENDIX_CELL_CAP),
+        "domain": _cap_field(f.domain, _APPENDIX_CELL_CAP),
+        "detail": _cap_field(f.detail, _APPENDIX_CELL_CAP),
     }
 
 
