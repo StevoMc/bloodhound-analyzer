@@ -156,17 +156,29 @@ def _appendix_opener(pdf: Path) -> str:
 def test_the_loop_stops_halving_once_halving_stops_making_the_appendix_shorter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Run H's shape, reproduced small: 40 blocks of 2 instances against a
+    """Run H's shape, reproduced small: 25 blocks of 2 instances against a
     1-page budget.
 
     The page count here is driven by per-block chrome, not by the sample —
-    measured, the appendix runs 6, 7, 7 and 6 pages across ``10:10:5:3:3``,
+    measured, the appendix runs 4, 4, 4 and 4 pages across ``10:10:5:3:3``,
     ``5:5:2:1:1``, ``2:2:1:1:1`` and ``1:1:1:1:1``. Only the last of those
     rungs removes an instance at all (a block of 2 is untouched by any cap
-    above 2), and it lands back on the 6 pages the run started with. The old
-    loop ran all the way to the floor regardless and shipped 40 of the 80
-    findings, still 6x over its budget. It deleted half the client's evidence
+    above 2), and it lands back on the 4 pages the run started with. The old
+    loop ran all the way to the floor regardless and shipped 25 of the 50
+    findings, still 4x over its budget. It deleted half the client's evidence
     to save one page it never got.
+
+    **25 blocks and not 40, since WS-6/WS-7.** The shape this test needs is a
+    costly rung that buys NOTHING, and at 40x2 that stopped being the shape:
+    the scrubber's and the abridgement disclosure's added prose pushed the TOP
+    rung from 6 pages to 7, so the floor rung there now falls 7 -> 5 and
+    genuinely buys two pages — the loop is right to take it, and 40x2 is now a
+    ``floor`` run (measured through the real reporter: 6,7,7,6 and
+    ``no_progress`` before, 7,7,7,5 and ``floor`` after). 25x2 is the same
+    property measured on a shape the added prose does not move: it reads
+    4,4,4,4 and ``no_progress`` both before and after the merge, so the
+    fixture pins the RULE rather than a page boundary that ``report.typ``'s
+    length happens to sit on. The rule under test is unchanged.
 
     The assertions are the property, not the trajectory: nothing was shrunk,
     every finding is still printed, and the document says it is over budget.
@@ -176,13 +188,13 @@ def test_the_loop_stops_halving_once_halving_stops_making_the_appendix_shorter(
     page.
     """
     captured = _spy_on_build_payload(monkeypatch)
-    summary = _blocks_summary(40, 2)
+    summary = _blocks_summary(25, 2)
     ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme", pdf_appendix_pages=1)
     PdfReporter().write(summary, ctx)
 
     assert captured["caps"] == DEFAULT_CAPS, "a halving that bought no page must be undone"
     assert _stop(captured["payload"]) == BUDGET_NO_PROGRESS
-    assert _printed(captured["payload"]) == 80, "all 80 findings still printed"
+    assert _printed(captured["payload"]) == 50, "all 50 findings still printed"
     # The instrument, on the payload that actually shipped: the appendix is
     # over its budget and says so.
     assert _appendix_pages(captured["payload"]) > 1
@@ -194,9 +206,9 @@ def test_the_loop_stops_halving_once_halving_stops_making_the_appendix_shorter(
     # ...and the non-vacuity that makes this a reproduction of run H rather
     # than a description of it: the floor — where the old loop always ended —
     # is STRICTLY smaller and still over budget. Shrinking to it would have
-    # cost 40 findings and bought a document that misses the budget anyway.
+    # cost 25 findings and bought a document that misses the budget anyway.
     floor_payload = _real_build_payload(summary, caps=_FLOOR, client="Acme")
-    assert _printed(floor_payload) < 80
+    assert _printed(floor_payload) < 50
     assert _appendix_pages(floor_payload) > 1
 
 
@@ -418,8 +430,13 @@ def test_the_two_overshoots_read_differently_on_the_page(tmp_path: Path) -> None
 
     stop = tmp_path / "stalled"
     stop.mkdir()
+    # 25x2, for the reason spelled out in
+    # ``test_the_loop_stops_halving_once_halving_stops_making_the_appendix_shorter``:
+    # it is the shape whose costly rung still buys nothing once WS-6/WS-7's
+    # prose is on the page. 40x2 reaches the floor now, which would have made
+    # this the floor branch under a stalled name.
     PdfReporter().write(
-        _blocks_summary(40, 2), ReportContext(out_dir=stop, pdf_client="Acme", pdf_appendix_pages=1)
+        _blocks_summary(25, 2), ReportContext(out_dir=stop, pdf_client="Acme", pdf_appendix_pages=1)
     )
     opener = _appendix_opener(stop / "report.pdf")
     assert over in opener

@@ -35,6 +35,7 @@ operator's budget on front matter.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from collections.abc import Mapping
 from pathlib import Path
@@ -49,6 +50,9 @@ from utils.reporters.pdf.payload import (
     DEFAULT_CAPS,
     build_payload,
 )
+from utils.reporters.prose import canonical
+
+logger = logging.getLogger(__name__)
 
 #: The fixed vertical cost of one ``(query, severity)`` block, in units of one
 #: printed instance: its caption, its header row, its terminal row and its
@@ -105,6 +109,34 @@ def appendix_pages_ceiling(payload: str) -> int:
     return max(1, math.ceil(slots / ROWS_PER_PAGE_MIN))
 
 
+def _written(out_dir: Path, name: str) -> str:
+    """``name`` if this run really put that file in ``out_dir``, else ``""``.
+
+    The whole of "derive the cross-reference from the artifacts, not from a
+    constant". ``ReportWriter`` runs ``pdf`` LAST precisely so this can be a
+    look at the directory rather than a guess about it (see its ``__init__``),
+    and a reporter having RUN is not a file existing:
+    ``csv_reporter._plan_findings`` returns nothing on a zero-findings run, and
+    a library caller can build ``ReportWriter(["pdf"])`` with no CSV in it at
+    all. ``is_file`` and not ``exists``: a directory of that name is not an
+    artifact a reader can open.
+    """
+    return name if (out_dir / name).is_file() else ""
+
+
+def _evidence_file(ctx: ReportContext) -> str:
+    """The rolled-up findings CSV this run wrote, by the name it wrote it
+    under. ``-oA`` mode flattens the CSV layout to ``<basename>-findings.csv``
+    (``csv_reporter._plan_findings``), which the old constant never said."""
+    return _written(ctx.out_dir, f"{ctx.basename}-findings.csv" if ctx.basename else "findings.csv")
+
+
+def _checks_file(ctx: ReportContext) -> str:
+    """The JSON report this run wrote — ``<basename>.json`` under ``-oA``,
+    ``report.json`` otherwise (``json_reporter.JsonReporter.write``)."""
+    return _written(ctx.out_dir, f"{ctx.basename}.json" if ctx.basename else "report.json")
+
+
 def _shrink(caps: Mapping[str, int]) -> dict[str, int]:
     """The next point in the shrink sequence: every tier's cap halved, floored
     at 1. Never per-type — ``caps`` is already tier-level only, so halving it
@@ -136,11 +168,20 @@ def _over_budget(
     meta: Mapping[str, str] | None,
     requested: Mapping[str, int],
     stop: str,
-) -> bytes:
+    evidence_file: str,
+    checks_file: str,
+) -> tuple[bytes, str]:
     """Recompile the caps in force as an OVER-BUDGET document: one more
     payload carrying ``stop``, so the appendix opener states the overshoot —
     and which of the two overshoots it is — instead of leaving a reader to
     infer from a stated reduction that the budget was met.
+
+    Returns the bytes AND the payload that produced them, on the same terms as
+    :func:`_fit_appendix_budget`: this recompile is the document that ships on
+    an overshooting run, so it is the only payload whose abridgement count
+    describes the page the caller is about to write. ``evidence_file`` and
+    ``checks_file`` travel in unchanged — an overshoot does not change which
+    artifacts this run wrote.
 
     Costs one extra compile, only on the run that overshoots. The caps are
     always ones whose sample was measured and kept, never ones the loop was
@@ -157,8 +198,10 @@ def _over_budget(
         meta=meta,
         requested_caps=requested,
         budget_stop=stop,
+        evidence_file=evidence_file,
+        checks_file=checks_file,
     )
-    return compile_pdf(payload)
+    return compile_pdf(payload), payload
 
 
 def _fit_appendix_budget(
@@ -167,10 +210,25 @@ def _fit_appendix_budget(
     client: str,
     meta: Mapping[str, str] | None,
     max_pages: int,
-) -> bytes:
+    evidence_file: str,
+    checks_file: str,
+) -> tuple[bytes, str]:
     """Compile the payload, shrinking ``caps`` until APPENDIX A fits
     ``max_pages`` physical pages, or shrinking stops being worth it.
-    Returns the final compiled PDF bytes.
+    Returns the final compiled PDF bytes AND the payload that produced them.
+
+    The payload comes back because the caller has to read the abridgement
+    count off the document it is about to write, and only the last iteration's
+    payload is that document: the shrink loop rebuilds the payload with
+    smaller caps, printing fewer findings, so an earlier iteration's count
+    describes a page that was never written. Returned rather than recomputed
+    for the same reason :class:`~utils.reporters.pdf.payload._Abridged`
+    counts at the cut — a second answer to "how much did this document
+    abridge" is a second number that can disagree with the one on the page.
+
+    ``evidence_file``/``checks_file`` are the names this run actually wrote
+    (``""`` for one it did not), passed into every payload the loop builds so
+    the cross-references cannot change under shrinking.
 
     **Every halving is measured against what it COST as well as what it
     bought, and a halving that costs findings without buying a page is
@@ -237,7 +295,15 @@ def _fit_appendix_budget(
     ``tests/test_pdf_engine.py``'s chain sweep).
     """
     requested = dict(caps)
-    payload = build_payload(report, caps=caps, client=client, meta=meta, requested_caps=requested)
+    payload = build_payload(
+        report,
+        caps=caps,
+        client=client,
+        meta=meta,
+        requested_caps=requested,
+        evidence_file=evidence_file,
+        checks_file=checks_file,
+    )
     pdf = compile_pdf(payload)
     pages = page_counts(payload)[1]
     printed = _printed_instances(payload)
@@ -252,10 +318,18 @@ def _fit_appendix_budget(
             # ends the loop or becomes ``caps``), so the floor prints exactly
             # the sample in force, and stating the bound the loop reached
             # keeps the page's "already at its floor" sentence true.
-            return _over_budget(report, cursor, client, meta, requested, BUDGET_FLOOR)
+            return _over_budget(
+                report, cursor, client, meta, requested, BUDGET_FLOOR, evidence_file, checks_file
+            )
         cursor = shrunk
         trial = build_payload(
-            report, caps=cursor, client=client, meta=meta, requested_caps=requested
+            report,
+            caps=cursor,
+            client=client,
+            meta=meta,
+            requested_caps=requested,
+            evidence_file=evidence_file,
+            checks_file=checks_file,
         )
         trial_pdf = compile_pdf(trial)
         trial_pages = page_counts(trial)[1]
@@ -270,26 +344,77 @@ def _fit_appendix_budget(
             # there is nothing to have bought: descend, and take this
             # rendering of the same sample only if it is STRICTLY shorter. The
             # reduction paragraph a smaller bound adds is three lines and can
-            # itself cost a page (measured: 40 blocks of 2 run 6, 7, 7, 6
-            # pages down the ladder), and on a tie the bound already in force
-            # is the one that claims no reduction — which is the truth, since
+            # itself cost a page (measured at 40 blocks of 2: 6, 7, 7, 6 pages
+            # down the ladder before WS-6/WS-7 put the scrubber and the
+            # abridgement disclosure on the same opener, 7, 7, 7, 5 after —
+            # the added prose spills the top rung, so a free rung really can
+            # be the shorter one), and on a tie the bound already in force is
+            # the one that claims no reduction — which is the truth, since
             # nothing was dropped.
             if trial_pages < pages:
-                caps, pdf, pages = cursor, trial_pdf, trial_pages
+                caps, pdf, payload, pages = cursor, trial_pdf, trial, trial_pages
             continue
         if trial_pages >= pages:
             # A COSTLY rung that bought nothing: the smaller sample really did
             # drop findings and still came out no shorter — keep the LARGER
             # one, in force, and report the overshoot. Measured on the shape
-            # this repair exists for (40 blocks of 2 instances, budget 1
-            # page): the appendix ran 6, 7, 7, 6 pages across 10:10:5:3:3 ->
+            # this repair exists for (25 blocks of 2 instances, budget 1
+            # page): the appendix ran 4, 4, 4, 4 pages across 10:10:5:3:3 ->
             # 5:5:2:1:1 -> 2:2:1:1:1 -> 1:1:1:1:1, and only the last rung cost
-            # anything — 40 of the 80 findings, for a page it already had.
-            # Run H is the same shape at scale: 111 of 408 cut to 30, still
-            # 150% over budget.
-            return _over_budget(report, caps, client, meta, requested, BUDGET_NO_PROGRESS)
-        caps, pdf, pages, printed = cursor, trial_pdf, trial_pages, trial_printed
-    return pdf
+            # anything — 25 of the 50 findings, for a page it already had.
+            # (40 blocks of 2 was this shape until WS-6/WS-7's added opener
+            # prose; it now falls 7 -> 5 on the last rung and legitimately
+            # ends at the floor. ``tests/test_pdf_shrink_loop.py`` carries
+            # both measurements.) Run H is the same shape at scale: 111 of
+            # 408 cut to 30, still 150% over budget.
+            return _over_budget(
+                report,
+                caps,
+                client,
+                meta,
+                requested,
+                BUDGET_NO_PROGRESS,
+                evidence_file,
+                checks_file,
+            )
+        caps, pdf, payload, pages, printed = (
+            cursor,
+            trial_pdf,
+            trial,
+            trial_pages,
+            trial_printed,
+        )
+    return pdf, payload
+
+
+def _warn_unrecoverable(target: Path, evidence_file: str, abridged: int) -> None:
+    """Say on stderr that this document cut values nothing beside it records.
+
+    The appendix tells a client that the complete evidence set lives in a
+    sibling CSV. That sentence is now derived from the directory, so it is
+    never false on the page — but a document that had to abridge and has no
+    complete artifact beside it is a *deliverable with unrecoverable
+    evidence*, which the page can only state, not fix. The operator is the
+    one who can fix it, and only while the run is still theirs to repeat, so
+    the fix is named where they are looking: ``logging``'s root handler
+    (``main``) writes to stderr, so this survives ``--quiet`` and a stdout
+    pipe exactly as the interrupt notice does.
+
+    Silent when nothing was abridged (there is nothing to recover) and when
+    the evidence file is there (it is already recoverable) — the warning
+    fires on the one combination that is neither.
+    """
+    if not abridged or evidence_file:
+        return
+    # From the prose table, like every other diagnostic this package raises
+    # outside a report render (``prose._EN``'s "diagnostics" block): the sweep
+    # in ``tests/test_reporters_prose.py`` forbids a rendered sentence living
+    # as a literal in a reporter, and an operator-facing warning is a rendered
+    # sentence. ``canonical()`` and not ``resolve()``: this is built after the
+    # document, on the operator's terminal, where no ``--report-lang`` applies.
+    logger.warning(
+        "%s", canonical().text("pdf.unrecoverable_abridgement", target=target.name, count=abridged)
+    )
 
 
 class PdfReporter(Reporter):
@@ -301,6 +426,18 @@ class PdfReporter(Reporter):
         max_pages = (
             ctx.pdf_appendix_pages if ctx.pdf_appendix_pages is not None else DEFAULT_APPENDIX_PAGES
         )
-        pdf = _fit_appendix_budget(report, caps, ctx.pdf_client, ctx.pdf_doc_meta, max_pages)
+        evidence = _evidence_file(ctx)
+        pdf, payload = _fit_appendix_budget(
+            report,
+            caps,
+            ctx.pdf_client,
+            ctx.pdf_doc_meta,
+            max_pages,
+            evidence,
+            _checks_file(ctx),
+        )
         atomic_write_bytes(target, pdf)
+        # After the write, never before: the warning is about a deliverable
+        # that exists, and ``atomic_write_bytes`` can still raise.
+        _warn_unrecoverable(target, evidence, int(json.loads(payload)["abridged"]))
         return [target]
