@@ -1758,3 +1758,191 @@ def test_the_set_of_redaction_ordered_call_sites_is_exactly_the_recorded_one():
     assert decode_before_redact(source)[0] == sorted(_DECODE_BEFORE_REDACT_SITES)
     assert len(_ESCAPE_AFTER_REDACT_SITES) == 5
     assert len(_DECODE_BEFORE_REDACT_SITES) == 1
+
+
+# ---------------------------------------------------------------------------
+# ``_INDEX_CSS`` is a SECOND stylesheet. It must not drift from report.css.
+# ---------------------------------------------------------------------------
+
+
+def _rule_body(css: str, selector: str, *, after: int = 0) -> str:
+    """The balanced ``{ ... }`` body of ``selector``'s first rule at/after
+    ``after``.
+
+    Brace-balanced rather than a scan to the first ``}``. Neither palette
+    nests today, so this is not load-bearing yet; it is what keeps the helper
+    honest the day one of them does — an ``@media`` wrapper, or a ``:root``
+    rule that grows a nested rule. A first-closing-brace scan does not raise on
+    that, it returns a fragment, and a fragment is the shape that parses to a
+    few tokens and still passes.
+    """
+    start = css.index(selector, after)
+    open_at = css.index("{", start + len(selector) - 1)
+    depth = 0
+    for i in range(open_at, len(css)):
+        if css[i] == "{":
+            depth += 1
+        elif css[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return css[open_at + 1 : i]
+    raise AssertionError(f"unbalanced braces after {selector!r}")
+
+
+def _custom_properties(block: str) -> dict[str, str]:
+    """Every custom property a rule body declares, whitespace/case normalised.
+
+    Found by pattern, never read off a list of names. The drift this guards
+    against is a token that one of the two stylesheets grew on its own, and a
+    hand-kept list of names is blind to exactly that: it can only compare the
+    names somebody remembered to add to it.
+    """
+    return {
+        name: " ".join(value.split()).lower()
+        for name, value in re.findall(r"(--[a-z0-9-]+)\s*:\s*([^;}]+)", block)
+    }
+
+
+def _report_css() -> str:
+    return (REPO / "utils" / "reporters" / "assets" / "report.css").read_text(encoding="utf-8")
+
+
+# Which table pairs with which, and why. report.css declares THREE token
+# tables and ``_INDEX_CSS`` declares two:
+#
+#   report.css  :root                                       light, the base table
+#               @media (prefers-color-scheme: dark)
+#                 :root[data-theme="auto"]                  a default report, dark-mode OS
+#               :root[data-theme="dark"]                    the reader clicked the toggle
+#   _INDEX_CSS  :root                                       light
+#               @media (prefers-color-scheme: dark) :root   dark-mode OS
+#
+# Every report ``HtmlReporter`` writes ships ``<html data-theme='auto'>``, and
+# the index has no theme control at all, so the two palettes a reader sees side
+# by side in one browser are light-with-light and the index's
+# prefers-color-scheme block with report.css's ``[data-theme="auto"]`` one.
+# ``:root[data-theme="dark"]`` is reached only through a control ``_INDEX_CSS``
+# does not have: it and the index's dark palette never apply under the same
+# condition, so comparing them compares two tables that never paint together —
+# it can pass while the pair that does co-apply has drifted, and fail over a
+# difference nobody can see. (It is not otherwise unguarded: it and the
+# ``[data-theme="auto"]`` table are the report's own two dark tables, which is
+# report.css's business, not this pin's.)
+_REPORT_PALETTE = {
+    "light": ":root {",
+    "dark": ':root[data-theme="auto"]',
+}
+
+# The tokens each ``_INDEX_CSS`` table is expected to declare, BY NAME. A count
+# floor cannot tell "a token was deleted" from "the parse returned nothing":
+# the dark table has exactly 7, so a floor of 7 reports a deleted token as a
+# broken probe, and the light table has 8, so the same floor never sees a
+# deletion there at all. The set below is not the comparison — that is still
+# computed from the two files — it is the answer to "did this run check what it
+# claims to have checked", and it answers by name.
+_INDEX_PALETTE_TOKENS = {
+    "light": frozenset(
+        {"--bg", "--bg-elev", "--fg", "--fg-muted", "--border", "--accent", "--code-bg", "--radius"}
+    ),
+    "dark": frozenset(
+        {"--bg", "--bg-elev", "--fg", "--fg-muted", "--border", "--accent", "--code-bg"}
+    ),
+}
+
+# The severity tiers. Every palette table in report.css declares all five and no
+# other ``:root`` rule in the file declares any of them, so they are how this
+# pin knows the walk landed on a palette table rather than on one of the
+# ``:root .chip...`` rules that follow each one.
+_REPORT_PALETTE_ANCHORS = frozenset({"--crit", "--high", "--med", "--low", "--info"})
+
+
+def _index_css_palette(theme: str) -> dict[str, str]:
+    """``_INDEX_CSS``'s light or dark token table."""
+    css = serve._INDEX_CSS
+    if theme == "light":
+        after = 0
+    else:
+        marker = "@media (prefers-color-scheme: dark)"
+        assert marker in css, (
+            f"_INDEX_CSS has no {marker!r} block any more, so its dark palette "
+            "was not located and nothing about it was checked"
+        )
+        after = css.index(marker)
+    return _custom_properties(_rule_body(css, ":root", after=after))
+
+
+def _report_css_palette(theme: str) -> dict[str, str]:
+    """report.css's counterpart table — the one that co-applies with the
+    index's, per the table above."""
+    css = _report_css()
+    selector = _REPORT_PALETTE[theme]
+    after = 0
+    if theme == "dark":
+        marker = "@media (prefers-color-scheme: dark)"
+        assert marker in css, (
+            f"report.css has no {marker!r} block any more, so the table a "
+            "default report paints on a dark-mode OS was not located"
+        )
+        after = css.index(marker)
+    assert selector in css[after:], (
+        f"report.css no longer has a {selector!r} rule after offset {after}, so "
+        "its palette was not located and nothing about it was checked"
+    )
+    return _custom_properties(_rule_body(css, selector, after=after))
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_index_css_design_tokens_do_not_drift_from_report_css(theme: str):
+    """``--serve``'s landing page is styled by a stylesheet hand-duplicated
+    into a Python string literal, so it and the ``report.html`` it links to
+    share a palette by convention only — and the two have drifted before.
+
+    The comparison is over the token SET the two files actually declare, both
+    sides parsed out of their own source, so a token added to ``_INDEX_CSS``
+    tomorrow is compared tomorrow without anybody editing this test. A
+    hardcoded list of names would let precisely that case through, which is the
+    failure mode the pin exists for.
+
+    Subset-with-equal-values, not set equality: ``_INDEX_CSS`` is a deliberate
+    subset — the index has no severity tiers, no ``--shadow`` and no
+    ``--content-max`` — so a token only report.css declares is not drift, while
+    every token the index does declare must carry report.css's value for it.
+
+    Which table is compared with which, and why, is written out above
+    ``_REPORT_PALETTE``: the pin is only worth anything if the two tables can
+    paint in the same browser at the same time.
+    """
+    # "Could not check", stated first and on its own branch: a parser that
+    # returns nothing would make every assertion below vacuous, and the check
+    # is on a literal, so it can never be a regression in either stylesheet.
+    assert _custom_properties("--probe: 1px;") == {"--probe": "1px"}, (
+        "_custom_properties no longer parses a declaration; the probe is "
+        "broken and nothing below was checked"
+    )
+
+    index_tokens = _index_css_palette(theme)
+    report_tokens = _report_css_palette(theme)
+
+    absent = sorted(_INDEX_PALETTE_TOKENS[theme] - set(index_tokens))
+    assert not absent, (
+        f"_INDEX_CSS's {theme} palette no longer declares {absent}, so the "
+        f"comparison below no longer covers them. Declared: {sorted(index_tokens)}"
+    )
+    unanchored = sorted(_REPORT_PALETTE_ANCHORS - set(report_tokens))
+    assert not unanchored, (
+        f"the rule {_REPORT_PALETTE[theme]!r} does not declare {unanchored}, so "
+        "it is not report.css's palette table for this theme and the "
+        f"comparison below did not happen. Declared: {sorted(report_tokens)}"
+    )
+
+    undefined = sorted(set(index_tokens) - set(report_tokens))
+    assert not undefined, (
+        f"_INDEX_CSS {theme} declares tokens report.css never defines: {undefined}"
+    )
+
+    drifted = {
+        name: (value, report_tokens[name])
+        for name, value in index_tokens.items()
+        if report_tokens[name] != value
+    }
+    assert not drifted, f"{theme} token drift (serve, report): {drifted}"

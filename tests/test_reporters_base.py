@@ -872,6 +872,7 @@ def test_no_reporter_strips_after_joining_unstripped_fields():
         "html_reporter.py",
         "json_reporter.py",
         "md_reporter.py",
+        "prose.py",
         "sarif_reporter.py",
         "txt_reporter.py",
         "writer.py",
@@ -1547,6 +1548,18 @@ def _pdf_text(path: Path) -> str:
 #:   the character rather than substituting a fallback. This is real,
 #:   current data loss in the client-facing PDF and an open defect — closing
 #:   it is a font/template question outside this test's job.
+#:
+#: **WS-6 (the PDF's ``render_safe`` scrubber) moved NO row here, measured
+#: twice.** The scrubber substitutes seven Unicode CATEGORIES (Cc, Cf, Cs, Co,
+#: Cn, Zl, Zp) and nothing else, and not one of the thirteen samples above
+#: holds a code point in any of them — their categories are Ll, Lu, Lo, Mn,
+#: Pd, So and Zs, swept per sample. So every sample reaches ``_cap_field``'s
+#: output byte-identical, and this whole table was re-measured against a real
+#: compile afterwards rather than reasoned about: all thirteen rows still state
+#: what the compiled PDF does. That is deliberate scope, not an oversight — a
+#: CJK name stays a name rather than inflating 8x into ``<U+57DF><U+7BA1>...``,
+#: which is why the CJK/Hangul/astral rows above are still False and still an
+#: open defect.
 #:
 #: This is an ENFORCED-known gap, not a silently-missing one: True means the
 #: assertion below is real regression protection for that sample; False
