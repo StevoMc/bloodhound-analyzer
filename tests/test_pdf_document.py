@@ -2864,6 +2864,34 @@ def test_a_named_client_still_renders_its_own_name_in_that_slot(tmp_path: Path) 
     assert "Recipient" not in _text(pdf, 1, 1)
 
 
+@pytest.mark.typst
+@pytest.mark.parametrize(("client", "label"), [(" ", "one space"), ("\t", "a tab")])
+def test_a_whitespace_only_client_draws_the_same_cover_as_an_absent_one(
+    client: str, label: str, tmp_path: Path
+) -> None:
+    r"""``--client " "`` reaches this page the way ``--client ""`` does — a
+    blank or space-padded shell variable, the story README tells for
+    ``-o "$OUTDIR"`` — and it used to draw the cover this whole change exists
+    to prevent.
+
+    Measured before the fix, in this same slot: ``" "`` and ``"   "`` returned
+    ``""``, byte-identical to what the ``#let CLIENT = CLIENT_GIVEN`` mutation
+    produces, and ``"\t"`` drew the literal token ``<U+0009>`` as the
+    recipient. Neither is a name, so both must render the named state.
+
+    Two spellings and not one because they fail at DIFFERENT points:
+    ``_cap_field`` leaves a space a space, and turns a TAB into the visible
+    ASCII ``<U+0009>``. A fix that only trims in the template passes the first
+    and still draws the second — measured.
+    """
+    _need_tools()
+    payload = build_payload(_loaded_summary(), caps=DEFAULT_CAPS, client=client, meta=_DOC_META)
+    pdf = tmp_path / "whitespace-client.pdf"
+    pdf.write_bytes(engine.compile_pdf(payload))
+
+    assert _cover_recipient(pdf) == "Recipient not specified", label
+
+
 def _exec_page_lowest_content(pdf: Path) -> float:
     """The y of the lowest word the executive page draws above its footer.
 
