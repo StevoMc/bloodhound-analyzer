@@ -13,6 +13,7 @@ import ast
 import dataclasses
 import json
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
@@ -31,7 +32,9 @@ from utils.findings import (
     RunMeta,
     scope_prose,
 )
-from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
+from utils.reporters.base import flatten_line_breaks, strip_ansi
+from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload, render_safe
+from utils.reporters.pdf.payload import _cap_field as payload_cap_field
 
 CAPS = DEFAULT_CAPS
 
@@ -1575,3 +1578,278 @@ def test_the_payloads_top_level_key_set_is_exactly_the_documented_one(
         build_payload(_suppressing(analysed, matched=4, stale=5), caps=CAPS, client="Acme")
     )
     assert set(suppressing) == _TOP_LEVEL_KEYS | {"suppression"}
+
+
+# ---------------------------------------------------------------------------
+# WS-6: render safety. Every invisible code point the directory holds reached
+# the compiled page, and a PDF HONOURS the bidi ones — measured on a real
+# compile before this landed, an AD object named ``svc_<U+202E>gpj.exe``
+# extracted as ``svc_`` + U+202B U+202E U+202C + ``exe.jpg``: a forged
+# filename in a client deliverable, drawn from a name the directory does hold.
+# ---------------------------------------------------------------------------
+
+#: The seven Unicode general categories ``render_safe`` substitutes, spelled
+#: out HERE rather than imported from the module under test: a test that reads
+#: the implementation's own set cannot notice that set changing. ``Zs`` is
+#: deliberately absent (NBSP prints a space and an AD name may hold one), and
+#: so is every letter, mark and symbol category — a CJK or Arabic name keeps
+#: rendering as a name, which is the reason this is a deny list rather than
+#: the prototype's font-coverage allow list.
+_DENIED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+
+
+def test_render_safe_substitutes_every_denied_code_point_and_leaves_the_rest() -> None:
+    """L1: the whole code space, not a sample of it.
+
+    Swept over all 0x110000 code points — the 1,112,064 Unicode scalar values
+    plus the 2,048 lone surrogates a Python ``str`` can still hold — because
+    the claim is about the OUTPUT ALPHABET, and an alphabet claim checked on a
+    corpus can only find what that corpus happens to contain. Both directions
+    are asserted per code point: a denied one becomes its own number, and every
+    other one comes back IDENTICAL, which is what keeps this from being
+    satisfied by a scrubber that also mangles Greek.
+
+    No exact per-category count is asserted: ``unicodedata`` ships a Unicode
+    version with the interpreter, so today's 825,345 ``Cn`` code points are
+    tomorrow's letters (measured here on 15.0.0). The counts below are anchors
+    instead — every denied category was actually reached, and the kept
+    alphabet is not empty — so a ``render_safe`` that returned its argument
+    unchanged, or one that substituted everything, fails rather than passing on
+    a sweep that proved nothing.
+
+    **Swept in TWO SHAPES per code point, and the second is the reason this
+    test catches anything about the fast path.** A 4,096-character block is
+    never pure ASCII, so a sweep that only ever passes blocks exercises
+    ``if value.isprintable()`` in exactly one combination — the one where it
+    cannot be wrong. Measured: mutating that predicate to ``value.isascii()``,
+    so every ASCII control returns unmarked, left the whole suite green at
+    6,217 passed. The same code point passed ALONE closes it, because
+    ``render_safe('\t')`` then takes the fast path and returns a raw TAB while
+    the block form still marks it. Pure-ASCII strings longer than one character
+    are swept by
+    ``test_the_printable_fast_path_never_answers_for_an_ascii_control``.
+    """
+    seen: Counter[str] = Counter()
+    for start in range(0, 0x110000, 0x1000):
+        chunk = "".join(chr(cp) for cp in range(start, start + 0x1000))
+        expected = []
+        for ch in chunk:
+            category = unicodedata.category(ch)
+            denied = category in _DENIED_CATEGORIES
+            seen[category if denied else "kept"] += 1
+            want = f"<U+{ord(ch):04X}>" if denied else ch
+            expected.append(want)
+            # Shape 2: this code point on its own. Same expectation, different
+            # string, and the only shape in which a one-character ASCII value
+            # ever reaches the predicate.
+            assert render_safe(ch) == want, hex(ord(ch))
+        out = render_safe(chunk)
+        assert out == "".join(expected), f"block U+{start:04X}"
+        survivors = sorted({c for c in out if unicodedata.category(c) in _DENIED_CATEGORIES})
+        assert survivors == [], (f"block U+{start:04X}", [hex(ord(c)) for c in survivors])
+
+    assert sum(seen.values()) == 0x110000
+    assert 0x110000 - seen["Cs"] == 1_112_064, "the scalar values, less the lone surrogates"
+    for category in sorted(_DENIED_CATEGORIES):
+        assert seen[category] > 0, f"the sweep never reached a {category} code point"
+    assert seen["kept"] > 100_000, seen["kept"]
+
+
+def test_the_printable_fast_path_never_answers_for_an_ascii_control() -> None:
+    """``if value.isprintable()`` is an optimisation, so it must agree with the
+    slow path on every input — including the ones the block sweep cannot build.
+
+    The block sweep passes 4,096-character chunks and the marker sweep passes
+    strings holding U+202E; neither is ever ``isascii()``. So the arm where a
+    wrong predicate actually shows — a MULTI-character string made only of
+    ASCII, one character of which is a control — was unreachable from either.
+    ``render_safe('a\tb')`` is the whole finding in one call: it is
+    ``'a<U+0009>b'``, and under ``value.isascii()`` it is ``'a\tb'``, a raw TAB
+    on a client page.
+
+    Swept over the full ASCII range rather than pinned on TAB alone, and the
+    expectation is rebuilt character by character from
+    :data:`_DENIED_CATEGORIES` — the slow path's own rule, written out here
+    rather than imported — so this fails for ANY predicate that answers
+    ``True`` for a string the deny list has something to say about, not only
+    for ``isascii``.
+    """
+    marked = 0
+    for cp in range(0x80):
+        ch = chr(cp)
+        denied = unicodedata.category(ch) in _DENIED_CATEGORIES
+        marked += denied
+        want = f"<U+{cp:04X}>" if denied else ch
+        value = f"a{ch}b"
+        assert value.isascii(), hex(cp)
+        assert render_safe(value) == f"a{want}b", hex(cp)
+    # The anchor: an ASCII sweep that reached no control at all would pass
+    # against a predicate that never marks anything. ASCII holds 33 ``Cc`` code
+    # points (0x00-0x1F and DEL), and every one of them is denied.
+    assert marked == 33, marked
+
+
+def test_render_safe_marks_the_bidi_override_that_forges_a_filename() -> None:
+    """The measured case, as a unit: U+202E is MARKED, never deleted.
+
+    Deleting it is the move this project has already paid for (a Unicode fold
+    cost 15,312 detections), so the code point survives — respelled in ASCII
+    that no PDF viewer reorders, and still naming exactly what the directory
+    holds. The marker's spelling is not free either: it is the one
+    ``utils.formatting._mark_invisible`` already mints for the terminal, so an
+    operator who saw ``<U+202E>`` on screen reads the same thing on the page.
+
+    The last line is the deny list's other half: a CJK, Cyrillic or Arabic name
+    is a NAME, and comes back untouched.
+    """
+    assert render_safe("svc_‮gpj.exe") == "svc_<U+202E>gpj.exe"
+    assert render_safe("\U000e0041") == "<U+E0041>", "an astral marker spells six hex digits"
+    assert render_safe("\ud800") == "<U+D800>", "a lone surrogate never reaches a compiler"
+    assert render_safe("Администраторы 域管理员 مدراء") == "Администраторы 域管理员 مدراء"
+
+
+def test_the_scrubber_reaches_every_value_the_document_renders() -> None:
+    """Route independence: the scrub is in the payload, not in the template.
+
+    ``build_payload`` returns the JSON string ``engine.compile_pdf`` hands to
+    typst through ``sys_inputs``, so a value scrubbed here is scrubbed whatever
+    the template later does with it — and the ``sys_inputs`` channel costs
+    nothing, because nothing about this depends on the route. Asserted on the
+    SERIALISED payload, so a field the whitelist copies without capping cannot
+    hide: the raw code point may not be anywhere in it.
+
+    ``dumps_strict`` writes ``\\u202e`` rather than the character itself, so the
+    JSON is re-parsed before the sweep — what is being looked for is the code
+    point, not one of its spellings.
+    """
+    rlo = "‮"
+    finding = Finding(
+        query=f"q{rlo}",
+        severity="critical",
+        title=f"t{rlo}",
+        source=f"svc_{rlo}gpj.exe",
+        target=f"TGT{rlo}",
+        domain=f"CORP{rlo}.LOCAL",
+        detail=f"d{rlo}",
+    )
+    raw = build_payload(
+        _analysed((finding,)),
+        caps=CAPS,
+        client=f"Acme{rlo}",
+        meta={"classification": f"SECRET{rlo}", "assessor": f"Bob{rlo}"},
+    )
+    payload = json.loads(raw)
+    leaked = [ch for ch in json.dumps(payload, ensure_ascii=False) if ch == rlo]
+    assert leaked == [], f"{len(leaked)} raw U+202E reached the compiler's input"
+    assert payload["findings"][0]["source"] == "svc_<U+202E>gpj.exe"
+    assert payload["findings"][0]["detail"] == "d<U+202E>"
+    assert payload["findings"][0]["title"] == "t<U+202E>"
+    assert payload["client"] == "Acme<U+202E>"
+    assert payload["doc"]["classification"] == "SECRET<U+202E>"
+
+
+def test_a_marked_field_is_capped_on_what_it_draws_not_on_what_arrived() -> None:
+    """``_cap_field`` stays the ONE length authority, and it counts the drawn
+    text.
+
+    The substitution runs before the cap, so the eight characters ``<U+202E>``
+    draws spend eight characters of the budget rather than one. 200 overrides
+    is 1,600 drawn characters against a 300-character field cap, so the cell is
+    cut and the label states the whole remainder — kept plus cut is what was
+    drawn, with nothing unaccounted for.
+
+    Where exactly the cut falls is deliberately NOT asserted here: whether it
+    may land inside a marker is ``_tokens``' question, pinned in
+    ``tests/test_pdf_appendix_bound.py``, and an offset asserted in two places
+    is how the two authorities this docstring refuses to have get created.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="t",
+        source="A",
+        target="B",
+        detail="‮" * 200,
+    )
+    cell = json.loads(build_payload(_analysed((finding,)), caps=CAPS, client="Acme"))["findings"][
+        0
+    ]["detail"]
+    head, sep, label = cell.partition("\n")
+    assert sep == "\n", cell
+    assert "‮" not in cell
+    assert len(head) <= 300, len(head)
+    cut = int(label.removeprefix("[+").removesuffix(" more chars]").replace(",", ""))
+    assert len(head) + cut == 1_600, (len(head), cut)
+
+
+def test_tab_is_the_one_control_the_pdf_spells_out() -> None:
+    r"""The residual divergence between the PDF and every other format, stated
+    by NAME rather than left to be derived from the code.
+
+    ``_ANSI_RE``'s class is ``[\x00-\x08\x0e-\x1a\x1f\x7f-\x9f]``, so eight
+    ``Cc`` code points walk through ``strip_ansi`` untouched: TAB, LF, VT, FF,
+    CR, FS, GS, RS. All eight are in :data:`_DENIED_CATEGORIES`, so before
+    ``flatten_line_breaks`` was put between the two steps, all eight were
+    spelled out on the client page — ``_cap_field('admin acct\nservice: SQL')``
+    gave ``'admin acct<U+000A>service: SQL'`` where txt, md and html all give a
+    space. That contradicted the ordering's own stated reason.
+
+    Seven of the eight are ``str.splitlines()`` boundaries, and this asserts
+    they now match the other formats exactly. **TAB is the eighth and it does
+    NOT match**: it is neither an escape nor a line boundary, so it reaches
+    ``render_safe`` and comes out ``<U+0009>``. That is deliberate — a raw TAB
+    advances to the next stop rather than one em, and
+    ``_APPENDIX_CELL_CAP``'s bound counts one mono advance per character — and
+    it is asserted here so the divergence is a decision on the record.
+
+    Both halves are enumerated by name and the set is closed against
+    ``strip_ansi`` itself, so a future widening of ``_ANSI_RE`` that changed
+    which controls survive fails here rather than silently moving a code point
+    from one half to the other.
+    """
+    survivors = [cp for cp in range(0xA0) if not chr(cp).isprintable() and strip_ansi(chr(cp))]
+    assert survivors == [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E], [
+        hex(c) for c in survivors
+    ]
+
+    flattened = [0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E]
+    for cp in flattened:
+        value = f"admin acct{chr(cp)}service: SQL"
+        assert payload_cap_field(value) == "admin acct service: SQL", hex(cp)
+        assert payload_cap_field(value) == flatten_line_breaks(strip_ansi(value)), hex(cp)
+
+    assert payload_cap_field("admin acct\tservice: SQL") == "admin acct<U+0009>service: SQL"
+    assert sorted([*flattened, 0x09]) == survivors, "every survivor is accounted for by name"
+
+
+def test_a_line_break_cannot_reach_a_cell_as_a_line_break() -> None:
+    """The appendix geometry is stated over ONE rendered line per value, and
+    the only newline a capped field may hold is the one ``_cap_field`` itself
+    mints for the ``[+N more chars]`` label.
+
+    Before ``flatten_line_breaks`` joined the chain the PDF had it both ways:
+    an LF was never raw — ``render_safe`` marked it — but it was marked at a
+    cost of eight characters of a 96-character cell budget for a code point
+    every other format prints as one space. Now it is a space, and this pins
+    the property the cell actually needs: whatever a directory holds, the drawn
+    value is one line.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="t",
+        source="A",
+        target="B",
+        detail="line one\nline two\r\nline three line four",
+    )
+    view = json.loads(build_payload(_analysed((finding,)), caps=CAPS, client="Acme"))["findings"][0]
+    assert view["detail"] == "line one line two  line three line four"
+    assert "\n" not in view["detail"]
+
+    long_finding = dataclasses.replace(finding, detail="x\ny" * 400)
+    capped = json.loads(build_payload(_analysed((long_finding,)), caps=CAPS, client="Acme"))[
+        "findings"
+    ][0]["detail"]
+    head, sep, label = capped.partition("\n")
+    assert sep == "\n" and label.startswith("[+"), capped
+    assert "\n" not in head, head

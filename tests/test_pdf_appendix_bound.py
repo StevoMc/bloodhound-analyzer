@@ -400,9 +400,15 @@ def test_the_cap_never_splits_a_substitution_marker() -> None:
     is one token, so the defect is closed AT THE MINT SITE and no consumer ever
     sees a character stream it has to re-parse.
 
-    A no-op today — nothing puts a marker in a payload value yet — and that is
-    exactly why it needs a pin: an invariant nothing exercises is an invariant
-    nobody notices losing.
+    No longer a no-op. It was written as a pin on an invariant nothing
+    exercised — "exactly why it needs a pin" — and the scrubber that exercises
+    it landed: ``_cap_field`` now runs ``render_safe`` ahead of the cut, so a
+    payload value CAN hold a marker. Measured on the branch that added the
+    scrubber without this cut: ``_cap_field('X' * 295 + '\u202e' * 3)`` ended
+    ``...XXX<U+20``. This test was never vacuous even before that — the value
+    below carries marker text as literal ASCII, and swapping ``_tokens`` for
+    ``list`` reddens it with the scrubber removed as well — but until now it
+    was the only thing standing between a real input and that output.
 
     Swept over EVERY cap from 1 to the value's length rather than a chosen few,
     and the value LEADS with a marker so the case where not even the first
