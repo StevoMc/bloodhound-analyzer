@@ -12,6 +12,7 @@ import importlib.resources
 import json
 import re
 from collections.abc import Mapping
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import cast
 
@@ -1165,6 +1166,85 @@ def test_print_resets_the_fixed_table_layout() -> None:
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class _Rule:
+    """One style rule and the at-rules it is nested inside.
+
+    ``at_context`` is the rule's real cascade context — the stack of ``@media``
+    / ``@supports`` preludes open around it — not the text that happens to
+    precede its selector. A substring window before the selector reads as
+    unconditioned the moment one sibling rule sits between the ``@media {`` and
+    the rule under test, which is how anybody would actually write that change.
+    """
+
+    at_context: tuple[str, ...]
+    selector: str
+    body: str
+
+
+def _css_rules(css: str) -> list[_Rule]:
+    """Every style rule in ``css``, in document order, each carrying the
+    at-rules open around it.
+
+    A brace walker, not a regex: the question every caller here asks is "under
+    what conditions does this rule apply", and that is a nesting property.
+    report.css has no CSS Nesting in it — declaration blocks contain no braces —
+    so the first ``}`` after a selector's ``{`` closes it.
+    """
+    css = re.sub(r"/\*.*?\*/", " ", css, flags=re.DOTALL)
+    rules: list[_Rule] = []
+    context: list[str] = []
+    prelude_start = 0
+    i = 0
+    while i < len(css):
+        if css[i] == "{":
+            prelude = css[prelude_start:i].strip()
+            if prelude.startswith("@"):
+                context.append(" ".join(prelude.split()))
+                i += 1
+            else:
+                end = css.index("}", i)
+                rules.append(_Rule(tuple(context), " ".join(prelude.split()), css[i + 1 : end]))
+                i = end + 1
+            prelude_start = i
+        elif css[i] == "}":
+            if context:
+                context.pop()
+            i += 1
+            prelude_start = i
+        else:
+            i += 1
+    return rules
+
+
+def _targets_class(selector: str, class_name: str) -> bool:
+    """True when any comma arm of ``selector`` styles the element carrying
+    ``class_name`` itself — so ``.panel .table-wrap`` and ``.table-wrap.body``
+    count and ``.table-wrap > table`` (which styles the table) does not.
+    """
+    wanted = re.compile(rf"(?<![\w.#-])\.{re.escape(class_name)}(?![\w-])")
+    return any(
+        wanted.search(re.split(r"[\s>+~]+", arm.strip())[-1])
+        for arm in selector.split(",")
+        if arm.strip()
+    )
+
+
+def _overflow_x_values(body: str) -> list[str]:
+    """Every value ``body`` gives the ``overflow-x`` axis, in source order.
+
+    The shorthand counts: ``overflow: hidden`` and ``overflow: hidden auto``
+    both set the x axis from the shorthand's FIRST value, and a pin that only
+    looked for the longhand would call either of them absent.
+    """
+    values: list[str] = []
+    for prop, raw in re.findall(r"(?<![\w-])(overflow(?:-x)?)\s*:\s*([^;}]+)", body):
+        parts = raw.replace("!important", "").split()
+        if parts:
+            values.append(parts[0].lower() if prop == "overflow" else " ".join(parts).lower())
+    return values
+
+
 def test_the_findings_table_keeps_a_scrollport_of_its_own_on_screen() -> None:
     """``.table-wrap { overflow-x: auto }`` is the only thing that makes the
     right-hand columns of a findings table reachable on screen, and it is the
@@ -1186,18 +1266,228 @@ def test_the_findings_table_keeps_a_scrollport_of_its_own_on_screen() -> None:
     a horizontal scrollbar (scrollWidth 1257 vs clientWidth 1009), both
     measured live. The comment on the rule records the rest.
 
-    Mutation target: delete the rule, or narrow it to ``overflow-x: clip``.
+    This is half the property. The other half — that the emitted DOM still puts
+    a ``.table-wrap`` around the tables — is
+    :func:`test_every_findings_table_is_emitted_inside_its_scrollport`, because
+    a stylesheet rule for a class no element carries protects nothing. Renaming
+    the class in BOTH places keeps both pins green, which is correct: the
+    scrollport survives a rename, and only a rename.
+
+    Mutation target: delete the rule, narrow it to ``overflow-x: clip``, move it
+    into a media block, or override it later in the cascade.
     """
     css = ASSETS.joinpath("report.css").read_text(encoding="utf-8")
-    wrap = re.search(r"(?<!\.)\.table-wrap\s*\{([^}]*)\}", css)
-    assert wrap, "no .table-wrap rule at all; the probe is broken"
-    assert re.search(r"overflow-x:\s*auto", wrap.group(1)), (
-        "the findings table's horizontal scrollport is gone: "
-        f".table-wrap now declares {wrap.group(1).strip()!r}"
+    rules = _css_rules(css)
+    assert "body" in {r.selector for r in rules}, (
+        "the rule walker parsed report.css into something with no `body` rule "
+        "in it; the probe is broken, and nothing below was checked"
     )
-    # Scoped to screen, not swallowed by a media query that only some viewports
-    # match: a reachability guarantee behind `@media (min-width: …)` is no
-    # guarantee at the widths that need it most.
-    assert "@media" not in css[: wrap.start()].rsplit("}", 1)[-1], (
-        ".table-wrap's overflow-x now sits inside a media block"
+
+    wrappers = [r for r in rules if _targets_class(r.selector, "table-wrap")]
+    # Print is allowed its own answer: the print block resets the table to auto
+    # layout (pinned above), so there is nothing left to scroll to on paper.
+    declared = [
+        (r, value)
+        for r in wrappers
+        if not any("print" in at for at in r.at_context)
+        for value in _overflow_x_values(r.body)
+    ]
+    assert declared, (
+        "the findings table's horizontal scrollport is gone: no screen rule "
+        f"gives .table-wrap an overflow-x at all (rules seen: "
+        f"{[(r.at_context, r.selector) for r in wrappers]})"
     )
+
+    # Last-wins, over the rules that apply at EVERY screen width. `re.search`
+    # over the first textual match asserts on a declaration a later one may
+    # already have overridden — in a second rule or in the same body — and CSS
+    # never reads it that way. Specificity and `!important` are not modelled:
+    # both can only make this stricter than the cascade, never laxer, so the
+    # failure it can invent is a red, not a green.
+    unconditional = [(r, v) for r, v in declared if not r.at_context]
+    assert unconditional, (
+        "the findings table's horizontal scrollport now applies only "
+        "conditionally, so it is no guarantee at the widths that need it most: "
+        f"{[(r.at_context, r.selector, v) for r, v in declared]}"
+    )
+    effective_rule, effective = unconditional[-1]
+    assert effective == "auto", (
+        "the findings table's horizontal scrollport is gone: the last "
+        f"unconditional overflow-x that reaches .table-wrap is {effective!r}, "
+        f"from {effective_rule.selector!r}"
+    )
+
+    # …and nothing inside a media block takes it back at some viewport.
+    overridden = [
+        (r.at_context, r.selector, v) for r, v in declared if r.at_context and v != "auto"
+    ]
+    assert not overridden, (
+        f"a media block drops .table-wrap's scrollport at some width: {overridden}"
+    )
+
+
+# Caption -> the ``html_reporter`` function that emits it. Six captions for the
+# six sites that write ``class='table-wrap'``; the fixture below is built to
+# reach every one of them, and the pin says by NAME which one stopped rendering
+# rather than counting tables and calling a missing section a passing run.
+_SCROLLPORT_TABLES = {
+    "Fixed since the baseline": "_entry_section",
+    "Principals ranked by findings and chains": "_principals_section",
+    "Chokepoints": "_reach_table",
+    "Tier-0 assets ranked by inbound attack paths": "_exposed_section",
+    "Per-query finding counts by severity": "_summary_section",
+    "Findings for acl_analysis": "_findings_section",
+}
+
+
+class _TableScrollports(HTMLParser):
+    """Every ``<table>`` the document emits, by its ``<caption>``, with whether
+    a ``.table-wrap`` element actually encloses it.
+
+    Ancestry, not adjacency: a substring search for ``table-wrap`` anywhere in
+    the page is satisfied by one surviving wrapper somewhere else (the inlined
+    stylesheet alone would satisfy it), and the property is per table.
+    """
+
+    # HTML void elements never get an end tag, so pushing them would drift the
+    # ancestor stack for everything that follows.
+    _VOID = frozenset(
+        "area base br col embed hr img input link meta param source track wbr".split()
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._stack: list[tuple[str, frozenset[str]]] = []
+        self._caption_for: int | None = None
+        self.tables: list[tuple[str, bool]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        classes = frozenset((dict(attrs).get("class") or "").split())
+        if tag == "table":
+            self.tables.append(("", any("table-wrap" in seen for _t, seen in self._stack)))
+        elif tag == "caption" and self.tables:
+            self._caption_for = len(self.tables) - 1
+        if tag not in self._VOID:
+            self._stack.append((tag, classes))
+
+    def handle_data(self, data: str) -> None:
+        if self._caption_for is not None:
+            caption, wrapped = self.tables[self._caption_for]
+            self.tables[self._caption_for] = (caption + data, wrapped)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "caption":
+            self._caption_for = None
+        for i in range(len(self._stack) - 1, -1, -1):
+            if self._stack[i][0] == tag:
+                del self._stack[i:]
+                return
+
+
+def _every_section_report() -> ReportSummary:
+    """A report that reaches all six ``table-wrap`` emission sites.
+
+    Built through ``from_counts`` — the constructor ``main`` uses — and never
+    ``ReportSummary(...)`` by hand: the hand-built form fabricates the totals
+    and the ordering, and a section whose gate it gets wrong silently does not
+    render, which here would read as a table that needs no wrapper.
+    ``dataclasses.replace`` only attaches the analysis blocks ``from_counts``
+    does not take, exactly as ``main`` attaches them.
+    """
+    hop = Finding(
+        query="laps",
+        severity="info",
+        title="LAPS ACL",
+        source="READER@CORP",
+        target="ADMIN@CORP",
+        detail="GenericAll",
+        extra={
+            "relation": "GenericAll",
+            "hop_index": 0,
+            "path_length": 1,
+            "hop_source_objectid": "S-1-A",
+            "hop_target_objectid": "S-1-B",
+        },
+    )
+    tier0 = Finding(
+        query="acl_analysis",
+        severity="critical",
+        title="ACL control",
+        source="ADMIN@CORP",
+        target="DA@CORP",
+        detail="GenericAll",
+        extra={
+            "relation": "GenericAll",
+            "source_objectid": "S-1-B",
+            "target_objectid": "S-1-T0",
+            "severity_basis": "privileged_target",
+        },
+    )
+    rows = (hop, tier0)
+    chains = stitch(rows)
+    report = ReportSummary.from_counts([("laps", "info", 1), ("acl_analysis", "critical", 1)], rows)
+    return dataclasses.replace(
+        report,
+        chains=chains,
+        principals=roll_up(rows, chains),
+        reach=measure(rows),
+        delta=Delta(
+            fixed=(
+                BaselineEntry(
+                    fingerprint="f1",
+                    severity="high",
+                    query="acl_analysis",
+                    title="removed since the baseline",
+                    source="OLD@CORP",
+                    target="DA@CORP",
+                ),
+            ),
+            baseline_path="baseline.json",
+            baseline_total=1,
+        ),
+    )
+
+
+def test_every_findings_table_is_emitted_inside_its_scrollport(tmp_path: Path) -> None:
+    """The DOM half of the scrollport, and the half the stylesheet pin above
+    cannot see.
+
+    ``.table-wrap { overflow-x: auto }`` reaches a findings table only through
+    the ``class='table-wrap'`` the reporter writes around it, at six separate
+    string literals in ``html_reporter.py``. Renaming the class at all six —
+    ``table-wrap`` to ``tablewrap`` — deletes the scrollport from every table in
+    every report, and the CSS-text pin above stays green through all of it,
+    because the rule it reads is still there and is now simply dead.
+
+    So this renders a report and asks each table whether a ``.table-wrap``
+    ancestor still encloses it. The fixture reaches every one of the six sites
+    and the assertions name the section that failed, so a fixture that stops
+    exercising a site reports that — it does not quietly shrink to the tables it
+    can still see.
+
+    Mutation target: rename the class at any one of the six emission sites, or
+    drop the wrapper ``<div>`` from one of them.
+    """
+    text = _html_for(_every_section_report(), tmp_path)
+    probe = _TableScrollports()
+    probe.feed(text)
+    probe.close()
+    tables = {caption.strip(): wrapped for caption, wrapped in probe.tables}
+
+    missing = sorted(set(_SCROLLPORT_TABLES) - set(tables))
+    assert not missing, (
+        "the fixture no longer renders "
+        f"{[(c, _SCROLLPORT_TABLES[c]) for c in missing]}, so those emission "
+        f"sites went unchecked; captions seen: {sorted(tables)}"
+    )
+
+    unwrapped = sorted(c for c in _SCROLLPORT_TABLES if not tables[c])
+    assert not unwrapped, (
+        "these tables are emitted with no .table-wrap around them, so their "
+        "right-hand columns are unreachable on screen: "
+        f"{[(c, _SCROLLPORT_TABLES[c]) for c in unwrapped]}"
+    )
+
+    # Every other table the document grows gets the same guarantee for free.
+    others = sorted(c for c, wrapped in tables.items() if not wrapped)
+    assert not others, f"tables emitted outside a .table-wrap: {others}"
