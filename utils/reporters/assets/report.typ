@@ -33,6 +33,15 @@
 #let RUN_DATE = DATA.at("run_date", default: "")
 #let EVIDENCE = DATA.at("evidence_file", default: "")
 #let CHECKS = DATA.at("checks_file", default: "")
+// Whether this run wrote a complete evidence file AT ALL. ``payload.py`` is
+// handed the name by ``PdfReporter``, which reads it off the output directory
+// after every other reporter has run, and sends "" for a run that wrote none
+// -- a zero-findings run (the csv reporter writes no rollup), a library caller
+// that asked for the PDF alone. Every sentence below that points a reader at
+// the complete set branches on this: an empty ``#raw("")`` inside an otherwise
+// finished sentence is a cross-reference to nothing, and a promise the output
+// directory cannot keep is worse in this document than in any other.
+#let EVIDENCE_NAMED = EVIDENCE != ""
 #let CHECK_ROWS = DATA.at("checks", default: ())
 #let OUT_OF_CATALOGUE = DATA.at("out_of_catalogue", default: ())
 #let INCOMPLETE = DATA.at("incomplete", default: (:))
@@ -54,6 +63,10 @@
 #let suppression_count(key) = int_of(SUPPRESSION.at(key, default: 0))
 #let HAS_SUPPRESSION = SUPPRESSION.len() > 0
 #let RUN_INCOMPLETE = INCOMPLETE.at("any", default: false) == true
+// How many EVIDENCE values this document cut -- see ``payload._Abridged`` for
+// the exact set. Always present in the payload, ``0`` included, and read
+// through ``int_of`` like every other number here.
+#let ABRIDGED = int_of(DATA.at("abridged", default: 0))
 
 #let plural(n, one, many) = if int_of(n) == 1 { one } else { many }
 
@@ -438,8 +451,12 @@
     The #plural(incomplete_count("bounded"), "finding", "findings") in the
     "Not listed" column #plural(incomplete_count("bounded"), "was", "were")
     recorded in full and #plural(incomplete_count("bounded"), "is", "are") not
-    printed here: Appendix A is a bounded sample, and #raw(EVIDENCE) holds
-    every one of them.
+    printed here: Appendix A is a bounded sample, and
+    #if EVIDENCE_NAMED [
+      #raw(EVIDENCE) holds every one of them.
+    ] else [
+      no file this run wrote holds them.
+    ]
   ]
 ]
 
@@ -774,10 +791,64 @@ enumeration is a sample.
   #num(int_of(bag.at("info", default: 0))) informational
 ]
 
+// The document's own abridgement disclosure, and it prints on EVERY run --
+// "0 values abridged" included. An absent sentence reads exactly like a
+// complete document, which is the false-clean shape this report exists to
+// close: "not abridged" and "not measured" may not share a branch.
+//
+// It names WHAT IT COUNTED, in the same breath as the number. The count is
+// the evidence values -- every field of every listed finding, and the two
+// values in every table caption -- and not the cover's client name or the
+// document-metadata bag, which are capped too but which no run writes to the
+// evidence file. A number that silently folded those in would carry the
+// recoverability promise of the next sentence to values that have nowhere to
+// be recovered from.
+//
+// ON THE APPENDIX OPENER, NOT THE EXECUTIVE PAGE. Measured here, over the
+// twelve maximal executive pages
+// (``test_the_worst_executive_page_that_can_be_built_still_fits``'s own
+// fixtures: three verdict arms x zero/loaded x both papers), as footer top
+// less the lowest content on page 2. The smallest slack is 18.68 pt, on the
+// non-result zero page at Letter; the largest line pitch on that page is
+// 10.86 pt. So page 2 has room for one rendered line and no more, and this
+// sentence -- which has to name what it counted, or the number carries a
+// recoverability promise to values that have none -- is several. That margin
+// also shrinks with every block a later task adds to page 2, so "it fits
+// today" would not be a bound.
+//
+// The appendix has no such cap: it is budgeted in PAGES by
+// ``--pdf-appendix-pages``, and ``_fit_appendix_budget`` absorbs an added line
+// by shrinking the sample -- a bound this document already states, three times
+// per table.
+#let abridgement_statement() = [
+  *#num(ABRIDGED) #plural(ABRIDGED, "value", "values") abridged.* Counted over
+  the evidence this appendix prints --- every field of every listed finding,
+  and the check name and title of every table caption ---
+  #if ABRIDGED == 0 [
+    none of which was too long for the cell that holds it.
+  ] else [
+    each one printed cut, with the exact number of characters removed stated in
+    the cell it was cut from --- never a bare ellipsis.
+    #if EVIDENCE_NAMED [
+      The complete value of every one of them is in #raw(EVIDENCE).
+    ] else [
+      This run wrote no complete set of findings, so no file beside this
+      document holds them whole.
+    ]
+  ]
+]
+
 #let bound_statement() = [
   This appendix lists at most #cap_list(CAPS) instances of each check. Every
-  table below states its own bound three times, and the complete, unbounded
-  set of findings is #raw(EVIDENCE).
+  table below states its own bound three times, and
+  #if EVIDENCE_NAMED [
+    the complete, unbounded set of findings is #raw(EVIDENCE).
+  ] else [
+    no file this run wrote holds the complete, unbounded set of findings.
+  ]
+
+  #v(2pt)
+  #abridgement_statement()
 
   // Spec 5.8: "if it binds, N is reduced uniformly across all types of the
   // same tier and the reduction is stated on the appendix opener." Without
@@ -872,9 +943,14 @@ enumeration is a sample.
     table.cell(colspan: 5, text(size: 8pt, if bounded [
       Showing #num(printed) of #num(total) #plural(total, "instance", "instances").
       The remaining #num(omitted) #plural(omitted, "is", "are") not listed in
-      this document. Complete set: #raw(EVIDENCE), rows filtered on query =
-      #raw(query) and severity = #raw(tier)
-      (#num(total) #plural(total, "row", "rows")).
+      this document.
+      #if EVIDENCE_NAMED [
+        Complete set: #raw(EVIDENCE), rows filtered on query =
+        #raw(query) and severity = #raw(tier)
+        (#num(total) #plural(total, "row", "rows")).
+      ] else [
+        Complete set: not written by this run.
+      ]
     ] else [
       All #num(total) #plural(total, "instance is", "instances are") listed.
     ])),
@@ -894,6 +970,15 @@ enumeration is a sample.
   is a statement about the #num(coverage_count("attempted")) checks that ran,
   not about the directory: #raw(CHECKS) lists every check that was attempted,
   including every one that came back empty.
+
+  // Here TOO, not only in ``bound_statement``. An empty appendix is the one
+  // place a reader has least to go on, and a disclosure that appears only
+  // where there is something to disclose cannot be told apart from one that
+  // was never written. The number is structurally 0 on this branch -- there
+  // are no finding values to cut -- and stating it is what makes that
+  // measured rather than assumed.
+  #v(2pt)
+  #abridgement_statement()
 ] else [
   #bound_statement()
 

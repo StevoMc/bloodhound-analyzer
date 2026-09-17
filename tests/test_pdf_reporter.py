@@ -12,6 +12,8 @@ wiring; ``cli.py``'s flag parsing is pinned in ``tests/test_cli.py`` and
 
 from __future__ import annotations
 
+import csv
+import logging
 import re
 import shutil
 import subprocess
@@ -23,6 +25,7 @@ import pytest
 from utils.findings import Finding, ReportContext, ReportSummary
 from utils.reporters import pdf as pdf_module
 from utils.reporters.pdf import PdfReporter, engine
+from utils.reporters.pdf import payload as _payload_module
 from utils.reporters.pdf.payload import DEFAULT_CAPS
 from utils.reporters.pdf.payload import build_payload as _real_build_payload
 from utils.reporters.writer import ReportWriter
@@ -370,3 +373,271 @@ def test_the_document_never_cites_a_file_the_run_did_not_write(
     # And the complement, so the zero branch cannot be "fixed" by citing
     # nothing at all: where findings.csv IS written, the document names it.
     assert ("findings.csv" in cited) == ("findings.csv" in on_disk), (cited, on_disk)
+
+
+# ---------------------------------------------------------------------------
+# WS-7: the abridgement disclosure, and recoverability enforced against the
+# artifacts this run actually wrote.
+# ---------------------------------------------------------------------------
+
+
+#: ``payload._FIELD_CHAR_CAP``, read off the module so the arithmetic below
+#: moves with it rather than restating 300.
+_CAP = _payload_module._FIELD_CHAR_CAP
+
+#: Every ``[+N more chars]`` label a rendered document carries, N captured.
+_CUT_LABEL = re.compile(r"\[\+([\d,]+) more chars\]")
+
+
+def _page_text(pdf: Path, page: int) -> str:
+    out = subprocess.run(
+        ["pdftotext", "-f", str(page), "-l", str(page), str(pdf), "-"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return " ".join(out.split())
+
+
+def _appendix_opener(pdf: Path) -> str:
+    """Appendix A's OPENER alone — its heading to the first instance table, or
+    to Appendix B on a document that has none.
+
+    Bounded to the region the claim is about. A whole-document match would let
+    the terminal row inside any table ("Complete set: findings.csv, ...")
+    satisfy an assertion that the OPENER names the evidence file, which is a
+    different sentence on a different part of the page: a reader who reads only
+    the opener is exactly the reader these sentences are for.
+    """
+    page = _page_text(pdf, 3)
+    start = page.index("Appendix A")
+    stops = [i for i in (page.find("Table A-", start), page.find("Appendix B", start)) if i != -1]
+    return page[start : min(stops, default=len(page))]
+
+
+def _csv_cells(path: Path) -> set[str]:
+    """Every field in a CSV, parsed — never the raw text.
+
+    ``findings.csv`` is RFC 4180 quoted, so a substring search over the file
+    would call a value present that no reader can extract as one field. Parsing
+    is what makes "byte-exact in a named artifact" a claim about the artifact's
+    records rather than about its bytes.
+    """
+    with path.open(encoding="utf-8", newline="") as handle:
+        return {cell for row in csv.reader(handle) for cell in row}
+
+
+def _abridged_fixture() -> tuple[ReportSummary, str, str]:
+    """Three findings in one block, two values on the first one past the cap.
+
+    ``from_counts`` sorts by severity, query, title, source, target — the three
+    titles are equal and ``S0`` sorts first, so the finding carrying the long
+    values is printed rather than withheld. An abridged value that is never
+    printed is not what this pin is about.
+    """
+    detail = "D" * 1000
+    target = "T" * 900
+    findings = [
+        Finding(
+            query="acl_analysis",
+            severity="critical",
+            title="Overbroad control",
+            source=f"S{i}@CORP.LOCAL",
+            target=target if i == 0 else f"T{i}@CORP.LOCAL",
+            domain="CORP.LOCAL",
+            detail=detail if i == 0 else "short detail",
+        )
+        for i in range(3)
+    ]
+    return ReportSummary.from_counts([("acl_analysis", "critical", 3)], findings), detail, target
+
+
+@pytest.mark.typst
+def test_every_abridged_value_is_recoverable_from_a_named_artifact(tmp_path: Path) -> None:
+    """The document's recoverability promise, held against the directory.
+
+    For every value this document cut, the untruncated value is a field of an
+    artifact THIS RUN wrote, byte for byte, and the appendix opener names that
+    artifact. Each leg is checked separately because each fails on its own: the
+    page can name a file the run never wrote (it did, under ``-oA``), the file
+    can exist without holding the value, and the value can be in the file while
+    the page points somewhere else.
+    """
+    if not (_PDFTOTEXT and engine.typst_is_installed()):
+        pytest.skip("pdftotext or typst not installed")
+    summary, detail, target = _abridged_fixture()
+    # The real write path: what the document may name is decided by what the
+    # SIBLING reporters put on disk.
+    ReportWriter(["pdf", "csv", "json"]).write_all(summary, tmp_path, pdf_client="Acme GmbH")
+    pdf = tmp_path / "report.pdf"
+
+    # (1) The document discloses a count, and it is the number of cut cells the
+    # document actually shows — a disclosure that disagrees with the page is
+    # worse than none.
+    opener = _appendix_opener(pdf)
+    stated = re.search(r"\b(\d+) values? abridged", opener)
+    assert stated is not None, opener
+    labels = _CUT_LABEL.findall(_flat_text(pdf))
+    assert len(labels) == int(stated.group(1)) == 2, (opener, labels)
+
+    # (2) Each label states how many of the value's own code points were
+    # removed, so a reader can tell how much is missing.
+    assert sorted(int(n.replace(",", "")) for n in labels) == sorted(
+        [len(target) - _CAP, len(detail) - _CAP]
+    )
+
+    # (3) Each untruncated value is byte-exact in an artifact of this run...
+    evidence = tmp_path / "findings.csv"
+    assert evidence.is_file()
+    cells = _csv_cells(evidence)
+    assert detail in cells
+    assert target in cells
+
+    # (4) ...and the opener names that artifact, which really is on disk.
+    assert "findings.csv" in opener
+    assert not _named_files(pdf) - {path.name for path in tmp_path.iterdir()}
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize("findings", [0, 3])
+def test_a_document_that_abridged_nothing_says_so_in_so_many_words(
+    tmp_path: Path, findings: int
+) -> None:
+    """ "Nothing was abridged" is a measurement and has to be printed as one.
+
+    An absent sentence reads exactly like a complete document — the same shape
+    as the false-clean run this project has closed twice — so the opener states
+    the count on every run, zero included, and on BOTH of its branches: a
+    zero-findings appendix has no instance tables at all and is the branch a
+    disclosure written only beside a table would miss.
+    """
+    if not (_PDFTOTEXT and engine.typst_is_installed()):
+        pytest.skip("pdftotext or typst not installed")
+    summary = (
+        _empty_summary()
+        if findings == 0
+        else ReportSummary.from_counts(
+            [("acl_analysis", "critical", findings)],
+            [
+                Finding(
+                    query="acl_analysis",
+                    severity="critical",
+                    title="Overbroad control",
+                    source=f"S{i}@CORP.LOCAL",
+                    target=f"T{i}@CORP.LOCAL",
+                    detail="short detail",
+                )
+                for i in range(findings)
+            ],
+        )
+    )
+    ReportWriter(["pdf", "csv", "json"]).write_all(summary, tmp_path, pdf_client="Acme GmbH")
+    opener = _appendix_opener(tmp_path / "report.pdf")
+    assert "0 values abridged" in opener, opener
+    # Non-vacuous: this document really did cut nothing, so the sentence is
+    # true rather than merely present.
+    assert _CUT_LABEL.findall(_flat_text(tmp_path / "report.pdf")) == []
+
+
+@pytest.mark.typst
+def test_the_document_names_the_evidence_file_this_run_actually_wrote(tmp_path: Path) -> None:
+    """``-oA`` renames the rolled-up CSV, and the page followed it.
+
+    ``csv_reporter._plan_findings`` writes ``<basename>-findings.csv`` when a
+    basename is set, so the old constant ``findings.csv`` was a cross-reference
+    to a file that was not there — on the one invocation that flattens the
+    output directory for a spreadsheet. Derived from the directory instead, the
+    name on the page is the name on disk.
+    """
+    if not (_PDFTOTEXT and engine.typst_is_installed()):
+        pytest.skip("pdftotext or typst not installed")
+    summary, _detail, _target = _abridged_fixture()
+    ReportWriter(["pdf", "csv", "json"]).write_all(
+        summary, tmp_path, basename="run", pdf_client="Acme GmbH"
+    )
+    pdf = tmp_path / "run.pdf"
+    opener = _appendix_opener(pdf)
+    assert "run-findings.csv" in opener, opener
+    on_disk = {path.name for path in tmp_path.iterdir()}
+    assert "run-findings.csv" in on_disk
+    assert "findings.csv" not in on_disk
+    # And nothing else the document names is missing either — the json report
+    # is ``run.json`` here, not ``report.json``.
+    assert not _named_files(pdf) - on_disk, sorted(_named_files(pdf) - on_disk)
+
+
+@pytest.mark.typst
+def test_a_document_with_no_evidence_file_promises_no_recovery(tmp_path: Path) -> None:
+    """A run that wrote no CSV must not tell a client where the complete set
+    is. The page states the absence instead — "could not check" and "checked
+    and empty" do not share a branch here either."""
+    if not (_PDFTOTEXT and engine.typst_is_installed()):
+        pytest.skip("pdftotext or typst not installed")
+    summary, _detail, _target = _abridged_fixture()
+    ReportWriter(["pdf"]).write_all(summary, tmp_path, pdf_client="Acme GmbH")
+    pdf = tmp_path / "report.pdf"
+    opener = _appendix_opener(pdf)
+    assert "no file this run wrote holds the complete" in opener, opener
+    assert "no file beside this document holds them whole" in opener, opener
+    # The document really did abridge, so the absence is load-bearing.
+    assert "0 values abridged" not in opener
+    # And it names no artifact it did not write — not the CSV, and not the
+    # ``report.json`` that a ``-r pdf`` CLI run would have had beside it.
+    assert not _named_files(pdf) - {path.name for path in tmp_path.iterdir()}
+
+
+def test_an_unrecoverable_abridgement_warns_and_names_the_flag_that_fixes_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The page can state that nothing holds the cut values; only the operator
+    can fix it, and only while the run is still theirs to repeat.
+
+    So the warning names ``-r csv`` and goes to stderr (``logging``'s root
+    handler), where it survives a stdout pipe. Fires on exactly one
+    combination — something was abridged AND no complete artifact exists — and
+    both of the other two states are asserted silent, because a warning that
+    fires when there is nothing to fix is one an operator learns to ignore.
+    """
+    if not engine.typst_is_installed():
+        pytest.skip("typst not installed")
+    summary, _detail, _target = _abridged_fixture()
+
+    with caplog.at_level(logging.WARNING, logger="utils.reporters.pdf"):
+        ReportWriter(["pdf"]).write_all(summary, tmp_path / "bare", pdf_client="Acme GmbH")
+    (warning,) = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert "-r csv" in warning.getMessage()
+    assert "report.pdf" in warning.getMessage()
+
+    # Abridged, but recoverable: the sibling CSV is there, so there is nothing
+    # to tell the operator.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="utils.reporters.pdf"):
+        ReportWriter(["pdf", "csv"]).write_all(summary, tmp_path / "csv", pdf_client="Acme GmbH")
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == []
+
+    # No CSV, but nothing was abridged either: still silent.
+    caplog.clear()
+    whole = ReportSummary.from_counts(
+        [("acl_analysis", "critical", 1)],
+        [Finding(query="acl_analysis", severity="critical", title="t", source="A", target="B")],
+    )
+    with caplog.at_level(logging.WARNING, logger="utils.reporters.pdf"):
+        ReportWriter(["pdf"]).write_all(whole, tmp_path / "whole", pdf_client="Acme GmbH")
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == []
+
+
+def test_the_pdf_logger_is_a_redaction_target() -> None:
+    """``PdfReporter`` emits, so its logger has to carry the filter.
+
+    Named by the PACKAGE, which is what ``logging.getLogger(__name__)``
+    resolves to inside ``utils/reporters/pdf/__init__.py``: a filter on
+    ``utils.reporters.pdf.__init__`` — the spelling the dotted file path
+    suggests — sits on a logger nothing ever emits through, and would leave the
+    real one unfiltered while every gate went green.
+
+    Mutation target: drop ``"utils.reporters.pdf"`` from ``_BHQC_LOGGERS``.
+    """
+    from utils.redaction import _BHQC_LOGGERS
+
+    assert "utils.reporters.pdf" in _BHQC_LOGGERS
+    assert pdf_module.logger.name == "utils.reporters.pdf"
