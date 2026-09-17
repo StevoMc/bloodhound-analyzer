@@ -1,0 +1,417 @@
+"""The appendix shrink loop: what it deletes, and what it is not allowed to.
+
+``_fit_appendix_budget`` is the largest evidence-loss channel in this tool.
+Every other bound in the PDF path cuts characters; this one deletes whole
+findings, and until the control pinned here existed nothing checked that the
+deletions bought anything. Measured defect (run H, ``--pdf-appendix-pages
+2``): the loop halved every tier to the floor ``1:1:1:1:1``, cut the printed
+sample from 111 of 408 findings to 30, and STILL came out at 5 pages — 150%
+over the budget it destroyed three quarters of the sample for.
+
+The instrument here is ``engine.page_counts(payload)[1]`` — the appendix's own
+physical page count — and never ``pdfinfo`` minus a front-matter constant:
+that arithmetic spans the deliberately unbounded Appendix B, so it reads
+"over budget" on documents whose appendix is well inside it.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+from utils.findings import Finding, ReportContext, ReportSummary
+from utils.reporters import pdf as pdf_module
+from utils.reporters.pdf import PdfReporter, appendix_pages_ceiling, engine
+from utils.reporters.pdf.payload import (
+    BUDGET_FLOOR,
+    BUDGET_MET,
+    BUDGET_NO_PROGRESS,
+    DEFAULT_CAPS,
+)
+from utils.reporters.pdf.payload import build_payload as _real_build_payload
+
+_PDFTOTEXT = shutil.which("pdftotext")
+
+#: Every tier at the floor of one instance per check — where the old loop
+#: always ended up, and what this module exists to stop it doing for nothing.
+_FLOOR = dict.fromkeys(DEFAULT_CAPS, 1)
+
+
+def _blocks_summary(n_blocks: int, per_block: int, severity: str = "critical") -> ReportSummary:
+    """``n_blocks`` distinct ``(query, severity)`` blocks of ``per_block``
+    findings each, built through ``from_counts`` — the real constructor, which
+    is the only place the sorting, the per-tier totals and the zero-row drop
+    happen."""
+    findings = [
+        Finding(
+            query=f"q{i}",
+            severity=severity,
+            title=f"finding title {i}",
+            source=f"SRC{i}-{j}@CORP.LOCAL",
+            target=f"TGT{i}-{j}@CORP.LOCAL",
+            detail="representative detail text, padded to a realistic length",
+        )
+        for i in range(n_blocks)
+        for j in range(per_block)
+    ]
+    counts = Counter(f.query for f in findings)
+    return ReportSummary.from_counts(
+        [(query, severity, n) for query, n in counts.items()], findings
+    )
+
+
+def _spy_on_build_payload(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Capture every kwarg and every payload reaching ``build_payload``, while
+    still calling the real one so ``write`` produces a real document.
+
+    Patched on ``utils.reporters.pdf`` — the name ``_fit_appendix_budget``
+    looks up — and the real function is imported from the module that defines
+    it, so the spy cannot accidentally call itself.
+    """
+    captured: dict = {"calls": 0, "payloads": []}
+
+    def _spy(*args: object, **kwargs: object) -> str:
+        captured.update(kwargs)
+        captured["calls"] += 1
+        payload = _real_build_payload(*args, **kwargs)  # type: ignore[arg-type]
+        captured["payload"] = payload
+        captured["payloads"].append(payload)
+        return payload
+
+    monkeypatch.setattr(pdf_module, "build_payload", _spy)
+    return captured
+
+
+def _printed(payload: str) -> int:
+    return sum(int(b["printed"]) for b in json.loads(payload)["blocks"])
+
+
+def _stop(payload: str) -> str:
+    """The loop's terminal state, read off the payload that shipped rather
+    than off the kwarg: a met budget never passes ``budget_stop`` at all, and
+    the state the template branches on is the one in the JSON."""
+    return str(json.loads(payload)["caps_budget_stop"])
+
+
+def _appendix_pages(payload: str) -> int:
+    return engine.page_counts(payload)[1]
+
+
+def _pages_of(pdf: Path) -> list[str]:
+    """The document's text, one entry per physical page.
+
+    ``-raw``, never the default mode: default-mode ``pdftotext`` reflows a
+    table's columns into each other and a sentence that reads correctly on the
+    page can come back interleaved.
+    """
+    out = subprocess.run(
+        ["pdftotext", "-raw", str(pdf), "-"], capture_output=True, text=True, check=True
+    ).stdout
+    return [" ".join(page.split()) for page in out.split("\f")]
+
+
+def _appendix_opener(pdf: Path) -> str:
+    """The text of the page Appendix A opens on, and only that page.
+
+    Bounded to the region the claim is about: the reduction and overshoot
+    sentences belong on the appendix opener, and matching the whole document
+    would let a sentence anywhere else — an executive-page summary, a future
+    Appendix B line — satisfy an assertion about this one.
+    """
+    for page in _pages_of(pdf):
+        if "Appendix A" in page and "Bounded evidence sample" in page:
+            return page
+    raise AssertionError("no page carries the Appendix A opener")
+
+
+# ---------------------------------------------------------------------------
+# 1. Stop halving when halving stops helping.
+# ---------------------------------------------------------------------------
+
+
+def test_the_loop_stops_halving_once_halving_stops_making_the_appendix_shorter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run H's shape, reproduced small: 40 blocks of 2 instances against a
+    1-page budget.
+
+    Every block holds fewer instances than any cap the loop will reach, so the
+    page count is driven by per-block chrome, not by the sample — measured,
+    the appendix stays at 7 pages through ``10:10:5:3:3``, ``5:5:2:1:1`` and
+    ``2:2:1:1:1``. The old loop ran all the way to the floor regardless and
+    shipped 40 of the 80 findings, still 6x over its budget. It deleted half
+    the client's evidence to save one page it never got.
+
+    The assertions are the property, not the trajectory: nothing was shrunk,
+    every finding is still printed, the document says it is over budget, and
+    exactly one trial halving was paid for before the loop gave up.
+    """
+    captured = _spy_on_build_payload(monkeypatch)
+    summary = _blocks_summary(40, 2)
+    ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme", pdf_appendix_pages=1)
+    PdfReporter().write(summary, ctx)
+
+    assert captured["caps"] == DEFAULT_CAPS, "a halving that bought no page must be undone"
+    assert _stop(captured["payload"]) == BUDGET_NO_PROGRESS
+    assert _printed(captured["payload"]) == 80, "all 80 findings still printed"
+    # The instrument, on the payload that actually shipped: the appendix is
+    # over its budget and says so.
+    assert _appendix_pages(captured["payload"]) > 1
+    # One trial, not a walk to the floor: the initial payload, the single
+    # half-sized trial that came back no shorter, and the rebuild that states
+    # the overshoot. The old loop built five.
+    assert captured["calls"] == 3
+
+    # ...and the non-vacuity that makes this a reproduction of run H rather
+    # than a description of it: the floor — where the old loop always ended —
+    # is STRICTLY smaller and still over budget. Shrinking to it would have
+    # cost 40 findings and bought a document that misses the budget anyway.
+    floor_payload = _real_build_payload(summary, caps=_FLOOR, client="Acme")
+    assert _printed(floor_payload) < 80
+    assert _appendix_pages(floor_payload) > 1
+
+
+def test_the_loop_still_shrinks_for_as_long_as_shrinking_helps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The complement, which is what stops the stop rule from being "never
+    shrink": 40 blocks of 20 instances against an 8-page budget really is a
+    sample problem, every halving really does buy pages, and the loop must
+    still shrink until it fits and report a met budget."""
+    captured = _spy_on_build_payload(monkeypatch)
+    ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme", pdf_appendix_pages=8)
+    PdfReporter().write(_blocks_summary(40, 20), ctx)
+
+    assert captured["caps"] != DEFAULT_CAPS, "this shape genuinely needs a smaller sample"
+    assert captured["caps"] != _FLOOR, "and it fits well before the floor"
+    assert _stop(captured["payload"]) == BUDGET_MET
+    assert _appendix_pages(captured["payload"]) <= 8
+
+
+def test_a_budget_the_floor_cannot_meet_still_reports_the_floor_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other way out, kept distinct from the first. 40 blocks of 20
+    instances against a 1-page budget shrinks all the way — every halving
+    buys pages here — and ends with no smaller sample left to try, which is a
+    different sentence on the page from "a smaller sample would not have
+    helped"."""
+    captured = _spy_on_build_payload(monkeypatch)
+    ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme", pdf_appendix_pages=1)
+    PdfReporter().write(_blocks_summary(40, 20), ctx)
+
+    assert captured["caps"] == _FLOOR
+    assert _stop(captured["payload"]) == BUDGET_FLOOR
+
+
+# ---------------------------------------------------------------------------
+# 2. The cut is stated on the page, in findings.
+# ---------------------------------------------------------------------------
+
+
+def test_the_payload_counts_the_findings_the_budget_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``caps_dropped`` is per block, never a difference of two totals: a
+    block holding fewer instances than either cap contributes nothing to it.
+
+    20 blocks of 3 instances, cut from ``10:10:5:3:3`` to the floor: each
+    block loses 2 of its 3, so 40 — not ``20 * (10 - 1)``.
+    """
+    summary = _blocks_summary(20, 3)
+    data = json.loads(
+        _real_build_payload(summary, caps=_FLOOR, client="Acme", requested_caps=DEFAULT_CAPS)
+    )
+    assert data["caps_dropped"] == 40
+    assert data["ledger"]["printed"] == 20
+
+    # Nothing reduced, nothing dropped — stated as a zero, never as a missing
+    # key: "no findings were dropped" and "the drop was not measured" are
+    # different facts and must not share a branch.
+    unreduced = json.loads(_real_build_payload(summary, caps=DEFAULT_CAPS, client="Acme"))
+    assert unreduced["caps_dropped"] == 0
+
+
+@pytest.mark.typst
+def test_the_appendix_opener_states_how_many_findings_the_budget_cost(tmp_path: Path) -> None:
+    """The count, read off the rendered page — and off the appendix opener,
+    not off the document.
+
+    The reduction sentence already on that page names the caps, which says
+    HOW the sample was cut. Only this number says how much of it went, and a
+    client cannot weigh an evidence sample they cannot size.
+
+    40 blocks of 20 instances at a 1-page budget: 400 printed at
+    ``10:10:5:3:3``, 40 at the floor the run ends on, so 360 findings went to
+    the budget. The arithmetic here is independent of the payload under test.
+    """
+    if not (_PDFTOTEXT and engine.typst_is_installed()):
+        pytest.skip("pdftotext or typst not installed")
+    summary = _blocks_summary(40, 20)
+    cut = tmp_path / "cut"
+    cut.mkdir()
+    PdfReporter().write(
+        summary, ReportContext(out_dir=cut, pdf_client="Acme", pdf_appendix_pages=1)
+    )
+    opener = _appendix_opener(cut / "report.pdf")
+    assert "That cut 360 findings from this appendix" in opener
+
+    # The complement: a run that never shrank states no cut at all, so the
+    # sentence cannot be an always-on decoration that happens to read true.
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    PdfReporter().write(
+        summary, ReportContext(out_dir=kept, pdf_client="Acme", pdf_appendix_pages=500)
+    )
+    assert "That cut" not in _appendix_opener(kept / "report.pdf")
+
+
+@pytest.mark.typst
+def test_the_two_overshoots_read_differently_on_the_page(tmp_path: Path) -> None:
+    """Both over-budget runs say they are over budget; only one of them may
+    claim the bounds are already at their floor.
+
+    The floor claim was the whole of the old sentence, and the stop rule made
+    it falsifiable: a run that stops at ``10:10:5:3:3`` because halving bought
+    nothing has bounds nowhere near the floor.
+    """
+    if not (_PDFTOTEXT and engine.typst_is_installed()):
+        pytest.skip("pdftotext or typst not installed")
+    over = "This appendix is still longer than the page budget it was given."
+    floor = "Every bound above is already at its floor of one instance per check"
+    stalled = "A smaller sample was compiled and came out no shorter"
+
+    stop = tmp_path / "stalled"
+    stop.mkdir()
+    PdfReporter().write(
+        _blocks_summary(40, 2), ReportContext(out_dir=stop, pdf_client="Acme", pdf_appendix_pages=1)
+    )
+    opener = _appendix_opener(stop / "report.pdf")
+    assert over in opener
+    assert stalled in opener
+    assert floor not in opener
+
+    bottom = tmp_path / "floor"
+    bottom.mkdir()
+    PdfReporter().write(
+        _blocks_summary(40, 20),
+        ReportContext(out_dir=bottom, pdf_client="Acme", pdf_appendix_pages=1),
+    )
+    opener = _appendix_opener(bottom / "report.pdf")
+    assert over in opener
+    assert floor in opener
+    assert stalled not in opener
+
+
+# ---------------------------------------------------------------------------
+# 3. The closed-form vertical ceiling: a safety gate, never a predictor.
+# ---------------------------------------------------------------------------
+
+#: Shapes for the ceiling sweep, including the tallest instance this template
+#: can be made to render: an unbroken domain takes the whole width of the
+#: ``auto`` Domain column and squeezes the ``1fr`` columns toward one
+#: character per line. Measured at 2.6 physical pages for ONE instance —
+#: which is why ``ROWS_PER_PAGE_MIN`` is below 1 and the gate is loose.
+#:
+#: Ten times over ``payload._FIELD_CHAR_CAP`` on purpose: what bounds the row
+#: here is the cap, not the fixture, so the sweep is a tripwire on the cap.
+#: Verified by planting it — at a 3,000-character cap the same shapes compile
+#: to an appendix taller than the ceiling and the gate goes red.
+_SOLID = "W" * 3000
+_THIN = ("W " * 1500)[:3000]
+
+
+def _hostile_summary(n_rows: int) -> ReportSummary:
+    findings = [
+        Finding(
+            query="q0",
+            severity="critical",
+            title="t",
+            source=_THIN,
+            target=_THIN,
+            domain=_SOLID,
+            detail=_THIN,
+        )
+        for _ in range(n_rows)
+    ]
+    return ReportSummary.from_counts([("q0", "critical", len(findings))], findings)
+
+
+@pytest.mark.typst
+@pytest.mark.parametrize(
+    "summary_factory",
+    [
+        pytest.param(lambda: ReportSummary.from_counts([], []), id="empty"),
+        pytest.param(lambda: _blocks_summary(3, 5), id="small"),
+        pytest.param(lambda: _blocks_summary(40, 2), id="many-thin-blocks"),
+        pytest.param(lambda: _blocks_summary(20, 20), id="many-instances"),
+        pytest.param(lambda: _hostile_summary(10), id="tallest-instances"),
+    ],
+)
+def test_the_closed_form_ceiling_is_never_below_the_compiled_page_count(
+    summary_factory: object,
+) -> None:
+    """The gate: ``APPX_PAGES_MAX`` bounds the appendix the compiler actually
+    produces, on every shape — including the one built to make a single
+    instance as tall as this layout permits.
+
+    This is what makes the ceiling a statement rather than a comment. A change
+    that lifts the per-field character cap, or gives a cell an unbounded
+    height, breaks the bound here instead of quietly shipping an appendix no
+    number in this package bounds.
+    """
+    summary = summary_factory()  # type: ignore[operator]
+    payload = _real_build_payload(summary, caps=DEFAULT_CAPS, client="Acme")
+    measured = _appendix_pages(payload)
+    assert measured <= appendix_pages_ceiling(payload), (
+        measured,
+        appendix_pages_ceiling(payload),
+    )
+
+
+@pytest.mark.typst
+def test_the_ceiling_sweep_is_not_satisfied_by_a_one_page_appendix() -> None:
+    """Non-vacuity for the sweep above: at least one of its shapes compiles to
+    a genuinely multi-page appendix, so ``measured <= ceiling`` is not the
+    trivially true ``1 <= 1``."""
+    payload = _real_build_payload(_hostile_summary(10), caps=DEFAULT_CAPS, client="Acme")
+    assert _appendix_pages(payload) > 1
+
+
+@pytest.mark.typst
+def test_the_ceiling_is_not_used_as_the_budget_predictor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ceiling is deliberately loose, and predicting with it would cut the
+    sample far harder than the compiled document needs.
+
+    The anchor first: on this shape the ceiling and the truth DISAGREE about
+    the budget — the ceiling says the appendix cannot be shown to fit 14
+    pages, the compiler says it takes one. So a loop that consulted the
+    ceiling would shrink here, and one that only ever measures will not. Then
+    the pin: the caps are untouched, one payload was built, and the ceiling
+    function was never called at all.
+    """
+    summary = _blocks_summary(3, 5)
+    probe = _real_build_payload(summary, caps=DEFAULT_CAPS, client="Acme")
+    assert appendix_pages_ceiling(probe) > 14, "anchor: the ceiling would predict a shrink"
+    assert _appendix_pages(probe) <= 14, "anchor: the compiled appendix fits"
+
+    calls: list[str] = []
+
+    def _tripwire(payload: str) -> int:
+        calls.append(payload)
+        return 10**9
+
+    monkeypatch.setattr(pdf_module, "appendix_pages_ceiling", _tripwire)
+    assert pdf_module.appendix_pages_ceiling is _tripwire, "the patch must have taken"
+
+    captured = _spy_on_build_payload(monkeypatch)
+    PdfReporter().write(summary, ReportContext(out_dir=tmp_path, pdf_client="Acme"))
+    assert calls == [], "the shrink loop consulted the ceiling"
+    assert captured["caps"] == DEFAULT_CAPS
+    assert captured["calls"] == 1
+    assert _stop(captured["payload"]) == BUDGET_MET
