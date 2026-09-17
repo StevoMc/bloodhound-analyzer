@@ -30,6 +30,7 @@ from utils.reporters.base import (
     json_safe,
     strip_ansi,
 )
+from utils.reporters.prose import Prose, resolve
 from utils.risk import risk_prose
 
 
@@ -68,31 +69,28 @@ def _esc(cell: object) -> str:
     )
 
 
-def _status_section(report: ReportSummary) -> list[str]:
+def _status_section(report: ReportSummary, p: Prose) -> list[str]:
     """Banner above every table: did this run actually see the whole graph?
 
     Rendered for a clean run too — a banner that only appears when something
     broke is indistinguishable from a reporter that forgot to write one.
     """
     status = report.run_status()
-    truncated = (
-        " Display was truncated; every finding is still recorded." if status["truncated"] else ""
-    )
+    truncated = f" {p.text('report.status.truncated')}" if status["truncated"] else ""
     if status["complete"]:
-        out = [
-            f"> **Run status: complete.** {status['queries_succeeded']} of "
-            f"{status['queries_attempted']} attempted queries succeeded.{truncated}",
-            "",
-        ]
+        detail = p.text(
+            "report.status.complete",
+            succeeded=status["queries_succeeded"],
+            attempted=status["queries_attempted"],
+        )
+        out = [f"> **Run status: complete.** {detail}{truncated}", ""]
     else:
-        out = [
-            "> [!WARNING]",
-            f"> **Run status: INCOMPLETE.** {status['queries_failed']} of "
-            f"{status['queries_attempted']} attempted queries could not deliver their "
-            "rows, so the totals below are a floor, not a clean-domain result."
-            f"{truncated}",
-            "",
-        ]
+        detail = p.text(
+            "report.status.incomplete",
+            failed=status["queries_failed"],
+            attempted=status["queries_attempted"],
+        )
+        out = ["> [!WARNING]", f"> **Run status: INCOMPLETE.** {detail}{truncated}", ""]
     out.extend(_scope_block(report))
     if report.errors:
         out.extend(["| Failed query | Kind | Error |", "|---|---|---|"])
@@ -151,7 +149,7 @@ def _entry_table(heading: str, entries: tuple[BaselineEntry, ...]) -> list[str]:
     return out
 
 
-def _delta_section(report: ReportSummary) -> list[str]:
+def _delta_section(report: ReportSummary, p: Prose) -> list[str]:
     """Baseline delta + suppression banner, above the metadata table.
 
     A warning is rendered as GitHub's ``[!WARNING]`` callout for the same
@@ -185,8 +183,11 @@ def _delta_section(report: ReportSummary) -> list[str]:
             [
                 "> [!WARNING]",
                 f"> **{counts['suppressed']} finding(s) suppressed** "
-                f"({counts['new_suppressed']} of them new; {counts['listed']} fingerprint(s) "
-                "listed). They are still listed below; they are excluded from `--fail-on` only.",
+                + p.text(
+                    "md.suppressed.note",
+                    new_suppressed=counts["new_suppressed"],
+                    listed=counts["listed"],
+                ),
                 "",
             ]
         )
@@ -381,7 +382,7 @@ def _risk_lines(report: ReportSummary) -> list[str]:
     return [f"**{_esc(headline)}** — {_esc(detail)}", ""]
 
 
-def _summary_section(report: ReportSummary) -> list[str]:
+def _summary_section(report: ReportSummary, p: Prose) -> list[str]:
     lines = [
         "# BloodHound Analyzer Report",
         "",
@@ -397,8 +398,8 @@ def _summary_section(report: ReportSummary) -> list[str]:
         f"- **Queries with findings:** {sum(1 for r in report.queries if r.count)}",
         "",
     ]
-    lines.extend(_status_section(report))
-    lines.extend(_delta_section(report))
+    lines.extend(_status_section(report, p))
+    lines.extend(_delta_section(report, p))
     lines.extend(_meta_section(report))
     lines.extend(
         [
@@ -478,8 +479,9 @@ class MarkdownReporter(Reporter):
     """Render the report as a single Markdown document with tables."""
 
     def write(self, report: ReportSummary, ctx: ReportContext) -> list[Path]:
+        p = resolve(ctx.report_lang).prose
         lines = (
-            _summary_section(report)
+            _summary_section(report, p)
             + _chains_section(report)
             + _principals_section(report)
             + _reach_section(report)

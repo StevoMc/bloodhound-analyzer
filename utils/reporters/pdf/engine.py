@@ -18,6 +18,8 @@ import importlib
 import json
 from pathlib import Path
 
+from utils.reporters.prose import canonical
+
 
 class MissingTypstError(Exception):
     """The client PDF was requested on an install without the ``pdf`` extra.
@@ -31,13 +33,7 @@ class MissingTypstError(Exception):
 
 #: The sentence both the CLI's start-up refusal and :class:`MissingTypstError`
 #: carry. One string, so the install instruction cannot drift between them.
-MISSING_TYPST_HINT = (
-    "this installation cannot render the client PDF — typst is an optional "
-    "dependency and is not installed. Install the 'pdf' extra: "
-    '`uv sync --extra pdf`, `pip install "bloodhound-quickwin[pdf]"`, or '
-    '`pipx install "bloodhound-quickwin[pdf] @ '
-    'git+https://github.com/kaluche/bloodhound-analyzer.git"`.'
-)
+MISSING_TYPST_HINT = canonical().text("pdf.missing_typst")
 
 
 def typst_is_installed() -> bool:

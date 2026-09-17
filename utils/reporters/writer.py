@@ -13,6 +13,7 @@ from pathlib import Path
 from utils.findings import ReportContext, ReportSummary
 from utils.reporters import REPORTERS
 from utils.reporters.base import atomic_write_text, dumps_strict, json_safe
+from utils.reporters.prose import CANONICAL_LOCALE, canonical
 
 
 class OutputDirError(Exception):
@@ -52,9 +53,7 @@ def resolve_output_dir(
         if target.is_symlink():
             raise OutputDirError(f"--output-dir must not be a symlink: {target}")
         if require_empty and any(target.iterdir()) and not force:
-            raise OutputDirError(
-                f"--output-dir {target} is not empty. Re-run with --force to overwrite."
-            )
+            raise OutputDirError(canonical().text("writer.output_dir.not_empty", target=target))
     else:
         try:
             target.mkdir(parents=True, exist_ok=True)
@@ -70,8 +69,12 @@ def resolve_output_dir(
             # path. Named in its siblings' voice: what failed, why, what next.
             reason = e.strerror or type(e).__name__
             raise OutputDirError(
-                f"--output-dir {target} could not be created "
-                f"[errno {e.errno}: {reason}]. Point -o at a writable directory."
+                canonical().text(
+                    "writer.output_dir.uncreatable",
+                    target=target,
+                    errno=e.errno,
+                    reason=reason,
+                )
             ) from e
     return target
 
@@ -140,6 +143,7 @@ class ReportWriter:
         pdf_doc_meta: Mapping[str, str] | None = None,
         pdf_appendix_caps: Mapping[str, int] | None = None,
         pdf_appendix_pages: int | None = None,
+        report_lang: str = CANONICAL_LOCALE,
     ) -> list[Path]:
         """Run each configured reporter and return all written paths.
 
@@ -151,6 +155,11 @@ class ReportWriter:
         ``pdf_client``/``pdf_doc_meta``/``pdf_appendix_caps`` (Task 6) and
         ``pdf_appendix_pages`` (Task 8) reach ``PdfReporter`` alone, through
         :class:`ReportContext`; every other reporter ignores them.
+
+        ``report_lang`` (WS-11) travels the same way and is the opposite: every
+        reporter that writes a sentence resolves it through
+        :mod:`utils.reporters.prose`. It is passed through unresolved, so the
+        reporter — not this dispatcher — is the thing that decides.
         """
         ctx = ReportContext(
             out_dir=out_dir,
@@ -160,6 +169,7 @@ class ReportWriter:
             pdf_doc_meta=pdf_doc_meta,
             pdf_appendix_caps=pdf_appendix_caps,
             pdf_appendix_pages=pdf_appendix_pages,
+            report_lang=report_lang,
         )
         written: list[Path] = []
         for fmt in self._formats:

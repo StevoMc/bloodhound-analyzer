@@ -87,6 +87,7 @@ from utils.findings import (
     type_id_of,
 )
 from utils.reporters.base import dumps_strict, strip_ansi
+from utils.reporters.prose import canonical
 
 #: Caps validated against the real 408-finding archive
 #: (``handoff/histogram-2026-09-14-report.json``): 30 ``(query, severity)``
@@ -209,69 +210,7 @@ _NON_RESULT_STATES = frozenset({SCOPE_STUB_ONLY, SCOPE_UNCOLLECTED, SCOPE_UNKNOW
 #: Plain noun phrases, no attack-tooling names: the reader is an IT manager,
 #: not an operator. Adding to it is always safe; REMOVING an entry is a claim
 #: that the tool now covers it, and needs the detection to exist first.
-OUT_OF_CATALOGUE: tuple[str, ...] = (
-    "Password quality: whether any account's password is guessable, shared "
-    "with another account, or already in a public breach list.",
-    "Credentials left behind in logon scripts, file shares, policy "
-    "preference files or the directory's own replicated share.",
-    "Whether the weaknesses listed in this report can be reached from where "
-    "an attacker would actually stand: network segmentation, host firewalls "
-    "and remote-access paths.",
-    "Which security updates are installed on the domain controllers and the "
-    "member servers the directory depends on. This assessment reads the "
-    "operating system a computer reports, never its update state.",
-    "Kerberos policy as the domain sets it: ticket lifetimes and the "
-    "encryption types the domain permits.",
-    "The domain's own password policy: minimum length, complexity, history "
-    "and account lockout. This assessment reads per-account settings such as "
-    "password-never-expires, never the policy those accounts sit under.",
-    "How the certificate infrastructure is put together: which authority "
-    "issued and signed which, which of them sit in the forest's trust stores, "
-    "and where each template is published. This assessment reports the "
-    "certificate weaknesses it recognises \u2014 an escalation pattern, "
-    "control over an authority or a template, a right to enrol on one, an "
-    "authority able to mint a certificate for any principal \u2014 but never "
-    "maps the structure those findings sit in.",
-    "Trust relationships between domains and forests, including identifier "
-    "filtering and selective authentication.",
-    "DNS zone permissions, dynamic-update settings and stale records. This "
-    "assessment reads who administers DNS, never what the zones themselves "
-    "allow.",
-    "What each Group Policy object actually configures on the machines it "
-    "applies to. This assessment reads who can change policy, not what the "
-    "policy does.",
-    "A full inventory of who holds local administrator rights on each server "
-    "and workstation. Those rights are read only where they form part of a "
-    "path this report already describes.",
-    "Security event logging: whether it is switched on, how long it is kept, "
-    "and whether anyone reads it.",
-    "Backup and recovery of the directory, including whether a recent "
-    "restorable copy exists and has ever been tested.",
-    "Whether replication between the domain controllers is actually working. "
-    "This assessment reads who holds replication rights, never whether the "
-    "replication itself is up to date.",
-    "Physical and virtual-host access to the domain controllers.",
-    "Administrative practice: whether separate administrative workstations "
-    "exist, and whether any rule stops privileged accounts signing in "
-    "elsewhere. This assessment reports privileged sessions it observed on "
-    "ordinary computers; it cannot tell you what the rules were meant to be.",
-    "Multi-factor authentication on privileged accounts and on remote access.",
-    "Cloud identity and directory synchronisation, and anything that lives "
-    "outside the on-premises directory.",
-    "What service and application accounts actually do at run time, and which "
-    "services run under them.",
-    "Endpoint protection, application allow-listing and script-execution "
-    "policy on the machines in the directory.",
-    "Mail, web and remote-access gateways, and every route into the estate "
-    "that does not begin in the directory.",
-    "Whether any weakness in this report has already been used against this organisation.",
-    "How accounts are created, reviewed and removed when people join, move "
-    "and leave. Dormant privileged accounts, service accounts and computers "
-    "are reported; ordinary dormant user accounts are not, and neither is the "
-    "process that should have closed any of them.",
-    "Anything the collector did not gather: objects, attributes and "
-    "relationships absent from the collected data set are absent here too.",
-)
+OUT_OF_CATALOGUE: tuple[str, ...] = canonical().lines("pdf.out_of_catalogue")
 
 #: Per-registered-check outcomes, in the vocabulary Appendix B prints and the
 #: coverage panel counts. ``not_run`` is the one that matters: a registered
