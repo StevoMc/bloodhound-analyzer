@@ -13,6 +13,7 @@ import ast
 import dataclasses
 import json
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
@@ -31,7 +32,7 @@ from utils.findings import (
     RunMeta,
     scope_prose,
 )
-from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
+from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload, render_safe
 
 CAPS = DEFAULT_CAPS
 
@@ -1575,3 +1576,154 @@ def test_the_payloads_top_level_key_set_is_exactly_the_documented_one(
         build_payload(_suppressing(analysed, matched=4, stale=5), caps=CAPS, client="Acme")
     )
     assert set(suppressing) == _TOP_LEVEL_KEYS | {"suppression"}
+
+
+# ---------------------------------------------------------------------------
+# WS-6: render safety. Every invisible code point the directory holds reached
+# the compiled page, and a PDF HONOURS the bidi ones — measured on a real
+# compile before this landed, an AD object named ``svc_<U+202E>gpj.exe``
+# extracted as ``svc_`` + U+202B U+202E U+202C + ``exe.jpg``: a forged
+# filename in a client deliverable, drawn from a name the directory does hold.
+# ---------------------------------------------------------------------------
+
+#: The seven Unicode general categories ``render_safe`` substitutes, spelled
+#: out HERE rather than imported from the module under test: a test that reads
+#: the implementation's own set cannot notice that set changing. ``Zs`` is
+#: deliberately absent (NBSP prints a space and an AD name may hold one), and
+#: so is every letter, mark and symbol category — a CJK or Arabic name keeps
+#: rendering as a name, which is the reason this is a deny list rather than
+#: the prototype's font-coverage allow list.
+_DENIED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+
+
+def test_render_safe_substitutes_every_denied_code_point_and_leaves_the_rest() -> None:
+    """L1: the whole code space, not a sample of it.
+
+    Swept over all 0x110000 code points — the 1,112,064 Unicode scalar values
+    plus the 2,048 lone surrogates a Python ``str`` can still hold — because
+    the claim is about the OUTPUT ALPHABET, and an alphabet claim checked on a
+    corpus can only find what that corpus happens to contain. Both directions
+    are asserted per code point: a denied one becomes its own number, and every
+    other one comes back IDENTICAL, which is what keeps this from being
+    satisfied by a scrubber that also mangles Greek.
+
+    No exact per-category count is asserted: ``unicodedata`` ships a Unicode
+    version with the interpreter, so today's 825,345 ``Cn`` code points are
+    tomorrow's letters (measured here on 15.0.0). The counts below are anchors
+    instead — every denied category was actually reached, and the kept
+    alphabet is not empty — so a ``render_safe`` that returned its argument
+    unchanged, or one that substituted everything, fails rather than passing on
+    a sweep that proved nothing.
+    """
+    seen: Counter[str] = Counter()
+    for start in range(0, 0x110000, 0x1000):
+        chunk = "".join(chr(cp) for cp in range(start, start + 0x1000))
+        expected = []
+        for ch in chunk:
+            category = unicodedata.category(ch)
+            denied = category in _DENIED_CATEGORIES
+            seen[category if denied else "kept"] += 1
+            expected.append(f"<U+{ord(ch):04X}>" if denied else ch)
+        out = render_safe(chunk)
+        assert out == "".join(expected), f"block U+{start:04X}"
+        survivors = sorted({c for c in out if unicodedata.category(c) in _DENIED_CATEGORIES})
+        assert survivors == [], (f"block U+{start:04X}", [hex(ord(c)) for c in survivors])
+
+    assert sum(seen.values()) == 0x110000
+    assert 0x110000 - seen["Cs"] == 1_112_064, "the scalar values, less the lone surrogates"
+    for category in sorted(_DENIED_CATEGORIES):
+        assert seen[category] > 0, f"the sweep never reached a {category} code point"
+    assert seen["kept"] > 100_000, seen["kept"]
+
+
+def test_render_safe_marks_the_bidi_override_that_forges_a_filename() -> None:
+    """The measured case, as a unit: U+202E is MARKED, never deleted.
+
+    Deleting it is the move this project has already paid for (a Unicode fold
+    cost 15,312 detections), so the code point survives — respelled in ASCII
+    that no PDF viewer reorders, and still naming exactly what the directory
+    holds. The marker's spelling is not free either: it is the one
+    ``utils.formatting._mark_invisible`` already mints for the terminal, so an
+    operator who saw ``<U+202E>`` on screen reads the same thing on the page.
+
+    The last line is the deny list's other half: a CJK, Cyrillic or Arabic name
+    is a NAME, and comes back untouched.
+    """
+    assert render_safe("svc_‮gpj.exe") == "svc_<U+202E>gpj.exe"
+    assert render_safe("\U000e0041") == "<U+E0041>", "an astral marker spells six hex digits"
+    assert render_safe("\ud800") == "<U+D800>", "a lone surrogate never reaches a compiler"
+    assert render_safe("Администраторы 域管理员 مدراء") == "Администраторы 域管理员 مدراء"
+
+
+def test_the_scrubber_reaches_every_value_the_document_renders() -> None:
+    """Route independence: the scrub is in the payload, not in the template.
+
+    ``build_payload`` returns the JSON string ``engine.compile_pdf`` hands to
+    typst through ``sys_inputs``, so a value scrubbed here is scrubbed whatever
+    the template later does with it — and the ``sys_inputs`` channel costs
+    nothing, because nothing about this depends on the route. Asserted on the
+    SERIALISED payload, so a field the whitelist copies without capping cannot
+    hide: the raw code point may not be anywhere in it.
+
+    ``dumps_strict`` writes ``\\u202e`` rather than the character itself, so the
+    JSON is re-parsed before the sweep — what is being looked for is the code
+    point, not one of its spellings.
+    """
+    rlo = "‮"
+    finding = Finding(
+        query=f"q{rlo}",
+        severity="critical",
+        title=f"t{rlo}",
+        source=f"svc_{rlo}gpj.exe",
+        target=f"TGT{rlo}",
+        domain=f"CORP{rlo}.LOCAL",
+        detail=f"d{rlo}",
+    )
+    raw = build_payload(
+        _analysed((finding,)),
+        caps=CAPS,
+        client=f"Acme{rlo}",
+        meta={"classification": f"SECRET{rlo}", "assessor": f"Bob{rlo}"},
+    )
+    payload = json.loads(raw)
+    leaked = [ch for ch in json.dumps(payload, ensure_ascii=False) if ch == rlo]
+    assert leaked == [], f"{len(leaked)} raw U+202E reached the compiler's input"
+    assert payload["findings"][0]["source"] == "svc_<U+202E>gpj.exe"
+    assert payload["findings"][0]["detail"] == "d<U+202E>"
+    assert payload["findings"][0]["title"] == "t<U+202E>"
+    assert payload["client"] == "Acme<U+202E>"
+    assert payload["doc"]["classification"] == "SECRET<U+202E>"
+
+
+def test_a_marked_field_is_capped_on_what_it_draws_not_on_what_arrived() -> None:
+    """``_cap_field`` stays the ONE length authority, and it counts the drawn
+    text.
+
+    The substitution runs before the cap, so the eight characters ``<U+202E>``
+    draws spend eight characters of the budget rather than one. 200 overrides
+    is 1,600 drawn characters against a 300-character field cap, so the cell is
+    cut and the label states the whole remainder — kept plus cut is what was
+    drawn, with nothing unaccounted for.
+
+    Where exactly the cut falls is deliberately NOT asserted here: whether it
+    may land inside a marker is ``_tokens``' question, pinned in
+    ``tests/test_pdf_appendix_bound.py``, and an offset asserted in two places
+    is how the two authorities this docstring refuses to have get created.
+    """
+    finding = Finding(
+        query="q",
+        severity="critical",
+        title="t",
+        source="A",
+        target="B",
+        detail="‮" * 200,
+    )
+    cell = json.loads(build_payload(_analysed((finding,)), caps=CAPS, client="Acme"))["findings"][
+        0
+    ]["detail"]
+    head, sep, label = cell.partition("\n")
+    assert sep == "\n", cell
+    assert "‮" not in cell
+    assert len(head) <= 300, len(head)
+    cut = int(label.removeprefix("[+").removesuffix(" more chars]").replace(",", ""))
+    assert len(head) + cut == 1_600, (len(head), cut)

@@ -71,6 +71,7 @@ through :func:`_cap_field` exactly like every other rendered string.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Mapping
 from itertools import groupby
 from typing import Any
@@ -282,6 +283,73 @@ _CHECK_FAILED = "failed"
 _CHECK_NOT_RUN = "not_run"
 
 
+#: The Unicode general categories whose code points may not reach the page as
+#: themselves. Every one of them is invisible, unassigned or unpaired — none
+#: draws a glyph a reader can attribute to a character — and two of them are
+#: actively hostile in a document that is read rather than parsed:
+#:
+#: * ``Cf`` holds the bidi controls. A PDF HONOURS them: measured on a real
+#:   compile of this template, an AD object named ``svc_<U+202E>gpj.exe`` came
+#:   back out of ``pdftotext`` as ``svc_`` + U+202B U+202E U+202C + ``exe.jpg``
+#:   and draws on the page as ``svc_exe.jpg`` — a forged filename in a client
+#:   deliverable, from a name a directory is perfectly willing to hold.
+#: * ``Cc`` is what ``strip_ansi`` already takes most of; the rest (TAB, the
+#:   line boundaries) can move a value out of the cell it belongs to.
+#:
+#: ``Cn`` and ``Co`` are here because an unassigned or private-use code point
+#: has no agreed glyph at all, and ``Cs`` because a lone surrogate is not a
+#: character. ``Zs`` is deliberately ABSENT — NBSP prints a space, and an AD
+#: name is allowed to hold one — which is the same line
+#: ``utils.formatting._MARKED_CATEGORIES`` draws for the terminal.
+_DENIED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+
+
+def render_safe(value: str) -> str:
+    """Spell every denied code point in ``value`` as ``<U+XXXX>``.
+
+    A DENY list keyed on Unicode category, not an allow list keyed on font
+    coverage. The prototype this is ported from substituted everything outside
+    a hand-written list of covered ranges, which is a stronger guarantee about
+    what the embedded faces can draw and a much worse document: it inflates a
+    legitimate CJK name 8x, into ``<U+57DF><U+7BA1>...``, and a reader cannot
+    read a name out of that. The scope decision on the record (2026-09-17) is
+    spoofing, not font coverage, so a CJK or Arabic name keeps rendering
+    exactly as it does today.
+
+    **Category first, and there is no range check to come second.** The
+    prototype's range list re-admitted U+202E, because 0x202E sits inside
+    General Punctuation; deny-by-category ran BEFORE it for exactly that
+    reason. No allow list is ported here, so the ordering is trivially
+    satisfied today — but if a font-coverage list is ever added, it goes
+    AFTER this, never before.
+
+    MARKED, never deleted: the code point survives, respelled in ASCII that no
+    viewer reorders, so the marker still names exactly what the directory
+    holds. Deleting invisibles is the move this project has already paid for.
+    The raw value is untouched in ``findings.csv`` and ``report.json``, which
+    the document names.
+
+    Pure ``str -> str`` and route-independent by construction: it runs inside
+    :func:`_cap_field`, on the payload, so what reaches typst through
+    ``sys_inputs`` is already scrubbed and the channel costs nothing.
+
+    **No cap argument** (the prototype had one): :func:`_cap_field` owns every
+    length decision in this codebase, and two independent length authorities is
+    how a marker gets cut in half.
+
+    ``str.isprintable()`` is the fast path and it is exact for this purpose —
+    it is False for every 'Other' and 'Separator' code point, a superset of
+    :data:`_DENIED_CATEGORIES`, so a string it calls printable holds nothing
+    this function would substitute.
+    """
+    if value.isprintable():
+        return value
+    return "".join(
+        f"<U+{ord(ch):04X}>" if unicodedata.category(ch) in _DENIED_CATEGORIES else ch
+        for ch in value
+    )
+
+
 def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     r"""Return ``value`` scrubbed of non-printing controls, then capped with a
     label at ``cap`` (:data:`_FIELD_CHAR_CAP` unless the caller says otherwise
@@ -298,11 +366,22 @@ def _cap_field(value: str, cap: int = _FIELD_CHAR_CAP) -> str:
     document landed and before this was added: ``\x7f`` and ``\x01\x02\x03``
     reached the extracted PDF text raw.
 
+    **Property 5 — the invisibles the control scrub leaves standing.**
+    ``strip_ansi`` runs first and is left exactly as it was: it DELETES the C0
+    and C1 controls and the escape sequences, which is the scrub every other
+    format applies, and marking those instead would give the PDF a different
+    answer from csv/txt/md/html for the same field. :func:`render_safe` then
+    substitutes what that class cannot see — the bidi controls above all, which
+    a PDF honours (see :data:`_DENIED_CATEGORIES`). The order is the terminal
+    path's (``utils.formatting.display_text``), and it is one-way: marking
+    before stripping would turn an ANSI introducer into ``<U+001B>`` and leave
+    ``[2J`` behind it on the page as text.
+
     Scrub BEFORE the cap, never after: capping first can cut an escape
     sequence in half, and scrubbing afterwards would change a length the
     ``[+N more chars]`` label has already stated.
     """
-    scrubbed = strip_ansi(value)
+    scrubbed = render_safe(strip_ansi(value))
     if len(scrubbed) <= cap:
         return scrubbed
     cut = len(scrubbed) - cap
