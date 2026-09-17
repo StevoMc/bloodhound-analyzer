@@ -27,7 +27,7 @@ from utils.findings import Finding, ReportContext, ReportSummary
 from utils.reporters import pdf as pdf_module
 from utils.reporters.pdf import PdfReporter, engine
 from utils.reporters.pdf import payload as _payload_module
-from utils.reporters.pdf.payload import DEFAULT_APPENDIX_PAGES, DEFAULT_CAPS
+from utils.reporters.pdf.payload import BUDGET_FLOOR, DEFAULT_APPENDIX_PAGES, DEFAULT_CAPS
 from utils.reporters.pdf.payload import build_payload as _real_build_payload
 from utils.reporters.writer import ReportWriter
 
@@ -242,8 +242,19 @@ def test_the_budget_engages_and_shrinks_caps_uniformly_when_the_appendix_is_over
 ) -> None:
     """40 ``critical`` blocks of 20 findings each measures a 23-page
     appendix at :data:`DEFAULT_CAPS` (critical cap 10) — over the 14-page
-    default — and a 13-page one once critical's cap has been halved once
-    (10 -> 5). Every tier halves on its OWN starting value each step
+    default — and a 14-page one once critical's cap has been halved once
+    (10 -> 5).
+
+    **That rung measured 13 pages until WS-6/WS-7 and WS-8 landed together.**
+    Neither alone moves it: master's evidence-file/abridgement prose measures
+    13 here, and the shrink loop's own ``caps_dropped`` disclosure measures 13
+    here, and the two sentences together spill the rung to 14. Both are drawn
+    on the appendix opener, both only on a run whose caps were reduced — which
+    is exactly this rung — so the interaction is real and not a fixture
+    artefact. The equality is kept rather than loosened to ``<=`` because the
+    number is the point: this fixture now sits EXACTLY on the default budget
+    with no page of headroom, and a further line added to the opener would
+    push it over and cost a second halving. Every tier halves on its OWN starting value each step
     ("uniformly across all types of the same tier" — a tier's one N already
     governs every type in it, by construction of ``caps: Mapping[str,
     int]``); the fixture is all-critical, so only that tier's trajectory
@@ -259,7 +270,7 @@ def test_the_budget_engages_and_shrinks_caps_uniformly_when_the_appendix_is_over
     for tier, n in captured["caps"].items():
         assert n < DEFAULT_CAPS[tier]
     appendix = engine.page_counts(captured["payload"])[1]
-    assert appendix == 13 and appendix <= DEFAULT_APPENDIX_PAGES
+    assert appendix == 14 and appendix <= DEFAULT_APPENDIX_PAGES
     if _PDFINFO:
         assert _pdf_pages(paths[0]) == _FRONT_MATTER_PAGES + appendix + _APPENDIX_B_PAGES
 
@@ -277,7 +288,7 @@ def test_a_tight_budget_shrinks_caps_down_to_the_floor_of_one(
     assert paths[0].exists()
     # ...and it SAYS it could not fit, rather than leaving a reader to infer
     # from a stated reduction that the budget was met.
-    assert captured["budget_met"] is False
+    assert captured["budget_stop"] == BUDGET_FLOOR
 
 
 @pytest.mark.typst

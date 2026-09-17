@@ -114,7 +114,50 @@ DEFAULT_CAPS: dict[str, int] = {
 #: (kept as an independent constant there, the same way
 #: ``cli._DEFAULT_PDF_APPENDIX_N`` duplicates rather than imports this
 #: module's own default).
+#:
+#: **The number 14 is ARBITRARY, and retained deliberately.** No derivation
+#: exists anywhere in the spec, the Typst spike or the brainstorm corpus, and
+#: the "derived against the real 408-finding archive" claim this comment used
+#: to carry is unsupported — the only anchor for it is post hoc (23 blocks
+#: printed 111 findings on the reference forest, which is a measurement of
+#: that forest, not a derivation of a budget). It stays at 14 anyway: it is a
+#: shipped default, every past engagement's PDF was produced under it, and
+#: changing it would silently change the sample of every re-run of an old
+#: dataset. Do not re-derive it; if it ever moves, that is a user-visible
+#: default change and belongs in a release note, not in a refactor.
 DEFAULT_APPENDIX_PAGES = 14
+
+#: The shrink loop met the page budget (or never needed to shrink at all).
+BUDGET_MET = "met"
+
+#: The shrink loop ran out of room: every tier at the floor of 1 instance per
+#: check and the appendix still over ``--pdf-appendix-pages``.
+BUDGET_FLOOR = "floor"
+
+#: The shrink loop stopped because shrinking stopped helping: the next
+#: half-sized sample dropped findings AND came out no shorter than the one in
+#: force, so the LARGER sample was kept and the budget was not met. Both
+#: halves are load-bearing — a halving no block reaches drops nothing and
+#: cannot buy a page either, and reading "shrinking stopped helping" off one
+#: of those put a counterfactual the loop never compiled on a client page.
+#: Distinct from
+#: :data:`BUDGET_FLOOR` on the page as well as here — "there is no smaller
+#: sample" and "a smaller sample would not have been shorter" are different
+#: facts about the same overshoot, and the appendix states which one applies.
+BUDGET_NO_PROGRESS = "no_progress"
+
+#: Every value :func:`build_payload` accepts for ``budget_stop``. Named
+#: states, never a boolean pair: "met", "at the floor and still over" and
+#: "shrinking stopped helping" is three states, and a second flag kept in
+#: step with the first is the drift this set exists to prevent.
+#:
+#: ``report.typ`` branches on these strings as literals, as it does for every
+#: other selected arm. ``tests/test_pdf_shrink_loop.py`` renders BOTH
+#: overshoot states through the real reporter and reads the two sentences
+#: back off the appendix opener, so renaming a value here without touching
+#: the template fails there rather than silently putting the floor's sentence
+#: on a document whose bounds are not at the floor.
+BUDGET_STOPS = frozenset({BUDGET_MET, BUDGET_FLOOR, BUDGET_NO_PROGRESS})
 
 #: Character budget for one displayed field before it is replaced with a
 #: labelled cut (property 3). Chosen from the real archive: the longest
@@ -1123,7 +1166,7 @@ def build_payload(
     client: str,
     meta: Mapping[str, str] | None = None,
     requested_caps: Mapping[str, int] | None = None,
-    budget_met: bool = True,
+    budget_stop: str = BUDGET_MET,
     evidence_file: str = _EVIDENCE_FILE,
     checks_file: str = _CHECKS_FILE,
 ) -> str:
@@ -1156,16 +1199,29 @@ def build_payload(
     ``caps``, which makes the template's comparison False without a second
     "was there a reduction" flag to keep in step.
 
-    ``budget_met`` is False when the shrink loop ran out of room — every tier
-    at the floor of 1 and the appendix still over ``--pdf-appendix-pages``.
-    Measured live at ``--pdf-appendix-pages 2``: caps halved to 1:1:1:1:1, the
-    printed sample fell from 111 of 408 to 30, and Appendix A still came out
-    at 5 pages, 150% over budget. The opener stated the reduction and said
-    nothing about the overshoot, so a reader would reasonably infer the budget
-    was met. Documented behaviour, no false statement — but the same class of
-    silence as a cut sample presented as a chosen one, which is what
-    ``requested_caps`` exists to close. A separate flag and not "caps are all
-    1", because the floor can also be where the operator ASKED to be.
+    ``budget_stop`` is how the shrink loop ENDED, as one of the three named
+    states above — never a boolean. :data:`BUDGET_FLOOR` is "every tier at the
+    floor of 1 and the appendix still over ``--pdf-appendix-pages``"; measured
+    live at ``--pdf-appendix-pages 2``, caps halved to 1:1:1:1:1, the printed
+    sample fell from 111 of 408 to 30, and Appendix A still came out at 5
+    pages, 150% over budget, with the opener stating the reduction and nothing
+    about the overshoot — a reader would reasonably infer the budget was met.
+    :data:`BUDGET_NO_PROGRESS` is the state the loop repair added: a halving
+    that removed instances and still did not make the appendix shorter, so the
+    larger sample was kept.
+    Both are "over budget", and they carry a different sentence, because "no
+    smaller sample exists" and "a smaller sample would not have helped" are
+    different claims and only one of them is true on any given run. A state
+    and not "caps are all 1", because the floor can also be where the operator
+    ASKED to be.
+
+    ``caps_dropped`` counts the findings the page budget cost: how many
+    instances would have been printed at ``requested_caps`` and were not
+    printed at ``caps``, summed over every block. It is the number a client
+    needs to read a budget cut AS a budget cut — the reduction sentence names
+    the caps, which says how the sample was cut but not how much of it went.
+    Always present and always a number: "nothing was dropped" and "the drop
+    was not measured" must not share a branch.
 
     ``evidence_file`` and ``checks_file`` name the sibling artifacts the
     document cross-references, and **the caller passes what this run actually
@@ -1191,17 +1247,21 @@ def build_payload(
 
     Returns a JSON string shaped ``{"client", "doc", "verdict", "scope",
     "coverage", "run_date", "ledger", "caps", "caps_requested",
-    "caps_budget_met", "findings", "blocks", "withheld", "abridged",
-    "evidence_file", "checks_file"}`` — see the module docstring for what
-    each key promises.
+    "caps_budget_met", "caps_budget_stop", "caps_dropped", "findings",
+    "blocks", "withheld", "abridged", "evidence_file",
+    "checks_file"}`` — see the module docstring for what each key promises.
     Plus ``"suppression"``, the one OPTIONAL key: present only for a run that
     was given a suppression list, on the same "absent stays absent" terms as
     a ``doc`` field (see :func:`_suppression_view`).
     """
+    if budget_stop not in BUDGET_STOPS:
+        raise ValueError(f"budget_stop must be one of {sorted(BUDGET_STOPS)}, not {budget_stop!r}")
+    requested = requested_caps if requested_caps is not None else caps
     tiers: dict[str, dict[str, int]] = {tier: _empty_tier_ledger() for tier in SEVERITY_ORDER}
     printed_findings: list[dict[str, str]] = []
     all_blocks: list[dict[str, Any]] = []
     withheld_blocks: list[dict[str, Any]] = []
+    dropped = 0
 
     tally = _Abridged()
     # Sorted and grouped on the same key — the finding's TYPE, not the query
@@ -1216,6 +1276,15 @@ def build_payload(
         block = list(members)
         cap = caps.get(tier, 0)
         keep, drop = block[:cap], block[cap:]
+        # What the budget cost THIS block: the instances the requested cap
+        # would have printed, minus the ones the cap in force did. Counted
+        # per block, never as a difference of the two totals — a block with
+        # fewer instances than either cap contributes nothing, and the
+        # totals-difference spelling would charge the budget for it.
+        # ``max(0, ...)``: the loop only ever shrinks, so a caller handing
+        # back caps LARGER than the ones requested gets 0 rather than a
+        # negative count on a client page.
+        dropped += max(0, min(len(block), requested.get(tier, 0)) - len(keep))
         printed_findings.extend(_finding_view(f, tally) for f in keep)
         counts = tiers[tier]
         counts["printed"] += len(keep)
@@ -1255,11 +1324,10 @@ def build_payload(
         "run_date": run.started_at[:10] if run is not None else "",
         "ledger": ledger,
         "caps": {tier: caps.get(tier, 0) for tier in SEVERITY_ORDER},
-        "caps_requested": {
-            tier: (requested_caps if requested_caps is not None else caps).get(tier, 0)
-            for tier in SEVERITY_ORDER
-        },
-        "caps_budget_met": budget_met,
+        "caps_requested": {tier: requested.get(tier, 0) for tier in SEVERITY_ORDER},
+        "caps_budget_met": budget_stop == BUDGET_MET,
+        "caps_budget_stop": budget_stop,
+        "caps_dropped": dropped,
         "findings": printed_findings,
         "blocks": all_blocks,
         "withheld": withheld_blocks,

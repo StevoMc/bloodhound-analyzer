@@ -34,7 +34,15 @@ from utils.findings import (
 )
 from utils.reporters.base import flatten_line_breaks, strip_ansi
 from utils.reporters.pdf import engine as _engine
-from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload, render_safe
+from utils.reporters.pdf.payload import (
+    BUDGET_FLOOR,
+    BUDGET_MET,
+    BUDGET_NO_PROGRESS,
+    BUDGET_STOPS,
+    DEFAULT_CAPS,
+    build_payload,
+    render_safe,
+)
 from utils.reporters.pdf.payload import _cap_field as payload_cap_field
 
 CAPS = DEFAULT_CAPS
@@ -704,17 +712,56 @@ def test_the_budget_flag_defaults_to_met_and_is_carried_when_it_is_not(
     5 pages, 150% over. The opener stated the reduction and said nothing about
     the overshoot.
 
-    A flag of its own, not "are the caps all 1": the floor can also be exactly
-    where the operator asked to be.
+    A state of its own, not "are the caps all 1": the floor can also be
+    exactly where the operator asked to be.
     """
     met = json.loads(build_payload(analysed, caps=CAPS, client="Acme"))
     assert met["caps_budget_met"] is True
+    assert met["caps_budget_stop"] == BUDGET_MET
     over = json.loads(
-        build_payload(analysed, caps=CAPS, client="Acme", requested_caps=CAPS, budget_met=False)
+        build_payload(
+            analysed, caps=CAPS, client="Acme", requested_caps=CAPS, budget_stop=BUDGET_FLOOR
+        )
     )
     assert over["caps_budget_met"] is False
+    assert over["caps_budget_stop"] == BUDGET_FLOOR
     # The two are independent: no reduction here, and the budget still missed.
     assert over["caps"] == over["caps_requested"]
+
+
+def test_the_two_overshoots_are_different_states_not_one_flag(
+    analysed: ReportSummary,
+) -> None:
+    """``budget_met is False`` is now reachable two ways, and the appendix
+    says something different about each: "there is no smaller sample" (the
+    floor) and "a smaller sample was compiled and was not shorter, so the
+    larger one was kept" (the repair's stop rule). Collapsing them back into
+    one boolean would put the floor's sentence — *every bound above is already
+    at its floor* — on a document whose bounds are not at their floor."""
+    stalled = json.loads(
+        build_payload(
+            analysed, caps=CAPS, client="Acme", requested_caps=CAPS, budget_stop=BUDGET_NO_PROGRESS
+        )
+    )
+    floored = json.loads(
+        build_payload(
+            analysed, caps=CAPS, client="Acme", requested_caps=CAPS, budget_stop=BUDGET_FLOOR
+        )
+    )
+    assert stalled["caps_budget_met"] is floored["caps_budget_met"] is False
+    assert stalled["caps_budget_stop"] != floored["caps_budget_stop"]
+    assert {stalled["caps_budget_stop"], floored["caps_budget_stop"]} <= BUDGET_STOPS
+
+
+def test_an_unknown_budget_stop_is_refused_rather_than_rendered(
+    analysed: ReportSummary,
+) -> None:
+    """The template reads this value and branches on it. A typo would silently
+    take the floor arm — the one that claims every bound is already at 1 — so
+    the value is checked against the named set here, where it is still a
+    Python error rather than a sentence on a client page."""
+    with pytest.raises(ValueError, match="budget_stop"):
+        build_payload(analysed, caps=CAPS, client="Acme", budget_stop="not_met")
 
 
 def test_the_requested_caps_are_normalised_over_every_tier(analysed: ReportSummary) -> None:
@@ -1550,6 +1597,8 @@ _TOP_LEVEL_KEYS = frozenset(
         "caps",
         "caps_requested",
         "caps_budget_met",
+        "caps_budget_stop",
+        "caps_dropped",
         "findings",
         "blocks",
         "withheld",

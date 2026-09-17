@@ -28,6 +28,18 @@
 #let CAPS = DATA.at("caps", default: (:))
 #let CAPS_REQUESTED = DATA.at("caps_requested", default: CAPS)
 #let BUDGET_MET = DATA.at("caps_budget_met", default: true) == true
+// WHICH overshoot, not just that there was one: "floor" is "no smaller sample
+// exists", "no_progress" is "a smaller sample was compiled and came out no
+// shorter, so the larger one was kept". Naming the state on the page is the
+// only way the first sentence stays true after the shrink loop learned to
+// stop early -- it used to say "every bound above is already at its floor",
+// which a run that stopped short of the floor would have made false.
+#let BUDGET_STOP = DATA.at("caps_budget_stop", default: "met")
+// How many findings the page budget cost. Always present: a budget cut a
+// client cannot size is not a disclosed budget cut. Read raw and coerced at
+// the use site -- ``int_of`` is defined further down this file, and a
+// top-level ``#let`` may only call what already exists above it.
+#let CAPS_DROPPED = DATA.at("caps_dropped", default: 0)
 #let BLOCKS = DATA.at("blocks", default: ())
 #let FINDINGS = DATA.at("findings", default: ())
 #let RUN_DATE = DATA.at("run_date", default: "")
@@ -883,6 +895,16 @@ enumeration is a sample.
     were requested, and the page budget for this appendix required a smaller
     sample. The reduction is uniform across every check of the same severity
     --- no single check was cut further than another to make room.
+    // The size of the cut, not only its shape. The caps say HOW the sample
+    // was cut; only this number says how much of it went, and a client
+    // cannot weigh an evidence sample they cannot size. Printed even when it
+    // is zero -- a reduction that cost no instance at all is a real state
+    // (every check had fewer instances than either bound), and it must not
+    // share a branch with "not stated".
+    That cut #num(int_of(CAPS_DROPPED))
+    #plural(int_of(CAPS_DROPPED), "finding", "findings") from this appendix:
+    #plural(int_of(CAPS_DROPPED), "it would", "they would") otherwise have
+    been listed above.
   ]
 
   // The reduction sentence alone leaves a reader to infer that the budget was
@@ -893,10 +915,23 @@ enumeration is a sample.
   // there is no reduction to hang it on.
   #if not BUDGET_MET [
     #v(2pt)
-    This appendix is still *longer than the page budget* it was given. Every
-    bound above is already at its floor of one instance per check, and the
-    only way to shorten it further would be to drop a finding *type* --- which
-    this appendix never does.
+    This appendix is still *longer than the page budget* it was given.
+    // Each clause is one of the two facts the loop MEASURED before it
+    // stopped: the smaller sample it compiled printed fewer findings, and it
+    // came out no shorter. The sentence used to close on "shrinking it
+    // further would have dropped findings without saving a page" -- a
+    // counterfactual about a rung nothing had compiled, on a client
+    // deliverable, and false on the runs where the rejected sample had
+    // dropped nothing at all. A page may state what was measured; it may not
+    // narrate what would have happened.
+    #if BUDGET_STOP == "no_progress" [
+      A smaller sample was compiled: it dropped findings and still came out no
+      shorter, so the larger sample --- the one above --- was kept.
+    ] else [
+      Every bound above is already at its floor of one instance per check, and
+      the only way to shorten it further would be to drop a finding *type* ---
+      which this appendix never does.
+    ]
   ]
 ]
 
