@@ -2116,7 +2116,12 @@ def test_main_pdf_compile_failure_message_names_what_happened(
     assert main.main() == 1
     err = capsys.readouterr().err
     assert "could not be compiled" in err
-    assert "nothing that was asked for" in err
+    # The claim this used to make -- "the run produced nothing that was asked
+    # for" -- was false of ``-oA`` the moment ``pdf`` joined the default set:
+    # six of the seven were on disk. Exit 1 now states the thing that IS true
+    # of every run that reaches it, which is that a NAMED deliverable is
+    # missing.
+    assert "the client PDF you named was not written" in err
 
 
 def test_main_still_exits_two_on_findings_when_pdf_compiles_successfully(
@@ -3466,3 +3471,136 @@ def test_a_pdf_run_is_refused_before_it_starts_when_the_extra_is_absent(monkeypa
     # ...nor when the extra is installed, which is this environment.
     monkeypatch.undo()
     main._require_pdf_engine(argparse.Namespace(report=["pdf"]))
+
+
+def test_an_inherited_pdf_is_skipped_with_a_named_warning_not_a_refusal(monkeypatch, capsys):
+    """``-r all``/``-oA`` put ``pdf`` in the report list without anyone typing
+    it, so an install without the extra must not take the whole ``-oA``
+    surface away. The PDF is dropped, the other six formats are written and
+    the exit code is untouched by the absence.
+
+    Asserted by MESSAGE, not by "it did not raise": a silent drop and a
+    refusal are told apart by their exit codes, but a silent drop and "nothing
+    asked for a PDF" leave byte-identical output directories. The warning is
+    the only thing that distinguishes them, so it is what is pinned — that it
+    names the missing extra, names WHY this pdf was not the operator's to be
+    refused over, and goes to stderr, where ``--quiet`` and ``--json`` cannot
+    swallow it.
+    """
+    monkeypatch.setattr(main, "typst_is_installed", lambda: False)
+    args = argparse.Namespace(
+        report=["txt", "csv", "md", "json", "html", "sarif", "pdf"],
+        pdf_auto_expanded=True,
+    )
+
+    main._require_pdf_engine(args)
+
+    assert args.report == ["txt", "csv", "md", "json", "html", "sarif"]
+    err = capsys.readouterr().err
+    assert "client PDF was SKIPPED" in err
+    assert "'pdf' extra" in err and "typst" in err
+    assert "-r all/-oA" in err
+    assert "6 formats" in err, err
+    assert capsys.readouterr().out == ""
+
+
+def test_a_named_pdf_is_refused_even_when_all_would_have_supplied_it(monkeypatch):
+    """The other side of the same switch, on the same report list: what decides
+    is ``pdf_auto_expanded``, never the contents of ``report``.
+
+    ``-r all -r pdf`` produces exactly the seven formats ``-r all`` does, so a
+    guard reading the list alone cannot tell the two runs apart — and the
+    operator who typed the format is the one who must be told their deliverable
+    cannot be produced here.
+    """
+    monkeypatch.setattr(main, "typst_is_installed", lambda: False)
+    args = argparse.Namespace(
+        report=["txt", "csv", "md", "json", "html", "sarif", "pdf"],
+        pdf_auto_expanded=False,
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        main._require_pdf_engine(args)
+
+    assert str(excinfo.value).startswith("-r/--report pdf: ")
+    # The list is left alone: nothing ran, so nothing was decided about it.
+    assert args.report[-1] == "pdf"
+
+
+@pytest.mark.typst
+def test_a_failed_pdf_compile_costs_exit_1_only_when_the_pdf_was_named(
+    monkeypatch, tmp_path, capsys, stub_analyzer
+):
+    """A COMPILE that fails answers the same question as a missing extra —
+    "who asked for this PDF?" — and now gets the same answer.
+
+    Before this, the ``TypstError`` arm in :func:`main.main` was reached by an
+    inherited PDF too, so ``bhqc -oA scan`` exited 1 with five reports, three
+    CSVs and the transcript all on disk: 1 outranks 2, so a run that would have
+    answered 2 under ``--fail-on`` silently lost its gate answer to a format
+    nobody asked for. An optional dependency nobody asked for may not take
+    ``-oA`` away, and neither may a compile nobody asked for.
+
+    Both arms here, against ONE deliberately broken template and one
+    ``--fail-on critical`` finding, so the two runs differ in exactly one
+    thing: who named the ``pdf``. A build that collapses either arm onto the
+    other fails — the inherited run would answer 1 instead of 2, or the named
+    run would answer 2 instead of 1.
+
+    The warning is asserted by the STATE it names, in both directions. Three
+    states leave a directory with no ``report.pdf``: nothing asked for one
+    (silence), the extra is missing ("was SKIPPED", plus the install hint), and
+    the compiler ran and failed ("FAILED TO COMPILE"). None of the three may
+    answer for another, so each assertion also denies the other's wording.
+    """
+    from utils.reporters.pdf import engine as pdf_engine
+
+    monkeypatch.setattr(pdf_engine, "template_bytes", lambda: b"#this is not valid typst {{{")
+    stub_analyzer.summary_data.side_effect = _one_critical_finding_report
+
+    inherited = tmp_path / "scan"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bhqc", "-p", _SECRET, "-oA", str(inherited), "--fail-on", "critical", "--quiet"],
+    )
+
+    assert main.main() == 2, "the gate's answer, not the PDF's"
+
+    err = capsys.readouterr().err
+    assert "FAILED TO COMPILE" in err, err
+    assert "SKIPPED" not in err, "that sentence belongs to the missing extra"
+    assert "uv sync --extra pdf" not in err, "the extra is installed; it is not the state"
+    assert not inherited.with_suffix(".pdf").exists()
+    for ext in ("txt", "md", "json", "html", "sarif"):
+        assert inherited.with_suffix(f".{ext}").exists(), ext
+
+    named_dir = tmp_path / "named"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        # -r pdf implies csv+json, so this run asks for three files and gets two.
+        ["bhqc", "-p", _SECRET, "-r", "pdf", "-o", str(named_dir), "--fail-on", "critical", "-q"],
+    )
+
+    assert main.main() == 1, "the operator named the deliverable and did not get it"
+
+    err = capsys.readouterr().err
+    assert "could not be compiled" in err, err
+    assert "FAILED TO COMPILE" not in err, "that sentence belongs to the inherited PDF"
+    assert not (named_dir / "report.pdf").exists()
+    assert (named_dir / "report.json").exists(), "the sibling evidence exit 1 promises is there"
+
+    # The third state, which may borrow neither sentence: a run that asked for
+    # no PDF at all says nothing about one. Its directory is the other two
+    # minus the message, which is exactly why the message has to carry the
+    # difference.
+    no_pdf = tmp_path / "no-pdf"
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, "-r", "json", "-o", str(no_pdf), "-q"])
+
+    assert main.main() == 0
+
+    err = capsys.readouterr().err
+    assert "FAILED TO COMPILE" not in err, err
+    assert "SKIPPED" not in err, err
+    assert not (no_pdf / "report.pdf").exists()

@@ -10,6 +10,7 @@ absent from the environment the tests run in — a re-added dependency line
 would pass a parse-only check right up until ``uv sync`` reinstalled it.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -177,3 +178,117 @@ def test_requesting_pdf_without_the_extra_names_the_extra_and_could_not_start() 
     assert "typst" in MISSING_TYPST_HINT
     assert "'pdf' extra" in MISSING_TYPST_HINT
     assert "--extra pdf" in MISSING_TYPST_HINT
+
+
+def test_output_all_writes_its_other_formats_and_names_the_skip_without_the_extra() -> None:
+    """``-oA`` now includes the client PDF, and on an install without the extra
+    it must keep working: the PDF is dropped, the six formats that predate it
+    are written, and the operator is TOLD which of the two silences this is.
+
+    End to end in the no-typst child, through the real ``cli.parse_args`` and
+    the real ``main._require_pdf_engine`` — a hand-built namespace would decide
+    the very provenance question under test — and then through the real
+    ``ReportWriter`` over the formats that survived, so "writes the other six"
+    is files on disk rather than a list.
+
+    No database: the guard runs before anything connects, and the writer runs
+    offline over a summary built through ``ReportSummary.from_counts``.
+    """
+    body = """
+import contextlib
+import io
+import json
+import tempfile
+from pathlib import Path
+
+import cli
+import main
+from utils.findings import Finding, ReportSummary
+from utils.reporters.writer import ReportWriter
+
+args = cli.parse_args(["-oA", "scan", "--password", "x"])
+assert args.pdf_auto_expanded is True, "nobody typed pdf; this run must read as inherited"
+assert "pdf" in args.report, args.report
+
+err = io.StringIO()
+with contextlib.redirect_stderr(err):
+    main._require_pdf_engine(args)
+
+findings = [Finding(query="acl", severity="critical", title="t", source="s", target="t2")]
+report = ReportSummary.from_counts([("acl", "critical", 1)], findings)
+with tempfile.TemporaryDirectory() as tmp:
+    written = ReportWriter(args.report).write_all(
+        report, Path(tmp), transcript="", basename=args.output_basename
+    )
+print(json.dumps({
+    "formats": args.report,
+    "suffixes": sorted({p.suffix for p in written}),
+    "stderr": err.getvalue(),
+}))
+raise SystemExit(0)
+"""
+    result = _without_typst(body)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    seen = json.loads(result.stdout)
+    # The PDF is gone and nothing else is.
+    assert seen["formats"] == ["txt", "csv", "md", "json", "html", "sarif"], seen["formats"]
+    assert ".pdf" not in seen["suffixes"], seen["suffixes"]
+    assert {".txt", ".csv", ".md", ".json", ".html", ".sarif"} <= set(seen["suffixes"]), seen
+    # "Could not check" must never share a branch with "checked and empty": a
+    # directory with no report.pdf in it is the SAME directory whether the extra
+    # was missing or no PDF was ever asked for, so the sentence is the only
+    # thing that tells an operator which of the two happened.
+    warning = seen["stderr"]
+    assert MISSING_TYPST_HINT in warning, warning
+    assert "client PDF was SKIPPED" in warning, warning
+    assert "-r all/-oA" in warning, warning
+    assert "Traceback" not in warning, warning
+
+
+def test_a_typed_pdf_is_still_refused_where_an_inherited_one_is_only_skipped() -> None:
+    """The distinction, both arms, in ONE no-typst child: the same environment
+    that skips an inherited PDF refuses a typed one, exit 1, message and all.
+
+    Two separate tests could both pass against a build that had lost the
+    distinction entirely — one where everything is refused, one where
+    everything is skipped — because each only ever sees its own arm. This is
+    the pin that fails in either of those worlds.
+    """
+    body = """
+import contextlib
+import io
+import json
+
+import cli
+import main
+
+typed = cli.parse_args(["-r", "pdf", "--password", "x"])
+assert typed.pdf_auto_expanded is False, typed.report
+refusal = ""
+try:
+    main._require_pdf_engine(typed)
+except SystemExit as exc:
+    refusal = str(exc)
+
+inherited = cli.parse_args(["-r", "all", "--password", "x"])
+assert inherited.pdf_auto_expanded is True, inherited.report
+err = io.StringIO()
+with contextlib.redirect_stderr(err):
+    main._require_pdf_engine(inherited)
+
+print(json.dumps({
+    "refusal": refusal,
+    "typed_report": typed.report,
+    "skip": err.getvalue(),
+    "inherited_report": inherited.report,
+}))
+raise SystemExit(0)
+"""
+    result = _without_typst(body)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    seen = json.loads(result.stdout)
+    assert seen["refusal"] == f"-r/--report pdf: {MISSING_TYPST_HINT}", seen["refusal"]
+    assert "pdf" in seen["typed_report"], "a refused run keeps the list it was refused over"
+    assert seen["skip"] and "pdf" not in seen["inherited_report"], seen
+    # The two answers are different sentences, not the same one twice.
+    assert seen["refusal"] != seen["skip"].strip()

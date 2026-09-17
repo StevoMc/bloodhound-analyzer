@@ -11,9 +11,11 @@ through ``ReportContext.pdf_client`` / ``pdf_doc_meta`` / ``pdf_appendix_caps``
 (``utils.findings.ReportContext``), populated only by ``main._write_reports``.
 Every other caller -- every generic ``REPORTERS[fmt]()`` construction across
 the test suite included -- builds a plain ``ReportContext(out_dir=...)``, so
-``write`` still renders with an empty client name and the archive-validated
+``write`` still renders with no client name and the archive-validated
 :data:`~utils.reporters.pdf.payload.DEFAULT_CAPS`, exactly as before those
-fields existed.
+fields existed. "No client name" is a rendered STATE, not a blank: the
+document names the recipient ``report.typ``'s ``NO_CLIENT``, which is also
+what a ``-r all``/``-oA`` run with no ``--client`` gets.
 
 Task 8 adds ``ReportContext.pdf_appendix_pages``: a second, independent
 guard on top of ``pdf_appendix_caps``. :func:`_fit_appendix_budget` shrinks

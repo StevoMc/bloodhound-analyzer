@@ -253,6 +253,47 @@ def test_client_is_capped_like_every_other_rendered_field(analysed: ReportSummar
     assert not data["client"].endswith("…")
 
 
+@pytest.mark.parametrize(
+    ("client", "label"),
+    [(" ", "one space"), ("   ", "three spaces"), ("\t", "a tab"), ("\n", "a newline")],
+)
+def test_a_client_with_no_visible_characters_travels_as_the_absence(
+    analysed: ReportSummary, client: str, label: str
+) -> None:
+    r"""``--client " "`` is not a recipient, and the template cannot be the one
+    to notice: it tests ``!= ""``, and a space walks straight past that and
+    sets a 15 pt title block with its subject deleted — measured on the drawn
+    cover, byte-identical to what the ``#let CLIENT = CLIENT_GIVEN`` mutation
+    produces there.
+
+    Pinned HERE, above ``_cap_field``, because that is the only place the
+    answer is still legible: ``_cap_field`` flattens a lone ``\n`` to a SPACE
+    and spells a TAB as the literal ``<U+0009>``, so after it one of these four
+    is visible ASCII and a ``.trim()`` downstream can no longer see it.
+    Measured with that trim in the template instead: ``" "`` named the state
+    and ``"\t"`` still drew ``<U+0009>`` in the recipient slot.
+
+    The absence, never a substitute: the words are ``report.typ``'s
+    ``NO_CLIENT`` and this module still chooses none of them.
+    """
+    data = json.loads(build_payload(analysed, caps=CAPS, client=client))
+    assert data["client"] == "", (label, data["client"])
+    assert "Recipient" not in data["client"], "the wording belongs to the template"
+
+
+def test_a_named_client_keeps_every_visible_character_it_was_given(
+    analysed: ReportSummary,
+) -> None:
+    """The counterweight: the normalisation above may only take whitespace.
+    ``client = ""`` unconditionally — the one-token way to satisfy every
+    assertion above — deletes the recipient from every client deliverable this
+    tool produces, and a ``.strip()`` that reached inside the value would
+    rewrite a legal name.
+    """
+    data = json.loads(build_payload(analysed, caps=CAPS, client="  Acme GmbH & Co. KG  "))
+    assert data["client"] == "Acme GmbH & Co. KG"
+
+
 # ---------------------------------------------------------------------------
 # Task 9 / R4: the honest-verdict ladder.
 #

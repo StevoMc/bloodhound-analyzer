@@ -674,7 +674,7 @@ def test_output_all_overrides_a_config_supplied_destination(monkeypatch, tmp_pat
     _toml(tmp_path, 'report = ["json"]\n')
     args = _parse(monkeypatch, tmp_path, ["-oA", "scan"])
     assert args.output_basename == "scan"
-    assert args.report == list(cli._AUTO_EXPAND_FORMATS)
+    assert args.report == list(cli._REPORT_FORMATS)
 
 
 def test_a_config_supplied_report_satisfies_a_typed_output_dir(monkeypatch, tmp_path):
@@ -747,7 +747,7 @@ def test_a_valid_report_list_survives_the_round_trip(monkeypatch, tmp_path):
 
 def test_the_all_shorthand_still_expands_from_a_config(monkeypatch, tmp_path):
     _toml(tmp_path, 'report = ["all"]\n')
-    assert _parse(monkeypatch, tmp_path, []).report == list(cli._AUTO_EXPAND_FORMATS)
+    assert _parse(monkeypatch, tmp_path, []).report == list(cli._REPORT_FORMATS)
 
 
 # ---------------------------------------------------------------------------
@@ -775,6 +775,57 @@ def test_imply_pdf_evidence_does_not_duplicate_an_explicit_sibling():
 
 def test_imply_pdf_evidence_is_a_no_op_without_pdf():
     assert imply_pdf_evidence(["json", "sarif"]) == ["json", "sarif"]
+
+
+def test_a_config_named_pdf_is_a_named_request_and_all_is_an_inherited_one(monkeypatch, tmp_path):
+    """Which file the word ``pdf`` was typed into does not change who asked for
+    it: ``report = ["pdf"]`` names the format on a line its author can delete,
+    so a missing optional extra refuses that run exactly as a typed ``-r pdf``
+    does. ``report = ["all"]`` names no format at all, and the PDF it produces
+    is inherited — the skip-with-a-warning arm.
+
+    The distinction is NOT ``_was_typed``: both of these come from a config
+    file, so both are untyped by that measure, and it is the RAW value that
+    holds the answer (``cli._pdf_was_named``). A ``-r all`` on the command line
+    is the mirror case — typed, and still inherited.
+    """
+    _toml(tmp_path, 'report = ["pdf"]\n')
+    named = _parse(monkeypatch, tmp_path, [])
+    assert named.report == ["pdf", "csv", "json"]
+    assert named.pdf_auto_expanded is False
+
+    _toml(tmp_path, 'report = ["all"]\n')
+    inherited = _parse(monkeypatch, tmp_path, [])
+    assert inherited.report == list(cli._REPORT_FORMATS)
+    assert inherited.pdf_auto_expanded is True
+
+
+def test_a_config_named_pdf_is_still_named_when_the_run_is_an_output_all_one(monkeypatch, tmp_path):
+    """``-oA`` does not un-name a format the config file names.
+
+    ``cli._pdf_was_named`` carried an ``args.output_all is None`` carve-out,
+    justified by "``-oA`` has no report list at all — it is command-line-only
+    and has no config key". ``report`` HAS a config key, and a config-supplied
+    list is exactly what ``args.report`` holds at that line, so the carve-out
+    made ``bhqc -oA scan`` skip-with-a-warning where README's rule for
+    ``report = ["pdf"]`` is "refused at start-up ... exit 1". Removing it broke
+    nothing in the suite — 6,266 tests, zero failures — which is why it needs
+    this.
+
+    Both halves in one test, on the SAME resulting format list: ``-oA`` has
+    already overwritten ``args.report`` with the seven by the time either run
+    is looked at, so the list cannot tell them apart and ``pdf_auto_expanded``
+    is the only thing that can. A collapse in either direction fails here.
+    """
+    _toml(tmp_path, 'report = ["pdf"]\n')
+    named = _parse(monkeypatch, tmp_path, ["-oA", "scan"])
+    assert named.report == list(cli._REPORT_FORMATS)
+    assert named.pdf_auto_expanded is False
+
+    _toml(tmp_path, "")
+    inherited = _parse(monkeypatch, tmp_path, ["-oA", "scan"])
+    assert inherited.report == named.report, "the two runs write the same seven files"
+    assert inherited.pdf_auto_expanded is True
 
 
 def test_config_report_pdf_implies_csv_and_json_at_the_config_layer(tmp_path):

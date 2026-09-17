@@ -667,41 +667,59 @@ def test_report_all_expands_to_every_format(monkeypatch):
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["--report", "all"])
     args = cli.parse_args()
-    assert args.report == ["txt", "csv", "md", "json", "html", "sarif"]
+    assert args.report == ["txt", "csv", "md", "json", "html", "sarif", "pdf"]
     assert args.output_basename is None
 
 
-def test_expand_report_formats_all_is_every_format():
-    """Pins the mechanism the docs must describe: 'all' expands to all SIX
-    auto-expand formats (_AUTO_EXPAND_FORMATS), not the four that older help
-    text/README prose claimed, and NOT '_REPORT_FORMATS', which also carries
-    'pdf' (offered through -r but never auto-included — see
-    test_pdf_is_offered_but_never_auto_expanded). If _expand_report_formats
-    regresses to a four-format subset, this fails independently of any
-    --report/-oA integration test."""
-    assert cli._expand_report_formats(["all"]) == ["txt", "csv", "md", "json", "html", "sarif"]
-    assert cli._expand_report_formats(["all"]) == list(cli._AUTO_EXPAND_FORMATS)
+def test_expand_report_formats_all_is_every_registered_format():
+    """Pins the mechanism the docs must describe: 'all' expands to all SEVEN
+    registered formats, the client PDF included — "all" means all. Written out
+    in full as well as against the constant, so a drift to any other set fails
+    here independently of any --report/-oA integration test: the six-format
+    version this replaced (pdf held out because it required --client) is the
+    exact regression the literal catches.
+
+    The one-line mutation this survives: dropping any single format from
+    _REPORT_FORMATS, in either direction."""
+    assert cli._expand_report_formats(["all"]) == [
+        "txt",
+        "csv",
+        "md",
+        "json",
+        "html",
+        "sarif",
+        "pdf",
+    ]
+    assert cli._expand_report_formats(["all"]) == list(cli._REPORT_FORMATS)
 
 
 def test_report_help_names_html_and_sarif():
     """Contract check: the -r/--report help text must name every format
     'all' actually expands to, so it can't silently drift back out of sync
-    with _AUTO_EXPAND_FORMATS (see test_expand_report_formats_all_is_every_format)."""
+    with _REPORT_FORMATS (see
+    test_expand_report_formats_all_is_every_registered_format)."""
     parser = cli._build_parser(env={})
     help_text = parser.format_help()
     assert "html" in help_text
     assert "sarif" in help_text
-    assert "txt+csv+md+json+html+sarif" in help_text
+    assert "txt+csv+md+json+html+sarif+pdf" in help_text
 
 
-def test_pdf_is_offered_but_never_auto_expanded() -> None:
-    """``pdf`` is a real ``-r`` choice, but ``--client`` makes it unlike every
-    other format: it must never ride along with a bare ``-r all``/``-oA``, or
-    every existing invocation in the field would start requiring a flag it
-    never needed before. A comment saying so is enforced by nothing; this is."""
+def test_pdf_is_offered_and_auto_expanded_like_every_other_format() -> None:
+    """``pdf`` is a real ``-r`` choice AND part of what ``all``/``-oA`` write.
+
+    It used to be held out, because it required ``--client``; that requirement
+    is gone, so the two sets coincide and there is ONE constant. Pinned as an
+    exact set both ways round, so this fails if the seven drift in either
+    direction — including back to the six-plus-one split, which a second
+    constant would reintroduce silently.
+
+    A comment saying so is enforced by nothing; this is."""
     assert "pdf" in cli._REPORT_CHOICES
-    assert "pdf" not in cli._AUTO_EXPAND_FORMATS
-    assert set(cli._AUTO_EXPAND_FORMATS) < set(cli._REPORT_FORMATS)
+    assert set(cli._REPORT_FORMATS) == {"txt", "csv", "md", "json", "html", "sarif", "pdf"}
+    assert cli._REPORT_CHOICES == (*cli._REPORT_FORMATS, "all")
+    # There is no second format tuple to fall out of step with this one.
+    assert not hasattr(cli, "_AUTO_EXPAND_FORMATS")
 
 
 # ---------------------------------------------------------------------------
@@ -733,25 +751,34 @@ def test_expand_report_formats_without_pdf_never_gains_the_implied_formats() -> 
 # ---------------------------------------------------------------------------
 
 
-def test_report_pdf_without_client_is_a_usage_error(monkeypatch):
-    """Constraint 1, first half: ``-r pdf`` alone must fail cleanly — exit
-    64, not a traceback and not a compiled PDF with a blank cover page."""
+def test_report_pdf_without_client_parses(monkeypatch):
+    """``--client`` is no longer required. ``-r pdf`` alone parses, requests
+    the PDF and its two evidence files, and leaves ``client`` unset — the
+    template names the recipient "not specified" rather than rendering a cover
+    with its subject deleted (``report.typ``'s ``NO_CLIENT``).
+
+    The refusal this replaces exited 64 on exactly this command line."""
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["-r", "pdf"])
-    with pytest.raises(SystemExit) as excinfo:
-        cli.parse_args()
-    assert excinfo.value.code == cli.EXIT_USAGE
+    args = cli.parse_args()
+    assert args.report == ["pdf", "csv", "json"]
+    assert args.client is None
+    # Typed by name, so a missing optional extra REFUSES this run rather than
+    # skipping the PDF (main._require_pdf_engine).
+    assert args.pdf_auto_expanded is False
 
 
-def test_report_pdf_combined_with_all_still_requires_client(monkeypatch):
-    """``pdf`` reaches ``args.report`` however it got there — an explicit
-    ``-r pdf`` beside a separate ``-r all`` must be caught exactly like a bare
-    ``-r pdf``."""
+def test_report_pdf_combined_with_all_parses_without_client(monkeypatch):
+    """``pdf`` reaches ``args.report`` however it got there, and no spelling of
+    it needs ``--client`` any more."""
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["-r", "pdf", "-r", "all"])
-    with pytest.raises(SystemExit) as excinfo:
-        cli.parse_args()
-    assert excinfo.value.code == cli.EXIT_USAGE
+    args = cli.parse_args()
+    assert args.report == ["pdf", "txt", "csv", "md", "json", "html", "sarif"]
+    assert args.client is None
+    # NAMED, even though 'all' would have supplied it anyway: the operator
+    # typed the format, so the refusal is theirs to get.
+    assert args.pdf_auto_expanded is False
 
 
 def test_report_pdf_with_client_succeeds(monkeypatch):
@@ -774,23 +801,40 @@ def test_report_csv_then_pdf_still_implies_json(monkeypatch):
     assert args.report == ["csv", "pdf", "json"]
 
 
-def test_report_all_never_requires_client(monkeypatch):
-    """Constraint 1, second half: the whole point of Task 4's
-    ``_AUTO_EXPAND_FORMATS`` split — a bare ``-r all``/``-oA`` must keep
-    working for every existing invocation in the field."""
+def test_report_all_requests_the_pdf_and_still_needs_no_client(monkeypatch):
+    """A bare ``-r all`` must keep working for every existing invocation in the
+    field — and now writes the client PDF too, with no ``--client`` typed."""
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["-r", "all"])
     args = cli.parse_args()
-    assert "pdf" not in args.report
+    assert args.report == ["txt", "csv", "md", "json", "html", "sarif", "pdf"]
     assert args.client is None
+    # INHERITED: nobody typed "pdf", so a missing optional extra costs a
+    # warning and the other six formats, not the run.
+    assert args.pdf_auto_expanded is True
 
 
-def test_output_all_never_requires_client(monkeypatch):
+def test_output_all_requests_the_pdf_and_still_needs_no_client(monkeypatch):
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["-oA", "scan"])
     args = cli.parse_args()
-    assert "pdf" not in args.report
+    assert args.report == ["txt", "csv", "md", "json", "html", "sarif", "pdf"]
     assert args.client is None
+    assert args.pdf_auto_expanded is True
+
+
+def test_a_run_with_no_pdf_at_all_is_not_recorded_as_auto_expanded(monkeypatch):
+    """``pdf_auto_expanded`` answers HOW a pdf got into the report list, so it
+    is False when there is no pdf to have got there — the flag must not read as
+    "a pdf was skipped" on a run that never had one. Both the no-format case
+    and a typed non-pdf format."""
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, [])
+    assert cli.parse_args().pdf_auto_expanded is False
+    _set_argv(monkeypatch, ["-r", "json"])
+    args = cli.parse_args()
+    assert args.report == ["json"]
+    assert args.pdf_auto_expanded is False
 
 
 def test_client_alone_without_r_pdf_is_not_required(monkeypatch):
@@ -804,13 +848,16 @@ def test_client_alone_without_r_pdf_is_not_required(monkeypatch):
 
 
 def test_client_empty_string_is_treated_as_not_given(monkeypatch):
-    """``--client ""`` is exactly as useless as omitting the flag: a blank
-    name on a cover page is not a name."""
+    """``--client ""`` is exactly as useless as omitting the flag: a blank name
+    on a cover page is not a name. It is no longer refused — nothing about pdf
+    is — and it reaches the reporter as the same empty string an omitted flag
+    does, which ``report.typ`` renders as its named "not specified" state.
+    ``main._write_reports`` is where the ``or ""`` collapses the two."""
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["-r", "pdf", "--client", ""])
-    with pytest.raises(SystemExit) as excinfo:
-        cli.parse_args()
-    assert excinfo.value.code == cli.EXIT_USAGE
+    args = cli.parse_args()
+    assert args.report == ["pdf", "csv", "json"]
+    assert (args.client or "") == ""
 
 
 def test_classification_has_no_cli_default(monkeypatch):
@@ -958,7 +1005,7 @@ def test_report_all_dedupes_with_explicit(monkeypatch):
     monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
     _set_argv(monkeypatch, ["--report", "json", "--report", "all"])
     args = cli.parse_args()
-    assert args.report == ["json", "txt", "csv", "md", "html", "sarif"]
+    assert args.report == ["json", "txt", "csv", "md", "html", "sarif", "pdf"]
 
 
 def test_output_all_basename_only(monkeypatch):
@@ -967,7 +1014,7 @@ def test_output_all_basename_only(monkeypatch):
     args = cli.parse_args()
     assert args.output_basename == "scan"
     assert args.output_dir == "."
-    assert args.report == ["txt", "csv", "md", "json", "html", "sarif"]
+    assert args.report == ["txt", "csv", "md", "json", "html", "sarif", "pdf"]
 
 
 def test_output_all_with_directory(monkeypatch, tmp_path):
@@ -1233,11 +1280,16 @@ Configuration (strongest first):
 Exit codes:
   0  complete run, in scope, nothing met the --fail-on threshold
   1  could not start (connection refused, bad credentials, unusable output
-     dir, or -r/--report pdf on an install without the optional 'pdf' extra)
-     - or -r/--report pdf was explicitly requested and the PDF failed
-     to compile. Outranks 2: findings.csv/report.json are on disk (pdf
-     always implies both, and is written last), but the run produced
-     nothing that was asked for.
+     dir, or a TYPED -r/--report pdf on an install without the optional
+     'pdf' extra - one that arrived only through -r all/-oA is skipped
+     with a warning instead, and the other six formats are written)
+     - or a TYPED -r/--report pdf failed to compile. Outranks 2:
+     findings.csv/report.json are on disk (pdf always implies both, and
+     is written last), but the deliverable asked for by name was not
+     produced. A pdf that arrived only through -r all/-oA and failed to
+     compile is a warning on stderr instead: the other six formats are
+     written and the exit code stays whatever the rest of the run
+     answered, so a --fail-on gate keeps its verdict.
   2  complete run, in scope, findings met the --fail-on threshold
   3  the totals are not an answer: a query could not execute, or --domain
      matched no domain in this database - or named one this database holds no
@@ -1581,7 +1633,7 @@ def test_output_all_still_parses(monkeypatch):
     args = cli.parse_args()
 
     assert args.output_basename == "scan"
-    assert args.report == list(cli._AUTO_EXPAND_FORMATS)
+    assert args.report == list(cli._REPORT_FORMATS)
 
 
 def test_a_terminal_action_beside_output_dir_still_names_the_action(monkeypatch, capsys):

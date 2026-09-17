@@ -1009,6 +1009,68 @@ def test_the_report_formats_every_document_lists_are_the_parser_s_own():
     assert tuple(documented.group(1).split(",")) == cli._REPORT_CHOICES
 
 
+#: The number words the two shipped documents spell ``-oA``'s format count
+#: with. ``--help`` derives a digit from the tuple; README is prose and writes
+#: the word, so the pin below has to read both spellings.
+_COUNT_WORDS = {"four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+
+
+def _formats_claimed(text: str, label: str) -> int:
+    """How many formats ``text`` claims ``-oA`` writes, as a number.
+
+    Exactly one match, never the first of several: the caller passes a bounded
+    region — the ``-oA`` help string, the one README bullet — and a second
+    match means the region grew and this is reading some other sentence.
+    """
+    found = re.findall(r"all \*{0,2}([A-Za-z0-9]+)\*{0,2} formats", text)
+    assert len(found) == 1, (label, found)
+    word = found[0]
+    if word.isdigit():
+        return int(word)
+    assert word.lower() in _COUNT_WORDS, (label, word)
+    return _COUNT_WORDS[word.lower()]
+
+
+def test_the_help_and_the_readme_agree_on_what_output_all_writes():
+    """``--help`` went on saying ``-oA`` writes "all six formats as
+    ``<BASENAME>.{txt,md,json,html,sarif}``" through the very commit that made
+    it write seven — README's own ``-oA`` bullet was corrected in that commit
+    and the help was not, so the two shipped documents disagreed about the one
+    flag whose behaviour had changed.
+
+    Nothing could have caught it. The gate above compares the ``--report``
+    CHOICE string, and that string is byte-identical across a change to what
+    ``-oA`` expands to.
+
+    Both sides are DERIVED: the count and the extension list are read back out
+    of the documents and compared against ``cli._REPORT_FORMATS``, never
+    against each other and never against a sentence written here. A golden pair
+    of sentences would go stale on the next format exactly as the help did.
+    """
+    expected = len(cli._REPORT_FORMATS)
+    help_text = " ".join(cli._build_parser(env={}).format_help().split())
+    bullets = [ln for ln in _readme().splitlines() if ln.startswith("- `-oA/--output-all")]
+    assert len(bullets) == 1, "README no longer documents -oA in a single bullet"
+
+    assert _formats_claimed(help_text, "--help") == expected
+    assert _formats_claimed(bullets[0], "README") == expected
+
+    # ``--help`` prints the extensions themselves: the parser's own formats, in
+    # its own order, csv excepted — it is the one format written as
+    # ``<BASENAME>-*.csv`` rather than one suffixed file.
+    listed = re.findall(r"<BASENAME>\.\{([a-z,]+)\}", help_text)
+    assert len(listed) == 1, listed
+    assert tuple(listed[0].split(",")) == tuple(f for f in cli._REPORT_FORMATS if f != "csv")
+
+    # And neither document may name a file ``-oA`` does not write: every
+    # ``BASENAME...<ext>`` spelled in either one is a registered format.
+    for text, label in ((help_text, "--help"), (bullets[0], "README")):
+        named = re.findall(r"BASENAME[^ ]*\.([a-z]+)", text)
+        assert named, (label, "names no output file at all")
+        for ext in named:
+            assert ext in cli._REPORT_FORMATS, (label, ext)
+
+
 def test_the_process_rows_call_site_count_the_docs_quote_is_the_real_one():
     """``docs/plugins.md`` said 36 and AGENTS.md pointed at the bare function
     the same document forbids. Both numbers are now recomputed here, because a
