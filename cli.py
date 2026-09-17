@@ -77,9 +77,10 @@ _PDF_APPENDIX_MAX = 100
 _DEFAULT_PDF_APPENDIX_N = "10:10:5:3:3"
 
 #: ``--pdf-appendix-pages``'s default. Matches
-#: ``utils.reporters.pdf.payload.DEFAULT_APPENDIX_PAGES`` (measured against
-#: the real 408-finding archive) so a run that never types the flag gets the
-#: same page budget it always has.
+#: ``utils.reporters.pdf.payload.DEFAULT_APPENDIX_PAGES`` so a run that never
+#: types the flag gets the same page budget it always has. The number itself
+#: is ARBITRARY and retained deliberately — see that constant for why it has
+#: no derivation and why it stays anyway.
 _DEFAULT_PDF_APPENDIX_PAGES = 14
 
 _BOLT_SCHEMES: tuple[str, ...] = (
@@ -725,7 +726,9 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
             f"{PDF_APPENDIX_PAGES_MAX} (default: {_DEFAULT_PDF_APPENDIX_PAGES}). "
             "If the compiled appendix would exceed it, --pdf-appendix-n's caps "
             "are shrunk uniformly across all types of the same tier until it "
-            "fits, or until every tier is at 1 finding"
+            "fits, until every tier is at 1 finding, or until a halving stops "
+            "making the appendix shorter -- a sample that buys no page is "
+            "never dropped, and the appendix says so when it overshoots"
         ),
     )
 
