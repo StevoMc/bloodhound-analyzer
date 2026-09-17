@@ -40,7 +40,12 @@ from utils.findings import (
 )
 from utils.reporters.pdf import engine
 from utils.reporters.pdf import payload as payload_module
-from utils.reporters.pdf.payload import DEFAULT_CAPS, build_payload
+from utils.reporters.pdf.payload import (
+    BUDGET_FLOOR,
+    BUDGET_NO_PROGRESS,
+    DEFAULT_CAPS,
+    build_payload,
+)
 
 _PDFTOTEXT = shutil.which("pdftotext")
 _PDFINFO = shutil.which("pdfinfo")
@@ -2678,6 +2683,7 @@ _SOURCE_SWEEP_SHAPES = (
     "suppressed",
     "zero_incomplete_suppressed",
     "reduced_sample",
+    "stalled_sample",
 )
 
 
@@ -2698,19 +2704,28 @@ def _source_sweep_document(case: str, tmp_path: Path) -> Path:
         attempted=(*_attempted_names(17), "vendor_extra"),
         plugins=("vendor_extra <- /opt/vendor/extra.py",),
     )
-    if case == "reduced_sample":
-        # The one shape that is not a plain ``build_payload``: the appendix
-        # opener's "that is a reduction" and "budget not met" sentences are
-        # markup too, and nothing else here renders them.
+    if case in ("reduced_sample", "stalled_sample"):
+        # The two shapes that are not a plain ``build_payload``: the appendix
+        # opener's "that is a reduction", its dropped-findings count and BOTH
+        # over-budget sentences are markup too, and nothing else here renders
+        # them. Two cases and not one because the two overshoots are separate
+        # markup blocks — the floor arm and the "shrinking stopped helping"
+        # arm — and a bare call in the arm no shape reaches is exactly the
+        # defect this sweep exists for.
+        stalled = case == "stalled_sample"
         payload = build_payload(
             loaded,
-            caps={"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1},
+            caps=(
+                DEFAULT_CAPS
+                if stalled
+                else {"critical": 1, "high": 1, "medium": 1, "low": 1, "info": 1}
+            ),
             client="Acme GmbH",
             meta=_DOC_META,
             requested_caps=DEFAULT_CAPS,
-            budget_met=False,
+            budget_stop=BUDGET_NO_PROGRESS if stalled else BUDGET_FLOOR,
         )
-        target = tmp_path / "reduced.pdf"
+        target = tmp_path / f"{case}.pdf"
         target.write_bytes(engine.compile_pdf(payload))
         return target
     summaries = {

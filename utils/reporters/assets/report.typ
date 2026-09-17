@@ -44,11 +44,41 @@
 #let CAPS = DATA.at("caps", default: (:))
 #let CAPS_REQUESTED = DATA.at("caps_requested", default: CAPS)
 #let BUDGET_MET = DATA.at("caps_budget_met", default: true) == true
+// WHICH overshoot, not just that there was one: "floor" is "no smaller sample
+// exists", "no_progress" is "a smaller sample was compiled and came out no
+// shorter, so the larger one was kept". Naming the state on the page is the
+// only way the first sentence stays true after the shrink loop learned to
+// stop early -- it used to say "every bound above is already at its floor",
+// which a run that stopped short of the floor would have made false.
+#let BUDGET_STOP = DATA.at("caps_budget_stop", default: "met")
+// How many findings the page budget cost. Always present: a budget cut a
+// client cannot size is not a disclosed budget cut. Read raw and coerced at
+// the use site -- ``int_of`` is defined further down this file, and a
+// top-level ``#let`` may only call what already exists above it.
+#let CAPS_DROPPED = DATA.at("caps_dropped", default: 0)
 #let BLOCKS = DATA.at("blocks", default: ())
 #let FINDINGS = DATA.at("findings", default: ())
 #let RUN_DATE = DATA.at("run_date", default: "")
 #let EVIDENCE = DATA.at("evidence_file", default: "")
 #let CHECKS = DATA.at("checks_file", default: "")
+// Whether this run wrote a complete evidence file AT ALL. ``payload.py`` is
+// handed the name by ``PdfReporter``, which reads it off the output directory
+// after every other reporter has run, and sends "" for a run that wrote none
+// -- a zero-findings run (the csv reporter writes no rollup), a library caller
+// that asked for the PDF alone. Every sentence below that points a reader at
+// the complete set branches on this: an empty ``#raw("")`` inside an otherwise
+// finished sentence is a cross-reference to nothing, and a promise the output
+// directory cannot keep is worse in this document than in any other.
+#let EVIDENCE_NAMED = EVIDENCE != ""
+// The same test for the OTHER cross-reference, and it needs its own: the two
+// files are written by different reporters and a run can produce either
+// without the other (a zero-findings run writes report.json and no findings
+// CSV). ``#raw("")`` renders as an empty monospace run, so an unguarded
+// ``#raw(CHECKS)`` inside a finished sentence deletes that sentence's SUBJECT
+// and leaves the grammar around it standing --- "not about the directory:
+// lists every check that was attempted". Every sentence below that names
+// CHECKS branches on this.
+#let CHECKS_NAMED = CHECKS != ""
 #let CHECK_ROWS = DATA.at("checks", default: ())
 #let OUT_OF_CATALOGUE = DATA.at("out_of_catalogue", default: ())
 #let INCOMPLETE = DATA.at("incomplete", default: (:))
@@ -70,6 +100,10 @@
 #let suppression_count(key) = int_of(SUPPRESSION.at(key, default: 0))
 #let HAS_SUPPRESSION = SUPPRESSION.len() > 0
 #let RUN_INCOMPLETE = INCOMPLETE.at("any", default: false) == true
+// How many EVIDENCE values this document cut -- see ``payload._Abridged`` for
+// the exact set. Always present in the payload, ``0`` included, and read
+// through ``int_of`` like every other number here.
+#let ABRIDGED = int_of(DATA.at("abridged", default: 0))
 
 #let plural(n, one, many) = if int_of(n) == 1 { one } else { many }
 
@@ -454,8 +488,12 @@
     The #plural(incomplete_count("bounded"), "finding", "findings") in the
     "Not listed" column #plural(incomplete_count("bounded"), "was", "were")
     recorded in full and #plural(incomplete_count("bounded"), "is", "are") not
-    printed here: Appendix A is a bounded sample, and #raw(EVIDENCE) holds
-    every one of them.
+    printed here: Appendix A is a bounded sample, and
+    #if EVIDENCE_NAMED [
+      #raw(EVIDENCE) holds every one of them.
+    ] else [
+      no file this run wrote holds them.
+    ]
   ]
 ]
 
@@ -790,10 +828,77 @@ enumeration is a sample.
   #num(int_of(bag.at("info", default: 0))) informational
 ]
 
+// The document's own abridgement disclosure, and it prints on EVERY run --
+// "0 values abridged" included. An absent sentence reads exactly like a
+// complete document, which is the false-clean shape this report exists to
+// close: "not abridged" and "not measured" may not share a branch.
+//
+// It names WHAT IT COUNTED, in the same breath as the number, and what it
+// counted is what this appendix DRAWS: the four tagged lines ``record()``
+// prints for every listed finding, and the two values in every table caption.
+// Two things are capped and deliberately not in it. The cover's client name
+// and the document-metadata bag, because no run writes them to the evidence
+// file, and a number that folded them in would carry the next sentence's
+// recoverability promise to values that have nowhere to be recovered from.
+// And a finding's own severity, check name and title, because ``record()``
+// draws none of them -- counting a cut no reader can find would make the
+// number LARGER than the abridged values on the page, under a sentence that
+// says it is the number on the page. ``payload._RECORD_FIELDS`` is the one
+// list both sides read, and a test parses ``record()`` below against it.
+//
+// ON THE APPENDIX OPENER, NOT THE EXECUTIVE PAGE. Measured here, over the
+// twelve maximal executive pages
+// (``test_the_worst_executive_page_that_can_be_built_still_fits``'s own
+// fixtures: three verdict arms x zero/loaded x both papers), as footer top
+// less the lowest content on page 2. The smallest slack is 6.22 pt, on the
+// non-result zero page at Letter; the largest line pitch on that page is
+// 10.86 pt. So page 2 has room for NO further rendered line at its worst
+// shape, and this sentence -- which has to name what it counted, or the
+// number carries a recoverability promise to values that have none -- is
+// several.
+//
+// That 6.22 pt was 18.68 pt when this sentence was written. The other
+// 12.46 pt went to work merged in between, none of it about this sentence and
+// none of it announced as a change to page 2 -- remeasured here rather than
+// carried forward, because a quoted margin is the one number that goes stale
+// without anything editing it. Which is the argument, not a footnote to it:
+// the slack moves under work that is not about this page, so "it fits today"
+// was never a bound, and a sentence placed on page 2 on today's measurement
+// would be a defect waiting for the next workstream.
+//
+// The appendix has no such cap: it is budgeted in PAGES by
+// ``--pdf-appendix-pages``, and ``_fit_appendix_budget`` absorbs an added line
+// by shrinking the sample -- a bound this document already states, three times
+// per table.
+#let abridgement_statement() = [
+  *#num(ABRIDGED) #plural(ABRIDGED, "value", "values") abridged.* Counted over
+  the evidence this appendix prints --- every value printed for every listed
+  finding, and the check name and title of every table caption ---
+  #if ABRIDGED == 0 [
+    none of which was too long for the cell that holds it.
+  ] else [
+    each one printed cut, with the exact number of characters removed stated in
+    the cell it was cut from --- never a bare ellipsis.
+    #if EVIDENCE_NAMED [
+      The complete value of every one of them is in #raw(EVIDENCE).
+    ] else [
+      This run wrote no complete set of findings, so no file beside this
+      document holds them whole.
+    ]
+  ]
+]
+
 #let bound_statement() = [
   This appendix lists at most #cap_list(CAPS) instances of each check. Every
-  table below states its own bound three times, and the complete, unbounded
-  set of findings is #raw(EVIDENCE).
+  table below states its own bound three times, and
+  #if EVIDENCE_NAMED [
+    the complete, unbounded set of findings is #raw(EVIDENCE).
+  ] else [
+    no file this run wrote holds the complete, unbounded set of findings.
+  ]
+
+  #v(2pt)
+  #abridgement_statement()
 
   // Spec 5.8: "if it binds, N is reduced uniformly across all types of the
   // same tier and the reduction is stated on the appendix opener." Without
@@ -806,6 +911,16 @@ enumeration is a sample.
     were requested, and the page budget for this appendix required a smaller
     sample. The reduction is uniform across every check of the same severity
     --- no single check was cut further than another to make room.
+    // The size of the cut, not only its shape. The caps say HOW the sample
+    // was cut; only this number says how much of it went, and a client
+    // cannot weigh an evidence sample they cannot size. Printed even when it
+    // is zero -- a reduction that cost no instance at all is a real state
+    // (every check had fewer instances than either bound), and it must not
+    // share a branch with "not stated".
+    That cut #num(int_of(CAPS_DROPPED))
+    #plural(int_of(CAPS_DROPPED), "finding", "findings") from this appendix:
+    #plural(int_of(CAPS_DROPPED), "it would", "they would") otherwise have
+    been listed above.
   ]
 
   // The reduction sentence alone leaves a reader to infer that the budget was
@@ -816,10 +931,23 @@ enumeration is a sample.
   // there is no reduction to hang it on.
   #if not BUDGET_MET [
     #v(2pt)
-    This appendix is still *longer than the page budget* it was given. Every
-    bound above is already at its floor of one instance per check, and the
-    only way to shorten it further would be to drop a finding *type* --- which
-    this appendix never does.
+    This appendix is still *longer than the page budget* it was given.
+    // Each clause is one of the two facts the loop MEASURED before it
+    // stopped: the smaller sample it compiled printed fewer findings, and it
+    // came out no shorter. The sentence used to close on "shrinking it
+    // further would have dropped findings without saving a page" -- a
+    // counterfactual about a rung nothing had compiled, on a client
+    // deliverable, and false on the runs where the rejected sample had
+    // dropped nothing at all. A page may state what was measured; it may not
+    // narrate what would have happened.
+    #if BUDGET_STOP == "no_progress" [
+      A smaller sample was compiled: it dropped findings and still came out no
+      shorter, so the larger sample --- the one above --- was kept.
+    ] else [
+      Every bound above is already at its floor of one instance per check, and
+      the only way to shorten it further would be to drop a finding *type* ---
+      which this appendix never does.
+    ]
   ]
 ]
 
@@ -827,6 +955,52 @@ enumeration is a sample.
   f.at("query", default: "") == b.at("query", default: "")
     and f.at("tier", default: "") == b.at("severity", default: "")
 ))
+
+// ---------------------------------------------------------------------------
+// One finding as a full-width labelled record (spec 5.8).
+//
+// Appendix A used to draw its instances in a five-column grid, and measured
+// end to end through the shipped pipeline a 43-character AD identifier needed
+// 83.47 mm in a column that gave 36.37 mm: it drew from x=104 pt to x=341 pt,
+// across two neighbouring OCCUPIED cells at the same y. No wrap, no
+// hyphenation, no clip, and no compile warning. 85.1% of real AD identifier
+// strings hold no space, so that was the majority case.
+//
+// One payload field is ONE rendered line here, never fused with another, and
+// there is NO break mechanism at all. That absence is the point: it makes
+// marker-splitting, chunker ordering and East-Asian-width hazards
+// INAPPLICABLE rather than solved, and a client who double-clicks a DN gets
+// the DN. What is left to guard is arithmetic -- the field cap has to be small
+// enough that the widest line it can mint still fits the value column -- and
+// ``tests/test_pdf_appendix_bound.py`` holds that inequality over constants
+// parsed out of this file.
+//
+// TAG_W and TAG_GAP are read by that test. Changing either without changing
+// ``payload._APPENDIX_CELL_CAP`` fails it by name.
+#let ID_FONT = "DejaVu Sans Mono"
+#let ID_SIZE = 7.5pt
+#let TAG_W = 18pt
+#let TAG_GAP = 4pt
+#let idtag(t) = text(size: 6.5pt, fill: luma(35%), smallcaps(t))
+#let idval(v) = text(font: ID_FONT, size: ID_SIZE, v)
+#let record(f) = {
+  let rs = ()
+  for (k, tag) in (("source", "src"), ("target", "dst"), ("domain", "dom"), ("detail", "det")) {
+    let v = str_of(k, f)
+    // An absent field prints NO line, rather than an empty one: a blank line
+    // under a tag says the field was collected and was empty, which is a
+    // different statement from "this finding has no target".
+    if v != "" { rs += (idtag(tag), idval(v)) }
+  }
+  if rs.len() == 0 { return [] }
+  grid(
+    columns: (TAG_W, 1fr),
+    column-gutter: TAG_GAP,
+    row-gutter: 1.5pt,
+    align: (right + top, left + top),
+    ..rs,
+  )
+}
 
 #let instance_table(index, b) = {
   let query = str_of("query", b)
@@ -849,35 +1023,41 @@ enumeration is a sample.
     ]
   ]
 
-  // (2) Margin column, beside the first row. Driven off the TABLE, never off
-  // ``rows``: a block whose cap is 0 prints no rows, and hanging the margin
-  // cell off row zero then silently drops the second of the three statements
-  // -- leaving a bare header over a terminal row. ``calc.max(1, ...)`` gives
-  // the table a first row whatever the sample size is, so the margin cell
-  // always exists and an empty table says so in the margin as well.
-  let cells = ()
-  for i in range(calc.max(1, rows.len())) {
-    let f = if i < rows.len() { rows.at(i) } else { (:) }
-    cells += (
-      if i == 0 {
-        text(size: 7pt)[
-          #num(printed) of #num(total) \
-          #smallcaps(if bounded { "Sample" } else { "Complete" })
-        ]
-      } else { [] },
-      [#str_of("source", f)],
-      [#str_of("target", f)],
-      [#str_of("domain", f)],
-      [#str_of("detail", f)],
-    )
-  }
+  // (2) The second of the three statements, in the HEADER line. It used to sit
+  // in a margin column beside the first row, which the record layout has no
+  // room for; the header is the one place in the table that exists whatever
+  // the sample size is, so a block whose cap is 0 still states its bound three
+  // times rather than showing a bare rule over a terminal row.
+  //
+  // ``repeat: false`` is load-bearing, not tidiness: a typst header repeats on
+  // every page its table covers, so one bounded block would state its sample
+  // once per page. Measured with it removed: the 408-finding archive printed
+  // 14 sample statements for 12 blocks, and a single 120-instance block
+  // printed 5. That is the three-times rule turned into a claim a reader has
+  // to reconcile -- on a photocopied page, a second sample statement with no
+  // table under it. The existing three-times tests do NOT see this (their
+  // tables are too short to break); ``test_a_table_that_spans_a_page_break_
+  // states_its_sample_once`` is the pin that does.
+  let cells = rows.map(f => table.cell(colspan: 2, record(f)))
 
   table(
-    columns: (auto, 1fr, 1fr, auto, 1.3fr),
-    align: (left + top, left + top, left + top, left + top, left + top),
-    inset: (x: 4pt, y: 3pt),
+    columns: (TAG_W, 1fr),
+    column-gutter: TAG_GAP,
+    // x: 0pt so the value column is exactly the width the bound computes
+    // (text block less TAG_W less TAG_GAP). The terminal row overrides it
+    // below.
+    inset: (x: 0pt, y: 2.5pt),
     stroke: (x, y) => if y == 0 { (bottom: 0.5pt + luma(20%)) } else { none },
-    table.header([], [*Source*], [*Target*], [*Domain*], [*Detail*]),
+    table.header(
+      repeat: false,
+      table.cell(
+        colspan: 2,
+        text(size: 7pt)[
+          #num(printed) of #num(total)
+          #smallcaps(if bounded { "Sample" } else { "Complete" })
+        ],
+      ),
+    ),
     ..cells,
     // (3) Terminal row: part of the table BODY, not a caption and not a
     // footnote, so a crop or a page break cannot separate it from the data.
@@ -885,12 +1065,24 @@ enumeration is a sample.
     // document uses, so a truncated table is identifiable from a bad
     // photocopy of one page.
     table.hline(stroke: (paint: luma(20%), thickness: 1pt, dash: "dashed")),
-    table.cell(colspan: 5, text(size: 8pt, if bounded [
+    // The one cell that keeps a horizontal inset, and it is TYPOGRAPHY, not a
+    // guard: it sets this sentence in from the records above it so a reader
+    // sees where the data stops. The design this came from justified it as an
+    // overflow fix; measured here, on the real 408-finding archive, the
+    // terminal row reaches xMax 528.97 at x: 0pt and 508.82 at x: 4pt, against
+    // a 532.9134 pt text block -- inside the block either way. Stated as what
+    // it is, so nobody defends it as a bound it is not.
+    table.cell(colspan: 2, inset: (x: 4pt), text(size: 8pt, if bounded [
       Showing #num(printed) of #num(total) #plural(total, "instance", "instances").
       The remaining #num(omitted) #plural(omitted, "is", "are") not listed in
-      this document. Complete set: #raw(EVIDENCE), rows filtered on query =
-      #raw(query) and severity = #raw(tier)
-      (#num(total) #plural(total, "row", "rows")).
+      this document.
+      #if EVIDENCE_NAMED [
+        Complete set: #raw(EVIDENCE), rows filtered on query =
+        #raw(query) and severity = #raw(tier)
+        (#num(total) #plural(total, "row", "rows")).
+      ] else [
+        Complete set: not written by this run.
+      ]
     ] else [
       All #num(total) #plural(total, "instance is", "instances are") listed.
     ])),
@@ -908,8 +1100,23 @@ enumeration is a sample.
 #if BLOCKS.len() == 0 [
   No check recorded a finding, so this appendix has no instance tables. That
   is a statement about the #num(coverage_count("attempted")) checks that ran,
-  not about the directory: #raw(CHECKS) lists every check that was attempted,
-  including every one that came back empty.
+  not about the directory:
+  #if CHECKS_NAMED [
+    #raw(CHECKS) lists every check that was attempted, including every one
+    that came back empty.
+  ] else [
+    Appendix B of this document lists every check that was attempted,
+    including every one that came back empty.
+  ]
+
+  // Here TOO, not only in ``bound_statement``. An empty appendix is the one
+  // place a reader has least to go on, and a disclosure that appears only
+  // where there is something to disclose cannot be told apart from one that
+  // was never written. The number is structurally 0 on this branch -- there
+  // are no finding values to cut -- and stating it is what makes that
+  // measured rather than assumed.
+  #v(2pt)
+  #abridgement_statement()
 ] else [
   #bound_statement()
 
@@ -991,8 +1198,13 @@ enumeration is a sample.
 This tool ships #num(coverage_count("registered")) checks. Every one of them
 is listed below with what this assessment did with it, whether it recorded
 anything or not: a list of only the checks that found something cannot answer
-"did you look at this?". #raw(CHECKS) carries the same list in machine-readable
-form.
+"did you look at this?".
+#if CHECKS_NAMED [
+  #raw(CHECKS) carries the same list in machine-readable form.
+] else [
+  This run wrote no machine-readable copy of that list, so this table is the
+  only place it exists.
+]
 
 // SHIPPED is not REGISTERED. ``--plugins`` loads out-of-tree checks into the
 // same registry, so counting them as shipped made this paragraph say "31

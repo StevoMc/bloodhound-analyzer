@@ -398,6 +398,12 @@ _BHQC_LOGGERS = (
     "queries.base",
     "queries.stats",
     "utils.neo4j",
+    # ``utils/reporters/pdf/__init__.py``'s ``_warn_unrecoverable``. The
+    # package's own name, not ``...pdf.__init__``: that is what
+    # ``logging.getLogger(__name__)`` resolves to inside a package's
+    # ``__init__``, and a filter on any other spelling sits on a logger that
+    # never emits.
+    "utils.reporters.pdf",
     "utils.row_processor",
     "utils.serve",
 )
