@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import dataclasses
+import json
 import re
 from pathlib import Path
 
@@ -26,7 +28,8 @@ import pytest
 
 import main
 import utils.reporters
-from utils.findings import ReportContext, ReportSummary
+from utils.findings import MAX_META_LOCALE, ReportContext, ReportSummary, RunMeta
+from utils.reporters import prose
 from utils.reporters.prose import (
     CANONICAL_LOCALE,
     Catalogue,
@@ -38,6 +41,7 @@ from utils.reporters.prose import (
 )
 from utils.reporters.writer import ReportWriter
 
+_ROOT = Path(__file__).resolve().parent.parent
 _PACKAGE = Path(utils.reporters.__file__).parent
 #: The one module the sweep does not sweep: it *is* the table. Its existence is
 #: asserted rather than assumed — a rename would leave a dead exclusion behind
@@ -404,7 +408,7 @@ def test_the_run_says_so_on_the_terminal_when_the_locale_could_not_be_honoured(
     """The report cannot say it: it is English either way and reads exactly
     like a successful translation. So the terminal says it, once, and the
     reporters below are handed the resolved locale rather than the request."""
-    assert main._announce_report_lang("de") == CANONICAL_LOCALE
+    assert main._announce_report_lang("de", quiet=False) == CANONICAL_LOCALE
     said = capsys.readouterr().out
     assert "--report-lang de is not available" in said
     assert CANONICAL_LOCALE in said
@@ -413,7 +417,7 @@ def test_the_run_says_so_on_the_terminal_when_the_locale_could_not_be_honoured(
 def test_the_run_says_nothing_when_the_locale_was_honoured(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert main._announce_report_lang(CANONICAL_LOCALE) == CANONICAL_LOCALE
+    assert main._announce_report_lang(CANONICAL_LOCALE, quiet=False) == CANONICAL_LOCALE
     assert capsys.readouterr().out == ""
 
 
@@ -427,8 +431,310 @@ def test_an_unhonoured_locale_still_writes_a_complete_english_report(tmp_path: P
         report_lang="de",
     )
     out_dir = main._resolve_report_dir(args)
-    main._write_reports(["html", "md"], ReportSummary.from_counts((), ()), None, out_dir, args)
+    main._write_reports(
+        ["html", "md"], ReportSummary.from_counts((), ()), None, out_dir, args, quiet=False
+    )
     html = (out_dir / "report.html").read_text(encoding="utf-8")
     md = (out_dir / "report.md").read_text(encoding="utf-8")
     assert canonical().text("html.summary.empty") in html
     assert canonical().text("report.status.complete", succeeded=0, attempted=0) in md
+
+
+# ---------------------------------------------------------------------------
+# The stdout contract: --quiet means --quiet
+# ---------------------------------------------------------------------------
+
+
+def _finalize_args(tmp_path: Path, **overrides: object) -> argparse.Namespace:
+    """The ``main._finalize_run`` argument surface, with nothing else set.
+
+    Built here rather than borrowed from ``tests/test_main.py`` so the two
+    suites cannot drift into each other: what this one needs is the stdout
+    contract, and every field below exists to get ``_finalize_run`` as far as
+    the report writer.
+    """
+    base: dict[str, object] = {
+        "bolt": "bolt://127.0.0.1:7687",
+        "password": None,
+        "domain": "",
+        "heavy": False,
+        "no_limit": False,
+        "limit": 100,
+        "only": None,
+        "skip": None,
+        "fail_on": "never",
+        "report": ["json"],
+        "output_dir": str(tmp_path / "out"),
+        "force": False,
+        "output_basename": None,
+        "report_lang": "de",
+    }
+    base.update(overrides)
+    return argparse.Namespace(**base)
+
+
+def _finalize(tmp_path: Path, *, quiet: bool, **overrides: object) -> Path:
+    """Run ``main._finalize_run`` over an empty report; answer the out dir."""
+
+    class _Analyzer:
+        def summary_data(self, *, meta: RunMeta) -> ReportSummary:
+            return dataclasses.replace(ReportSummary.from_counts((), ()), meta=meta)
+
+    args = _finalize_args(tmp_path, **overrides)
+    out_dir = main._resolve_report_dir(args)
+    main._finalize_run(
+        args,
+        _Analyzer(),  # type: ignore[arg-type]
+        main._RunConfig(quiet=quiet, legacy_json=False, want_reports=True, capture_for_txt=False),
+        out_dir,
+        None,
+        0.0,
+        main._GateInputs(),
+    )
+    return out_dir
+
+
+def test_a_quiet_run_writes_the_reports_and_says_nothing_at_all(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--quiet`` is documented as "Suppress stdout (reports still written)",
+    and the locale notice was the one line in ``_finalize_run`` that did not
+    keep that bargain: it is printed from ``_write_reports``, which runs AFTER
+    ``_make_stdout_redirect``'s context has closed, so no redirect upstream was
+    left to swallow it.
+
+    Asserted on the WHOLE of stdout rather than on the absence of the notice's
+    wording: under ``--format json`` — which implies quiet — stdout *is* the
+    report, and "no line that looks like this one" would pass for the next
+    ungated ``print`` somebody adds here.
+    """
+    out_dir = _finalize(tmp_path, quiet=True)
+    assert capsys.readouterr().out == ""
+    assert (out_dir / "report.json").is_file()
+
+
+def test_a_loud_run_still_says_the_locale_could_not_be_honoured(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The other half, and the reason the pin above cannot be satisfied by
+    deleting the notice: without ``--quiet`` the refusal is still spoken."""
+    _finalize(tmp_path, quiet=False)
+    assert "--report-lang de is not available" in capsys.readouterr().out
+
+
+def test_a_quiet_run_that_honoured_the_locale_is_silent_too(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The control: silence under ``--quiet`` must not depend on the fallback
+    being the thing that was suppressed."""
+    _finalize(tmp_path, quiet=True, report_lang=CANONICAL_LOCALE)
+    assert capsys.readouterr().out == ""
+
+
+def test_the_announcement_is_silenced_at_its_own_seam(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """And it still resolves: ``--quiet`` costs the operator the line, never the
+    locale the reporters are handed."""
+    assert main._announce_report_lang("de", quiet=True) == CANONICAL_LOCALE
+    assert capsys.readouterr().out == ""
+
+
+# ---------------------------------------------------------------------------
+# The artefact record: which locale produced this file, and was it the one asked for
+# ---------------------------------------------------------------------------
+
+
+def test_the_run_meta_records_the_request_the_resolution_and_the_state() -> None:
+    """``report_lang`` reached ``ReportContext``, was consumed by the reporters
+    and discarded, so no artefact could say which locale produced it — and a
+    ``--quiet`` run now has no terminal line either. All three travel.
+
+    ``state`` is asserted by NAME, not inferred from ``requested != locale``:
+    ``--report-lang EN`` resolves exactly while the two spellings differ, which
+    is the branch-sharing this module exists to refuse.
+    """
+    fell = main._build_run_meta(_finalize_args(Path("/nonexistent")), 0.0)
+    assert fell.report_lang_requested == "de"
+    assert fell.report_lang == CANONICAL_LOCALE
+    assert fell.report_lang_state == LocaleState.FALLBACK.value
+
+    honoured = main._build_run_meta(_finalize_args(Path("/nonexistent"), report_lang="  EN  "), 0.0)
+    assert honoured.report_lang_requested == "  EN  "
+    assert honoured.report_lang == CANONICAL_LOCALE
+    assert honoured.report_lang_state == LocaleState.EXACT.value
+
+
+def test_the_report_json_carries_the_locale_and_the_resolution_state(tmp_path: Path) -> None:
+    """The pin on the artefact, not on the dataclass: a field that never reaches
+    ``as_dict`` is exactly the defect this fixes, one layer down."""
+    out_dir = _finalize(tmp_path, quiet=True)
+    meta = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))["meta"]
+    assert meta["report_lang_requested"] == "de"
+    assert meta["report_lang"] == CANONICAL_LOCALE
+    assert meta["report_lang_state"] == LocaleState.FALLBACK.value
+
+
+def test_the_recorded_locale_token_is_bounded(tmp_path: Path) -> None:
+    """``--report-lang`` has no ``choices=`` on purpose, so the token is
+    arbitrary operator input and every report file would otherwise carry it
+    whole."""
+    args = _finalize_args(tmp_path, report_lang="x" * 5000)
+    meta = main._build_run_meta(args, 0.0)
+    assert len(meta.report_lang_requested) == MAX_META_LOCALE
+    assert meta.report_lang_state == LocaleState.FALLBACK.value
+
+
+def test_a_shipped_second_locale_is_recorded_as_the_one_that_produced_the_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``report_lang`` is the one of the three whose value stops being ``"en"``
+    the day a second catalogue lands, and with only ``en`` in the tree it is
+    otherwise indistinguishable from its own default — a field pinned by shape
+    and not by property. One is registered here so it has something to record,
+    and so that dropping the field from ``_build_run_meta`` fails rather than
+    passing on the default.
+    """
+    monkeypatch.setitem(prose._CATALOGUES, "de", canonical().catalogue)
+    meta = main._build_run_meta(_finalize_args(tmp_path, report_lang="  DE  "), 0.0)
+    assert meta.report_lang == "de"
+    assert meta.report_lang_requested == "  DE  "
+    assert meta.report_lang_state == LocaleState.EXACT.value
+
+
+def test_the_run_meta_locale_defaults_are_the_canonical_ones() -> None:
+    """``RunMeta`` spells ``"en"`` and ``"exact"`` out for the same reason
+    ``ReportContext`` does — importing them would close an import cycle — so the
+    two are pinned equal here."""
+    bare = RunMeta()
+    assert bare.report_lang == CANONICAL_LOCALE
+    assert bare.report_lang_requested == CANONICAL_LOCALE
+    assert bare.report_lang_state == LocaleState.EXACT.value
+
+
+# ---------------------------------------------------------------------------
+# The boundary: everything the sweep does NOT cover, named and recomputed
+# ---------------------------------------------------------------------------
+
+#: The module docstring's boundary is only worth what these two extractors are.
+#: Both are deliberately suffix-driven rather than name-driven: an asset with a
+#: suffix neither of them knows lands in the measured set, matches nothing in
+#: the docstring, and fails — which is the fail-closed direction.
+_NAMED_PY = re.compile(r"[\w./-]+\.py")
+_NAMED_ASSET = re.compile(r"[\w./-]+\.(?:js|css|typ)")
+
+
+def _source_files(root: Path) -> tuple[Path, ...]:
+    """Every shipped module the sweep does not already cover.
+
+    The three trees this project actually ships — top-level modules, ``utils/``
+    and ``queries/`` — rather than a bare ``rglob`` from the root, which would
+    walk ``.venv`` and the test suite. ``conftest.py`` is test scaffolding and
+    is excluded for the same reason ``tests/`` is.
+    """
+    package = root / "utils" / "reporters"
+    return tuple(
+        sorted(
+            p
+            for p in (
+                *root.glob("*.py"),
+                *(root / "utils").rglob("*.py"),
+                *(root / "queries").rglob("*.py"),
+            )
+            if p.name != "conftest.py" and package not in p.parents
+        )
+    )
+
+
+def _prose_sinks_outside_the_sweep(root: Path) -> tuple[str, ...]:
+    """Every shipped module outside the swept package that holds a sentence."""
+    return tuple(
+        p.relative_to(root).as_posix() for p in _source_files(root) if _literal_sentences(p)
+    )
+
+
+def test_the_boundary_inventory_actually_finds_a_new_prose_module(tmp_path: Path) -> None:
+    """The gate below is worth exactly what this test proves.
+
+    Same shape as ``test_the_bare_sentence_detector_actually_detects``: an
+    inventory that can only ever return today's list would pass forever. So a
+    module that speaks is planted in a tree that has none, and has to appear.
+    The negative half is planted first — a label is not a sentence, and an
+    inventory that cannot tell them apart would name every module in the tree
+    and force a docstring entry for each.
+    """
+    (tmp_path / "utils").mkdir()
+    (tmp_path / "queries").mkdir()
+    (tmp_path / "utils" / "labels.py").write_text("X = 'Severity'\n", encoding="utf-8")
+    (tmp_path / "conftest.py").write_text('X = "Fixtures live here, always."\n', encoding="utf-8")
+    assert _prose_sinks_outside_the_sweep(tmp_path) == ()
+
+    (tmp_path / "queries" / "loud.py").write_text(
+        'X = "This one renders a whole sentence."\n', encoding="utf-8"
+    )
+    assert _prose_sinks_outside_the_sweep(tmp_path) == ("queries/loud.py",)
+
+
+def test_the_boundary_names_every_prose_surface_outside_the_sweep() -> None:
+    """The pin this finding is about, one level up from the sweep itself.
+
+    The sweep proves no sentence hides inside ``utils/reporters/``; nothing
+    proved anything about the sentences that reach a rendered report from
+    outside it, and the docstring named three files in a way that read as
+    exhaustive. It is exhaustive now because it is recomputed here rather than
+    trusted: a new prose-emitting module is not in the docstring, so it fails,
+    and a module that stops emitting leaves a dead name behind, which fails too.
+    """
+    doc = utils.reporters.prose.__doc__
+    assert doc is not None
+
+    named = {
+        m
+        for m in _NAMED_PY.findall(doc)
+        # The gate may name itself and its own package; those are the swept
+        # side of the boundary, not the outside of it.
+        if not m.startswith(("tests/", "utils/reporters/"))
+    }
+    measured = set(_prose_sinks_outside_the_sweep(_ROOT))
+    assert named == measured, {"unnamed": measured - named, "stale": named - measured}
+
+    assets = {
+        p.relative_to(_PACKAGE).as_posix()
+        for p in _PACKAGE.rglob("*")
+        if p.is_file() and p.suffix != ".py"
+    }
+    assert set(_NAMED_ASSET.findall(doc)) == assets
+
+
+def test_the_gap_this_boundary_names_is_still_exactly_the_gap(tmp_path: Path) -> None:
+    """The docstring's central claim, rendered rather than asserted in prose.
+
+    ``risk_prose`` lives in ``utils/risk.py``, outside the sweep, and its
+    sentence reaches every text format — so a report asked for in ``de`` is not
+    merely English, it is English the table has no key for. Pinned on the
+    rendered files, and on all three of them, because "the table does not own
+    this sentence" is the fact the boundary paragraph exists to admit. Route
+    ``risk_prose`` through the table and this fails, which is the point: the
+    boundary is then wrong and has to be rewritten.
+    """
+    from utils.risk import risk_prose
+
+    args = argparse.Namespace(
+        output_dir=str(tmp_path / "out"), force=False, output_basename=None, report_lang="de"
+    )
+    out_dir = main._resolve_report_dir(args)
+    report = main._apply_analysis_blocks(ReportSummary.from_counts((), ()))
+    assert report.risk is not None
+    # The tail of ``risk_prose``'s detail, read off the function rather than
+    # transcribed: it is the one clause of it that carries no parenthesis, so
+    # the md reporter's escaping leaves it byte-identical in all three formats.
+    leaked = risk_prose(report.risk)[1].rsplit(". ", 1)[-1]
+    assert leaked == "It moves no exit code."
+    main._write_reports(["html", "md", "txt"], report, None, out_dir, args, quiet=True)
+
+    for name in ("report.html", "report.md", "report.txt"):
+        rendered = (out_dir / name).read_text(encoding="utf-8")
+        assert leaked in rendered, name
+    # ...and it is a sentence this table could not have supplied.
+    table = canonical().catalogue
+    assert not any(leaked in sentence for sentence in table.text.values())
