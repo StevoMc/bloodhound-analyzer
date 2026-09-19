@@ -8,8 +8,8 @@ output*, but **how much work can a hostile value make this tool (or its server)
 do**.
 
 Every surface that walks attacker-controlled data **as of 2026-09-04** is
-enumerated below; the PDF/Typst path added after that date is not yet
-analysed here.
+enumerated in §§1–4; the PDF/Typst path was added after that date and is
+analysed in [§6](#6-the-pdftypst-path-measured-2026-09-19).
 
 | Surface | Sites | Verdict |
 | --- | --- | --- |
@@ -17,6 +17,11 @@ analysed here.
 | Variable-length walks | 10 bounded, 16 unbounded (MemberOf-only) | **graph-bounded**, contract-pinned |
 | O(rows) accumulation | 11 sites | 6 **tool-bounded**, 5 **graph-bounded** |
 | Client-side regexes over the same data | 10 | 10 **tool-bounded** (linear); one was unbounded and is **fixed in this round** |
+| PDF: the `sys_inputs` channel (§6) | 1 | **tool-bounded** — the template is a 57,938-byte constant, hash-pinned at `engine.TEMPLATE_SHA256`; hostile data is a data argument, never interpolated |
+| PDF: the Unicode scrubber `render_safe` (§6) | 1 | **graph-bounded**, linear — 86.6% of the code space is denied and the widest respelling is 10 chars |
+| PDF: `_cap_field` (§6) | 11 call sites | **graph-bounded** in peak memory, linear at a measured **67.6 bytes per input character**; output is tool-bounded at ≤322 chars |
+| PDF: the appendix shrink loop (§6) | 1 | **tool-bounded** — 5 `typst` compiles per document, whatever the graph holds |
+| PDF: `typst` compilation itself (§6) | 1 | **not settled** — see §6.5 |
 
 Two labels are used throughout:
 
@@ -37,6 +42,11 @@ Measured on 2026-09-04, `master` + `wave-f-tool`, Python 3.12.11 and OpenJDK
 25.0.4 (`java.util.regex` is the engine Cypher's `=~` compiles to). **No live
 database was available**; every claim that needs one is called out in
 [§5](#5-what-this-analysis-could-not-settle-offline).
+
+§§1–5 are that measurement and are not restated. **§6 is a second, later
+measurement and says so rather than joining the first**: 2026-09-19,
+`fix/residuals-2026-09-19`, Python 3.12, the `typst` binding this project
+pins. No live database was available for it either.
 
 ---
 
@@ -387,3 +397,93 @@ No Neo4j was available to this round. These need the live gate:
 
 Items 1, 2 and 5 are one measurement: `MATCH (n) RETURN max(size(n.objectid)),
 max(size(n.name)), max(size(n.description))`.
+
+---
+
+## 6. The PDF/Typst path (measured 2026-09-19)
+
+The header of this document has said since 2026-09-04 that this path was not
+analysed. It is analysed here. The four surfaces below are every place the
+PDF reporter walks attacker-controlled data, and the fifth is what this
+analysis could not settle, kept separate from the four it could — because
+"could not check" and "checked and found nothing" are different states and
+must never share a branch.
+
+Measured on `fix/residuals-2026-09-19`, 2026-09-19, Python 3.12, the pinned
+`typst` binding. `tracemalloc` peak, `time.perf_counter`, three input sizes
+per alphabet so a slope can be read rather than a point.
+
+### 6.1 The `sys_inputs` channel — **tool-bounded**
+
+`utils/reporters/pdf/engine.py` compiles a template that is a **constant**:
+`utils/reporters/assets/report.typ`, 57,938 bytes, whose SHA-256 is pinned at
+`engine.TEMPLATE_SHA256`. Hostile data reaches the compiler as
+`sys_inputs={"payload": payload}` — a data argument the template reads with
+`json.decode`, never text spliced into `.typ` source. The distinction is the
+whole bound: Typst is an *evaluator*, so a `#read()` interpolated into source
+executes, while the same bytes arriving as a `sys_inputs` value are inert.
+The cost of this channel is therefore the cost of the payload's own bytes and
+nothing the payload can say changes what is compiled.
+
+### 6.2 The Unicode scrubber `render_safe` — **graph-bounded, linear**
+
+`_DENIED_CATEGORIES` covers **965,098 code points, 86.6% of the code space**
+(swept, not estimated), and the widest respelling is **10 characters**
+(`<U+100000>`). So the scrubber's output is at most 10x its input and the
+expansion factor is a constant, not a function of the input. No backtracking
+is involved — it is a per-code-point category lookup — so the work is linear
+in the value's length with a bounded constant.
+
+### 6.3 `_cap_field` — **graph-bounded in peak memory; the alphabet is the axis**
+
+The output is tool-bounded: **≤322 characters** at every input size and in
+every alphabet measured. The *peak memory while producing it* is not, and it
+is here that measuring one input would have given the wrong number.
+
+| alphabet | peak bytes per input character |
+| --- | --- |
+| ASCII letter, kept as-is | 1.01 |
+| CJK U+57DF, kept | 3.00 |
+| astral U+1F600, kept | 5.00 |
+| DEL U+007F, deleted by `strip_ansi` | 8.45 |
+| TAB U+0009, survives to `render_safe` | 66.45 |
+| RLO U+202E / unassigned U+0378 / private-use U+E000, respelled | **67.45** |
+
+Measured at N = 10,000 / 100,000 / 1,000,000 characters; the per-character
+figure is stable across all three, so the cost is **linear**, and the worst
+alphabet costs **67x the best**. An ASCII-only probe reports ~1 byte per
+character and an earlier note quoted ~45; the measured worst case is 67.6,
+which is why this row is swept over alphabets rather than sampled on one
+input. In wall-clock terms 1,000,000 respelled code points cost ~2.0 s and
+~66 MB of peak allocation.
+
+The peak does **not** accumulate across the 11 call sites: every one of them
+returns a string of ≤322 characters, so the transient is released before the
+next field is built and the document's peak is the worst *single* field, not
+their sum.
+
+What bounds the input is the graph. A hostile `description` of length L costs
+~67·L bytes of transient allocation at the moment it is capped, and `bhqc`
+sets no ceiling of its own on a Neo4j string property — the same open question
+§5 item 2 raises for the server-side regexes, and the same measurement answers
+both.
+
+### 6.4 The appendix shrink loop — **tool-bounded**
+
+`_fit_appendix_budget` halves the per-severity caps until the appendix fits
+its page budget. The ladder from `DEFAULT_CAPS` reaches its fixpoint in
+**3 rungs**, so a document costs at most **5 `typst` compiles** — one initial,
+three trials, one over-budget rebuild — whatever the graph holds. The bound is
+`O(log2(max cap))` and is pinned by `tests/test_pdf_shrink_loop.py`
+(`captured["calls"] == 5`). The loop cannot be driven deeper by hostile data:
+the rungs come from the caps, not from the findings.
+
+### 6.5 What §6 could not settle
+
+1. **`typst`'s own compilation cost as a function of payload size.** Every
+   figure above is Python-side. The compiler is a pinned Rust binding and its
+   layout cost on a pathological payload — 400 findings each carrying a
+   322-character field of respelled code points — was not measured.
+2. **Whether any ceiling exists on a Neo4j string property.** §6.3's bound is
+   per input character; the maximum L is a property of the BHCE ingest
+   pipeline, exactly as in §5 item 2, and the same one-line `MATCH` answers it.
