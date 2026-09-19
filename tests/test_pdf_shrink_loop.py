@@ -222,8 +222,14 @@ def test_a_halving_that_drops_nothing_may_not_end_the_loop(
     and its justification ("every finding it drops buys nothing") is empty
     there, because it dropped nothing. The default ladder makes that the
     modal first step, not an edge case: ``10:10:5:3:3 -> 5:5:2:1:1`` cannot
-    remove an instance from any block holding 5 or fewer, so the page count
-    is necessarily identical and the loop gives up on its first, free rung.
+    remove an instance from any block holding 5 or fewer, so nothing is
+    dropped and the loop gives up on its first, free rung. What does NOT
+    follow -- and what the docstring of ``_fit_appendix_budget`` used to
+    claim -- is that the page count is then necessarily identical: every
+    trial rung carries the reduction paragraph the full rendering does not,
+    so a free rung renders the same sample no shorter and sometimes LONGER
+    (measured 2026-09-19: 40 free rungs, 36 equal, 4 strictly longer).
+    The 9 == 9 below is this fixture's own measurement, not that inference.
 
     40 blocks of 4 instances against an 8-page budget. The anchors are
     measured here rather than asserted of the loop, so this test states the
