@@ -13,7 +13,14 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from utils.findings import Finding, ReportContext, ReportSummary, type_id_of
+from utils.findings import (
+    JSON_SCALAR_TYPES,
+    JSON_WALKED_TYPES,
+    Finding,
+    ReportContext,
+    ReportSummary,
+    type_id_of,
+)
 
 # Filenames are derived from query names. Restrict to a conservative
 # whitelist to defeat any path-traversal attempt that could arrive via
@@ -110,8 +117,35 @@ def flatten_line_breaks(text: str) -> str:
     return text.translate(_LINE_BREAK_MAP)
 
 
-# json.dumps can encode these directly as object keys; anything else raises.
-_JSON_KEY_TYPES = (str, int, float, bool, type(None))
+#: What a cell says when NOTHING can render a value. A constant and not
+#: ``type(value).__name__``: a metaclass ``__name__`` is plugin code too and
+#: raises just as readily, which is the whole failure this helper exists to end.
+UNRENDERABLE = "<unrenderable>"
+
+
+def render_text(value: Any) -> str:
+    """Render ``value`` as text without ever raising.
+
+    ``str`` is plugin code and so is ``repr``. ``json.dumps(default=str)`` made
+    the FIRST of those part of every json-backed reporter's failure surface: a
+    ``__str__`` that raised took the whole run out of
+    ``utils/reporters/json_reporter.py`` — after txt, csv and md had already
+    flushed — and the raised message, credential and all, reached the operator's
+    terminal in a traceback. The four reporters that already degraded fell back
+    to ``str(extra)``, which is ``dict.__repr__``, so a value whose ``__repr__``
+    raises too killed them in the fallback itself: measured on 7762467 and on
+    ea44cf2 alike, txt, csv, md, json AND html all died and the traceback
+    carried the secret in both trees.
+
+    So the degradation lives here, at the one place every format's rendering
+    passes through, rather than in each reporter's own ``except``.
+    """
+    for render in (str, repr):
+        try:
+            return render(value)
+        except Exception:
+            continue
+    return UNRENDERABLE
 
 
 def json_safe(value: Any) -> Any:
@@ -128,7 +162,7 @@ def json_safe(value: Any) -> Any:
 def _json_safe(value: Any, path: set[int]) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
-    if not isinstance(value, (Mapping, list, tuple)):
+    if not isinstance(value, JSON_WALKED_TYPES):
         return value
     # Container cycles would recurse forever; json.dumps guards the same way.
     marker = id(value)
@@ -139,7 +173,13 @@ def _json_safe(value: Any, path: set[int]) -> Any:
         if isinstance(value, Mapping):
             out: dict[Any, Any] = {}
             for k, v in value.items():
-                key = k if isinstance(k, _JSON_KEY_TYPES) else str(k)
+                # ``JSON_SCALAR_TYPES`` is what json.dumps encodes as a key
+                # on its own; it is shared with ``findings._mask_deep`` so
+                # the mask cannot fall behind what this hands to ``str()``.
+                # ``render_text`` and not ``str``: a KEY is plugin code exactly
+                # as a value is, and a raising ``__str__`` on one escaped this
+                # function entirely rather than degrading one cell.
+                key = k if isinstance(k, JSON_SCALAR_TYPES) else render_text(k)
                 if key in out:
                     # str()-ing a non-str key can collide with a key already
                     # present; dropping the entry is silent evidence loss, so

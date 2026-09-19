@@ -11,12 +11,14 @@ import ast
 import dataclasses
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
 import yaml
@@ -28,7 +30,9 @@ _ROOT = Path(__file__).resolve().parent.parent
 
 # The floor pyproject.toml enforces today. A workstream may raise it, never lower
 # it — asserted here so the gate cannot be relaxed by editing the config alone.
-_RATCHET_FLOOR = 97
+# Raised 97 -> 99.5 on 2026-09-19; the arithmetic behind the value is in the
+# comment beside `fail_under` itself, where someone changing it will read it.
+_RATCHET_FLOOR = 99.5
 
 # Same ratchet, for lint. Dropping a family makes ``ruff check .`` pass with
 # fewer rules and nothing else fails, so the select list needs its own pin.
@@ -911,16 +915,213 @@ def test_the_entrypoint_is_the_cli_itself():
     assert 'ENTRYPOINT ["bhqc"]' in _dockerfile()
 
 
-def test_the_build_context_excludes_credentials_and_collection_output():
-    """A ``.env`` or a BloodHound zip in the build context ends up in an image
-    layer, and a layer survives every later ``rm``."""
-    ignored = {
+def _dockerignore_patterns() -> list[str]:
+    """The ``.dockerignore`` lines Docker actually compiles, comments dropped."""
+    return [
         line.strip()
         for line in (_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.startswith("#")
-    }
-    for pattern in (".env", "*.zip", ".git/", ".venv/", "tests/"):
-        assert pattern in ignored, f".dockerignore does not exclude {pattern}"
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def _pattern_regex(pattern: str) -> re.Pattern[str]:
+    """One ``.dockerignore`` pattern as the regex ``moby/patternmatcher`` builds.
+
+    The three facts that matter and that a glob library gets wrong: ``*`` and
+    ``?`` do NOT cross ``/``, ``**`` does and may match zero segments, and the
+    pattern is matched against the WHOLE relative path rather than a basename.
+    """
+    out = ["^"]
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                i += 2
+                if i < n and pattern[i] == "/":
+                    i += 1
+                    out.append("(.*/)?")
+                else:
+                    out.append(".*")
+            else:
+                i += 1
+                out.append("[^/]*")
+        elif ch == "?":
+            i += 1
+            out.append("[^/]")
+        elif ch == "[":
+            close = pattern.find("]", i + 2)
+            if close == -1:
+                out.append(re.escape(ch))
+                i += 1
+            else:
+                body = pattern[i + 1 : close]
+                out.append("[" + ("^" + body[1:] if body.startswith("!") else body) + "]")
+                i = close + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _dockerignore_excludes(rel_path: str, patterns: Sequence[str]) -> bool:
+    """Whether Docker keeps ``rel_path`` out of the build context.
+
+    ``MatchesOrParentMatches``: a pattern that matches any ANCESTOR of a path
+    excludes the path too, which is how a directory pattern works at all — and
+    the last pattern to match wins, so a ``!`` line can put a path back.
+    """
+    parts = rel_path.split("/")
+    candidates = ["/".join(parts[: k + 1]) for k in range(len(parts))]
+    excluded = False
+    for pattern in patterns:
+        negated = pattern.startswith("!")
+        raw = posixpath.normpath(pattern[1:] if negated else pattern)
+        if any(_pattern_regex(raw).fullmatch(candidate) for candidate in candidates):
+            excluded = not negated
+    return excluded
+
+
+#: Verdicts of the REAL matcher, captured from docker 28.5.2 on 2026-09-19 with
+#: a ``FROM scratch`` / ``COPY . /ctx`` context exported through
+#: ``--output type=local``. ``(patterns, path, docker excluded it)``. Every row
+#: was observed, none was reasoned about: this table is the only thing standing
+#: between :func:`_dockerignore_excludes` and a model that is confidently wrong
+#: in the direction that passes, and the gate below is worthless without it.
+_MEASURED_DOCKER_VERDICTS: Final = (
+    # `*` does not cross `/`, so a bare directory pattern is TOP-LEVEL ONLY.
+    # This pair is the defect itself: the tree carried 98 files / 1,672,222 B
+    # of bytecode into the context and into two image layers because of it.
+    ((("__pycache__/", "*.py[cod]"), "top.pyc"), True),
+    ((("__pycache__/", "*.py[cod]"), "__pycache__/t.txt"), True),
+    ((("__pycache__/", "*.py[cod]"), "a/mid.pyc"), False),
+    ((("__pycache__/", "*.py[cod]"), "a/b/deep.pyc"), False),
+    ((("__pycache__/", "*.py[cod]"), "a/__pycache__/m.txt"), False),
+    ((("__pycache__/", "*.py[cod]"), "a/b/__pycache__/d.txt"), False),
+    # `**/` fixes exactly that, at every depth.
+    ((("**/__pycache__/", "**/*.py[cod]"), "a/b/deep.pyc"), True),
+    ((("**/__pycache__/", "**/*.py[cod]"), "a/b/__pycache__/d.txt"), True),
+    ((("**/__pycache__/", "**/*.py[cod]"), "a/keep.py"), False),
+    # A trailing `/` is not what makes a directory pattern sweep its contents:
+    # an ancestor match does, with or without one.
+    ((("dir.d",), "dir.d/f.txt"), True),
+    (((".vscode/",), ".vscode/s.json"), True),
+    (((".vscode/",), "a/.vscode/s.json"), False),
+    ((("**/.vscode",), "a/.vscode/s.json"), True),
+    # A plain `*.ext` is top-level only too — the security half of the same bug.
+    ((("*.log",), "a/b/c.log"), False),
+    ((("**/*.log",), "a/b/c.log"), True),
+    # Last match wins, and a `!` line restores a path its ANCESTOR excluded.
+    ((("a/*", "!a/keep.py"), "a/keep.py"), False),
+    ((("a/*", "!a/keep.py"), "a/b/keep.py"), True),
+)
+
+
+def test_the_dockerignore_matcher_model_reproduces_dockers_own():
+    """The gate below models Docker's matcher, and a model can be wrong in the
+    direction that PASSES — so the model is measured before it is trusted.
+
+    Every row of :data:`_MEASURED_DOCKER_VERDICTS` is an observation of docker
+    28.5.2 (2026-09-19), not a reading of its documentation. A model built on
+    ``fnmatch`` or ``pathlib.match`` gets the first six rows wrong in exactly
+    the direction that makes ``test_nothing_git_ignores_can_enter_the_docker_build_context``
+    green on a tree shipping 1.6 MB of bytecode: it matches ``*.py[cod]``
+    against the BASENAME, so it reports the nested ``.pyc`` files as already
+    excluded and finds nothing to complain about.
+    """
+    wrong = [
+        (patterns, path, expected)
+        for (patterns, path), expected in _MEASURED_DOCKER_VERDICTS
+        if _dockerignore_excludes(path, patterns) is not expected
+    ]
+    assert wrong == [], (
+        "the model disagrees with what docker 28.5.2 was measured doing; every "
+        f"row below is (patterns, path, what docker did): {wrong}"
+    )
+
+
+def test_nothing_git_ignores_can_enter_the_docker_build_context():
+    """The context is bounded by the TRACKED tree, derived rather than listed.
+
+    The pin this replaces asserted that five fixed strings appeared in
+    ``.dockerignore``. All five did, and two of them — ``__pycache__/`` and
+    ``*.py[cod]`` — excluded nothing below the top level, so the gate was green
+    while 98 files / 1,672,222 B of bytecode (49.5% of a 182-file, 3,377,656 B
+    context, measured with docker 28.5.2 on 2026-09-19) rode in, two image
+    layers deep through ``COPY queries ./queries`` and ``COPY utils ./utils``.
+    After the fix: 84 files / 1,705,434 B, and every one of them tracked.
+
+    Bounding the worst case and not enumerating shapes, because the axis that
+    defeated the old gate was DEPTH and no list of names covers it. "Every file
+    the context admits is a file ``git`` tracks" is a ceiling that holds for
+    junk nobody has invented yet: a ``.venv``, a cache, an editor directory, a
+    collection zip and a ``.env`` are all untracked whatever they are called
+    and wherever in the tree they appear.
+    """
+    patterns = _dockerignore_patterns()
+    tracked = set(
+        subprocess.run(
+            ["git", "ls-files"],
+            cwd=_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+    )
+    assert tracked, "git listed no files, so this gate would pass vacuously"
+
+    on_disk = [
+        path.relative_to(_ROOT).as_posix()
+        for path in _ROOT.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    ]
+    admitted = [rel for rel in on_disk if not _dockerignore_excludes(rel, patterns)]
+    assert admitted, "the model excluded the whole tree, so this gate is vacuous"
+
+    offenders = sorted(rel for rel in admitted if rel not in tracked)
+    assert offenders == [], (
+        f"{len(offenders)} untracked file(s) enter the docker build context, "
+        f"and COPY queries/ + COPY utils/ put anything under those two into an "
+        f"image layer: {offenders[:20]}"
+    )
+
+
+def test_the_docker_context_bound_holds_for_files_that_are_not_there_yet():
+    """The same ceiling asked about paths nobody has created, at three depths.
+
+    The gate above can only see what is on disk today, and "checked and empty"
+    is not "cannot happen" — the tree had no nested ``.env`` when this was
+    written, so the tracked-file bound passed while ``.env`` still excluded a
+    top-level one ONLY. Measured with docker 28.5.2 on 2026-09-19 against the
+    ``.dockerignore`` of that moment: ``sub/.env``, ``sub/prod.env``,
+    ``sub/x.zip`` and ``sub/bh-report-x/r.json`` all entered the context.
+
+    Depth is the axis, so it is depth that is swept — and the directories are
+    the two the Dockerfile actually ``COPY``s, where "in the context" becomes
+    "in a layer that survives every later rm".
+    """
+    patterns = _dockerignore_patterns()
+    hostile = (
+        ".env",
+        "prod.env",
+        "collection.zip",
+        "corp_users.json",
+        "run.log",
+        "cache.pyc",
+        "__pycache__/m.cpython-312.pyc",
+        "bh-report-2026/findings.json",
+    )
+    admitted = sorted(
+        f"{prefix}{name}"
+        for prefix in ("", "queries/", "utils/", "utils/reporters/pdf/")
+        for name in hostile
+        if not _dockerignore_excludes(f"{prefix}{name}", patterns)
+    )
+    assert admitted == [], (
+        "these credential/collection/bytecode paths would enter the build "
+        f"context if they existed: {admitted}"
+    )
 
 
 def test_the_schema_version_comment_states_the_rule_the_code_follows(tmp_path):
