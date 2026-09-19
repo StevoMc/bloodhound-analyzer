@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 # Runtime import, not TYPE_CHECKING: ``QueryError.__post_init__`` calls it.
 # No cycle — ``utils.redaction`` imports the standard library only.
@@ -68,6 +68,74 @@ UNATTRIBUTED_DOMAIN = "(unattributed)"
 FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
 
 
+#: Which :class:`Finding` fields :meth:`Finding.__post_init__` masks. Every
+#: graph-derived one: measured with eight distinct secrets, one per field,
+#: ``detail``, ``source``, ``target``, ``domain``, ``flags`` and ``extra`` (keys
+#: as well as values) each reached six report files in cleartext, so masking
+#: only ``detail`` and ``extra`` left 23 occurrences behind on a seven-format
+#: sweep. ``query``, ``severity`` and ``title`` are spared and are code
+#: constants at every in-tree call site — ``query`` for the same reason
+#: :meth:`QueryError.__post_init__` spares it, that reporters join the
+#: per-query table on it.
+_MASKED_FINDING_FIELDS = ("source", "target", "domain", "flags", "detail", "extra")
+
+#: How deep :func:`_mask_deep` walks before it withholds. ``extra`` is
+#: ``Mapping[str, object]`` filled by in-tree queries AND by out-of-tree
+#: plugins, so its depth is not ours to trust. Past this the value is replaced
+#: rather than returned unmasked: withholding a nesting level nothing in tree
+#: produces is the safe direction for a credential, and it also keeps the walk
+#: below Python's recursion limit — a 2000-deep ``extra`` raises
+#: ``RecursionError`` out of the reporters on HEAD, and an unbounded mask here
+#: would move that crash into ``BaseQuery.record``.
+_MAX_EXTRA_DEPTH = 64
+_TOO_DEEP = "<too deep>"
+
+
+def _mask_deep(value: object, path: set[int], depth: int) -> object:
+    """Return ``value`` with every ``str`` inside it redacted.
+
+    Deliberately shaped like :func:`utils.reporters.base._json_safe` rather
+    than invented a second time: same ``id()`` path set (a self-referential
+    ``extra`` is survivable input — HEAD writes all ten report files on one —
+    and a naive walk turns that into a ``RecursionError``), same
+    ``"<circular>"`` marker, and the same key-collision disambiguation, which
+    masking makes newly reachable because two distinct keys can redact to one
+    string and the later one would otherwise silently overwrite the earlier.
+
+    ``isinstance(x, str)`` and never ``str(x)``: ``Finding`` is a published API
+    type, so a library caller can pass ``detail=None``, and coercing would
+    render the literal ``"None"`` where the reporters render ``""``. Everything
+    that is not a string or a container is returned untouched, which is also
+    what keeps ``int``/``bool``/``None``/``float`` their own types.
+    """
+    if isinstance(value, str):
+        return redact(value)
+    if not isinstance(value, (Mapping, list, tuple)):
+        return value
+    if depth >= _MAX_EXTRA_DEPTH:
+        return _TOO_DEEP
+    marker = id(value)
+    if marker in path:
+        return "<circular>"
+    path.add(marker)
+    try:
+        if isinstance(value, Mapping):
+            out: dict[Any, Any] = {}
+            for key, item in value.items():
+                masked_key = redact(key) if isinstance(key, str) else key
+                if masked_key in out:
+                    suffix = 2
+                    while f"{masked_key} ({suffix})" in out:
+                        suffix += 1
+                    masked_key = f"{masked_key} ({suffix})"
+                out[masked_key] = _mask_deep(item, path, depth + 1)
+            return out
+        masked = [_mask_deep(item, path, depth + 1) for item in value]
+        return tuple(masked) if isinstance(value, tuple) else masked
+    finally:
+        path.discard(marker)
+
+
 @dataclass(frozen=True)
 class Finding:
     """A single security finding produced by a query.
@@ -86,6 +154,38 @@ class Finding:
     flags: tuple[str, ...] = ()
     detail: str = ""
     extra: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Mask the credential on the TYPE every reporter renders a finding through.
+
+        The same argument :meth:`QueryError.__post_init__` makes, for the other
+        half of a report: ``utils/reporters/`` holds zero ``redact()`` call
+        sites, so a producer that forgets leaks into all of them. Measured on
+        the tree before this, with the real password registered and markdown
+        un-escaped before searching: **all seven formats**, 8 files, 75
+        cleartext occurrences, from one finding.
+
+        It is not hypothetical. ``queries/constrained_delegation.py:122`` puts
+        ``u.allowedtodelegate`` — a multi-valued attribute off the graph —
+        straight into ``detail``, and ``queries/unsupported_os.py:484`` puts
+        ``c.operatingsystem`` into ``flags``, which that module's own comment
+        calls self-writable by the machine account.
+
+        **The fingerprint moves when a credential lands in one of its basis
+        keys.** ``extra['objectid']``, ``source_objectid``, ``target_objectid``
+        and ``relation`` are all inside ``extra``, and ``source``/``target``/
+        ``domain`` are the names branch, so masking changes the identity of a
+        finding whose identity was spelled with the operator's own password in
+        it. That is accepted and pinned
+        (``test_masking_moves_the_fingerprint_when_the_secret_is_in_its_basis``):
+        the alternative is shipping the credential in a client deliverable.
+
+        ``query``, ``severity`` and ``title`` are spared — see
+        ``_MASKED_FINDING_FIELDS``. Re-running is safe, because ``redact`` is,
+        which matters because ``dataclasses.replace()`` re-enters here.
+        """
+        for name in _MASKED_FINDING_FIELDS:
+            object.__setattr__(self, name, _mask_deep(getattr(self, name), set(), 0))
 
     @property
     def fingerprint(self) -> str:
