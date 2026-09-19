@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 # Runtime import, not TYPE_CHECKING: ``QueryError.__post_init__`` calls it.
 # No cycle — ``utils.redaction`` imports the standard library only.
@@ -90,50 +90,128 @@ _MASKED_FINDING_FIELDS = ("source", "target", "domain", "flags", "detail", "extr
 _MAX_EXTRA_DEPTH = 64
 _TOO_DEEP = "<too deep>"
 
+#: The leaf types ``json.dumps`` encodes on its own, and therefore the only
+#: ones :func:`_mask_deep` may hand on untouched. Anything else reaches a
+#: report through ``str()`` — the json reporter passes ``default=str`` and the
+#: other six formats interpolate — so anything else has to have that rendering
+#: checked before it gets there.
+#:
+#: Declared here and IMPORTED by ``utils.reporters.base`` rather than the other
+#: way round, because ``utils.reporters`` imports this module at package-init
+#: time and the reverse would close the cycle. One table either way: the mask
+#: and the serialiser that decides what the mask has to cover cannot be two
+#: lists free to drift apart, which is exactly how round 1's mask came to leak
+#: six shapes it had never enumerated.
+JSON_SCALAR_TYPES: Final = (str, int, float, bool, type(None))
+
+#: The containers :func:`utils.reporters.base._json_safe` walks into, and so
+#: the containers this mask walks into. Same table, same reason: a mask that
+#: walked fewer would leave a credential inside one the serialiser happily
+#: descends.
+JSON_WALKED_TYPES: Final = (Mapping, list, tuple)
+
+
+def _rendered_leaf(value: object) -> str | None:
+    """How a report will render ``value``, or ``None`` when nothing can.
+
+    ``str()`` first because that is what every format reaches for — the json
+    reporter's ``default=str``, an f-string everywhere else — then ``repr()``,
+    which is what the reporters' last-resort ``str(extra)`` cell falls back to
+    for a value whose ``__str__`` raises. Both are plugin code and either may
+    raise, so neither is trusted to.
+    """
+    for render in (str, repr):
+        try:
+            return render(value)
+        except Exception:
+            continue
+    return None
+
 
 def _mask_deep(value: object, path: set[int], depth: int) -> object:
-    """Return ``value`` with every ``str`` inside it redacted.
+    """Return ``value`` in a form no reporter can print a credential out of.
 
-    Deliberately shaped like :func:`utils.reporters.base._json_safe` rather
-    than invented a second time: same ``id()`` path set (a self-referential
-    ``extra`` is survivable input — HEAD writes all ten report files on one —
-    and a naive walk turns that into a ``RecursionError``), same
-    ``"<circular>"`` marker, and the same key-collision disambiguation, which
-    masking makes newly reachable because two distinct keys can redact to one
-    string and the later one would otherwise silently overwrite the earlier.
+    Not "every ``str`` inside it redacted", which is what this said when it
+    dispatched on ``str | Mapping | list | tuple`` and returned everything else
+    untouched: a ``set``, a ``frozenset``, an ``Exception``, ``bytes``, a
+    ``Path`` and any plugin object with a ``__str__`` each carried the
+    credential into six report files, because the reporters' ``str()`` fallback
+    printed what the mask had declined to look at. ``extra`` is
+    ``Mapping[str, object]`` filled by out-of-tree plugins, so the value type is
+    unbounded and no list of shapes can ever be complete.
 
-    ``isinstance(x, str)`` and never ``str(x)``: ``Finding`` is a published API
-    type, so a library caller can pass ``detail=None``, and coercing would
-    render the literal ``"None"`` where the reporters render ``""``. Everything
-    that is not a string or a container is returned untouched, which is also
-    what keeps ``int``/``bool``/``None``/``float`` their own types.
+    So the three dispositions below are DERIVED from
+    :func:`utils.reporters.base._json_safe` — the function that decides how a
+    value actually reaches a report — and share its two type tables rather than
+    restating them:
+
+    * :data:`JSON_WALKED_TYPES`: walked, because ``_json_safe`` descends into
+      them. Same ``id()`` path set (a self-referential ``extra`` is survivable
+      input — HEAD writes all ten report files on one — and a naive walk turns
+      that into a ``RecursionError``), same ``"<circular>"`` marker, and the
+      same key-collision disambiguation, which masking makes newly reachable
+      because two distinct keys can redact to one string and the later one would
+      otherwise silently overwrite the earlier.
+    * :data:`JSON_SCALAR_TYPES`: returned untouched, because ``json.dumps``
+      encodes them itself and no ``str()`` fallback ever sees them. This is what
+      keeps ``int``/``bool``/``None``/``float`` their own types, and why the
+      ``str`` branch is ``isinstance(x, str)`` and never ``str(x)``: ``Finding``
+      is a published API type, so a library caller can pass ``detail=None``, and
+      coercing would render the literal ``"None"`` where the reporters render
+      ``""``.
+    * everything else: rendered the way a report will render it, and REPLACED
+      by that rendering only if redacting it changed something. That branch is
+      total — it has no type in it to be incomplete about — which is the whole
+      point, and the "only if" is not a half-measure: coercing unconditionally
+      destroys the one fact two shipped defences read off these values.
+      ``utils.chains.reaches_tier0`` ignores a ``severity_basis`` that is not a
+      ``str`` (recorded in ``.gauntlet/memory/baseline.md``), so an object whose
+      ``__str__`` returns a Tier-0 slug must stay a non-``str`` or it escalates
+      the finding; and ``tests/test_reporters_base.py``'s ``_NoStr`` pins the
+      reporters' own last-resort cell, which never runs again if this coerces
+      first. Leaving a credential-free value alone also keeps every report byte
+      identical to what HEAD wrote for it.
+
+    Bound worth naming: an "everything else" value is returned by identity, so
+    its rendering is masked as of construction time. A caller that keeps a
+    reference to a MUTABLE one and writes a credential into it afterwards is
+    outside what this can promise — the walked containers are rebuilt and the
+    scalars are immutable, so it is only that branch.
     """
     if isinstance(value, str):
         return redact(value)
-    if not isinstance(value, (Mapping, list, tuple)):
+    if isinstance(value, JSON_WALKED_TYPES):
+        if depth >= _MAX_EXTRA_DEPTH:
+            return _TOO_DEEP
+        marker = id(value)
+        if marker in path:
+            return "<circular>"
+        path.add(marker)
+        try:
+            if isinstance(value, Mapping):
+                out: dict[Any, Any] = {}
+                for key, item in value.items():
+                    masked_key = redact(key) if isinstance(key, str) else key
+                    if masked_key in out:
+                        suffix = 2
+                        while f"{masked_key} ({suffix})" in out:
+                            suffix += 1
+                        masked_key = f"{masked_key} ({suffix})"
+                    out[masked_key] = _mask_deep(item, path, depth + 1)
+                return out
+            masked = [_mask_deep(item, path, depth + 1) for item in value]
+            return tuple(masked) if isinstance(value, tuple) else masked
+        finally:
+            path.discard(marker)
+    if isinstance(value, JSON_SCALAR_TYPES):
         return value
-    if depth >= _MAX_EXTRA_DEPTH:
-        return _TOO_DEEP
-    marker = id(value)
-    if marker in path:
-        return "<circular>"
-    path.add(marker)
-    try:
-        if isinstance(value, Mapping):
-            out: dict[Any, Any] = {}
-            for key, item in value.items():
-                masked_key = redact(key) if isinstance(key, str) else key
-                if masked_key in out:
-                    suffix = 2
-                    while f"{masked_key} ({suffix})" in out:
-                        suffix += 1
-                    masked_key = f"{masked_key} ({suffix})"
-                out[masked_key] = _mask_deep(item, path, depth + 1)
-            return out
-        masked = [_mask_deep(item, path, depth + 1) for item in value]
-        return tuple(masked) if isinstance(value, tuple) else masked
-    finally:
-        path.discard(marker)
+    rendered = _rendered_leaf(value)
+    if rendered is None:
+        # Nothing can render it, so nothing can leak it; leave the reporters'
+        # own last-resort cell the value it exists to degrade.
+        return value
+    scrubbed = redact(rendered)
+    return scrubbed if scrubbed != rendered else value
 
 
 @dataclass(frozen=True)

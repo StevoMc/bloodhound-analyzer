@@ -10,7 +10,8 @@ that replaced the treadmill:
   ``__post_init__``, so no producer can predate the mask;
 * :class:`utils.findings.Finding` masks every graph-derived field the same way,
   for the same reason — added after the sweep below was rebuilt and could see a
-  leak in a finding at all;
+  leak in a finding at all — and its walk takes its dispatch FROM
+  ``utils.reporters.base._json_safe`` rather than listing shapes of its own;
 * :func:`utils.redaction.describe_exception` is the ONE renderer that turns an
   exception into text, so its ``redact()`` is one line rather than seven.
 
@@ -23,11 +24,36 @@ cleartext occurrences — 8 each in report.txt, findings.csv, q1.csv, report.md 
 report.json, 29 in report.html, 4 in report.pdf, 2 in report.sarif; after, 0 in
 every file. ``report.md`` read 0 to a LITERAL substring check on both sides of
 that fix, which is what ``_unescape_md`` below exists for.
+
+"0 in every file" was true of that measurement and NOT of the mask: it was taken
+with the credential in ``str`` fields, and the walk dispatched on
+``str | Mapping | list | tuple`` and returned everything else untouched, so a
+value of any other shape went straight to the reporters' ``str()`` fallback.
+Re-measured on that tree, one shape per run: a ``set``, a ``frozenset``, an
+``Exception``, ``bytes``, a ``Path`` and a plain object with a ``__str__`` each
+put the credential in report.txt, findings.csv, q1.csv, report.md and
+report.json once and in report.html three times — 6 files, 8 occurrences, per
+shape — while the ``str`` control read 0. An enumeration that had declared
+itself complete, which is the failure this file's own history is made of.
+
+The mask's dispatch is now taken FROM ``_json_safe``: the two type tables it
+walks and passes through are shared objects, not a second list that starts out
+equal (pinned by
+``test_the_mask_and_the_serialiser_dispatch_off_one_table_of_types``), and
+everything neither table covers is rendered the way a report will render it and
+replaced if redacting that rendering changed anything. That last branch names no
+type, so it cannot be incomplete; the same per-shape re-measurement now reads {}
+for all six. It replaces only when redaction ACTUALLY changed the rendering,
+because coercing unconditionally destroys the non-``str``-ness that
+``utils.chains.reaches_tier0`` and ``tests/test_reporters_base.py``'s ``_NoStr``
+both read — a mask that escalates a finding or retires another defence has
+bought the credential at too high a price.
 """
 
 import ast
 import dataclasses
 import io
+import json
 import logging
 import pathlib
 import re
@@ -43,6 +69,8 @@ from utils.findings import (
     _MASKED_FINDING_FIELDS,
     _MAX_EXTRA_DEPTH,
     _TOO_DEEP,
+    JSON_SCALAR_TYPES,
+    JSON_WALKED_TYPES,
     Finding,
     QueryError,
     ReportSummary,
@@ -61,6 +89,8 @@ from utils.redaction import (
     unregister_secret,
 )
 from utils.reporters import REPORTERS
+from utils.reporters import base as reporter_base
+from utils.reporters.base import json_safe
 from utils.reporters.writer import ReportWriter
 
 SECRET = "Sup3rSecret-Passw0rd!"
@@ -332,6 +362,76 @@ def test_every_report_format_is_swept_for_the_credential(secret, tmp_path):
         pytest.skip(f"pdftotext not installed; these files are UNCHECKED: {unchecked}")
 
 
+def _function_named(name: str, module: pathlib.Path) -> ast.FunctionDef:
+    """The one top-level ``def name`` in ``module``, as AST."""
+    found = [
+        node
+        for node in ast.parse(module.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    ]
+    assert len(found) == 1, f"expected one {name} in {module.name}, found {len(found)}"
+    return found[0]
+
+
+def _isinstance_type_args(func: ast.FunctionDef) -> list[str]:
+    """Every second argument of an ``isinstance(...)`` call inside ``func``."""
+    return [
+        ast.unparse(node.args[1])
+        for node in ast.walk(func)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "isinstance"
+        and len(node.args) == 2
+    ]
+
+
+def test_the_mask_and_the_serialiser_dispatch_off_one_table_of_types():
+    """The relationship, pinned — two sources of truth here is the defect itself.
+
+    ``utils.reporters.base._json_safe`` decides how a value reaches a report:
+    what it walks becomes JSON structure, what it hands back unencodable becomes
+    ``str()`` in the json reporter's ``default=str`` and in every other format's
+    f-string. ``utils.findings._mask_deep`` has to cover exactly the latter. The
+    sweeps above measure that it currently does; this states WHY it cannot
+    quietly stop doing so, which a corpus of shapes cannot — round 1's corpus
+    was green over ``str``/``dict``/``list``/``tuple`` while six other shapes
+    leaked.
+
+    So: one table, imported, not two lists that happen to agree today. Both
+    functions dispatch off :data:`JSON_WALKED_TYPES` and
+    :data:`JSON_SCALAR_TYPES` by name, and neither may re-spell either as an
+    inline tuple of types — respelling is how a shared table becomes two.
+    """
+    # The same objects at runtime, read off the globals ``_json_safe`` itself
+    # resolves — so this is the table that function actually dispatches on, not
+    # a same-named one beside it.
+    resolved = reporter_base._json_safe.__globals__
+    assert resolved["JSON_WALKED_TYPES"] is JSON_WALKED_TYPES
+    assert resolved["JSON_SCALAR_TYPES"] is JSON_SCALAR_TYPES
+
+    mask = _function_named("_mask_deep", _ROOT / "utils" / "findings.py")
+    serialiser = _function_named("_json_safe", _ROOT / "utils" / "reporters" / "base.py")
+    dispatch = {
+        "_mask_deep": _isinstance_type_args(mask),
+        "_json_safe": _isinstance_type_args(serialiser),
+    }
+
+    for name, args in dispatch.items():
+        assert "JSON_WALKED_TYPES" in args, (
+            f"{name} no longer decides what to walk from the shared table, so "
+            "the mask and the serialiser can disagree about what is a container"
+        )
+        assert "JSON_SCALAR_TYPES" in args, (
+            f"{name} no longer decides what json can encode from the shared "
+            "table, so the mask can fall behind what reaches a report as str()"
+        )
+        inline = sorted({arg for arg in args if arg.startswith("(")})
+        assert inline == [], (
+            f"{name} re-spells a type table inline ({inline}); that is a second "
+            "source of truth, free to drift from the one it was copied from"
+        )
+
+
 def test_the_mask_spares_exactly_the_three_fields_that_are_code_constants():
     """The field set is a decision, so it is stated here and not left implicit.
 
@@ -409,9 +509,13 @@ def test_masking_moves_the_fingerprint_when_the_secret_is_in_its_basis(secret):
     shapes = basis | off_basis
     masked = {name: call() for name, call in shapes.items()}
 
-    # The same constructions with nothing registered are what this repo computed
-    # before the mask: ``redact`` masks by value, and the userinfo branch cannot
-    # fire on a string with no ``://`` in it.
+    # What this repo computed before the mask, for THESE shapes: ``redact``
+    # masks by value, and none of the strings above carries a ``://``, so its
+    # userinfo branch has nothing to strip out of them. That is a property of
+    # the fixtures, not of an unregistered ``redact`` — the branch is
+    # unconditional and DOES fire with no secret registered, which is stated
+    # and pinned on its own in
+    # ``test_a_url_userinfo_in_a_finding_is_stripped_with_no_secret_registered``.
     clear_secrets()
     try:
         unmasked = {name: call() for name, call in shapes.items()}
@@ -423,6 +527,67 @@ def test_masking_moves_the_fingerprint_when_the_secret_is_in_its_basis(secret):
         "either the mask missed the field or the basis no longer reads it"
     )
     assert {n: masked[n] for n in off_basis} == {n: unmasked[n] for n in off_basis}
+
+
+def test_a_url_userinfo_in_a_finding_is_stripped_with_no_secret_registered():
+    """``redact()`` rewrites a ``user:password@`` URL on a run holding no secret.
+
+    An accepted consequence, stated here because one that nothing pins is
+    indistinguishable from an accident. :func:`utils.redaction.redact` does two
+    jobs and the structural one runs unconditionally, BEFORE the by-value loop,
+    so routing every graph-derived ``Finding`` field through it rewrites report
+    content — and moves :attr:`Finding.fingerprint` — for any AD attribute
+    holding a URL with userinfo, even with ``clear_secrets()`` in force.
+
+    Accepted for three reasons. A ``user:password@`` inside an AD attribute IS a
+    credential, and not shipping credentials into a client deliverable is this
+    tool's job. The precedent is already in the tree and deliberate:
+    ``QueryError.kind`` and ``.message`` have gone through the same ``redact()``,
+    with the same strip, since before the ``Finding`` mask existed. And the
+    alternative — a secrets-only variant of ``redact()`` — is a second scrubber
+    with a second contract, which is the drift this whole boundary exists to
+    prevent.
+
+    The username survives: ``ldap://svc_sql@dc01`` names a service account,
+    which is the datum an operator triages with.
+    """
+    clear_secrets()
+    # The anchor. With a secret registered this test would be measuring the
+    # by-value loop, which is not the branch it is about.
+    assert redact(f"x-{SECRET}") == f"x-{SECRET}", "a secret is registered; wrong branch"
+
+    url = "ldap://a:b@h"
+    finding = Finding(
+        query="q",
+        severity="info",
+        title="t",
+        detail="enroll at https://ca01:S3cretVal@corp.local/certsrv",
+        extra={"objectid": url},
+    )
+
+    assert finding.extra["objectid"] == "ldap://a:***@h"
+    assert finding.detail == "enroll at https://ca01:***@corp.local/certsrv"
+    assert "S3cretVal" not in finding.detail
+    # The username is kept, and so are scheme, host and path.
+    assert Finding(query="q", severity="info", title="t", detail="ldap://svc_sql@dc01").detail == (
+        "ldap://svc_sql@dc01"
+    )
+
+    # The fingerprint consequence. ``extra['objectid']`` is an identity key, so
+    # the identity is computed over the REWRITTEN string. Read off the same
+    # ``fingerprint`` property over the pre-mask field values rather than
+    # transcribed as a hash: a transcribed digest pins a number, this pins the
+    # relationship, and it is what HEAD held after construction.
+    before = Finding(query="q", severity="info", title="t", extra={"objectid": "placeholder"})
+    object.__setattr__(before, "extra", {"objectid": url})
+    assert finding.fingerprint != before.fingerprint, (
+        "the userinfo strip did not move the identity, so either it stopped "
+        "firing or objectid stopped being an identity key"
+    )
+    # And two runs whose URLs differ only in the password now agree on identity,
+    # which is the operator-visible shape of the same fact.
+    other = Finding(query="q", severity="info", title="t", extra={"objectid": "ldap://a:zz@h"})
+    assert other.fingerprint == finding.fingerprint
 
 
 def test_redacting_the_same_finding_twice_does_not_corrupt_it(secret):
@@ -571,6 +736,176 @@ def test_the_mask_preserves_every_non_string_type_inside_extra(secret):
     # A non-str key is left alone -- ``_json_safe`` is the layer that decides
     # what json.dumps can encode, and coercing here would do it twice.
     assert extra[3] == f"int-keyed-{MASK}"
+
+
+def _leaf_shapes(secret: str) -> dict[str, object]:
+    """Values an ``extra`` can hold that are neither a ``str`` nor a walked container.
+
+    Not the mask's dispatch table and not a list of "types to support": every
+    entry here is a shape a report can only render by calling ``str()`` on it,
+    and :func:`_reaches_a_report_as_text` — not this dict — is what decides
+    that. The dict exists so the property below has inputs; the property is
+    what is being pinned. ``extra`` is ``Mapping[str, object]`` filled by
+    out-of-tree plugins, so the value type is unbounded and no list of shapes
+    can ever be the closing argument.
+    """
+
+    class Renders:
+        def __str__(self) -> str:
+            return f"obj-{secret}"
+
+    return {
+        "set": {f"set-{secret}"},
+        "frozenset": frozenset({f"frozen-{secret}"}),
+        "exception": ValueError(f"exc-{secret}"),
+        "bytes": f"bytes-{secret}".encode(),
+        "object": Renders(),
+        "path": pathlib.Path(f"/tmp/path-{secret}"),
+        "set inside a list": [{f"nested-{secret}"}],
+    }
+
+
+def _reaches_a_report_as_text(value: object) -> bool:
+    """True when the only way any reporter can render ``value`` is ``str()``.
+
+    ``utils.reporters.base._json_safe`` is the function that decides this, and
+    it is asked rather than second-guessed: whatever it hands back unwalked and
+    unencodable is what ``json.dumps(..., default=str)`` in the json reporter —
+    and the bare f-string in every other format — turns into text.
+    """
+    try:
+        json.dumps(json_safe(value))
+    except TypeError:
+        return True
+    return False
+
+
+def _as_text(value: object) -> str:
+    """What a report ends up carrying for ``value``, however it gets there."""
+    try:
+        return json.dumps(json_safe(value), default=str)
+    except Exception:
+        return repr(value)
+
+
+def test_the_mask_leaves_nothing_for_a_reporter_to_stringify_unmasked(secret):
+    """The mask's coverage is DERIVED from the serialiser, not enumerated.
+
+    Round 1 dispatched on ``str | Mapping | list | tuple`` and returned
+    everything else untouched, which the reporters' ``str()`` fallback then
+    printed. Measured on that tree, through the real writer: a ``set``, a
+    ``frozenset`` and an ``Exception`` in ``extra`` each put the credential in
+    report.txt, findings.csv, q1.csv, report.md and report.json once and in
+    report.html three times, while a ``str`` was clean — so the leak was never
+    closed, only narrowed to the shapes someone had thought of.
+
+    Adding ``set`` and ``frozenset`` to that list would have been the same
+    defect a third time. The rule pinned here is the relationship instead: a
+    value ``_json_safe`` cannot encode is a value a report renders through
+    ``str()``, so the mask must have redacted it BEFORE it gets there. The
+    assertion is not "these eight shapes are handled" — it is "nothing the mask
+    returns still needs ``default=str``".
+    """
+    shapes = _leaf_shapes(secret)
+
+    # The anchor. A shape json can already encode proves nothing about the
+    # fallback, and would make every assertion below vacuously true.
+    encodable = sorted(name for name, v in shapes.items() if not _reaches_a_report_as_text(v))
+    assert encodable == [], (
+        f"these shapes no longer reach a report through str(), so they test "
+        f"nothing here: {encodable}"
+    )
+
+    extra = Finding(query="q", severity="info", title="t", extra=shapes).extra
+
+    leaking = {name: _as_text(value) for name, value in extra.items() if secret in _as_text(value)}
+    assert leaking == {}, f"cleartext credential survived the mask: {leaking}"
+
+    # The derived half, and the one that is not about these seven shapes: what
+    # a report carries for a masked value is already a FIXED POINT of
+    # ``redact``. That is "the mask covered everything the serialiser hands to
+    # str()" stated as a property of the output rather than as a list of types,
+    # and the mask's last branch has no type in it to be incomplete about.
+    unfixed = sorted(n for n, v in extra.items() if redact(_as_text(v)) != _as_text(v))
+    assert unfixed == [], (
+        f"a value the mask handed back still has something for redact() to do, "
+        f"so it reaches a report unmasked: {unfixed}"
+    )
+
+    # A ``__str__`` that raises is rendered through ``repr()`` instead, and a
+    # value NOTHING can render is handed back untouched: there is nothing for a
+    # reporter to print out of it, so there is nothing to mask, and coercing it
+    # would retire the reporters' own last-resort cell
+    # (``test_extra_cell_falls_back_to_str_when_json_cannot_encode``).
+    class Unprintable:
+        def __str__(self) -> str:
+            raise RuntimeError(f"boom-{secret}")
+
+    held = Finding(query="q", severity="info", title="t", extra={"v": Unprintable()}).extra["v"]
+    assert isinstance(held, Unprintable), "the mask coerced a value no report can render"
+    assert secret not in _as_text(held)
+
+    # And the floor: BOTH renderers raise. ``repr`` is plugin code too, so the
+    # fallback behind the fallback has to exist; without it the mask itself
+    # raises out of ``BaseQuery.record`` and costs the run every finding, which
+    # is the regression ``test_a_hostile_extra_cannot_crash_the_mask`` is about.
+    class Unrenderable(Unprintable):
+        def __repr__(self) -> str:
+            raise RuntimeError(f"boom-repr-{secret}")
+
+    opaque = Finding(query="q", severity="info", title="t", extra={"v": Unrenderable()}).extra["v"]
+    assert isinstance(opaque, Unrenderable)
+
+
+def test_no_value_shape_in_extra_reaches_a_report_file_in_cleartext(secret, tmp_path):
+    """The same statement as the sweep above, through the real reporters.
+
+    One finding carrying every shape, one ``write_all`` over ``REPORTERS``,
+    counted per file the way the seven-format sweep is — because "the mask
+    returns something safe" and "no report file contains it" are two claims and
+    the first was already believed when the second was false.
+    """
+    finding = Finding(
+        query="q1",
+        severity="critical",
+        title=_SWEPT_TITLE,
+        extra=dict(_leaf_shapes(secret)),
+    )
+    report = ReportSummary.from_counts(
+        rows=[("q1", "critical", 1)],
+        findings=[finding],
+        meta=RunMeta(tool_version="test"),
+    )
+    assert len(report.findings) == 1
+
+    written = ReportWriter(tuple(REPORTERS)).write_all(report, tmp_path)
+    assert written, "the writer produced no files, so the sweep would pass vacuously"
+
+    texts: dict[str, str | None] = {
+        p.name: None if p.suffix == ".pdf" and _PDFTOTEXT is None else _report_text(p)
+        for p in sorted(written)
+    }
+    unchecked = sorted(name for name, text in texts.items() if text is None)
+    rendered = {
+        pathlib.Path(name).suffix.lstrip(".")
+        for name, text in texts.items()
+        if text is not None and _SWEPT_TITLE in text
+    }
+    unchecked_formats = {pathlib.Path(name).suffix.lstrip(".") for name in unchecked}
+    assert rendered | unchecked_formats == set(REPORTERS), (
+        "these formats rendered no finding at all, so the sweep is vacuous for "
+        f"them: {sorted(set(REPORTERS) - rendered - unchecked_formats)}"
+    )
+
+    leaking = {
+        name: text.count(secret)
+        for name, text in texts.items()
+        if text is not None and secret in text
+    }
+    assert leaking == {}, f"cleartext credential, occurrences per file: {leaking}"
+
+    if unchecked:
+        pytest.skip(f"pdftotext not installed; these files are UNCHECKED: {unchecked}")
 
 
 def _modules_under_test() -> list[pathlib.Path]:
