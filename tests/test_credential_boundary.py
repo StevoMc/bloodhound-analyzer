@@ -92,6 +92,7 @@ from typing import Any
 
 import pytest
 
+from utils.chains import TIER0_BASIS, reaches_tier0, tier0_targets
 from utils.findings import (
     _MASKED_FINDING_FIELDS,
     _MAX_EXTRA_DEPTH,
@@ -99,6 +100,7 @@ from utils.findings import (
     JSON_SCALAR_TYPES,
     JSON_WALKED_TYPES,
     Finding,
+    MaskedLeaf,
     QueryError,
     ReportSummary,
     RunMeta,
@@ -800,6 +802,180 @@ def test_the_mask_preserves_every_non_string_type_inside_extra(secret):
     assert extra[3] == f"int-keyed-{MASK}"
 
 
+def _slug_shapes(secret: str) -> dict[str, object]:
+    """Non-``str`` leaves whose ``str()`` IS a Tier-0 slug, one per dirty renderer.
+
+    ``tests/test_chains.py``'s ``_StrIsASlug`` with a rendering that makes the
+    mask want to replace it. That is the whole of NEW-1: the slug is what makes
+    the replacement an ESCALATION rather than a cosmetic change, and a dirty
+    renderer is what makes the mask replace at all.
+    """
+
+    class SlugStrHostileRepr:
+        def __str__(self) -> str:
+            return "privileged_target"
+
+        def __repr__(self) -> str:
+            return f"repr-{secret}"
+
+    class SlugStrHostileFormat:
+        def __str__(self) -> str:
+            return "privileged_target"
+
+        def __repr__(self) -> str:
+            return "benign"
+
+        def __format__(self, spec: str) -> str:
+            return f"fmt-{secret}"
+
+    class SlugStrRaisingStr:
+        """``str()`` raises and ``repr()`` is the slug.
+
+        The mirror image: here the rendering the mask would reach for FIRST is
+        the dirty one's neighbour, so ``rendered[0]`` is the slug itself.
+        """
+
+        def __str__(self) -> str:
+            raise RuntimeError(f"boom-{secret}")
+
+        def __repr__(self) -> str:
+            return "privileged_target"
+
+    return {
+        "slug str, hostile repr": SlugStrHostileRepr(),
+        "slug str, hostile format": SlugStrHostileFormat(),
+        "raising str, slug repr": SlugStrRaisingStr(),
+    }
+
+
+def test_the_mask_never_turns_a_non_str_leaf_into_a_str(secret):
+    """The property NEW-1 violated, stated over the whole leaf corpus.
+
+    ``utils.chains.reaches_tier0`` keys on ``isinstance(basis, str)``, and
+    ``tests/test_reporters_base.py``'s ``_NoStr`` keys on the value still being
+    the thing whose ``__str__`` fails. Both read "was this a ``str``" off a
+    value the mask has already been through, so a mask that coerces retires one
+    defence and inverts the other. ``_mask_deep``'s docstring has said so since
+    the branch was written — and 4f3779f broke it anyway, because the sentence
+    was about the SCALAR passthrough and the replacement it added three lines
+    down was ``redact(rendered[0])``, a plain ``str``.
+
+    Stated as a property over every leaf shape rather than as the one row that
+    happened to escalate: a list of shapes is what this seam keeps finding
+    incomplete. The two exceptions are the CONTAINER markers, named below
+    because they are withholdings rather than renderings and neither is a value
+    any consumer reads a fact off.
+    """
+    shapes: dict[str, object] = {**_leaf_shapes(secret), **_slug_shapes(secret)}
+
+    # The anchor: a corpus of strings would make the assertion vacuous.
+    assert [n for n, v in shapes.items() if isinstance(v, str)] == []
+
+    extra: Mapping[Any, Any] = Finding(
+        query="q", severity="info", title=_SWEPT_TITLE, extra=shapes
+    ).extra
+    coerced = sorted(name for name, value in extra.items() if isinstance(value, str))
+    assert coerced == [], (
+        f"the mask turned a non-str leaf into a str, so isinstance(x, str) no "
+        f"longer means what utils.chains and _NoStr read off it: {coerced}"
+    )
+
+    # The carve-out, measured rather than waved at. A container REPLACED by a
+    # marker is the one place a non-str does become a str, and the marker is a
+    # closed constant that confers nothing: neither spelling is a slug.
+    circular: dict[str, Any] = {}
+    circular["self"] = circular
+    deep: Any = "leaf"
+    for _ in range(_MAX_EXTRA_DEPTH + 1):
+        deep = [deep]
+    markers: Mapping[str, Any] = Finding(
+        query="q", severity="info", title="t", extra={"c": circular, "d": deep}
+    ).extra
+    assert markers["c"]["self"] == "<circular>"
+    assert _TOO_DEEP in str(markers["d"])
+    assert _TOO_DEEP not in TIER0_BASIS and "<circular>" not in TIER0_BASIS
+
+
+def test_every_renderer_of_a_replaced_leaf_returns_the_same_redacted_text(secret):
+    """The other half of NEW-1: not being a ``str`` must not cost a route.
+
+    The replacement is a carrier rather than the redacted ``str`` itself, so
+    every way a reporter can turn it into text has to give that same text — or
+    the fix for the escalation reopens the leak it was bought from. ``format``
+    is here for the reason ``utils.findings._LEAF_RENDERERS`` lists it: no
+    reporter calls it today, and a value the mask consulted it about must not
+    render differently the day one does.
+
+    The corpus is every shape the mask ACTUALLY replaced, discovered by asking
+    for the replacements rather than by naming the classes — a hand-written list
+    would go quietly vacuous the next time the replace rule moves. The set is
+    asserted whole so a shape LEAVING it is as loud as one arriving:
+    ``raising str, slug repr`` is absent because its one surviving rendering is
+    clean, so the mask hands it back by identity and the branch this is about
+    never runs on it.
+    """
+    shapes: dict[str, object] = {**_leaf_shapes(secret), **_slug_shapes(secret)}
+    extra: Mapping[Any, Any] = Finding(
+        query="q", severity="info", title=_SWEPT_TITLE, extra=shapes
+    ).extra
+    replaced = {n: v for n, v in extra.items() if isinstance(v, MaskedLeaf)}
+
+    assert sorted(replaced) == [
+        "benign str, hostile repr",
+        "bytes",
+        "exception",
+        "frozenset",
+        "hostile format",
+        "object",
+        "path",
+        "repr only",
+        "set",
+        "slug str, hostile format",
+        "slug str, hostile repr",
+    ], f"the mask replaced a different set of shapes than this pin measures: {sorted(replaced)}"
+
+    for name, value in replaced.items():
+        for label, render in _RENDERERS.items():
+            text = render(value)
+            assert text == str(value), f"{name} renders differently through {label}: {text!r}"
+            assert secret not in text, f"{name} leaks through {label}"
+            assert redact(text) == text, f"{name} is not a fixed point of redact through {label}"
+    # A non-empty format SPEC is the route a reporter reaches with an f-string
+    # conversion, and honouring it would hand the text back to str.__format__.
+    assert f"{replaced['object']:>80}" == str(replaced["object"])
+
+
+def test_a_masked_severity_basis_can_never_confer_tier_0(secret):
+    """NEW-1 as the verdict it changes, not as a type check.
+
+    4f3779f widened "dirty" from "``str()`` redacts" to "any of str/repr/format
+    redacts" and replaced with ``redact(rendered[0])`` — a plain ``str``. So a
+    plugin value whose ``__str__`` spells ``privileged_target`` and whose
+    ``__repr__`` carries a registered secret was turned INTO that slug, which
+    lifts a risk weight, marks a principal and terminates a chain. Measured:
+    ``reaches_tier0`` answered ``True`` on 4f3779f for both dirty renderers and
+    ``False`` on 7762467 and ea44cf2.
+
+    Both halves are asserted. A mask that simply refused to replace would pass
+    the first and put the credential back in six report files, which is the
+    leak 4f3779f closed; the corpus sweep above is what holds that end.
+    """
+    for name, basis in _slug_shapes(secret).items():
+        finding = Finding(
+            query="acl_analysis",
+            severity="high",
+            title=_SWEPT_TITLE,
+            extra={
+                "source_objectid": "S-1-A",
+                "target_objectid": "S-1-T0",
+                "severity_basis": basis,
+            },
+        )
+        assert reaches_tier0(finding.extra) is False, f"{name} escalated the finding to Tier 0"
+        assert tier0_targets([finding]) == frozenset(), f"{name} terminated a chain"
+        assert secret not in _as_text(finding.extra["severity_basis"]), f"{name} leaked"
+
+
 def _leaf_shapes(secret: str) -> dict[str, object]:
     """Values an ``extra`` can hold that are neither a ``str`` nor a walked container.
 
@@ -1220,8 +1396,91 @@ def _run_killing_shapes(secret: str) -> dict[str, dict[Any, object]]:
         def __str__(self) -> str:
             raise RuntimeError("this key refuses to stringify")
 
+    class HostileTypeName(type):
+        """A metaclass whose ``__name__`` raises, because a metaclass is plugin code.
+
+        ``utils.reporters.base.UNRENDERABLE``'s stated reason. The constant is
+        a constant and not ``type(value).__name__`` precisely because that
+        attribute is an ordinary descriptor an out-of-tree metaclass may
+        override — and the value whose ``__str__`` and ``__repr__`` both raise
+        is exactly the value a fallback would reach for a type name on. The
+        reason was correct and measured NOWHERE: reverting that one line to
+        ``type(value).__name__`` put the run-killer back, credential in the
+        traceback, with the whole suite green.
+        """
+
+        @property
+        def __name__(cls) -> str:  # type: ignore[override]
+            raise RuntimeError(f"boom-name-{secret}")
+
+    class NothingRenders(metaclass=HostileTypeName):
+        def __str__(self) -> str:
+            raise RuntimeError(f"boom-str-{secret}")
+
+        def __repr__(self) -> str:
+            raise RuntimeError(f"boom-repr-{secret}")
+
+    class HostileMapping(Mapping):
+        """A ``Mapping`` whose ``items()`` and ``__iter__`` raise.
+
+        ``_mask_deep`` walks :data:`utils.findings.JSON_WALKED_TYPES` with no
+        guard at all, so a container is the one kind of plugin value whose
+        ordinary ``Exception`` was never degraded. It is also the worse crash
+        site of the two: the mask runs in ``Finding.__post_init__``, i.e. inside
+        ``BaseQuery.record``, so one malformed container costs a run every
+        finding rather than one report. Measured on 7762467 the crash was at
+        write time, one file in; on 4f3779f it had moved to construction.
+        """
+
+        def __iter__(self):
+            raise RuntimeError(f"iter-{secret}")
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, key):
+            raise KeyError(key)
+
+        def items(self):
+            raise RuntimeError(f"items-{secret}")
+
+    class HostileDict(dict):
+        """The same, as a ``dict`` SUBCLASS — which ``isinstance`` admits."""
+
+        def items(self):
+            raise RuntimeError(f"dict-items-{secret}")
+
+    class HostileList(list):
+        """And the sequence half: ``__iter__`` is plugin code on a list too."""
+
+        def __iter__(self):
+            raise RuntimeError(f"list-iter-{secret}")
+
+    class UnwalkableAndUnrenderable(HostileList):
+        """The floor of the container branch: it cannot be walked OR rendered.
+
+        ``_mask_leaf_opaque`` degrades an unwalkable container to its redacted
+        rendering, which for a ``list``/``dict`` subclass normally still exists
+        because ``list.__repr__`` reads the C-level storage rather than the
+        overridden ``__iter__``. Overriding the renderers too is what drives the
+        other arm of that expression, where the marker is the only thing left.
+        """
+
+        def __str__(self) -> str:
+            raise RuntimeError(f"unwalkable-str-{secret}")
+
+        def __repr__(self) -> str:
+            raise RuntimeError(f"unwalkable-repr-{secret}")
+
     return {
         "str raises TypeError": {"v": StrRaisesTypeError()},
+        "str, repr and the type name all raise": {"v": NothingRenders()},
+        "a Mapping whose items() raises": {"v": HostileMapping()},
+        "a dict subclass whose items() raises": {"v": HostileDict({"a": 1})},
+        "a list subclass whose __iter__ raises": {"v": HostileList([1])},
+        "a container that can be neither walked nor rendered": {
+            "v": UnwalkableAndUnrenderable([1])
+        },
         "str raises RuntimeError": {"v": StrRaisesRuntimeError()},
         "str and repr both raise": {"v": BothRaise()},
         "a key whose str raises": {KeyStrRaises(): "v"},
@@ -1237,8 +1496,20 @@ def _run_killing_shapes(secret: str) -> dict[str, dict[Any, object]]:
 
 
 @pytest.mark.parametrize("shape", sorted(_run_killing_shapes(SECRET)))
-def test_no_extra_value_can_kill_a_whole_report_run(secret, tmp_path, shape):
+def test_no_extra_value_raising_an_exception_can_kill_a_whole_report_run(secret, tmp_path, shape):
     """D5 measured on the RUN, not on four of seven reporters.
+
+    **"raising an ``Exception``" is in the name because the unqualified claim is
+    false and the code cannot support it.** Four shapes still take the whole run
+    down and put the credential on the operator's terminal in a traceback:
+    ``KeyboardInterrupt``, ``SystemExit``, ``GeneratorExit`` and a bare
+    ``BaseException`` from ``__str__`` — ``_renderings`` and ``render_text``
+    both catch ``Exception``, deliberately. None is a regression (7762467 dies
+    on all four) and swallowing them would be the wrong fix: a Ctrl-C that a
+    report absorbs is worse than a report that does not finish. That boundary is
+    pinned by name in
+    ``test_a_base_exception_from_an_extra_value_is_deliberately_not_swallowed``
+    rather than left as a qualifier nothing measures.
 
     ``tests/test_reporters_base.py::test_extra_cell_falls_back_to_str_when_json_cannot_encode``
     parametrizes over csv/md/html/txt and writes each one ALONE. That shape of
@@ -1255,24 +1526,70 @@ def test_no_extra_value_can_kill_a_whole_report_run(secret, tmp_path, shape):
     carries the secret. The traceback is redacted before it is printed, because
     a failure of this test is precisely a run whose traceback carries the
     credential.
+
+    ``_swept_report`` is INSIDE the guarded region, not ahead of it. The mask
+    runs in ``Finding.__post_init__``, so a value that kills it kills
+    ``BaseQuery.record`` and costs the run every finding — strictly worse than
+    costing it a report, and invisible to a test that builds the finding before
+    it starts watching. The container shapes above die exactly there.
     """
-    report = _swept_report(_run_killing_shapes(secret)[shape])
+    failure: str | None = None
     try:
+        report = _swept_report(_run_killing_shapes(secret)[shape])
         written = ReportWriter(tuple(REPORTERS)).write_all(report, tmp_path)
     # BaseException, not Exception: the defect is "anything escapes this call".
     except BaseException as exc:
         flushed = sorted(p.name for p in tmp_path.iterdir())
-        pytest.fail(
+        failure = (
             f"an extra value killed the whole run; {len(flushed)} file(s) had "
             f"already flushed ({flushed}), and the credential is "
             f"{'IN' if secret in traceback.format_exc() else 'not in'} the "
             f"traceback:\n{redact(''.join(traceback.format_exception(exc)))}"
         )
+    # Reported from OUTSIDE the ``except``, with ``pytrace=False``, or the
+    # redaction above is decorative. Both were measured while reverting
+    # ``UNRENDERABLE`` to ``type(value).__name__``: with a traceback, pytest's
+    # own rendering calls ``saferepr`` on every frame ARGUMENT — here the
+    # hostile value — whose fallback is ``type(obj).__name__``, so the metaclass
+    # raised and pytest INTERNALERROR'd with the credential in cleartext; and
+    # raised inside the ``except``, the ``Failed``'s ``__context__`` chain made
+    # pytest print the original exception's UNREDACTED message above the body.
+    # Out of the one test whose failure is defined as "a traceback carried the
+    # credential", both are the defect being reported committing itself.
+    if failure is not None:
+        pytest.fail(failure, pytrace=False)
 
     leaking, unchecked = _sweep_files(written)
     assert leaking == {}, f"cleartext credential, occurrences per file: {leaking}"
     if unchecked:
         pytest.skip(f"pdftotext not installed; these files are UNCHECKED: {unchecked}")
+
+
+@pytest.mark.parametrize("exc_class", [KeyboardInterrupt, SystemExit, GeneratorExit, BaseException])
+def test_a_base_exception_from_an_extra_value_is_deliberately_not_swallowed(
+    secret, tmp_path, exc_class
+):
+    """The qualifier on the test above, measured instead of asserted in prose.
+
+    ``utils.findings._renderings`` and ``utils.reporters.base.render_text``
+    catch ``Exception``, so these four still end the run. That is a decision,
+    not an oversight: ``KeyboardInterrupt`` means the operator asked to stop and
+    a report that absorbs it is a report that ignores them, ``SystemExit``
+    carries an exit code the process owes its caller, and ``GeneratorExit`` is
+    the interpreter unwinding — degrading any of the three to a report cell
+    would be the wrong fix for the right complaint.
+
+    Pinned by name so the narrowing cannot quietly widen again in either
+    direction: a future ``except BaseException`` in either renderer turns this
+    red, and so does deleting the guard that makes the ordinary case survive.
+    """
+
+    class StrRaisesBaseException:
+        def __str__(self) -> str:
+            raise exc_class(f"boom-{secret}")
+
+    with pytest.raises(exc_class):
+        _swept_report({"v": StrRaisesBaseException()})
 
 
 def test_the_serialiser_hands_a_bool_key_to_json_as_itself():
