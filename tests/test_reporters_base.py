@@ -43,7 +43,14 @@ from tests._reporter_helpers import (
     _write_every_format,
 )
 from utils import findings
-from utils.findings import SCHEMA_VERSION, Finding, QuerySummaryRow, ReportSummary, RunMeta
+from utils.findings import (
+    _TOO_DEEP,
+    SCHEMA_VERSION,
+    Finding,
+    QuerySummaryRow,
+    ReportSummary,
+    RunMeta,
+)
 from utils.reporters import (
     REPORTERS,
     CsvReporter,
@@ -305,13 +312,25 @@ def test_json_safe_leaves_ordinary_values_untouched():
 
 @pytest.mark.parametrize(
     ("reporter", "filename"),
-    [(CsvReporter, "findings.csv"), (MarkdownReporter, "report.md"), (HtmlReporter, "report.html")],
+    [
+        (CsvReporter, "findings.csv"),
+        (MarkdownReporter, "report.md"),
+        (HtmlReporter, "report.html"),
+        (TxtReporter, "report.txt"),
+    ],
 )
 def test_extra_cell_falls_back_to_str_when_json_cannot_encode(
     tmp_path: Path, reporter: type, filename: str
 ):
-    """C10 / M7 / H6: the last-resort ``str(extra)`` guard still degrades one
-    cell for a value that ``default=str`` itself cannot handle."""
+    """C10 / M7 / H6 / U4: the last-resort ``str(extra)`` guard still degrades one
+    cell for a value that ``default=str`` itself cannot handle.
+
+    ``TxtReporter`` was absent from this list and had no such guard, so the same
+    value killed the whole run out of ``_format_finding_line``'s ``str(v)`` —
+    and an exception message carrying a credential rode the traceback to the
+    operator's terminal. Its absence here is why that could go unnoticed: three
+    reporters carried the defence, the fourth was never asked for it.
+    """
     finding = Finding(query="q", severity="info", title="t", extra={"bad": _NoStr()})
     reporter().write(_one_finding_summary(finding), _ctx(tmp_path))
     text = (tmp_path / filename).read_text(encoding="utf-8")
@@ -629,7 +648,7 @@ def test_json_safe_disambiguation_walks_past_an_occupied_suffix():
 
 
 @pytest.mark.parametrize(
-    ("reporter", "lost"),
+    ("reporter", "artifact"),
     [
         (CsvReporter, "findings.csv"),
         (MarkdownReporter, "report.md"),
@@ -637,7 +656,9 @@ def test_json_safe_disambiguation_walks_past_an_occupied_suffix():
         (JsonReporter, "report.json"),
     ],
 )
-def test_json_safe_deep_nesting_is_a_documented_boundary(tmp_path: Path, reporter: type, lost: str):
+def test_json_safe_deep_nesting_is_a_documented_boundary(
+    tmp_path: Path, reporter: type, artifact: str
+):
     """LOW (base.py:62-80), ruling: recorded, not fixed.
 
     The recursive walk raises ``RecursionError`` where the C encoder behind
@@ -678,11 +699,19 @@ def test_json_safe_deep_nesting_is_a_documented_boundary(tmp_path: Path, reporte
         json_safe(deep)
     assert json.dumps(deep), "the C encoder nests deeper than the Python walk"
 
+    # ...and since the credential mask landed, that walk is no longer reachable
+    # THROUGH A FINDING: ``Finding.__post_init__`` walks ``extra`` to redact it
+    # and caps at ``_MAX_EXTRA_DEPTH``, so the deep value never reaches a
+    # reporter at all. The abort this test used to pin is now a written file
+    # with a marker in one cell, which is the direction the ruling above wanted
+    # and could not have without a walk of its own. ``json_safe`` itself is
+    # unchanged and still pinned, two assertions up.
     finding = Finding(query="q", severity="info", title="t", extra={"deep": deep})
-    with pytest.raises(RecursionError):
-        reporter().write(_one_finding_summary(finding), _ctx(tmp_path))
+    assert _TOO_DEEP in repr(finding.extra), "the constructor did not cap the nesting"
+
+    reporter().write(_one_finding_summary(finding), _ctx(tmp_path))
     assert _temp_leftovers(tmp_path) == []
-    assert not (tmp_path / lost).exists()
+    assert (tmp_path / artifact).exists()
 
 
 def test_atomic_write_bytes_cleans_temp_on_keyboard_interrupt(tmp_path: Path, monkeypatch):

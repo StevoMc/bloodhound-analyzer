@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Final
 
 # Runtime import, not TYPE_CHECKING: ``QueryError.__post_init__`` calls it.
 # No cycle — ``utils.redaction`` imports the standard library only.
@@ -68,6 +68,303 @@ UNATTRIBUTED_DOMAIN = "(unattributed)"
 FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
 
 
+#: Which :class:`Finding` fields :meth:`Finding.__post_init__` masks. Every
+#: graph-derived one: measured with eight distinct secrets, one per field,
+#: ``detail``, ``source``, ``target``, ``domain``, ``flags`` and ``extra`` (keys
+#: as well as values) each reached six report files in cleartext, so masking
+#: only ``detail`` and ``extra`` left 23 occurrences behind on a seven-format
+#: sweep. ``query``, ``severity`` and ``title`` are spared and are code
+#: constants at every in-tree call site — ``query`` for the same reason
+#: :meth:`QueryError.__post_init__` spares it, that reporters join the
+#: per-query table on it.
+_MASKED_FINDING_FIELDS = ("source", "target", "domain", "flags", "detail", "extra")
+
+#: How deep :func:`_mask_deep` walks before it withholds. ``extra`` is
+#: ``Mapping[str, object]`` filled by in-tree queries AND by out-of-tree
+#: plugins, so its depth is not ours to trust. Past this the value is replaced
+#: rather than returned unmasked: withholding a nesting level nothing in tree
+#: produces is the safe direction for a credential, and it also keeps the walk
+#: below Python's recursion limit — a 2000-deep ``extra`` raises
+#: ``RecursionError`` out of the reporters on HEAD, and an unbounded mask here
+#: would move that crash into ``BaseQuery.record``.
+_MAX_EXTRA_DEPTH = 64
+_TOO_DEEP = "<too deep>"
+
+#: The leaf types ``json.dumps`` encodes on its own, and therefore the only
+#: ones :func:`_mask_deep` may hand on untouched. Anything else reaches a
+#: report through ``str()`` — the json reporter passes ``default=str`` and the
+#: other six formats interpolate — so anything else has to have that rendering
+#: checked before it gets there.
+#:
+#: Declared here and IMPORTED by ``utils.reporters.base`` rather than the other
+#: way round, because ``utils.reporters`` imports this module at package-init
+#: time and the reverse would close the cycle. One table either way: the mask
+#: and the serialiser that decides what the mask has to cover cannot be two
+#: lists free to drift apart, which is exactly how round 1's mask came to leak
+#: six shapes it had never enumerated.
+JSON_SCALAR_TYPES: Final = (str, int, float, bool, type(None))
+
+#: The containers :func:`utils.reporters.base._json_safe` walks into, and so
+#: the containers this mask walks into. Same table, same reason: a mask that
+#: walked fewer would leave a credential inside one the serialiser happily
+#: descends.
+JSON_WALKED_TYPES: Final = (Mapping, list, tuple)
+
+
+#: Every way a reporter can turn a leaf into text, and therefore every way one
+#: can print a credential out of it. ``str`` is what the json reporter's
+#: ``default=`` and every f-string reach for; ``repr`` is what the reporters'
+#: last-resort ``str(extra)`` cell applies to every value in the dict, because
+#: that cell is ``dict.__repr__``; ``format`` is what an f-string with a
+#: conversion spec calls, which no reporter does today. Listed anyway: the cost
+#: of a renderer nothing uses is one call per leaf, and the cost of one missing
+#: is a cleartext credential the day a reporter starts using it.
+_LEAF_RENDERERS: Final = (str, repr, format)
+
+
+@dataclass(frozen=True, repr=False)
+class MaskedLeaf:
+    """A leaf's redacted rendering, carried by something that is still not a ``str``.
+
+    The replacement :func:`_mask_leaf` hands back for a non-``str`` leaf, and
+    the reason it is not simply that redacted ``str``. Widening "dirty" from
+    "``str()`` redacts" to "any of str/repr/format redacts" made the mask
+    replace values it used to hand back by identity, and replacing with a plain
+    ``str`` is not a cosmetic change: it destroys the one fact two shipped
+    defences read off a masked value.
+
+    ``utils.chains.reaches_tier0`` ignores a ``severity_basis`` that is not a
+    ``str`` (recorded in ``.gauntlet/memory/baseline.md``), so an object whose
+    ``__str__`` returns a Tier-0 slug and whose ``__repr__`` carries a
+    credential was turned INTO that slug — lifting a risk weight, marking a
+    principal and terminating a chain. Measured: ``True`` on 4f3779f for a dirty
+    ``__repr__`` and for a dirty ``__format__``, ``False`` on 7762467 and
+    ea44cf2. ``tests/test_reporters_base.py``'s ``_NoStr`` reads the same fact
+    one layer over.
+
+    All three renderers return the same redacted text, so every route a
+    reporter can take to this value yields a fixed point of ``redact`` —
+    including the last-resort ``str(extra)`` cell, which is ``__repr__`` on
+    every value in the dict. ``repr=False`` is belt and braces and NOT
+    load-bearing: it used to say the generated ``__repr__`` would otherwise
+    replace the one below, which is false —
+    ``dataclasses._set_new_attribute`` never overwrites a name already in
+    ``cls.__dict__``, so the class-body ``__repr__`` wins either way and the
+    two spellings are behaviourally identical (measured 2026-09-19). It stays
+    because it states the intent where a reader looks for the generated repr.
+    """
+
+    text: str
+
+    def __str__(self) -> str:
+        return self.text
+
+    def __repr__(self) -> str:
+        return self.text
+
+    # The spec is dropped deliberately: honouring it would hand plugin-chosen
+    # formatting back control of text this exists to have already fixed.
+    def __format__(self, spec: str) -> str:
+        return self.text
+
+
+def _renderings(value: object) -> list[str]:
+    """Every rendering of ``value`` a reporter can obtain, renderer order preserved.
+
+    ALL of them, not the first that works. Returning on the first success is
+    what made the mask vacuous for a value whose ``__str__`` is benign and whose
+    ``__repr__`` carries the credential: it measured clean, ``redact()`` changed
+    nothing, and it came back by identity with the secret live one dunder away —
+    then any sibling value that forced a reporter into its ``str(extra)`` cell
+    printed it. Measured on ea44cf2 with such a value beside a ``__str__`` that
+    raises: report.txt, findings.csv and report.md, one occurrence each, where
+    master wrote no file at all.
+
+    Every renderer is plugin code and any of them may raise, so none is trusted
+    to; an empty list means nothing can render it, and therefore that nothing
+    can leak it.
+    """
+    rendered: list[str] = []
+    for render in _LEAF_RENDERERS:
+        try:
+            rendered.append(render(value))
+        except Exception:
+            continue
+    return rendered
+
+
+def _mask_leaf(value: object) -> object:
+    """Return a leaf ``value`` in a form no reporter can print a credential out of.
+
+    Shared by a walked mapping's VALUES and its KEYS, because a report renders
+    both the same way: ``utils/reporters/txt_reporter.py`` interpolates
+    ``str(k)`` beside ``str(v)``, and ``_json_safe`` hands a non-scalar key to
+    ``str()`` exactly as ``json.dumps(default=str)`` does a value. A key is only
+    ever handed back or replaced by a ``str``, never walked — a walked list
+    would come back unhashable and crash the collision check one line later.
+
+    ``type(value) in`` and not ``isinstance``: a SUBCLASS of a json scalar is
+    not what ``json.dumps`` encodes. ``json.dumps`` writes an ``IntEnum`` by its
+    int value, but ``txt_reporter``'s ``str(v)`` calls the subclass's own
+    ``__str__`` — measured, an ``int``, a ``float`` and an ``IntEnum`` subclass
+    each reached report.txt through this passthrough, and a ``tuple`` or
+    ``frozenset`` key reached five files. ``str`` is the one exception and is
+    handled above rather than here: ``redact`` returns a plain ``str``, so a
+    ``str`` subclass loses its own ``__str__`` on the way through.
+    """
+    if isinstance(value, str):
+        return redact(value)
+    if type(value) in JSON_SCALAR_TYPES:
+        return value
+    rendered = _renderings(value)
+    if not rendered:
+        # Nothing can render it, so nothing can leak it; leave the reporters'
+        # own last-resort cell the value it exists to degrade.
+        return value
+    if all(redact(text) == text for text in rendered):
+        return value
+    # ANY dirty rendering replaces the value, and the replacement carries the
+    # FIRST rendering redacted — the one a reporter reaches for. Carried by a
+    # :class:`MaskedLeaf` and not by that ``str`` itself: see its docstring, a
+    # non-``str`` that becomes a ``str`` escalates a finding to Tier 0.
+    return MaskedLeaf(redact(rendered[0]))
+
+
+#: What a container the mask could not walk degrades to when nothing can render
+#: it either. A :class:`MaskedLeaf` and not the bare string, for the reason that
+#: class exists: a replacement that is a ``str`` is a replacement a consumer
+#: reads a fact off.
+_UNWALKABLE = "<unwalkable>"
+
+
+def _mask_leaf_opaque(value: object) -> MaskedLeaf:
+    """A container the walk raised out of, as something no reporter can walk or leak.
+
+    ``str`` on a ``dict``/``list`` subclass is ``dict.__repr__``/``list.__repr__``,
+    which reads the C-level storage and not the overridden ``items()``, so a
+    rendering is usually still available and is redacted like any other. When
+    none is, the marker says so rather than silently dropping the field.
+    """
+    rendered = _renderings(value)
+    return MaskedLeaf(redact(rendered[0]) if rendered else _UNWALKABLE)
+
+
+def _mask_deep(value: object, path: set[int], depth: int) -> object:
+    """Return ``value`` in a form no reporter can print a credential out of.
+
+    Not "every ``str`` inside it redacted", which is what this said when it
+    dispatched on ``str | Mapping | list | tuple`` and returned everything else
+    untouched: a ``set``, a ``frozenset``, an ``Exception``, ``bytes``, a
+    ``Path`` and any plugin object with a ``__str__`` each carried the
+    credential into six report files, because the reporters' ``str()`` fallback
+    printed what the mask had declined to look at. ``extra`` is
+    ``Mapping[str, object]`` filled by out-of-tree plugins, so the value type is
+    unbounded and no list of shapes can ever be complete.
+
+    So the three dispositions below are DERIVED from
+    :func:`utils.reporters.base._json_safe` — the function that decides how a
+    value actually reaches a report — and share its two type tables rather than
+    restating them:
+
+    * :data:`JSON_WALKED_TYPES`: walked, because ``_json_safe`` descends into
+      them. Same ``id()`` path set (a self-referential ``extra`` is survivable
+      input — HEAD writes all ten report files on one — and a naive walk turns
+      that into a ``RecursionError``), same ``"<circular>"`` marker, and the
+      same key-collision disambiguation, which masking makes newly reachable
+      because two distinct keys can redact to one string and the later one would
+      otherwise silently overwrite the earlier.
+    * everything else is a leaf, and :func:`_mask_leaf` decides it — the exact
+      :data:`JSON_SCALAR_TYPES` handed back untouched because ``json.dumps``
+      encodes them itself, anything else rendered and replaced. That is what
+      keeps ``int``/``bool``/``None``/``float`` their own types, and why the
+      ``str`` branch there is ``isinstance(x, str)`` and never ``str(x)``:
+      ``Finding`` is a published API type, so a library caller can pass
+      ``detail=None``, and coercing would render the literal ``"None"`` where
+      the reporters render ``""``. The passthrough used to be an ``isinstance``
+      and the justification above used to read "and no ``str()`` fallback ever
+      sees them", which was FALSE of a subclass:
+      ``utils/reporters/txt_reporter.py`` calls ``str()`` on every ``extra``
+      leaf unconditionally and asks ``json`` nothing, so an ``IntEnum``-shaped
+      plugin value carried the credential straight through. Both clauses are
+      now measured rather than asserted, by
+      ``test_every_type_the_mask_hands_back_untouched_is_encoded_by_json_itself``.
+
+    The replace-only-if-redaction-changed-it rule that leaf branch applies is
+    total — it has no type in it to be incomplete about — which is the whole
+    point, and the "only if" is not a half-measure: coercing unconditionally
+      destroys the one fact two shipped defences read off these values.
+      ``utils.chains.reaches_tier0`` ignores a ``severity_basis`` that is not a
+      ``str`` (recorded in ``.gauntlet/memory/baseline.md``), so an object whose
+      ``__str__`` returns a Tier-0 slug must stay a non-``str`` or it escalates
+      the finding; and ``tests/test_reporters_base.py``'s ``_NoStr`` pins the
+      reporters' own last-resort cell, which never runs again if this coerces
+      first. Leaving a credential-free value alone also keeps every report byte
+      identical to what HEAD wrote for it.
+
+    Bound worth naming, and it is wider than the one that used to stand here.
+    This said "a caller that keeps a reference to a MUTABLE one and writes a
+    credential into it afterwards", which names an external writer and so reads
+    as a shape nobody ships. The real bound is that **the mask renders each leaf
+    exactly ONCE, at construction, and every promise it makes is about that
+    rendering.** Anything that makes a later rendering differ from the measured
+    one is outside it — an external write is only the most obvious cause, and
+    not the one a plugin actually produces. A renderer that is not a pure
+    function is: a ``__repr__`` that caches, that materialises lazily, or that
+    mutates ``self`` as a side effect renders clean on call 1, measures clean,
+    and comes back BY IDENTITY with the credential live for call 2.
+
+    It then leaks through the very last-resort cell round 3 introduced, where
+    the crash it replaced had withheld it. Measured with a ``__str__`` that is
+    always benign and a ``__repr__`` clean on its first call only, beside a
+    sibling whose ``__str__`` raises: 4f3779f and this tree alike write 10 files
+    with the credential in 3 of them (``findings.csv`` 1, ``q1.csv`` 1,
+    ``report.html`` 2), where 7762467 dies and writes none.
+
+    Not closable by construction: the mask is a snapshot, and re-rendering at
+    report time would only move the snapshot, not remove it. Stated so the next
+    reader weighs the right shape.
+    """
+    if isinstance(value, JSON_WALKED_TYPES):
+        if depth >= _MAX_EXTRA_DEPTH:
+            return _TOO_DEEP
+        marker = id(value)
+        if marker in path:
+            return "<circular>"
+        path.add(marker)
+        try:
+            if isinstance(value, Mapping):
+                out: dict[Any, Any] = {}
+                for key, item in value.items():
+                    masked_key = _mask_leaf(key)
+                    if masked_key in out:
+                        suffix = 2
+                        while f"{masked_key} ({suffix})" in out:
+                            suffix += 1
+                        masked_key = f"{masked_key} ({suffix})"
+                    out[masked_key] = _mask_deep(item, path, depth + 1)
+                return out
+            masked = [_mask_deep(item, path, depth + 1) for item in value]
+            return tuple(masked) if isinstance(value, tuple) else masked
+        except Exception:
+            # ``items()`` and ``__iter__`` are plugin code exactly as ``__str__``
+            # is, and this walk had no guard where the leaf branch has three. A
+            # ``Mapping``, ``dict`` subclass or ``list`` subclass that raises an
+            # ordinary ``Exception`` from either took the whole run down with the
+            # credential in the traceback — and from ``Finding.__post_init__``,
+            # i.e. inside ``BaseQuery.record``, so it cost the run every finding
+            # rather than one report. NOT ``BaseException``: a ``KeyboardInterrupt``
+            # a report absorbs is a report ignoring the operator.
+            #
+            # Replaced whole rather than returned part-walked, because the
+            # value still has to get past ``_json_safe``, which walks the same
+            # containers with the same absence of a guard; handing it back would
+            # move the identical crash one layer down.
+            return _mask_leaf_opaque(value)
+        finally:
+            path.discard(marker)
+    return _mask_leaf(value)
+
+
 @dataclass(frozen=True)
 class Finding:
     """A single security finding produced by a query.
@@ -86,6 +383,38 @@ class Finding:
     flags: tuple[str, ...] = ()
     detail: str = ""
     extra: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Mask the credential on the TYPE every reporter renders a finding through.
+
+        The same argument :meth:`QueryError.__post_init__` makes, for the other
+        half of a report: ``utils/reporters/`` holds zero ``redact()`` call
+        sites, so a producer that forgets leaks into all of them. Measured on
+        the tree before this, with the real password registered and markdown
+        un-escaped before searching: **all seven formats**, 8 files, 75
+        cleartext occurrences, from one finding.
+
+        It is not hypothetical. ``queries/constrained_delegation.py:122`` puts
+        ``u.allowedtodelegate`` — a multi-valued attribute off the graph —
+        straight into ``detail``, and ``queries/unsupported_os.py:484`` puts
+        ``c.operatingsystem`` into ``flags``, which that module's own comment
+        calls self-writable by the machine account.
+
+        **The fingerprint moves when a credential lands in one of its basis
+        keys.** ``extra['objectid']``, ``source_objectid``, ``target_objectid``
+        and ``relation`` are all inside ``extra``, and ``source``/``target``/
+        ``domain`` are the names branch, so masking changes the identity of a
+        finding whose identity was spelled with the operator's own password in
+        it. That is accepted and pinned
+        (``test_masking_moves_the_fingerprint_when_the_secret_is_in_its_basis``):
+        the alternative is shipping the credential in a client deliverable.
+
+        ``query``, ``severity`` and ``title`` are spared — see
+        ``_MASKED_FINDING_FIELDS``. Re-running is safe, because ``redact`` is,
+        which matters because ``dataclasses.replace()`` re-enters here.
+        """
+        for name in _MASKED_FINDING_FIELDS:
+            object.__setattr__(self, name, _mask_deep(getattr(self, name), set(), 0))
 
     @property
     def fingerprint(self) -> str:
