@@ -25,10 +25,17 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 
 import pytest
 
-from utils.findings import QueryError, ReportSummary, RunMeta
+from utils.findings import (
+    _MASKED_FINDING_FIELDS,
+    Finding,
+    QueryError,
+    ReportSummary,
+    RunMeta,
+)
 from utils.redaction import (
     _BHQC_LOGGERS,
     MASK,
@@ -162,44 +169,272 @@ def test_the_one_exception_renderer_survives_a_hostile_type_and_message(secret):
         assert secret not in describe_exception(exc)
 
 
+# ``md_reporter._esc`` (utils/reporters/md_reporter.py:37) backslash-escapes
+# ``\ | ! [ ] ( )`` and entity-escapes ``< >``, AFTER the cell was redacted --
+# the correct order, and the comment block at :41-58 says why each replacement
+# is load-bearing. The consequence is a VERIFICATION trap, not a product one:
+# ``SECRET`` ends in ``!``, so ``secret in report.md`` reads CLEAN while the
+# credential sits on the page as ``Sup3rSecret-Passw0rd\!`` -- measured on the
+# pre-fix tree, literal 0 against normalised 8. These two helpers undo the
+# transforms so the sweep searches the cell's real text. They are TEST
+# instruments and must never become production helpers: widening a search is
+# safe, widening an escape is not.
+_MD_ESCAPED_CHARS = "\\|<>![]()"
+
+
+def _unescape_md(text: str) -> str:
+    """Undo ``md_reporter._esc``. Backslash escapes first, then the entities.
+
+    Same order as ``_esc`` applied them, inverted: it doubled backslashes
+    before entity-escaping the angle brackets, so undoing the entities last
+    cannot resurrect a ``\\&lt;`` as a ``<``. A literal ``&lt;`` in the source
+    data widens to ``<`` here, which can only ever make the search find MORE.
+    """
+    return re.sub(r"\\(.)", r"\1", text).replace("&lt;", "<").replace("&gt;", ">")
+
+
+def _report_text(path: pathlib.Path) -> str:
+    """One written report's text, in a form a cleartext secret is a substring of."""
+    if path.suffix == ".pdf":
+        return _pdf_text(path)
+    text = path.read_text(errors="replace")
+    return _unescape_md(text) if path.suffix == ".md" else text
+
+
+#: The finding title the sweep looks for before it counts anything. A code
+#: constant, so it is one of the three fields the mask deliberately spares and
+#: stays readable in every format after the mask lands.
+_SWEPT_TITLE = "CredentialSweepFinding"
+
+
+def test_a_literal_substring_check_cannot_see_a_credential_in_report_md(secret, tmp_path):
+    """Markdown's escaping makes a literal ``in`` check report a clean file.
+
+    Stated on its own rather than buried in the sweep below, because it is the
+    reason that sweep normalises: on the pre-fix tree the sweep's own headline
+    measurement named six formats and silently omitted the seventh. The secret
+    travels in ``title`` here — a code constant at all 11 call sites, and one of
+    the three fields the mask deliberately spares — so this statement is about
+    the ESCAPING and stays true after the mask lands.
+    """
+    # The anchor. Without it, a future ``SECRET`` carrying no escaped character
+    # makes this test and the sweep's md leg vacuous, and silently green.
+    assert any(c in SECRET for c in _MD_ESCAPED_CHARS), (
+        f"SECRET carries no character _esc escapes ({_MD_ESCAPED_CHARS!r}); this "
+        "test proves nothing and the sweep's md leg is unchecked"
+    )
+
+    report = ReportSummary.from_counts(
+        rows=[("q1", "critical", 1)],
+        findings=[Finding(query="q1", severity="critical", title=f"{_SWEPT_TITLE} {secret}")],
+        meta=RunMeta(tool_version="test"),
+    )
+    written = ReportWriter(("md",)).write_all(report, tmp_path)
+    raw = next(p for p in written if p.suffix == ".md").read_text()
+
+    assert _SWEPT_TITLE in raw, "the reporter rendered no finding; nothing was planted"
+    assert secret not in raw, "the escaping this trap is made of is gone; re-derive the sweep"
+    assert secret in _unescape_md(raw), "the normaliser cannot see the leak it exists to see"
+
+
 def test_every_report_format_is_swept_for_the_credential(secret, tmp_path):
     """The end-to-end statement of the boundary: every REGISTERED format, one
     sweep -- derived from ``REPORTERS`` rather than a hand-kept tuple, so an
     eighth format is swept the day it registers rather than the day someone
-    remembers to list it here. ``pdf`` was exactly such an omission until this
-    test named it: ``utils/reporters/`` holds no ``redact()`` call sites at
-    all, so this is the test that would have caught all four rounds of
-    "another producer forgot" -- and, before this fix, had stopped covering
-    the seventh (client PDF) and most recently-added format entirely.
+    remembers to list it here.
 
-    ``report.pdf`` is compiled binary and needs its own extraction leg (see
-    ``_pdf_text``); the other six are read as text exactly as before.
+    For four rounds of escalation this passed ``findings=()``, through the
+    DIRECT ``ReportSummary(...)`` constructor, so the secret reached the writer
+    only inside a ``QueryError`` -- the one type that was already masked -- and
+    the sweep was structurally incapable of seeing a leak in a ``Finding``.
+    Measured with a secret-bearing finding restored and md normalised: 8 files,
+    75 cleartext occurrences, ALL SEVEN formats. Hence ``from_counts``, hence
+    the two count anchors, and hence the title anchor.
     """
-    report = ReportSummary(
-        critical_total=0,
-        info_total=0,
-        queries=(),
-        findings=(),
+    finding = Finding(
+        query="q1",
+        severity="critical",
+        title=_SWEPT_TITLE,
+        source=f"src-{secret}",
+        target=f"tgt-{secret}",
+        domain=f"dom-{secret}",
+        flags=(f"flag-{secret}",),
+        detail=f"detail {secret}",
+        # A value, a value nested inside a list, and a KEY: all three were
+        # measured reaching six files, and a walk that masks only values
+        # leaves the key in cleartext.
+        extra={
+            "note": f"value-{secret}",
+            "nested": [f"nested-{secret}"],
+            f"key-{secret}": "keyed",
+        },
+    )
+    report = ReportSummary.from_counts(
+        rows=[("q1", "critical", 1)],
+        findings=[finding],
         errors=(
             QueryError(query="q1", kind=f"statement/{secret}", message="benign"),
             QueryError(query="q2", kind="rows", message=f"ValueError: {secret}"),
         ),
         meta=RunMeta(tool_version="test"),
     )
+    # The empty fixture read exactly like a clean one for four rounds.
+    assert len(report.findings) == 1
+    assert report.total_findings == 1
 
     written = ReportWriter(tuple(REPORTERS)).write_all(report, tmp_path)
-
     assert written, "the writer produced no files, so the sweep would pass vacuously"
-    assert any(p.suffix == ".pdf" for p in written), "pdf was not written; the leg is vacuous"
 
-    text_files = [p for p in written if p.suffix != ".pdf"]
-    leaking = [p.name for p in text_files if secret in p.read_text(errors="replace")]
-    assert leaking == []
+    # ``None`` is UNCHECKED and must never share a branch with a measured 0:
+    # "pdftotext is not installed" and "the file is clean" are different facts.
+    texts: dict[str, str | None] = {
+        p.name: None if p.suffix == ".pdf" and _PDFTOTEXT is None else _report_text(p)
+        for p in sorted(written)
+    }
+    unchecked = sorted(name for name, text in texts.items() if text is None)
 
-    if _PDFTOTEXT is None:
-        pytest.skip("pdftotext not installed; the pdf leg of this sweep is unchecked")
-    pdf_leaking = [p.name for p in written if p.suffix == ".pdf" and secret in _pdf_text(p)]
-    assert pdf_leaking == []
+    # Anchor, before any counting: a reporter that stops rendering findings must
+    # not make this sweep vacuously green. Asserted per FORMAT and not per file
+    # because ``errors.csv``, ``summary.csv`` and ``meta.json`` legitimately
+    # carry no finding; every key in ``REPORTERS`` is its own file suffix.
+    rendered = {
+        pathlib.Path(name).suffix.lstrip(".")
+        for name, text in texts.items()
+        if text is not None and _SWEPT_TITLE in text
+    }
+    unchecked_formats = {pathlib.Path(name).suffix.lstrip(".") for name in unchecked}
+    assert rendered | unchecked_formats == set(REPORTERS), (
+        "these formats rendered no finding at all, so the sweep is vacuous for "
+        f"them: {sorted(set(REPORTERS) - rendered - unchecked_formats)}"
+    )
+
+    leaking = {
+        name: text.count(secret)
+        for name, text in texts.items()
+        if text is not None and secret in text
+    }
+    assert leaking == {}, f"cleartext credential, occurrences per file: {leaking}"
+
+    if unchecked:
+        pytest.skip(f"pdftotext not installed; these files are UNCHECKED: {unchecked}")
+
+
+def test_the_mask_spares_exactly_the_three_fields_that_are_code_constants():
+    """The field set is a decision, so it is stated here and not left implicit.
+
+    Derived from ``dataclasses.fields`` rather than transcribed, so a field
+    added to :class:`Finding` later fails this test until someone rules on it
+    — which is the whole defect this wave closed, a field nobody had ruled on
+    reaching seven formats in cleartext.
+
+    ``query`` is spared for ``QueryError``'s reason (reporters join the
+    per-query table on it); ``severity`` is a five-value enum; ``title`` is a
+    literal at all 11 in-tree construction sites. Everything else is
+    graph-derived, and a narrower set was measured leaving 23 occurrences.
+    """
+    spared = {f.name for f in dataclasses.fields(Finding)} - set(_MASKED_FINDING_FIELDS)
+
+    assert spared == {"query", "severity", "title"}
+
+
+def test_masking_moves_the_fingerprint_when_the_secret_is_in_its_basis(secret):
+    """The accepted cost of the field set above, pinned rather than hidden.
+
+    Four of the six identity keys live inside ``extra`` (``objectid``,
+    ``source_objectid``, ``target_objectid``, ``relation``) and the other two
+    are ``source``/``target``, with ``domain`` beside them — so masking cannot
+    both close the leak and leave :attr:`Finding.fingerprint` alone. Measured
+    over ten shapes: the seven that carry the secret in a basis key move, the
+    three that do not (``detail``, ``flags``, a non-basis ``extra`` value) are
+    byte-identical.
+
+    Consequence for an operator: a finding whose SID, name, domain or relation
+    literally contains the password it ran with changes identity, so a baseline
+    taken before this wave reports it as new once. The alternative was shipping
+    the credential in a client deliverable.
+    """
+
+    def fingerprint(
+        *,
+        source: str = "",
+        target: str = "",
+        domain: str = "",
+        flags: tuple[str, ...] = (),
+        detail: str = "",
+        extra: Mapping[str, object] | None = None,
+    ) -> str:
+        return Finding(
+            query="q",
+            severity="info",
+            title="t",
+            source=source,
+            target=target,
+            domain=domain,
+            flags=flags,
+            detail=detail,
+            extra={} if extra is None else extra,
+        ).fingerprint
+
+    basis = {
+        "extra.objectid": lambda: fingerprint(extra={"objectid": f"S-1-5-21-{secret}"}),
+        "extra.source_objectid": lambda: fingerprint(
+            extra={"source_objectid": f"S-1-5-21-{secret}"}
+        ),
+        "extra.target_objectid": lambda: fingerprint(
+            extra={"target_objectid": f"S-1-5-21-{secret}"}
+        ),
+        "extra.relation": lambda: fingerprint(extra={"relation": f"rel-{secret}"}),
+        "source": lambda: fingerprint(source=f"src-{secret}"),
+        "target": lambda: fingerprint(target=f"tgt-{secret}"),
+        "domain": lambda: fingerprint(domain=f"dom-{secret}"),
+    }
+    off_basis = {
+        "detail": lambda: fingerprint(detail=f"d-{secret}"),
+        "flags": lambda: fingerprint(flags=(f"f-{secret}",)),
+        "extra.note": lambda: fingerprint(extra={"note": f"n-{secret}"}),
+    }
+    shapes = basis | off_basis
+    masked = {name: call() for name, call in shapes.items()}
+
+    # The same constructions with nothing registered are what this repo computed
+    # before the mask: ``redact`` masks by value, and the userinfo branch cannot
+    # fire on a string with no ``://`` in it.
+    clear_secrets()
+    try:
+        unmasked = {name: call() for name, call in shapes.items()}
+    finally:
+        register_secret(secret)
+
+    assert [n for n in basis if masked[n] == unmasked[n]] == [], (
+        "a basis key carried the credential and the identity did NOT move, so "
+        "either the mask missed the field or the basis no longer reads it"
+    )
+    assert {n: masked[n] for n in off_basis} == {n: unmasked[n] for n in off_basis}
+
+
+def test_redacting_the_same_finding_twice_does_not_corrupt_it(secret):
+    """``dataclasses.replace()`` re-enters ``__post_init__``, exactly as it does
+    for :class:`QueryError`.
+
+    There is no in-tree ``dataclasses.replace`` call on a ``Finding`` today —
+    all nine sites carry a ``RunMeta`` or a ``ReportSummary``, and replacing a
+    summary carries its findings by reference — so this is prudence about a
+    published type rather than a live requirement. It is also free.
+    """
+    once = Finding(
+        query="q",
+        severity="info",
+        title="t",
+        source=f"src-{secret}",
+        flags=(f"flag-{secret}",),
+        detail=f"detail {secret}",
+        extra={f"key-{secret}": f"value-{secret}"},
+    )
+    twice = dataclasses.replace(once)
+
+    assert twice == once
+    assert twice.fingerprint == once.fingerprint
+    assert MASK in twice.source
 
 
 def _modules_under_test() -> list[pathlib.Path]:
