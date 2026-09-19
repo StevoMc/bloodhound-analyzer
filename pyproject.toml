@@ -162,9 +162,22 @@ show_missing = true
 skip_covered = true
 # Ratchet: may only ever increase. Honoured by `pytest --cov`; override on the
 # command line with --cov-fail-under only to raise it.
-fail_under = 97
+#
+# Raised 97 -> 99.5 on 2026-09-19, as a stated decision rather than a number.
+# The arithmetic it rests on, measured on that tree: coverage counts
+# 7,546 statements + 2,028 branches = 9,574 units, of which 22 are missing
+# (8 uncovered statements + 14 partial branches), i.e. 99.770%. One uncovered
+# unit is therefore 100/9,574 = 0.0104 percentage points.
+#
+# `coverage.results.should_fail_under` compares `round(total, precision)`, so
+# with precision = 3 this floor bites at 99.4995% -> at most 47 missing units.
+# That is 25 units of GRACE over today's 22: enough for a genuinely hard branch
+# or a new module landing a rung short, and not enough for a wave to quietly
+# give up a percent. At the old 97 the grace was 265 units — an entire module's
+# worth of coverage could be lost without the gate noticing.
+fail_under = 99.5
 # Without this, coverage.py rounds the total to 0 decimals before comparing
-# against fail_under, so the effective floor is ~96.5%, not 97%.
+# against fail_under, so the effective floor would be ~98.5%, not 99.5%.
 precision = 3
 exclude_lines = [
     "pragma: no cover",
