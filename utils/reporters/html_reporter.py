@@ -55,6 +55,7 @@ from utils.reporters.base import (
     atomic_write_text,
     join_stripped,
     json_safe,
+    render_text,
     strip_ansi,
 )
 from utils.reporters.prose import Prose, resolve
@@ -105,12 +106,15 @@ def _safe_json(payload: Any) -> str:
     """
     try:
         raw = json.dumps(json_safe(payload), default=str, ensure_ascii=False, separators=(",", ":"))
-    except (TypeError, ValueError):
+    except Exception:
         # R3(c): this was the one unguarded dumps in the module, so a single
         # unencodable field cost the whole document. The visible tables are
         # server-rendered and unaffected, so degrade the payload instead.
+        # ``default=repr`` was itself plugin code — a ``__repr__`` that raises
+        # killed the document out of the retry — and ``Exception`` because
+        # ``default=str`` above is plugin code too.
         raw = json.dumps(
-            json_safe(payload), default=repr, ensure_ascii=False, separators=(",", ":")
+            json_safe(payload), default=render_text, ensure_ascii=False, separators=(",", ":")
         )
     # json.dumps already escapes everything below U+0020 (ESC and BEL
     # included); ensure_ascii=False lets DEL and the C1 block through raw, and
@@ -166,8 +170,14 @@ def _extra_json(extra: object) -> str:
         return ""
     try:
         return json.dumps(json_safe(extra), default=str, sort_keys=True)
-    except (TypeError, ValueError):
-        return str(extra)
+    except Exception:
+        # ``Exception`` and not ``(TypeError, ValueError)``: that pair is what
+        # ``json.dumps`` raises on its OWN, and ``default=str`` puts a plugin
+        # ``__str__`` inside its failure surface — a ``RuntimeError`` there
+        # escaped this guard and killed the run. ``render_text`` and not
+        # ``str(extra)``: that fallback was ``dict.__repr__``, so a value whose
+        # ``__repr__`` raises too killed the run inside the guard itself.
+        return render_text(extra)
 
 
 def _extra_cell(extra: object) -> str:

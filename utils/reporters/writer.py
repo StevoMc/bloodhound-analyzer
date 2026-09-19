@@ -12,7 +12,7 @@ from pathlib import Path
 
 from utils.findings import ReportContext, ReportSummary
 from utils.reporters import REPORTERS
-from utils.reporters.base import atomic_write_text, dumps_strict, json_safe
+from utils.reporters.base import atomic_write_text, dumps_strict, json_safe, render_text
 from utils.reporters.prose import CANONICAL_LOCALE, canonical
 
 
@@ -111,7 +111,9 @@ def _write_meta_sidecar(report: ReportSummary, ctx: ReportContext) -> Path | Non
         payload["delta"] = report.delta.as_dict()
     if report.suppressed:
         payload["suppressed"] = report.suppression_counts()
-    atomic_write_text(target, dumps_strict(json_safe(payload), indent=2, default=str) + "\n")
+    atomic_write_text(
+        target, dumps_strict(json_safe(payload), indent=2, default=render_text) + "\n"
+    )
     return target
 
 

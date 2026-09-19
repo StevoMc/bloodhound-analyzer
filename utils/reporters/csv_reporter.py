@@ -19,6 +19,7 @@ from utils.reporters.base import (
     group_by_query,
     join_stripped,
     json_safe,
+    render_text,
     safe_filename,
     strip_ansi,
 )
@@ -131,8 +132,14 @@ def _extra_cell(extra: object) -> str:
         return ""
     try:
         return json.dumps(json_safe(extra), default=str, sort_keys=True, separators=(",", ":"))
-    except (TypeError, ValueError):
-        return str(extra)
+    except Exception:
+        # ``Exception`` and not ``(TypeError, ValueError)``: that pair is what
+        # ``json.dumps`` raises on its OWN, and ``default=str`` puts a plugin
+        # ``__str__`` inside its failure surface — a ``RuntimeError`` there
+        # escaped this guard and killed the run. ``render_text`` and not
+        # ``str(extra)``: that fallback was ``dict.__repr__``, so a value whose
+        # ``__repr__`` raises too killed the run inside the guard itself.
+        return render_text(extra)
 
 
 def _finding_row(f: Finding, report: ReportSummary) -> list[str]:
