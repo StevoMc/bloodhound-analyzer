@@ -86,6 +86,7 @@ import re
 import shutil
 import subprocess
 import sys
+import traceback
 from collections.abc import Mapping
 from typing import Any
 
@@ -116,7 +117,7 @@ from utils.redaction import (
 )
 from utils.reporters import REPORTERS
 from utils.reporters import base as reporter_base
-from utils.reporters.base import json_safe
+from utils.reporters.base import dumps_strict, json_safe
 from utils.reporters.writer import ReportWriter
 
 SECRET = "Sup3rSecret-Passw0rd!"
@@ -832,6 +833,61 @@ def _leaf_shapes(secret: str) -> dict[str, object]:
         def __repr__(self) -> str:
             return f"repr-{secret}"
 
+    class BenignStrHostileRepr:
+        """``str()`` is clean, ``repr()`` carries the credential.
+
+        The shape no entry above could express, and the one that made the mask
+        vacuous on its own terms: ``_rendered_leaf`` returned on the FIRST
+        renderer that worked, so this value measured clean, ``redact()`` changed
+        nothing, and it came back BY IDENTITY with the secret live in
+        ``__repr__``. Every reporter's last-resort cell is ``str(extra)`` — i.e.
+        ``dict.__repr__``, i.e. ``__repr__`` on every value — so any sibling
+        that forces that fallback prints this one in cleartext. Measured on
+        ea44cf2 beside ``ReprOnly``: report.txt, findings.csv and report.md, one
+        occurrence each, where master wrote no file at all.
+        """
+
+        def __str__(self) -> str:
+            return "benign"
+
+        def __repr__(self) -> str:
+            return f"repr-{secret}"
+
+    class StrRaisesReprSilent:
+        """``str()`` raises, ``repr()`` is the default and carries nothing.
+
+        Handed back BY IDENTITY — there is nothing in it to mask — which is
+        exactly what makes it the trigger: it is the sibling that forces every
+        reporter into its last-resort ``str(extra)`` cell, and that cell is
+        ``__repr__`` on every OTHER value in the same dict. Without it in this
+        corpus the entry above passes vacuously, because nothing else here
+        reaches a report through ``repr``.
+        """
+
+        def __str__(self) -> str:
+            raise TypeError("this object refuses to stringify")
+
+    class HostileFormat:
+        """``str()`` and ``repr()`` are clean; ``__format__`` carries it.
+
+        No reporter calls ``format()`` on an ``extra`` leaf today, so this entry
+        is inert in :func:`_renderers_the_reporters_apply`'s discovered list —
+        and that is the point. It is what makes "a reporter renders through a
+        path the mask does not model" falsifiable: swap ``txt_reporter``'s
+        ``str(k)``/``str(v)`` for ``format(k)``/``format(v)`` and the probe
+        discovers ``__format__``, this leaf becomes live, and the pin goes red
+        instead of the credential going to report.txt.
+        """
+
+        def __str__(self) -> str:
+            return "benign"
+
+        def __repr__(self) -> str:
+            return "benign"
+
+        def __format__(self, spec: str) -> str:
+            return f"fmt-{secret}"
+
     return {
         "set": {f"set-{secret}"},
         "frozenset": frozenset({f"frozen-{secret}"}),
@@ -841,6 +897,9 @@ def _leaf_shapes(secret: str) -> dict[str, object]:
         "path": pathlib.Path(f"/tmp/path-{secret}"),
         "set inside a list": [{f"nested-{secret}"}],
         "repr only": ReprOnly(),
+        "str raises, repr silent": StrRaisesReprSilent(),
+        "benign str, hostile repr": BenignStrHostileRepr(),
+        "hostile format": HostileFormat(),
     }
 
 
@@ -1037,7 +1096,16 @@ def _sweep_written(
     report: ReportSummary, out_dir: pathlib.Path
 ) -> tuple[dict[str, int], list[str]]:
     """Write every format and count the secret per file. ``(leaking, unchecked)``."""
-    written = ReportWriter(tuple(REPORTERS)).write_all(report, out_dir)
+    return _sweep_files(ReportWriter(tuple(REPORTERS)).write_all(report, out_dir))
+
+
+def _sweep_files(written: list[pathlib.Path]) -> tuple[dict[str, int], list[str]]:
+    """Count the secret per already-written file. ``(leaking, unchecked)``.
+
+    Split out of :func:`_sweep_written` so a caller that needs to own the
+    ``write_all`` call — because what it is measuring is whether that call
+    RETURNS at all — still counts by the same rules.
+    """
     assert written, "the writer produced no files, so the sweep would pass vacuously"
     texts: dict[str, str | None] = {
         p.name: None if p.suffix == ".pdf" and _PDFTOTEXT is None else _report_text(p)
@@ -1086,6 +1154,158 @@ def test_no_scalar_subclass_or_composite_key_reaches_a_report_file(secret, tmp_p
     assert leaking == {}, f"cleartext credential, occurrences per file: {leaking}"
     if unchecked:
         pytest.skip(f"pdftotext not installed; these files are UNCHECKED: {unchecked}")
+
+
+def _run_killing_shapes(secret: str) -> dict[str, dict[Any, object]]:
+    """``extra`` payloads that ended a whole seven-format run, one per route.
+
+    Every entry here was measured killing ``write_all`` on 7762467, and the
+    first four still killed it on ea44cf2 — the round that claimed to have
+    fixed "a raising ``__str__`` no longer kills the run". It had fixed
+    ``txt_reporter`` and left ``json_reporter``, because the parametrization it
+    was pinned by writes ONE reporter at a time and never named ``JsonReporter``
+    at all. A reporter a per-reporter list omits is a reporter the pin cannot
+    see, which is why the property below is measured on the RUN.
+    """
+
+    class StrRaisesTypeError:
+        """``tests/test_reporters_base.py``'s ``_NoStr``, exactly.
+
+        ``TypeError`` is what csv/md/html's ``except (TypeError, ValueError)``
+        catches, so on ea44cf2 those three flushed, json died, and html/sarif/pdf
+        never ran: four files where master wrote none.
+        """
+
+        def __str__(self) -> str:
+            raise TypeError("this object refuses to stringify")
+
+    class StrRaisesRuntimeError:
+        """The same value one exception class over.
+
+        ``__str__`` is plugin code with no contract, so the siblings' narrow
+        guard never covered it: on ea44cf2 this stopped the run at ``csv``, one
+        file in.
+        """
+
+        def __str__(self) -> str:
+            raise RuntimeError("this value refuses to stringify")
+
+    class BothRaise:
+        """``__str__`` AND ``__repr__`` raise, with the credential in each message.
+
+        The floor, and the one shape the ``str(extra)`` fallback could not
+        degrade: that cell is ``dict.__repr__``, so the fallback re-raised.
+        Measured on both trees: txt, csv, md, json and html all died and the
+        raised message reached the terminal in a traceback — which was the
+        entire security argument for degrading in the first place.
+        """
+
+        def __str__(self) -> str:
+            raise RuntimeError(f"boom-str-{secret}")
+
+        def __repr__(self) -> str:
+            raise RuntimeError(f"boom-repr-{secret}")
+
+    class KeyStrRaises:
+        """A raising ``__str__`` on a KEY, which is the one ``_json_safe`` calls.
+
+        Not the same route as a value: a value reaches ``str()`` through
+        ``default=``, a non-scalar key through the mapping branch's own
+        coercion, and that call sat outside every guard in the tree.
+        """
+
+        def __hash__(self) -> int:
+            return 7
+
+        def __str__(self) -> str:
+            raise RuntimeError("this key refuses to stringify")
+
+    return {
+        "str raises TypeError": {"v": StrRaisesTypeError()},
+        "str raises RuntimeError": {"v": StrRaisesRuntimeError()},
+        "str and repr both raise": {"v": BothRaise()},
+        "a key whose str raises": {KeyStrRaises(): "v"},
+        # R1: the regression the txt fallback introduced. The raising ``__str__``
+        # forces the last-resort cell, and that cell is ``__repr__`` on its
+        # SIBLING — which is where the credential is. On ea44cf2: four files,
+        # three of them cleartext, where master wrote zero.
+        "hostile repr beside a raising str": {
+            "a": StrRaisesTypeError(),
+            "b": _leaf_shapes(secret)["benign str, hostile repr"],
+        },
+    }
+
+
+@pytest.mark.parametrize("shape", sorted(_run_killing_shapes(SECRET)))
+def test_no_extra_value_can_kill_a_whole_report_run(secret, tmp_path, shape):
+    """D5 measured on the RUN, not on four of seven reporters.
+
+    ``tests/test_reporters_base.py::test_extra_cell_falls_back_to_str_when_json_cannot_encode``
+    parametrizes over csv/md/html/txt and writes each one ALONE. That shape of
+    pin cannot state this property: a reporter missing from the list is invisible
+    to it, ``JsonReporter`` was missing from it, and the round that added
+    ``TxtReporter`` to the guard left the json reporter killing the same run out
+    of ``utils/reporters/json_reporter.py`` -> ``base.dumps_strict``. It also
+    cannot see the ORDER effect that made R1 a security regression rather than a
+    cosmetic one — a reporter degrading successfully is what lets the next three
+    run and flush a credential the crash used to withhold.
+
+    So: one ``ReportWriter(tuple(REPORTERS)).write_all``, every registered
+    format, and both halves asserted — the call returns, and nothing it wrote
+    carries the secret. The traceback is redacted before it is printed, because
+    a failure of this test is precisely a run whose traceback carries the
+    credential.
+    """
+    report = _swept_report(_run_killing_shapes(secret)[shape])
+    try:
+        written = ReportWriter(tuple(REPORTERS)).write_all(report, tmp_path)
+    # BaseException, not Exception: the defect is "anything escapes this call".
+    except BaseException as exc:
+        flushed = sorted(p.name for p in tmp_path.iterdir())
+        pytest.fail(
+            f"an extra value killed the whole run; {len(flushed)} file(s) had "
+            f"already flushed ({flushed}), and the credential is "
+            f"{'IN' if secret in traceback.format_exc() else 'not in'} the "
+            f"traceback:\n{redact(''.join(traceback.format_exception(exc)))}"
+        )
+
+    leaking, unchecked = _sweep_files(written)
+    assert leaking == {}, f"cleartext credential, occurrences per file: {leaking}"
+    if unchecked:
+        pytest.skip(f"pdftotext not installed; these files are UNCHECKED: {unchecked}")
+
+
+def test_the_serialiser_hands_a_bool_key_to_json_as_itself():
+    """MUT-X2: the shared scalar table, measured where shadowing it is visible.
+
+    ``test_the_mask_and_the_serialiser_dispatch_off_one_table_of_types`` walks
+    the AST for references to the module-level names, so a same-named LOCAL
+    ``JSON_SCALAR_TYPES = (str,)`` inside ``_json_safe``'s mapping branch leaves
+    it green — the reference is still spelled, it just no longer resolves to the
+    shared table.
+
+    An ``int`` key cannot falsify that: ``json.dumps`` writes ``3`` and ``"3"``
+    identically, so coercing it early is unobservable. A ``bool`` key can, and
+    it is the only member of the table that can: ``json.dumps`` spells ``True``
+    as ``true``, and any early coercion spells it ``True``. One key, one
+    character of difference, and the shadow has nowhere to hide.
+
+    The mask's own use of the table (``type(value) in JSON_SCALAR_TYPES``) is
+    NOT falsifiable this way and is not claimed to be: with that branch shadowed
+    every scalar simply falls through to the leaf branch, which renders it,
+    finds nothing for ``redact`` to do, and hands back the identical object. The
+    two branches agree on every scalar, so the shadow there is a genuine no-op —
+    an accepted limit, stated rather than left for the next reader to rediscover.
+    """
+    # Annotated, not inline: ``Finding.extra`` is ``Mapping[str, object]`` and a
+    # bool key is exactly the out-of-tree shape this measures.
+    bool_keyed: dict[Any, object] = {True: "v"}
+    finding = Finding(query="q1", severity="critical", title=_SWEPT_TITLE, extra=bool_keyed)
+    payload = json.loads(dumps_strict(json_safe({"extra": dict(finding.extra)}), default=str))
+    assert list(payload["extra"]) == ["true"], (
+        "a bool key no longer reaches json.dumps as a bool, so something ahead "
+        f"of it coerced a member of JSON_SCALAR_TYPES: {list(payload['extra'])}"
+    )
 
 
 #: Every way a value can become text, keyed by the dunder a reporter invokes to

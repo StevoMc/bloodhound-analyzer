@@ -25,6 +25,7 @@ from utils.reporters.base import (
     flatten_line_breaks,
     group_by_query,
     join_stripped,
+    render_text,
     strip_ansi,
 )
 from utils.risk import risk_prose
@@ -78,10 +79,19 @@ def _format_finding_line(f: Finding, marks: tuple[str, ...] = ()) -> str:
         # ``(TypeError, ValueError)`` because their renderer is ``json.dumps``,
         # whose failures are those two, while this one's is arbitrary plugin
         # code with no contract at all.
+        # The fallback renders PER ENTRY through ``render_text`` rather than
+        # ``str(f.extra)``: that was ``dict.__repr__``, i.e. ``__repr__`` on
+        # every value, so a value whose ``__repr__`` raises too killed the run
+        # inside the fallback itself — and one whose ``__repr__`` merely
+        # SUCCEEDED printed a credential ``str`` had never shown. ``f.extra`` is
+        # the plain dict ``_mask_deep`` rebuilt, so ``.items()`` is ours.
         try:
             kv = ", ".join(f"{_one_line(str(k))}={_one_line(str(v))}" for k, v in f.extra.items())
         except Exception:
-            kv = _one_line(str(f.extra))
+            kv = ", ".join(
+                f"{_one_line(render_text(k))}={_one_line(render_text(v))}"
+                for k, v in f.extra.items()
+            )
         parts.append(f"extra={{{kv}}}")
     return "  - " + " | ".join(parts)
 

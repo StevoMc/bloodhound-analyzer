@@ -111,21 +111,40 @@ JSON_SCALAR_TYPES: Final = (str, int, float, bool, type(None))
 JSON_WALKED_TYPES: Final = (Mapping, list, tuple)
 
 
-def _rendered_leaf(value: object) -> str | None:
-    """How a report will render ``value``, or ``None`` when nothing can.
+#: Every way a reporter can turn a leaf into text, and therefore every way one
+#: can print a credential out of it. ``str`` is what the json reporter's
+#: ``default=`` and every f-string reach for; ``repr`` is what the reporters'
+#: last-resort ``str(extra)`` cell applies to every value in the dict, because
+#: that cell is ``dict.__repr__``; ``format`` is what an f-string with a
+#: conversion spec calls, which no reporter does today. Listed anyway: the cost
+#: of a renderer nothing uses is one call per leaf, and the cost of one missing
+#: is a cleartext credential the day a reporter starts using it.
+_LEAF_RENDERERS: Final = (str, repr, format)
 
-    ``str()`` first because that is what every format reaches for — the json
-    reporter's ``default=str``, an f-string everywhere else — then ``repr()``,
-    which is what the reporters' last-resort ``str(extra)`` cell falls back to
-    for a value whose ``__str__`` raises. Both are plugin code and either may
-    raise, so neither is trusted to.
+
+def _renderings(value: object) -> list[str]:
+    """Every rendering of ``value`` a reporter can obtain, renderer order preserved.
+
+    ALL of them, not the first that works. Returning on the first success is
+    what made the mask vacuous for a value whose ``__str__`` is benign and whose
+    ``__repr__`` carries the credential: it measured clean, ``redact()`` changed
+    nothing, and it came back by identity with the secret live one dunder away —
+    then any sibling value that forced a reporter into its ``str(extra)`` cell
+    printed it. Measured on ea44cf2 with such a value beside a ``__str__`` that
+    raises: report.txt, findings.csv and report.md, one occurrence each, where
+    master wrote no file at all.
+
+    Every renderer is plugin code and any of them may raise, so none is trusted
+    to; an empty list means nothing can render it, and therefore that nothing
+    can leak it.
     """
-    for render in (str, repr):
+    rendered: list[str] = []
+    for render in _LEAF_RENDERERS:
         try:
-            return render(value)
+            rendered.append(render(value))
         except Exception:
             continue
-    return None
+    return rendered
 
 
 def _mask_leaf(value: object) -> object:
@@ -151,13 +170,17 @@ def _mask_leaf(value: object) -> object:
         return redact(value)
     if type(value) in JSON_SCALAR_TYPES:
         return value
-    rendered = _rendered_leaf(value)
-    if rendered is None:
+    rendered = _renderings(value)
+    if not rendered:
         # Nothing can render it, so nothing can leak it; leave the reporters'
         # own last-resort cell the value it exists to degrade.
         return value
-    scrubbed = redact(rendered)
-    return scrubbed if scrubbed != rendered else value
+    if all(redact(text) == text for text in rendered):
+        return value
+    # ANY dirty rendering replaces the value, and the replacement is the FIRST
+    # rendering redacted: that is the one a reporter reaches for, and a plain
+    # ``str`` renders identically through all three.
+    return redact(rendered[0])
 
 
 def _mask_deep(value: object, path: set[int], depth: int) -> object:
