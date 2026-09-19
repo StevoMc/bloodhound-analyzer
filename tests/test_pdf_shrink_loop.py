@@ -292,6 +292,87 @@ def test_a_budget_the_floor_cannot_meet_still_reports_the_floor_state(
     assert _stop(captured["payload"]) == BUDGET_FLOOR
 
 
+def test_a_free_rung_is_the_same_sample_plus_the_reduction_prose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Why ``utils/reporters/pdf/__init__.py``'s ``if trial_pages < pages:``
+    has never fired, stated as the property that makes it so.
+
+    ``.gauntlet/memory/baseline.md`` records that branch as apparently
+    UNREACHABLE and the only uncovered statement in the ``pdf`` package. The
+    reachability was re-measured 2026-09-19 with a line tracer on the real
+    ``_fit_appendix_budget`` over 22 shapes (``n`` blocks of 2 critical
+    instances, ``n`` = 2…44, budget 1 page): 40 free rungs reached the
+    comparison, 0 were shorter, 36 equal, 4 strictly LONGER, and the body ran
+    0 times — with a positive control (``page_counts`` faked to fall strictly)
+    showing the same tracer recording the body executing.
+
+    **The recorded REASON was wrong, which is why this pin exists.** It said
+    ``pages`` is reassigned "only at line 357 itself", so the comparison is
+    always against the prose-free full rendering. ``pages`` is in fact
+    reassigned in three places — the initial rendering, that branch, and the
+    costly-progressing rung, which the same trace hit 14 times — so nothing
+    structural stops a prose-carrying rendering being the one in force.
+
+    What actually holds is a property of ``report.typ``:
+    ``_fit_appendix_budget`` sets ``requested = dict(caps)`` before the first
+    payload, so the rendering in force has ``CAPS == CAPS_REQUESTED`` and
+    ``report.typ``'s ``#if CAPS != CAPS_REQUESTED`` reduction paragraph is
+    absent from it, while EVERY trial rung passes the original
+    ``requested_caps`` and so carries that paragraph. A free rung is therefore
+    the same sample plus strictly more prose, and can only render equal or
+    longer. That is what is asserted here, at the payload level, so it stays
+    honest without a compiler; ``n=12`` is carried through ``typst`` as well,
+    because it is one of the 4 measured cases where the extra prose really did
+    spill a page (2 → 3).
+
+    Both halves of that are asserted, because either alone is satisfiable
+    without the property: the WIRING (every payload the real loop builds after
+    the first carries the original request, read off the spy, so passing
+    ``requested_caps=cursor`` turns this red) and the TEMPLATE (the paragraph
+    that request produces is what costs the page, so deleting
+    ``report.typ``'s ``#if CAPS != CAPS_REQUESTED`` block turns it red too).
+    """
+    summary = _blocks_summary(12, 2)
+    in_force = _real_build_payload(summary, caps=DEFAULT_CAPS, client="Acme")
+    free = _real_build_payload(
+        summary, caps=_ONE_HALVING, client="Acme", requested_caps=DEFAULT_CAPS
+    )
+
+    # The anchor: this rung really is free, or the rest is about a costly one.
+    assert _printed(free) == _printed(in_force) == 24
+
+    forced = json.loads(in_force)
+    trial = json.loads(free)
+    assert forced["caps"] == forced["caps_requested"], (
+        "the rendering in force must NOT carry the reduction paragraph, or the "
+        "asymmetry this branch's unreachability rests on does not exist"
+    )
+    assert trial["caps"] != trial["caps_requested"], (
+        "every trial rung must carry the reduction paragraph; without it a free "
+        "rung is byte-identical to the rendering in force and the ``<`` guard "
+        "is the only thing left deciding which one ships"
+    )
+
+    # And through the compiler, on one of the four shapes where that paragraph
+    # was measured spilling a page. Never shorter is the property; strictly
+    # longer is what this shape happens to show.
+    assert _appendix_pages(free) == 3
+    assert _appendix_pages(in_force) == 2
+
+    # The wiring, on the real loop: every rung after the first states the
+    # ORIGINAL request, which is what puts the paragraph on every trial and
+    # keeps it off the rendering they are compared against.
+    captured = _spy_on_build_payload(monkeypatch)
+    ctx = ReportContext(out_dir=tmp_path, pdf_client="Acme", pdf_appendix_pages=1)
+    PdfReporter().write(summary, ctx)
+    assert captured["calls"] > 1, "this shape must shrink, or there are no trial rungs to check"
+    requested = [json.loads(payload)["caps_requested"] for payload in captured["payloads"]]
+    assert all(r == dict(DEFAULT_CAPS) for r in requested), (
+        f"a rung stated a request other than the operator's own: {requested}"
+    )
+
+
 def test_a_ladder_that_is_free_all_the_way_down_still_reports_the_floor_it_reached(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
