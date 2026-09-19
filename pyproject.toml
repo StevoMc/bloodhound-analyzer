@@ -27,8 +27,8 @@ bloodhound-quickwin = "main:main"
 bhqc = "main:main"
 
 [project.urls]
-Homepage = "https://github.com/kaluche/bloodhound-analyzer"
-Issues = "https://github.com/kaluche/bloodhound-analyzer/issues"
+Homepage = "https://github.com/StevoMc/bloodhound-analyzer"
+Issues = "https://github.com/StevoMc/bloodhound-analyzer/issues"
 
 [project.optional-dependencies]
 pdf = ["typst>=0.15,<0.16"]
