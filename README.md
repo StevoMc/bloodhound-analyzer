@@ -1108,7 +1108,19 @@ BLOODHOUND_PASSWORD='***' uv run bhqc \
 
 ## Installing without a clone
 
-`bhqc` is a normal Python distribution, so the two usual one-liners work:
+**This repository is private, so these commands need access to it.** Measured
+2026-09-19 (`gh api repos/StevoMc/bloodhound-analyzer` -> `"private": true`): an
+unauthenticated `pipx install git+https://…` or `uvx --from git+https://…` does
+not fail with "no such repository", it fails asking for credentials, because
+GitHub answers 404 for a private repository to anyone who cannot see it. Nor is
+`bhqc` on PyPI — the name `bloodhound-quickwin` is unregistered — so there is no
+`pipx install bloodhound-quickwin` either. Whether that changes is the owner's
+call and this document does not presume it.
+
+With access — a GitHub account that can read this repository, and `git`
+configured to authenticate as it (`gh auth login`, an SSH key, or a PAT in a
+credential helper) — `bhqc` is a normal Python distribution and the two usual
+one-liners work:
 
 ```bash
 # Install it permanently into its own environment
