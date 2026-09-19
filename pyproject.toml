@@ -176,8 +176,11 @@ skip_covered = true
 # give up a percent. At the old 97 the grace was 265 units — an entire module's
 # worth of coverage could be lost without the gate noticing.
 fail_under = 99.5
-# Without this, coverage.py rounds the total to 0 decimals before comparing
-# against fail_under, so the effective floor would be ~98.5%, not 99.5%.
+# `precision` is what the comparison above rounds to, not a second floor: at
+# this fail_under it makes the gate marginally MORE lenient, never less.
+# Measured by bisecting `should_fail_under`: 99.500000 at precision = 0,
+# 99.499500 at precision = 3. It is set for the three-decimal figure in the
+# report; the 99.4995% above is its consequence, not its purpose.
 precision = 3
 exclude_lines = [
     "pragma: no cover",

@@ -20,9 +20,13 @@ build/
 dist/
 *.egg-info/
 
-# Editor and agent scratch. These are transfer cost only — the Dockerfile's COPY
-# set is explicit, so no image layer changes — but they are ~22 MB of the 25 MB
-# context.
+# Editor and agent scratch. Transfer cost only — the Dockerfile's COPY set is
+# explicit, so no image layer changes. Sizes move constantly (measured
+# 2026-09-19 in this checkout: .vscode 3.9 MB, .superpowers 2.5 MB, .claude
+# 8 KB — though .claude holds agent worktrees and balloons), which is
+# the reason to exclude them by name rather than to quote a total here: the
+# post-exclusion context is bounded by the gate in tests/test_project_gates.py,
+# not by this comment.
 .vscode/
 .superpowers/
 .claude/

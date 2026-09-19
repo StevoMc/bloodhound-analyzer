@@ -449,8 +449,11 @@ is here that measuring one input would have given the wrong number.
 | TAB U+0009, survives to `render_safe` | 66.45 |
 | RLO U+202E / unassigned U+0378 / private-use U+E000, respelled | **67.45** |
 
-Measured at N = 10,000 / 100,000 / 1,000,000 characters; the per-character
-figure is stable across all three, so the cost is **linear**, and the worst
+Measured at N = 10,000 / 100,000 / 1,000,000 characters. The per-character
+figure converges from N = 100,000 — at N = 10,000 the constant term still
+dominates and every alphabet reads high (ASCII 1.97 against 1.01, CJK 4.83
+against 3.00, astral 6.96 against 5.00; re-measured 2026-09-19), so the
+linearity claim rests on the upper two points and not on all three. The worst
 alphabet costs **67x the best**. An ASCII-only probe reports ~1 byte per
 character and an earlier note quoted ~45; the measured worst case is 67.6,
 which is why this row is swept over alphabets rather than sampled on one
