@@ -3,17 +3,26 @@
 Four gates in a row each found "another producer forgot to redact". Patching
 instances was a treadmill — round 4 fixed three sites and the next sweep found
 three more — because every defence sat at a producer while ``utils/reporters/``
-holds ZERO ``redact()`` call sites. These tests pin the two structural seams
+holds ZERO ``redact()`` call sites. These tests pin the three structural seams
 that replaced the treadmill:
 
 * :class:`utils.findings.QueryError` masks ``kind`` and ``message`` in
   ``__post_init__``, so no producer can predate the mask;
+* :class:`utils.findings.Finding` masks every graph-derived field the same way,
+  for the same reason — added after the sweep below was rebuilt and could see a
+  leak in a finding at all;
 * :func:`utils.redaction.describe_exception` is the ONE renderer that turns an
   exception into text, so its ``redact()`` is one line rather than seven.
 
-Measured live against the reference database with the real password registered,
-before this wave: 32 report files swept, 6 leaking, 21 cleartext occurrences,
-plus 2 on stderr. After: 0 and 0.
+Two measurements, on two different waves, and neither supersedes the other.
+``QueryError``: live against the reference database with the real password
+registered, 32 report files swept, 6 leaking, 21 cleartext occurrences plus 2 on
+stderr; after, 0 and 0. ``Finding``: one report built through
+``ReportSummary.from_counts``, 8 files leaking across ALL SEVEN formats, 75
+cleartext occurrences — 8 each in report.txt, findings.csv, q1.csv, report.md and
+report.json, 29 in report.html, 4 in report.pdf, 2 in report.sarif; after, 0 in
+every file. ``report.md`` read 0 to a LITERAL substring check on both sides of
+that fix, which is what ``_unescape_md`` below exists for.
 """
 
 import ast
