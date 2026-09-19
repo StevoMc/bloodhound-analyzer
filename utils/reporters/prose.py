@@ -161,12 +161,13 @@ _EN_TEXT: dict[str, str] = {
         "findings file, so the untruncated values are in no artifact beside "
         "it. Re-run with -r csv to write one."
     ),
+    # One route, because it is the only one that resolves: the distribution
+    # name is unregistered on PyPI, so the pip/pipx spellings this used to
+    # offer sent an operator looking for a command to paste at nothing.
     "pdf.missing_typst": (
         "this installation cannot render the client PDF — typst is an optional "
         "dependency and is not installed. Install the 'pdf' extra: "
-        '`uv sync --extra pdf`, `pip install "bloodhound-quickwin[pdf]"`, or '
-        '`pipx install "bloodhound-quickwin[pdf] @ '
-        'git+https://github.com/kaluche/bloodhound-analyzer.git"`.'
+        "`uv sync --extra pdf`."
     ),
     # -- this module's own answer about itself ------------------------------
     "locale.fallback": (

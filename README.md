@@ -11,6 +11,9 @@ Findings are emitted to stdout (with ANSI colours) and can additionally be
 exported as **txt / md / csv / json / html / sarif** reports, plus a
 client-facing **pdf** report from the optional `pdf` extra.
 
+It descends from https://github.com/kaluche/bloodhound-quickwin; the detections,
+reports and CLI here have diverged from it since.
+
 ## Requirements
 
 - Python **3.12+**
@@ -32,7 +35,7 @@ client-facing **pdf** report from the optional `pdf` extra.
 
 ```bash
 # 1. Clone
-git clone https://github.com/kaluche/bloodhound-analyzer.git
+git clone https://github.com/StevoMc/bloodhound-analyzer.git
 cd bloodhound-analyzer
 
 # 2. Create the virtualenv and install runtime + dev deps from uv.lock
@@ -1109,10 +1112,10 @@ BLOODHOUND_PASSWORD='***' uv run bhqc \
 
 ```bash
 # Install it permanently into its own environment
-pipx install "git+https://github.com/kaluche/bloodhound-analyzer.git"
+pipx install "git+https://github.com/StevoMc/bloodhound-analyzer.git"
 
 # Or run it once, without installing anything
-uvx --from "git+https://github.com/kaluche/bloodhound-analyzer.git" bhqc --list-queries
+uvx --from "git+https://github.com/StevoMc/bloodhound-analyzer.git" bhqc --list-queries
 ```
 
 Neither pulls the optional `pdf` extra, so neither can render `-r pdf` — every
@@ -1120,8 +1123,8 @@ other format, and every other flag, works exactly as it does from a clone. Ask
 for the extra by name to get the client PDF as well:
 
 ```bash
-pipx install "bloodhound-quickwin[pdf] @ git+https://github.com/kaluche/bloodhound-analyzer.git"
-uvx --from "bloodhound-quickwin[pdf] @ git+https://github.com/kaluche/bloodhound-analyzer.git" bhqc --help
+pipx install "bloodhound-quickwin[pdf] @ git+https://github.com/StevoMc/bloodhound-analyzer.git"
+uvx --from "bloodhound-quickwin[pdf] @ git+https://github.com/StevoMc/bloodhound-analyzer.git" bhqc --help
 ```
 
 ### Container image
@@ -1338,6 +1341,17 @@ describe, with nothing in it saying so, is the silent partial `--owned-from-file
 already exists to reject.
 
 ## Reading a report in a browser (`--serve`)
+
+`--serve` publishes a directory a *previous* run wrote; it never writes one
+itself, so it is always the second of two commands:
+
+```bash
+# 1. Write the report directory
+bhqc -b bolt://127.0.0.1:7687 -u neo4j -r html -o ./out
+
+# 2. Publish it — no -r/-o/-oA here, and no database
+bhqc --serve ./out
+```
 
 ```
 bhqc --serve ./out
