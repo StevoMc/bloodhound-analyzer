@@ -13,7 +13,14 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from utils.findings import Finding, ReportContext, ReportSummary, type_id_of
+from utils.findings import (
+    JSON_SCALAR_TYPES,
+    JSON_WALKED_TYPES,
+    Finding,
+    ReportContext,
+    ReportSummary,
+    type_id_of,
+)
 
 # Filenames are derived from query names. Restrict to a conservative
 # whitelist to defeat any path-traversal attempt that could arrive via
@@ -110,10 +117,6 @@ def flatten_line_breaks(text: str) -> str:
     return text.translate(_LINE_BREAK_MAP)
 
 
-# json.dumps can encode these directly as object keys; anything else raises.
-_JSON_KEY_TYPES = (str, int, float, bool, type(None))
-
-
 def json_safe(value: Any) -> Any:
     """Return ``value`` with everything ``json.dumps`` cannot encode replaced.
 
@@ -128,7 +131,7 @@ def json_safe(value: Any) -> Any:
 def _json_safe(value: Any, path: set[int]) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
-    if not isinstance(value, (Mapping, list, tuple)):
+    if not isinstance(value, JSON_WALKED_TYPES):
         return value
     # Container cycles would recurse forever; json.dumps guards the same way.
     marker = id(value)
@@ -139,7 +142,10 @@ def _json_safe(value: Any, path: set[int]) -> Any:
         if isinstance(value, Mapping):
             out: dict[Any, Any] = {}
             for k, v in value.items():
-                key = k if isinstance(k, _JSON_KEY_TYPES) else str(k)
+                # ``JSON_SCALAR_TYPES`` is what json.dumps encodes as a key
+                # on its own; it is shared with ``findings._mask_deep`` so
+                # the mask cannot fall behind what this hands to ``str()``.
+                key = k if isinstance(k, JSON_SCALAR_TYPES) else str(k)
                 if key in out:
                     # str()-ing a non-str key can collide with a key already
                     # present; dropping the entry is silent evidence loss, so
