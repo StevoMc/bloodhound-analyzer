@@ -929,6 +929,20 @@ The shipped code is clean; the *pin* is not.
   message.
 - `EXPORT_KINDS` and `export_lines`' branches can drift — adding `"tier0"` passes CLI validation
   and dies at exit 1. Parametrize `export_lines` over the tuple.
+- **The CI tooling gate is a hand list, and the thing it has to catch is what is missing from it.**
+  `tests/test_ci_environment.py:47` reads `_REQUIRED_BINARIES = ("pdftotext", "pdfinfo")` and the
+  gate at `:99` skips itself when `CI` is unset. The vector is any tool the suite skips on that
+  nobody added to that tuple. **`typst` is already one** — named at 8 of the 26
+  `pytest.skip`/`skipif` sites in `tests/` and in no gate at all, so a CI box without it skips those
+  and `make check` still exits 0, which is the exact failure poppler's entry exists to prevent.
+  Measured 2026-09-19 on `fix/residuals-2026-09-19`, three states named separately rather than by
+  complement: plain `uv run pytest` -> 6339 passed, **1 skipped**, and that one skip is
+  `test_ci_environment.py:99` ("not running on CI") — *not* poppler and *not* typst;
+  `env CI=1 uv run pytest` -> 6340 passed, **0 skipped**, so the realized CI skip set is **empty**.
+  Fix, **proposed and deliberately not imposed**: a `pytest_terminal_summary` hook that fails the
+  run when `CI` is set and anything skipped needs no list and cannot go stale. It is not adopted
+  here because it changes the test-authoring contract for every future author — one legitimate skip
+  reddens CI — and that is the owner's call, not a housekeeping edit.
 
 ### False claim in a docstring — fix at the source, all three actions
 
@@ -2365,6 +2379,16 @@ rather than property is worth writing down before someone trusts it.
   the scrub is in the payload, not in the template — which is what it is for; it does not prove
   totality over the shipped field set.
 
+  **APPENDED 2026-09-19 — CLOSED, alongside rather than instead of.** The entry above is left as
+  written and the test it describes is unchanged;
+  `tests/test_pdf_payload.py::test_the_scrubber_reaches_every_str_field_of_a_finding_that_the_payload_carries`
+  now states the totality half with the field set derived from `dataclasses.fields(Finding)`, each
+  field planted with a token naming itself, and `_UNPLANTABLE_FINDING_FIELDS` forcing any field that
+  legitimately carries no marker to be argued for by name. Proved on the axis it adds rather than on
+  one both cover: adding a `str` field to `Finding` and copying it into `_finding_payload` uncapped
+  leaves the old sweep **GREEN** (its hand-built fixture cannot carry a field it does not know about)
+  and turns the derived one **RED**. Both mutations reverted, both files sha256-identical after.
+
 - **`utils/reporters/pdf/__init__.py:356-357` — the "adopt a strictly shorter free rung" branch
   appears to be UNREACHABLE, not merely untested.** It is the only uncovered statement in the `pdf`
   package. A test for it was attempted 2026-09-17 and deliberately NOT written, because the shape it
@@ -2390,6 +2414,33 @@ rather than property is worth writing down before someone trusts it.
   green here would certify the shape and not the property, which is the failure mode this file exists
   to record. The real question is whether the branch should be deleted or the template changed, and
   that is the owner's call, not a housekeeping edit.
+
+  **APPENDED 2026-09-19 — the conclusion survives; the stated REASON above is false, and the line
+  numbers it is anchored on moved.** Nothing above is edited: the 22-shape sweep and the
+  `caps == requested` / `requested > caps` isolation were both independently reproduced.
+
+  - Re-measured with a `sys.settrace` line tracer on the real `_fit_appendix_budget`, same 22 shapes
+    (`n` blocks of 2 critical instances, `n` = 2…44, budget 1 page): **40 free rungs reached the
+    comparison — 0 shorter, 36 equal, 4 strictly LONGER — and the adopt-branch body ran 0 times.**
+    That is measured absence and not absence of measurement: with `page_counts` faked to fall
+    strictly, the same tracer records the body executing.
+  - **`pages` is NOT "reassigned only at line 357 itself".** It is reassigned in three places — the
+    initial rendering, the adopt branch, and the costly-progressing rung, which the same trace hit
+    **14 times**. So nothing structural stops a prose-carrying rendering being the one in force; the
+    swept shapes simply never put one there (measured: `caps == requested` at all 40 free rungs).
+    The recorded conclusion is contingent on those shapes, not guaranteed by the code.
+  - The true reason is a property of `report.typ`, not of this function. `_fit_appendix_budget` sets
+    `requested = dict(caps)` before the first payload, so the rendering in force has
+    `CAPS == CAPS_REQUESTED` and never carries `report.typ`'s `#if CAPS != CAPS_REQUESTED` reduction
+    paragraph, while **every** trial rung passes the original request and does. A free rung is the
+    same sample plus strictly more prose.
+  - **The anchor is off by one and the old route was dangerous.** The `if trial_pages < pages:` is
+    the *guard*; the line after it is the assignment BODY. Deleting "line 357" as quoted above
+    deletes the guard and leaves an unconditionally-executed assignment.
+  - **Not closed by deletion.** The branch stays and the property is now pinned instead, at
+    `tests/test_pdf_shrink_loop.py::test_a_free_rung_is_the_same_sample_plus_the_reduction_prose`,
+    which goes red under either of two mutations: the loop's trials stating their own cursor as the
+    request, or `report.typ` dropping the `CAPS != CAPS_REQUESTED` branch.
 
 ### RECORD — `redact()` is blind to a compiled PDF (measured this wave, deliberately NOT fixed)
 
@@ -2418,3 +2469,34 @@ Two consequences, both load-bearing:
    a clean file; it is evidence that the defence could not see it. Every earlier encoding in the Wave
    O table was at least *present* in the bytes. This one is not, and the extraction path is a tool
    every reader already has.
+
+### RECORD — the PDF denies a wider Unicode set than the terminal marks (measured 2026-09-19, deliberately NOT unified)
+
+`utils/reporters/pdf/payload.py:379` denies `{Cc, Cf, Cs, Co, Cn, Zl, Zp}`;
+`utils/formatting.py:196` marks `{Cf, Cs}`. The divergence is real, it is not an oversight, and it
+is recorded rather than asserted — **do not add `_MARKED_CATEGORIES <= _DENIED_CATEGORIES` as a
+test.** That would freeze a design intent the owner has not stated, in a direction that makes the
+terminal's set the ceiling on the PDF's.
+
+The reason is that the two scrubbers stand at different points of two different pipelines:
+
+| | terminal (`formatting.safe_display`) | PDF (`payload.render_safe`) |
+| --- | --- | --- |
+| runs after | `strip_ansi` then `flatten_line_breaks` | nothing — the raw value |
+| `Cc` reaching it | measured **1** of 65 (U+0009 TAB) | measured **8** of 65 |
+| what it does with `Cc` | nothing (`Cf`/`Cs` only) | `<U+0009>`, `<U+000A>`, … |
+
+Measured on `fix/residuals-2026-09-19`, 2026-09-19, by sweeping all 65 `Cc` code points through each
+pipeline: `_ANSI_RE`'s class `[\x00-\x08\x0e-\x1a\x1f\x7f-\x9f]` leaves **8** standing — U+0009,
+U+000A, U+000B, U+000C, U+000D, U+001C, U+001D, U+001E — and `flatten_line_breaks` then takes seven
+of them, so exactly **one**, TAB, reaches `_mark_invisible`, where it is harmless: a terminal prints
+a tab as whitespace on the line it is already on.
+
+**A PDF honours `Cc`, which is why its set has to be wider.** The same TAB laid into a Typst
+value moves it out of the cell it belongs to and onto the drawn page — a value that reads as
+belonging to the neighbouring column is the same misrepresentation `render_safe` exists to close
+for U+202E. `render_safe` also runs on the raw value with no `strip_ansi` ahead of it, so all eight
+reach it, not one.
+
+So the sets are not two answers to one question. They are one answer each to two: "what is still
+invisible after the terminal pipeline has run" and "what can move ink on a page".

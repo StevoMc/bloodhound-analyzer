@@ -2123,6 +2123,88 @@ def test_the_scrubber_reaches_every_value_the_document_renders() -> None:
     assert payload["doc"]["classification"] == "SECRET<U+202E>"
 
 
+#: Why a ``str`` field of :class:`Finding` may legitimately carry no marker into
+#: the payload. Named with its reason rather than left out of a hand list, so a
+#: field that stops being scrubbed has to be argued for here instead of simply
+#: never being looked at.
+_UNPLANTABLE_FINDING_FIELDS = {
+    "severity": (
+        "a closed vocabulary, not AD-derived text: the payload's `tier` is "
+        "`severity_tier(f.severity)` and the grouping keys on it, so planting a "
+        "bidi override here tests the block join and not the scrubber"
+    ),
+}
+
+
+def test_the_scrubber_reaches_every_str_field_of_a_finding_that_the_payload_carries() -> None:
+    """The totality half, with the field set DERIVED from ``Finding`` itself.
+
+    ``test_the_scrubber_reaches_every_value_the_document_renders`` plants
+    U+202E into a fixture this file hand-builds and then names five payload
+    keys. ``.gauntlet/memory/baseline.md`` records that as a known-weak pin,
+    and correctly: a field added to ``Finding`` and copied into the payload
+    uncapped is a field the fixture does not carry, so it is never swept and
+    the test stays green. It proves route independence — the scrub is in the
+    payload, not the template — which is what it is for; it does not prove
+    totality over the shipped field set.
+
+    This one asks ``dataclasses.fields(Finding)`` for that set instead, plants
+    a token that names its own field into every ``str`` one, and requires each
+    token to come back MARKED. A new ``str`` field is swept the day it is
+    added: if ``_finding_payload``'s whitelist copies it, the marker has to be
+    there; if it deliberately does not copy it, the failure names the field and
+    someone has to put it in :data:`_UNPLANTABLE_FINDING_FIELDS` with a reason.
+    Either way it cannot be waved through by omission.
+
+    ``flags`` and ``extra`` are outside the derivation because neither is a
+    ``str`` field — and ``extra``, the one field that can carry an exploit
+    command, is deliberately absent from the payload altogether
+    (``_finding_payload``'s whitelist). That absence is asserted here too, as
+    an absence, because a whitelist that quietly grows is the leak this
+    document's client-safety claim rests on.
+    """
+    rlo = "\u202e"
+    planted = {
+        field.name: f"{field.name}{rlo}tok"
+        for field in dataclasses.fields(Finding)
+        if field.type == "str" and field.name not in _UNPLANTABLE_FINDING_FIELDS
+    }
+    assert len(planted) >= 6, f"the derivation found almost nothing to plant: {planted}"
+
+    finding = Finding(
+        severity="critical",
+        flags=(f"flags{rlo}tok",),
+        extra={f"xkey{rlo}tok": f"xval{rlo}tok"},
+        **planted,
+    )
+    raw = build_payload(
+        _analysed((finding,)),
+        caps=CAPS,
+        client=f"client{rlo}tok",
+        meta={"classification": f"cls{rlo}tok", "assessor": f"who{rlo}tok"},
+    )
+    text = json.dumps(json.loads(raw), ensure_ascii=False)
+
+    assert text.count(rlo) == 0, f"{text.count(rlo)} raw U+202E reached the compiler's input"
+
+    unmarked = sorted(name for name in planted if f"{name}<U+202E>tok" not in text)
+    assert unmarked == [], (
+        f"these str fields of Finding reach no marked value in the payload: "
+        f"{unmarked} — either _finding_payload stopped scrubbing one, or it "
+        f"stopped copying it and the reason belongs in "
+        f"_UNPLANTABLE_FINDING_FIELDS"
+    )
+
+    # The whitelist's own boundary, asserted as the absence it is.
+    assert "xkey" not in text and "xval" not in text, (
+        "extra reached the client PDF; it is the one field that can carry an "
+        "exploit command and _finding_payload's whitelist exists to exclude it"
+    )
+    # ...and the non-vacuity for that: the payload really was built and really
+    # does carry this finding.
+    assert "title<U+202E>tok" in text
+
+
 def test_a_marked_field_is_capped_on_what_it_draws_not_on_what_arrived() -> None:
     """``_cap_field`` stays the ONE length authority; its BUDGET is the drawn
     text and its LABEL is the value's own characters.
