@@ -338,6 +338,42 @@ class _StrIsASlug:
         return "privileged_target"
 
 
+class _StrIsASlugHostileRepr(_StrIsASlug):
+    """The same shape with a ``__repr__`` a registered secret makes dirty.
+
+    ``_StrIsASlug`` alone cannot see the escalation the MASK introduced.
+    ``Finding.__post_init__`` walks ``extra``, and once
+    ``utils.findings._mask_leaf`` widened "dirty" from "``str()`` redacts" to
+    "any of str/repr/format redacts", a value with any dirty rendering was
+    replaced by a plain ``str``. ``_StrIsASlug``'s ``__repr__`` and
+    ``__format__`` are both clean, so it never reaches that branch and the pin
+    below passed for the wrong reason — the third time in this seam.
+
+    The secret does not have to be registered for this to bite: ``redact``
+    strips a URL userinfo with no secrets registered at all, which is what the
+    ``//user:pw@`` here is. So this row is dirty in the plain ``uv run pytest``
+    the rest of this module runs under, with no fixture to forget.
+    """
+
+    def __repr__(self) -> str:
+        return "ldap://sa:hunter2@dc.example.test"
+
+
+class _StrIsASlugHostileFormat(_StrIsASlug):
+    """Dirty through ``__format__``, which no reporter calls today.
+
+    Listed for the same reason ``utils.findings._LEAF_RENDERERS`` lists
+    ``format``: the mask consults it, so it decides whether a value is replaced,
+    and a renderer nothing uses still moves the answer.
+    """
+
+    def __repr__(self) -> str:
+        return "benign"
+
+    def __format__(self, spec: str) -> str:
+        return "ldap://sa:hunter2@dc.example.test"
+
+
 #: Every ``severity_basis`` shape that is not a slug.
 #:
 #: Only ``list`` and ``dict`` RAISE — those are the unhashable ones, and they
@@ -353,11 +389,23 @@ _MALFORMED_BASIS: tuple[object, ...] = (
     {"privileged_target"},
     {"basis": "privileged_target"},
     _StrIsASlug(),
+    _StrIsASlugHostileRepr(),
+    _StrIsASlugHostileFormat(),
     7,
     True,
     None,
 )
-_MALFORMED_IDS = ("list", "set", "dict", "str-is-a-slug", "int", "bool", "none")
+_MALFORMED_IDS = (
+    "list",
+    "set",
+    "dict",
+    "str-is-a-slug",
+    "str-is-a-slug-hostile-repr",
+    "str-is-a-slug-hostile-format",
+    "int",
+    "bool",
+    "none",
+)
 
 
 def _malformed(basis: object) -> Finding:
@@ -416,9 +464,19 @@ def test_a_malformed_severity_basis_is_ignored_and_never_read_as_any_of(basis) -
       that row: every other malformed value's ``str()`` is nothing like a slug,
       which is why the coercion mutation survived round 1 with this exact
       mutation named in this exact docstring.
+    * a mask that replaces a dirty non-``str`` leaf with a plain ``str`` ->
+      the two hostile rows, and ONLY through the first assertion, which builds
+      a real ``Finding``. That is not a hypothetical mutation: it shipped in
+      4f3779f, and ``reaches_tier0`` answered ``True`` for both.
+
+    The two assertions are not a duplicate pair. The first reads the basis
+    THROUGH ``Finding.__post_init__``, so it covers the mask; the second reads
+    a raw mapping, so it covers the function alone. A coercion in either place
+    escalates, and only one of them is in ``utils/chains.py``.
     """
     assert tier0_targets([_malformed(basis)]) == frozenset()
     assert reaches_tier0({"severity_basis": basis}) is False
+    assert reaches_tier0(_malformed(basis).extra) is False
 
 
 def test_the_slug_itself_still_marks_a_terminal() -> None:
