@@ -145,8 +145,13 @@ class MaskedLeaf:
     All three renderers return the same redacted text, so every route a
     reporter can take to this value yields a fixed point of ``redact`` —
     including the last-resort ``str(extra)`` cell, which is ``__repr__`` on
-    every value in the dict. ``repr=False`` because the dataclass-generated
-    ``__repr__`` would otherwise replace the one below and print the field.
+    every value in the dict. ``repr=False`` is belt and braces and NOT
+    load-bearing: it used to say the generated ``__repr__`` would otherwise
+    replace the one below, which is false —
+    ``dataclasses._set_new_attribute`` never overwrites a name already in
+    ``cls.__dict__``, so the class-body ``__repr__`` wins either way and the
+    two spellings are behaviourally identical (measured 2026-09-19). It stays
+    because it states the intent where a reader looks for the generated repr.
     """
 
     text: str

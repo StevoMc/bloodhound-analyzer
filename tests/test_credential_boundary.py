@@ -1456,6 +1456,25 @@ def _run_killing_shapes(secret: str) -> dict[str, dict[Any, object]]:
         def __iter__(self):
             raise RuntimeError(f"list-iter-{secret}")
 
+    class UnwalkableContentsLeak(dict):
+        """Unwalkable like ``HostileDict``, but the credential is in its CONTENTS.
+
+        Every container above carries the secret only in the message its
+        ``items()``/``__iter__`` raises, and that message is caught and
+        discarded — it never reaches a file. So not one of them could see the
+        ``redact()`` in ``_mask_leaf_opaque``: reverting that call to a bare
+        ``rendered[0]`` left the **whole 6335-test suite green** on
+        fix/residuals-2026-09-19 (measured 2026-09-19) while putting the
+        credential in six files — q1.csv, findings.csv, report.json, report.md
+        and report.txt once each, report.html three times, markdown un-escaped
+        before counting the way :func:`_report_text` does. ``dict.__repr__`` reads
+        the C-level storage rather than the overridden ``items()``, so the
+        contents render in full precisely because the walk cannot reach them.
+        """
+
+        def items(self):
+            raise RuntimeError("this mapping refuses to walk")
+
     class UnwalkableAndUnrenderable(HostileList):
         """The floor of the container branch: it cannot be walked OR rendered.
 
@@ -1480,6 +1499,9 @@ def _run_killing_shapes(secret: str) -> dict[str, dict[Any, object]]:
         "a list subclass whose __iter__ raises": {"v": HostileList([1])},
         "a container that can be neither walked nor rendered": {
             "v": UnwalkableAndUnrenderable([1])
+        },
+        "an unwalkable container whose contents are the credential": {
+            "v": UnwalkableContentsLeak({"password": f"contents-{secret}"})
         },
         "str raises RuntimeError": {"v": StrRaisesRuntimeError()},
         "str and repr both raise": {"v": BothRaise()},
