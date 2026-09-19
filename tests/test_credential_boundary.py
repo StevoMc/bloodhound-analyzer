@@ -26,11 +26,14 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
+from typing import Any
 
 import pytest
 
 from utils.findings import (
     _MASKED_FINDING_FIELDS,
+    _MAX_EXTRA_DEPTH,
+    _TOO_DEEP,
     Finding,
     QueryError,
     ReportSummary,
@@ -46,6 +49,7 @@ from utils.redaction import (
     describe_exception,
     redact,
     register_secret,
+    unregister_secret,
 )
 from utils.reporters import REPORTERS
 from utils.reporters.writer import ReportWriter
@@ -435,6 +439,129 @@ def test_redacting_the_same_finding_twice_does_not_corrupt_it(secret):
     assert twice == once
     assert twice.fingerprint == once.fingerprint
     assert MASK in twice.source
+
+
+def test_a_hostile_extra_cannot_crash_the_mask(secret, tmp_path):
+    """The regression the mask itself could introduce, not a leak it closes.
+
+    ``extra`` is ``Mapping[str, object]`` filled by in-tree queries AND by
+    out-of-tree plugins, so the mask walks a structure it does not own. HEAD had
+    no walk and survived a self-referential ``extra`` — measured, all ten report
+    files written, because ``utils.reporters.base._json_safe`` carries an
+    ``id()`` path set and yields ``"<circular>"``. A naive recursive mask turns
+    that same input into a ``RecursionError`` at construction time, inside
+    ``BaseQuery.record``, which costs the run every finding and not one cell.
+    """
+    cyclic: dict[str, object] = {"leak": f"cyc-{secret}"}
+    cyclic["self"] = cyclic
+
+    finding = Finding(query="q1", severity="critical", title=_SWEPT_TITLE, extra=cyclic)
+
+    assert finding.extra["self"] == "<circular>"
+    assert finding.extra["leak"] == f"cyc-{MASK}"
+    report = ReportSummary.from_counts(
+        rows=[("q1", "critical", 1)],
+        findings=[finding],
+        meta=RunMeta(tool_version="test"),
+    )
+    written = ReportWriter(tuple(REPORTERS)).write_all(report, tmp_path)
+    assert len(written) == 10, "HEAD wrote ten files on this input; the mask must too"
+
+
+def test_a_deeply_nested_extra_is_withheld_rather_than_recursed_into(secret):
+    """Past ``_MAX_EXTRA_DEPTH`` the value is replaced, not returned unmasked.
+
+    2000 levels is past CPython's recursion limit, so an unbounded walk raises
+    ``RecursionError``. Withholding is the safe direction for a credential and
+    it is also strictly better than HEAD, which reached the reporters with the
+    structure intact and raised out of ``_json_safe`` there instead.
+
+    The bound is asserted as a PROPERTY of ``_MAX_EXTRA_DEPTH`` and not against
+    a transcribed 64, so raising the constant does not silently make this pin
+    check a depth the walk no longer has.
+    """
+    deep: object = f"buried-{secret}"
+    for _ in range(2000):
+        deep = {"n": deep}
+
+    extra = Finding(query="q", severity="info", title="t", extra={"root": deep}).extra
+
+    cursor: object = extra
+    levels = 0
+    while isinstance(cursor, Mapping) and cursor:
+        cursor = next(iter(cursor.values()))
+        levels += 1
+    assert cursor == _TOO_DEEP, f"the walk did not withhold; it reached {cursor!r}"
+    assert levels == _MAX_EXTRA_DEPTH
+
+
+def test_masking_a_key_never_silently_drops_a_colliding_entry(secret):
+    """Two distinct keys can redact to one string, and the later would overwrite.
+
+    ``_json_safe`` already disambiguates for the same reason one step later
+    (``str()``-ing a non-str key can collide); masking makes the collision
+    reachable a second way, from two registered secrets sharing a key prefix.
+    Dropping the entry would be silent evidence loss in a report.
+    """
+    # Three, not two: two collide onto the base name and the third has to walk
+    # PAST the first disambiguated name, which is the only way the search loop
+    # runs more than once.
+    others = ("An0therSecret-Passw0rd!", "Th1rdSecret-Passw0rd!")
+    for value in others:
+        register_secret(value)
+    try:
+        extra = Finding(
+            query="q",
+            severity="info",
+            title="t",
+            extra={
+                f"pw-{secret}": "first",
+                f"pw-{others[0]}": "second",
+                f"pw-{others[1]}": "third",
+            },
+        ).extra
+    finally:
+        for value in others:
+            unregister_secret(value)
+
+    assert len(extra) == 3, f"a colliding key was dropped: {extra}"
+    assert extra[f"pw-{MASK}"] == "first"
+    assert extra[f"pw-{MASK} (2)"] == "second"
+    assert extra[f"pw-{MASK} (3)"] == "third"
+
+
+def test_the_mask_preserves_every_non_string_type_inside_extra(secret):
+    """A walk that coerces would rewrite the report's own data types.
+
+    ``Finding``'s docstring promises plain JSON-serialisable values, and the
+    json reporter has no custom encoder — an ``int`` that became ``"7"`` or a
+    ``None`` that became ``"None"`` changes what a consumer parses. Tuples stay
+    tuples too: ``_json_safe`` may flatten one to a list on its way out, but
+    that is the reporter's decision to make, not the mask's.
+    """
+    # ``dict[Any, Any]`` and not ``dict[str, object]``: ``extra``'s annotation
+    # says the keys are strings and nothing enforces it at runtime, which is the
+    # gap the non-str key below stands in for.
+    hostile: dict[Any, Any] = {
+        "int": 7,
+        "bool": True,
+        "none": None,
+        "float": 1.5,
+        "list": [1, f"l-{secret}"],
+        "tuple": (2, f"t-{secret}"),
+        3: f"int-keyed-{secret}",
+    }
+    extra: Mapping[Any, Any] = Finding(query="q", severity="info", title="t", extra=hostile).extra
+
+    assert extra["int"] == 7 and type(extra["int"]) is int
+    assert extra["bool"] is True
+    assert extra["none"] is None
+    assert extra["float"] == 1.5 and type(extra["float"]) is float
+    assert extra["list"] == [1, f"l-{MASK}"]
+    assert extra["tuple"] == (2, f"t-{MASK}")
+    # A non-str key is left alone -- ``_json_safe`` is the layer that decides
+    # what json.dumps can encode, and coercing here would do it twice.
+    assert extra[3] == f"int-keyed-{MASK}"
 
 
 def _modules_under_test() -> list[pathlib.Path]:
