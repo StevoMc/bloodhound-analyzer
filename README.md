@@ -1342,6 +1342,17 @@ already exists to reject.
 
 ## Reading a report in a browser (`--serve`)
 
+`--serve` publishes a directory a *previous* run wrote; it never writes one
+itself, so it is always the second of two commands:
+
+```bash
+# 1. Write the report directory
+bhqc -b bolt://127.0.0.1:7687 -u neo4j -r html -o ./out
+
+# 2. Publish it — no -r/-o/-oA here, and no database
+bhqc --serve ./out
+```
+
 ```
 bhqc --serve ./out
 [*] Serving 9 report file(s) from ./out

@@ -1078,7 +1078,14 @@ def _reject_reports_on_terminal_actions(
     if args.export is not None:
         parser.error("--export writes to stdout, not to a report. Drop -r/-o/-oA")
     if args.serve is not None:
-        parser.error("--serve publishes a report directory; it does not write one. Drop -r/-o/-oA")
+        # Unlike its two siblings, the fix here is a SECOND command, not just
+        # dropping flags: utils.serve.load_report refuses a directory that is
+        # missing, empty, or holds no servable file, and never writes one.
+        parser.error(
+            "--serve publishes a report directory a previous run wrote; it does "
+            "not write one. Write it first with -r html -o DIR, then --serve DIR "
+            "without -r/-o/-oA"
+        )
 
 
 #: The seven top-level actions, each with the spelling a refusal must quote.
