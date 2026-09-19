@@ -575,11 +575,115 @@ def test_the_fix_sits_on_the_path_the_finding_was_reachable_through() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _section_lines(doc: str, heading: str) -> str:
+    """One ``##`` section's body with its LINE BREAKS intact.
+
+    :func:`_section` collapses whitespace, which is right for a census pin and
+    wrong for anything matching ``^`` — a numbered list stops being a numbered
+    list once it is one line. Bounded to the section for the reason the
+    alternative was measured getting wrong: this used to count the numbered
+    items in everything following §5's heading, and §6's own "what it could not
+    settle" list — two items, added 2026-09-19 — pushed that count from 5 to 7
+    with §5 itself untouched.
+    """
+    assert heading in doc, f"the document no longer has a section {heading!r}"
+    return doc.split(heading, 1)[1].split("\n## ", 1)[0]
+
+
 def test_the_document_states_what_it_could_not_settle_offline(doc: str) -> None:
     """The gate's third requirement. A worst-case analysis that does not say
     which of its bounds are unverified is the false comfort it exists to
     replace."""
-    assert "## 5. What this analysis could not settle offline" in doc
-    assert "No Neo4j was available to this round" in doc
-    numbered = re.findall(r"^\d+\. \*\*", doc.split("could not settle offline")[1], re.MULTILINE)
+    section = _section_lines(doc, "## 5. What this analysis could not settle offline")
+    assert "No Neo4j was available to this round" in section
+    numbered = re.findall(r"^\d+\. \*\*", section, re.MULTILINE)
     assert len(numbered) == 5, numbered
+
+
+def test_the_pdf_typst_section_names_its_own_unsettled_bounds_too(doc: str) -> None:
+    """§6 was added 2026-09-19 for the path the header had excluded since
+    2026-09-04, and it carries §5's obligation rather than inheriting §5's
+    answer.
+
+    Asserted on §6's own region: the two states — "measured" and "could not
+    measure" — are named separately there, because a section that lists four
+    bounds and stays silent about what it did not reach reads as a complete
+    analysis.
+    """
+    section = _section_lines(doc, "## 6. The PDF/Typst path (measured 2026-09-19)")
+    assert "### 6.5 What §6 could not settle" in section
+    numbered = re.findall(
+        r"^\d+\. \*\*", section.split("What §6 could not settle")[1], re.MULTILINE
+    )
+    assert len(numbered) == 2, numbered
+    # The header must point AT that section rather than still excluding it.
+    assert "the PDF/Typst path added after that date is not yet" not in doc
+
+
+# ---------------------------------------------------------------------------
+# §6 — the PDF/Typst path (added 2026-09-19)
+# ---------------------------------------------------------------------------
+
+
+def test_the_pdf_field_cap_bounds_its_output_in_every_alphabet() -> None:
+    """§6.3's tool-bounded half: the OUTPUT is capped whatever the input says.
+
+    Swept over alphabets rather than measured on one input, which is the whole
+    point of that row: an ASCII probe reports ~1 byte of transient per input
+    character and the worst alphabet measured 67.45 — 67x — so a single-input
+    measurement of this surface is a number with no bound in it.
+
+    The alphabets are chosen for what the scrub does to each, not for variety:
+    kept as-is, deleted by ``strip_ansi``, flattened to a space, and respelled
+    8 to 10 characters wide by ``render_safe``. The respelled ones are the
+    ones that can make the output exceed the cap, because one source code
+    point becomes ten drawn ones.
+    """
+    from utils.reporters.pdf.payload import _cap_field
+
+    alphabets = {
+        "ascii": "A",
+        "space": " ",
+        "tab": "\t",
+        "deleted control": "\x7f",
+        "line break": "\n",
+        "bidi override": "‮",
+        "unassigned": "͸",
+        "private use": "",
+        "cjk": "域",
+        "astral": "\U0001f600",
+    }
+    over = {
+        name: len(_cap_field(ch * n))
+        for name, ch in alphabets.items()
+        for n in (1_000, 10_000)
+        if len(_cap_field(ch * n)) > 322
+    }
+    assert over == {}, f"_cap_field exceeded its documented 322-character ceiling: {over}"
+
+    # Non-vacuity: the cap must actually be doing work, or the ceiling above
+    # is satisfied by a function that returns "".
+    assert len(_cap_field("A" * 10_000)) > 300
+
+
+def test_the_pdf_scrubbers_respelling_is_a_bounded_constant() -> None:
+    """§6.2: 10 characters, swept over every denied code point, not sampled.
+
+    The expansion factor is what makes ``render_safe`` linear rather than
+    something worse, and it is a property of the *widest* respelling — so it
+    is measured over the whole denied set. ``<U+100000>`` is the widest: a
+    6-digit plane-16 code point.
+    """
+    import unicodedata
+
+    from utils.reporters.pdf.payload import _DENIED_CATEGORIES, render_safe
+
+    widest = max(
+        (
+            len(render_safe(chr(cp)))
+            for cp in range(0x110000)
+            if unicodedata.category(chr(cp)) in _DENIED_CATEGORIES
+        ),
+        default=0,
+    )
+    assert widest == 10, widest
