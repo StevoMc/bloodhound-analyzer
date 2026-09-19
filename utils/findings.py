@@ -128,6 +128,38 @@ def _rendered_leaf(value: object) -> str | None:
     return None
 
 
+def _mask_leaf(value: object) -> object:
+    """Return a leaf ``value`` in a form no reporter can print a credential out of.
+
+    Shared by a walked mapping's VALUES and its KEYS, because a report renders
+    both the same way: ``utils/reporters/txt_reporter.py`` interpolates
+    ``str(k)`` beside ``str(v)``, and ``_json_safe`` hands a non-scalar key to
+    ``str()`` exactly as ``json.dumps(default=str)`` does a value. A key is only
+    ever handed back or replaced by a ``str``, never walked — a walked list
+    would come back unhashable and crash the collision check one line later.
+
+    ``type(value) in`` and not ``isinstance``: a SUBCLASS of a json scalar is
+    not what ``json.dumps`` encodes. ``json.dumps`` writes an ``IntEnum`` by its
+    int value, but ``txt_reporter``'s ``str(v)`` calls the subclass's own
+    ``__str__`` — measured, an ``int``, a ``float`` and an ``IntEnum`` subclass
+    each reached report.txt through this passthrough, and a ``tuple`` or
+    ``frozenset`` key reached five files. ``str`` is the one exception and is
+    handled above rather than here: ``redact`` returns a plain ``str``, so a
+    ``str`` subclass loses its own ``__str__`` on the way through.
+    """
+    if isinstance(value, str):
+        return redact(value)
+    if type(value) in JSON_SCALAR_TYPES:
+        return value
+    rendered = _rendered_leaf(value)
+    if rendered is None:
+        # Nothing can render it, so nothing can leak it; leave the reporters'
+        # own last-resort cell the value it exists to degrade.
+        return value
+    scrubbed = redact(rendered)
+    return scrubbed if scrubbed != rendered else value
+
+
 def _mask_deep(value: object, path: set[int], depth: int) -> object:
     """Return ``value`` in a form no reporter can print a credential out of.
 
@@ -152,17 +184,25 @@ def _mask_deep(value: object, path: set[int], depth: int) -> object:
       same key-collision disambiguation, which masking makes newly reachable
       because two distinct keys can redact to one string and the later one would
       otherwise silently overwrite the earlier.
-    * :data:`JSON_SCALAR_TYPES`: returned untouched, because ``json.dumps``
-      encodes them itself and no ``str()`` fallback ever sees them. This is what
+    * everything else is a leaf, and :func:`_mask_leaf` decides it — the exact
+      :data:`JSON_SCALAR_TYPES` handed back untouched because ``json.dumps``
+      encodes them itself, anything else rendered and replaced. That is what
       keeps ``int``/``bool``/``None``/``float`` their own types, and why the
-      ``str`` branch is ``isinstance(x, str)`` and never ``str(x)``: ``Finding``
-      is a published API type, so a library caller can pass ``detail=None``, and
-      coercing would render the literal ``"None"`` where the reporters render
-      ``""``.
-    * everything else: rendered the way a report will render it, and REPLACED
-      by that rendering only if redacting it changed something. That branch is
-      total — it has no type in it to be incomplete about — which is the whole
-      point, and the "only if" is not a half-measure: coercing unconditionally
+      ``str`` branch there is ``isinstance(x, str)`` and never ``str(x)``:
+      ``Finding`` is a published API type, so a library caller can pass
+      ``detail=None``, and coercing would render the literal ``"None"`` where
+      the reporters render ``""``. The passthrough used to be an ``isinstance``
+      and the justification above used to read "and no ``str()`` fallback ever
+      sees them", which was FALSE of a subclass:
+      ``utils/reporters/txt_reporter.py`` calls ``str()`` on every ``extra``
+      leaf unconditionally and asks ``json`` nothing, so an ``IntEnum``-shaped
+      plugin value carried the credential straight through. Both clauses are
+      now measured rather than asserted, by
+      ``test_every_type_the_mask_hands_back_untouched_is_encoded_by_json_itself``.
+
+    The replace-only-if-redaction-changed-it rule that leaf branch applies is
+    total — it has no type in it to be incomplete about — which is the whole
+    point, and the "only if" is not a half-measure: coercing unconditionally
       destroys the one fact two shipped defences read off these values.
       ``utils.chains.reaches_tier0`` ignores a ``severity_basis`` that is not a
       ``str`` (recorded in ``.gauntlet/memory/baseline.md``), so an object whose
@@ -178,8 +218,6 @@ def _mask_deep(value: object, path: set[int], depth: int) -> object:
     outside what this can promise — the walked containers are rebuilt and the
     scalars are immutable, so it is only that branch.
     """
-    if isinstance(value, str):
-        return redact(value)
     if isinstance(value, JSON_WALKED_TYPES):
         if depth >= _MAX_EXTRA_DEPTH:
             return _TOO_DEEP
@@ -191,7 +229,7 @@ def _mask_deep(value: object, path: set[int], depth: int) -> object:
             if isinstance(value, Mapping):
                 out: dict[Any, Any] = {}
                 for key, item in value.items():
-                    masked_key = redact(key) if isinstance(key, str) else key
+                    masked_key = _mask_leaf(key)
                     if masked_key in out:
                         suffix = 2
                         while f"{masked_key} ({suffix})" in out:
@@ -203,15 +241,7 @@ def _mask_deep(value: object, path: set[int], depth: int) -> object:
             return tuple(masked) if isinstance(value, tuple) else masked
         finally:
             path.discard(marker)
-    if isinstance(value, JSON_SCALAR_TYPES):
-        return value
-    rendered = _rendered_leaf(value)
-    if rendered is None:
-        # Nothing can render it, so nothing can leak it; leave the reporters'
-        # own last-resort cell the value it exists to degrade.
-        return value
-    scrubbed = redact(rendered)
-    return scrubbed if scrubbed != rendered else value
+    return _mask_leaf(value)
 
 
 @dataclass(frozen=True)

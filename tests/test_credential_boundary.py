@@ -48,10 +48,36 @@ because coercing unconditionally destroys the non-``str``-ness that
 ``utils.chains.reaches_tier0`` and ``tests/test_reporters_base.py``'s ``_NoStr``
 both read — a mask that escalates a finding or retires another defence has
 bought the credential at too high a price.
+
+"That last branch names no type" was true of the branch and not of the walk that
+reached it. TWO branches ahead of it still named types, and both waved a
+credential through: the scalar passthrough was an ``isinstance``, which admits a
+SUBCLASS, and the mapping's key line redacted a ``str`` key and left every other
+kind alone. Measured one shape per run — an ``int``, a ``float`` and an
+``IntEnum`` subclass whose ``__str__`` carried the secret each reached
+report.txt, and a ``tuple`` or ``frozenset`` KEY carrying it reached
+findings.csv, q1.csv, report.html (x3), report.json and report.txt. The
+justification in the code said "json.dumps encodes them itself and no ``str()``
+fallback ever sees them"; ``utils/reporters/txt_reporter.py`` calls ``str()`` on
+every ``extra`` leaf unconditionally and asks ``json`` nothing, so the second
+clause was simply false. Both branches now go through :func:`_mask_leaf`, and
+both clauses of that justification are measured rather than asserted.
+
+Which is also why the relationship is no longer pinned only by the AST walk
+below. That pin is structural, and structure is what a mutation of the
+relationship leaves alone: ``bytes`` added to :data:`JSON_SCALAR_TYPES` and
+``_json_safe`` made to stringify ``int`` both left it green. The property —
+every renderer a reporter applies to a value the mask returned yields text that
+is already a fixed point of ``redact()``, and the renderer list is DISCOVERED by
+running the seven reporters over a probe — is pinned by
+``test_every_renderer_a_reporter_applies_leaves_the_mask_output_masked`` and
+``test_every_type_the_mask_hands_back_untouched_is_encoded_by_json_itself``,
+which go red under both.
 """
 
 import ast
 import dataclasses
+import enum
 import io
 import json
 import logging
@@ -373,16 +399,36 @@ def _function_named(name: str, module: pathlib.Path) -> ast.FunctionDef:
     return found[0]
 
 
-def _isinstance_type_args(func: ast.FunctionDef) -> list[str]:
-    """Every second argument of an ``isinstance(...)`` call inside ``func``."""
-    return [
-        ast.unparse(node.args[1])
-        for node in ast.walk(func)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "isinstance"
-        and len(node.args) == 2
-    ]
+def _type_table_refs(func: ast.FunctionDef) -> list[str]:
+    """Every expression ``func`` uses AS a table of types.
+
+    Two spellings, and the mask needs both: ``isinstance(x, TABLE)`` for the
+    containers it walks, and ``type(x) in TABLE`` for the scalars it hands back
+    untouched. The passthrough CANNOT be an ``isinstance`` — a subclass is an
+    instance and is not what ``json.dumps`` encodes, which is the leak this
+    round closed — so a check that only knew the first spelling would have
+    forced the defect back in. Both forms are collected, so an inline
+    respelling is caught whichever one it hides in.
+    """
+    refs: list[str] = []
+    for node in ast.walk(func):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "isinstance"
+            and len(node.args) == 2
+        ):
+            refs.append(ast.unparse(node.args[1]))
+        elif (
+            isinstance(node, ast.Compare)
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.In)
+            and isinstance(node.left, ast.Call)
+            and isinstance(node.left.func, ast.Name)
+            and node.left.func.id == "type"
+        ):
+            refs.append(ast.unparse(node.comparators[0]))
+    return refs
 
 
 def test_the_mask_and_the_serialiser_dispatch_off_one_table_of_types():
@@ -401,6 +447,17 @@ def test_the_mask_and_the_serialiser_dispatch_off_one_table_of_types():
     functions dispatch off :data:`JSON_WALKED_TYPES` and
     :data:`JSON_SCALAR_TYPES` by name, and neither may re-spell either as an
     inline tuple of types — respelling is how a shared table becomes two.
+
+    What this pin is NOT is a statement about the relationship's BEHAVIOUR. It
+    is structural on purpose, and structure is exactly what a mutation of the
+    relationship leaves alone: adding ``bytes`` to :data:`JSON_SCALAR_TYPES`, or
+    making ``_json_safe`` stringify ``int``, both leave every assertion here
+    green while breaking the thing the tables exist to keep true. That property
+    is pinned by
+    ``test_every_renderer_a_reporter_applies_leaves_the_mask_output_masked``
+    and ``test_every_type_the_mask_hands_back_untouched_is_encoded_by_json_itself``,
+    which go red under both — this one only keeps the two lists from becoming
+    two sources of truth in the first place.
     """
     # The same objects at runtime, read off the globals ``_json_safe`` itself
     # resolves — so this is the table that function actually dispatches on, not
@@ -409,11 +466,15 @@ def test_the_mask_and_the_serialiser_dispatch_off_one_table_of_types():
     assert resolved["JSON_WALKED_TYPES"] is JSON_WALKED_TYPES
     assert resolved["JSON_SCALAR_TYPES"] is JSON_SCALAR_TYPES
 
-    mask = _function_named("_mask_deep", _ROOT / "utils" / "findings.py")
+    findings_py = _ROOT / "utils" / "findings.py"
+    # The mask is two functions — the walk and the leaf disposition — and the
+    # tables are split across them, so asking only ``_mask_deep`` would report a
+    # table missing that is one call away.
+    mask = [_function_named(name, findings_py) for name in ("_mask_deep", "_mask_leaf")]
     serialiser = _function_named("_json_safe", _ROOT / "utils" / "reporters" / "base.py")
     dispatch = {
-        "_mask_deep": _isinstance_type_args(mask),
-        "_json_safe": _isinstance_type_args(serialiser),
+        "the mask (_mask_deep + _mask_leaf)": [ref for f in mask for ref in _type_table_refs(f)],
+        "_json_safe": _type_table_refs(serialiser),
     }
 
     for name, args in dispatch.items():
@@ -754,6 +815,23 @@ def _leaf_shapes(secret: str) -> dict[str, object]:
         def __str__(self) -> str:
             return f"obj-{secret}"
 
+    class ReprOnly:
+        """``str()`` raises, so ``repr()`` is the ONLY route — and it leaks.
+
+        The one shape that separates ``_rendered_leaf``'s ``(str, repr)`` from a
+        bare ``str``: with only ``str`` the mask sees nothing renderable, hands
+        the object back, and the reporters' last-resort ``str(extra)`` cell —
+        which is ``repr`` on every value — prints the credential it declined to
+        look at. Every other entry here renders through ``str``, so none of them
+        can tell the two apart.
+        """
+
+        def __str__(self) -> str:
+            raise RuntimeError("this value refuses to stringify")
+
+        def __repr__(self) -> str:
+            return f"repr-{secret}"
+
     return {
         "set": {f"set-{secret}"},
         "frozenset": frozenset({f"frozen-{secret}"}),
@@ -762,6 +840,7 @@ def _leaf_shapes(secret: str) -> dict[str, object]:
         "object": Renders(),
         "path": pathlib.Path(f"/tmp/path-{secret}"),
         "set inside a list": [{f"nested-{secret}"}],
+        "repr only": ReprOnly(),
     }
 
 
@@ -906,6 +985,290 @@ def test_no_value_shape_in_extra_reaches_a_report_file_in_cleartext(secret, tmp_
 
     if unchecked:
         pytest.skip(f"pdftotext not installed; these files are UNCHECKED: {unchecked}")
+
+
+def _subclass_shapes(secret: str) -> dict[str, dict[Any, object]]:
+    """``extra`` payloads whose leaf is a json scalar's SUBCLASS, or a non-str key.
+
+    Not a longer list of shapes for its own sake. Every entry is a leaf the
+    mask's two type-NAMING branches waved through while a reporter still
+    rendered it with ``str()``: ``isinstance(value, JSON_SCALAR_TYPES)`` admits
+    a subclass, and the mapping branch's ``isinstance(key, str)`` left every
+    other key alone. ``utils/reporters/txt_reporter.py``'s ``extra`` listing
+    calls ``str()`` on EVERY key and value, json-encodable or not, so
+    ``json.dumps`` encoding an ``IntEnum`` by its int value settles nothing —
+    an ``IntEnum``-shaped plugin value is exactly this.
+    """
+
+    class IntSub(int):
+        def __str__(self) -> str:
+            return f"int-{secret}"
+
+    class FloatSub(float):
+        def __str__(self) -> str:
+            return f"float-{secret}"
+
+    class Slug(enum.IntEnum):
+        A = 1
+
+        def __str__(self) -> str:
+            return f"enum-{secret}"
+
+    return {
+        "int subclass": {"v": IntSub(3)},
+        "float subclass": {"v": FloatSub(1.5)},
+        "IntEnum": {"v": Slug.A},
+        "int-subclass key": {IntSub(4): "v"},
+        "tuple key": {("a", f"tuple-{secret}"): "v"},
+        "frozenset key": {frozenset({f"frozenset-{secret}"}): "v"},
+    }
+
+
+def _swept_report(extra: Mapping[Any, object]) -> ReportSummary:
+    """One finding carrying ``extra``, wrapped the way a real run wraps it."""
+    return ReportSummary.from_counts(
+        rows=[("q1", "critical", 1)],
+        findings=[Finding(query="q1", severity="critical", title=_SWEPT_TITLE, extra=extra)],
+        meta=RunMeta(tool_version="test"),
+    )
+
+
+def _sweep_written(
+    report: ReportSummary, out_dir: pathlib.Path
+) -> tuple[dict[str, int], list[str]]:
+    """Write every format and count the secret per file. ``(leaking, unchecked)``."""
+    written = ReportWriter(tuple(REPORTERS)).write_all(report, out_dir)
+    assert written, "the writer produced no files, so the sweep would pass vacuously"
+    texts: dict[str, str | None] = {
+        p.name: None if p.suffix == ".pdf" and _PDFTOTEXT is None else _report_text(p)
+        for p in sorted(written)
+    }
+    unchecked = sorted(name for name, text in texts.items() if text is None)
+    rendered = {
+        pathlib.Path(name).suffix.lstrip(".")
+        for name, text in texts.items()
+        if text is not None and _SWEPT_TITLE in text
+    }
+    unchecked_formats = {pathlib.Path(name).suffix.lstrip(".") for name in unchecked}
+    assert rendered | unchecked_formats == set(REPORTERS), (
+        "these formats rendered no finding at all, so the sweep is vacuous for "
+        f"them: {sorted(set(REPORTERS) - rendered - unchecked_formats)}"
+    )
+    return (
+        {
+            name: text.count(SECRET)
+            for name, text in texts.items()
+            if text is not None and SECRET in text
+        },
+        unchecked,
+    )
+
+
+@pytest.mark.parametrize("shape", sorted(_subclass_shapes(SECRET)))
+def test_no_scalar_subclass_or_composite_key_reaches_a_report_file(secret, tmp_path, shape):
+    """The passthrough branch's justification was false, measured per shape.
+
+    ``_mask_deep``'s docstring said :data:`JSON_SCALAR_TYPES` may be handed back
+    untouched because "json.dumps encodes them itself and no ``str()`` fallback
+    ever sees them". The second half is not true of ``txt_reporter``, which
+    calls ``str()`` on every ``extra`` key and value unconditionally and never
+    asks ``json`` anything. Measured on the tree before this, one shape per run:
+    an ``int``, a ``float`` and an ``IntEnum`` subclass each put the credential
+    in report.txt, and a ``tuple`` or ``frozenset`` KEY carrying it reached
+    findings.csv, q1.csv, report.html (x3), report.json and report.txt — five
+    files, because a non-str key is what ``_json_safe`` itself hands to
+    ``str()``.
+
+    One parametrization per shape rather than one finding carrying all of them,
+    so a shape that starts leaking names itself instead of joining a count.
+    """
+    leaking, unchecked = _sweep_written(_swept_report(_subclass_shapes(secret)[shape]), tmp_path)
+    assert leaking == {}, f"cleartext credential, occurrences per file: {leaking}"
+    if unchecked:
+        pytest.skip(f"pdftotext not installed; these files are UNCHECKED: {unchecked}")
+
+
+#: Every way a value can become text, keyed by the dunder a reporter invokes to
+#: get there. The KEYS are the vocabulary the probe below reports in; the list
+#: of renderers actually applied is discovered, never transcribed.
+_RENDERERS: dict[str, Any] = {"__str__": str, "__repr__": repr, "__format__": format}
+
+
+class _Probe:
+    """Records which dunder a reporter reaches for on an ``extra`` value.
+
+    Every rendering protocol a report could plausibly use, including the ones
+    nothing uses today: an override that is never called records nothing, and
+    one that starts being called shows up in :func:`_renderers_the_reporters_apply`
+    the day it does. ``raising`` drives the second pass — a reporter only falls
+    through to its last-resort cell when ``__str__`` fails, and that fallback is
+    where ``__repr__`` is reached.
+    """
+
+    def __init__(self, seen: set[str], raising: bool) -> None:
+        self.seen = seen
+        self.raising = raising
+
+    def __str__(self) -> str:
+        self.seen.add("__str__")
+        if self.raising:
+            raise RuntimeError("this probe refuses to stringify")
+        return "probe"
+
+    def __repr__(self) -> str:
+        self.seen.add("__repr__")
+        return "probe"
+
+    def __format__(self, spec: str) -> str:
+        self.seen.add("__format__")
+        return "probe"
+
+    def __bytes__(self) -> bytes:
+        self.seen.add("__bytes__")
+        return b"probe"
+
+    def __index__(self) -> int:
+        self.seen.add("__index__")
+        return 0
+
+
+def _renderers_the_reporters_apply(tmp_path: pathlib.Path) -> tuple[Any, ...]:
+    """The renderers the SEVEN REPORTERS actually apply to an ``extra`` value.
+
+    Derived by running them, not by reading them: a probe goes into a real
+    finding, every format writes a real report, and what comes back is the set
+    of dunders those writes invoked. Hand-writing ``(str, repr)`` here would
+    make the pin below a statement about this test's imagination — which is the
+    D4 defect itself, a pin that models the json reporter and calls that "the
+    relationship".
+    """
+    seen: set[str] = set()
+    for index, raising in enumerate((False, True)):
+        report = _swept_report({"v": _Probe(seen, raising)})
+        # Cleared AFTER construction: ``Finding.__post_init__`` renders the value
+        # too, and what is being discovered is what the REPORTERS do with what
+        # the mask handed back.
+        seen.clear()
+        for name in REPORTERS:
+            out_dir = tmp_path / f"probe-{index}-{name}"
+            out_dir.mkdir()
+            try:
+                ReportWriter((name,)).write_all(report, out_dir)
+            except Exception:
+                # A reporter that dies on a hostile value has still told us
+                # which renderer it reached for, which is all this measures.
+                pass
+    unknown = sorted(seen - set(_RENDERERS))
+    assert unknown == [], (
+        f"a reporter renders an extra value through {unknown}, which the pin "
+        "below never applies; add it to _RENDERERS or the pin is blind to that route"
+    )
+    assert seen, "no reporter rendered the probe at all, so the pin below is vacuous"
+    return tuple(_RENDERERS[name] for name in sorted(seen))
+
+
+def _renderable_leaves(extra: Mapping[Any, object]) -> dict[str, object]:
+    """Every key and every value the mask hands back for ``extra``.
+
+    Keys as well as values: ``txt_reporter`` interpolates ``str(k)`` beside
+    ``str(v)``, so a renderer applied to one is applied to the other.
+    """
+    masked = Finding(query="q", severity="info", title="t", extra=extra).extra
+    leaves: dict[str, object] = {}
+    for key, value in masked.items():
+        leaves[f"key {key!r}"] = key
+        leaves[f"value at {key!r}"] = value
+    return leaves
+
+
+def test_every_renderer_a_reporter_applies_leaves_the_mask_output_masked(secret, tmp_path):
+    """D4: the relationship as a PROPERTY of the output, over every renderer.
+
+    The pin this replaces was structural — it AST-walked the two functions and
+    required each to name the two shared tables. That is a statement about how
+    the code is spelled, and it stayed green under two mutations of the very
+    relationship it claimed to guard (``bytes`` added to
+    :data:`JSON_SCALAR_TYPES`; ``_json_safe`` made to stringify ``int``). Its
+    behavioural half asked only ``json.dumps(json_safe(v), default=str)``, which
+    models ONE of seven renderers — and not the one that leaks, because
+    ``txt_reporter`` calls ``str()`` directly and never reaches ``_json_safe``
+    at all.
+
+    So: for every leaf the mask returns, EVERY renderer a reporter can apply to
+    it yields text that is already a fixed point of ``redact()``. The renderer
+    list is discovered from the reporters by
+    :func:`_renderers_the_reporters_apply`; the corpus is only the input, and
+    the property is what is pinned.
+    """
+    renderers = _renderers_the_reporters_apply(tmp_path)
+    corpus: dict[str, dict[Any, object]] = {
+        **{name: {"v": value} for name, value in _leaf_shapes(secret).items()},
+        **_subclass_shapes(secret),
+    }
+    unfixed: dict[str, str] = {}
+    for shape, extra in corpus.items():
+        for label, leaf in _renderable_leaves(extra).items():
+            for render in renderers:
+                try:
+                    text = render(leaf)
+                except Exception:
+                    # Nothing can render it, so no reporter can print it; that
+                    # is the branch the last-resort cell exists to degrade.
+                    continue
+                if redact(text) != text:
+                    unfixed[f"{shape} / {label} / {render.__name__}"] = text
+    assert unfixed == {}, (
+        "a renderer a reporter applies turns a value the mask returned back "
+        f"into cleartext: {unfixed}"
+    )
+
+
+def _never(value: object) -> str:
+    raise AssertionError(f"json.dumps fell back to str() for {value!r}")
+
+
+def test_every_type_the_mask_hands_back_untouched_is_encoded_by_json_itself(secret):
+    """D4, the other half: the passthrough branch's stated justification, measured.
+
+    ``_mask_deep`` hands :data:`JSON_SCALAR_TYPES` back untouched and says why —
+    "json.dumps encodes them itself and no ``str()`` fallback ever sees them".
+    Both clauses are checked here on a real specimen of every type in the table,
+    which is what makes the relationship falsifiable rather than merely spelled:
+
+    * adding a type ``json.dumps`` cannot encode (``bytes``) fails the first
+      clause, because the mask would then wave through a value whose only route
+      to a report is ``str()``;
+    * making ``_json_safe`` stringify one of them fails the second, because the
+      passthrough's justification is that the SERIALISER encodes it natively —
+      once the serialiser stringifies it, the mask is trusting a claim that has
+      stopped being true.
+
+    The sibling pin above covers what the mask RETURNS; this one covers what it
+    declines to look at.
+    """
+    for scalar in JSON_SCALAR_TYPES:
+        # The zero value of each type, built by calling the type itself: a
+        # specimen table would be a second list of what is in JSON_SCALAR_TYPES,
+        # free to fall behind it. ``Any`` only because mypy refuses to
+        # instantiate ``type[None]``, which is the one handled beside it.
+        factory: Any = scalar
+        specimen = None if scalar is type(None) else factory()
+        try:
+            native = json.dumps(specimen)
+        except TypeError as exc:
+            pytest.fail(
+                f"{scalar.__name__} is in JSON_SCALAR_TYPES but json.dumps cannot "
+                f"encode it ({exc}), so the mask waves through a value every "
+                "report renders with str()"
+            )
+        assert json.dumps(json_safe(specimen), default=_never) == native, (
+            f"the serialiser no longer hands {scalar.__name__} to json.dumps as "
+            "itself, so the mask's passthrough rests on a claim that is false"
+        )
+        held = Finding(query="q", severity="info", title="t", extra={"v": specimen}).extra["v"]
+        assert type(held) is scalar and held == specimen, (
+            f"the mask no longer hands {scalar.__name__} back as itself: {held!r}"
+        )
 
 
 def _modules_under_test() -> list[pathlib.Path]:
