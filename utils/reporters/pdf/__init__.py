@@ -248,9 +248,16 @@ def _fit_appendix_budget(
 
     **The cost half of that is not optional, because a halving can cost
     nothing.** ``caps`` bounds the instances printed per block, so a rung the
-    blocks do not reach removes nothing and necessarily compiles to the same
-    page count — and the shipped ladder opens with exactly such a rung for
-    every block of 5 or fewer (``10:10:5:3:3 -> 5:5:2:1:1``). A stop rule
+    blocks do not reach removes nothing — and the shipped ladder opens with
+    exactly such a rung for every block of 5 or fewer
+    (``10:10:5:3:3 -> 5:5:2:1:1``). This used to add "and necessarily compiles
+    to the same page count", which is FALSE and false in the direction that
+    matters: a free rung prints the same sample plus the reduction paragraph
+    (``report.typ``'s ``#if CAPS != CAPS_REQUESTED``), which the full rendering
+    never carries because :func:`_fit_appendix_budget` sets
+    ``requested = dict(caps)`` before it. Measured 2026-09-19 over 22 shapes
+    (``n`` blocks of 2 critical instances, ``n`` = 2…44, budget 1 page): 40
+    free rungs, 36 equal, **4 strictly LONGER**, 0 shorter. A stop rule
     reading page counts alone therefore gives up on its first, free step, on
     the modal shape, and asserts on the client's page that shrinking further
     would have cost findings for nothing — a claim about a rung it never
@@ -344,15 +351,30 @@ def _fit_appendix_budget(
             # counts gave up here, on a step that cost nothing, with the rung
             # below it still able to fit the budget. Nothing was dropped, so
             # there is nothing to have bought: descend, and take this
-            # rendering of the same sample only if it is STRICTLY shorter. The
-            # reduction paragraph a smaller bound adds is three lines and can
-            # itself cost a page (measured at 40 blocks of 2: 6, 7, 7, 6 pages
-            # down the ladder before WS-6/WS-7 put the scrubber and the
-            # abridgement disclosure on the same opener, 7, 7, 7, 5 after —
-            # the added prose spills the top rung, so a free rung really can
-            # be the shorter one), and on a tie the bound already in force is
-            # the one that claims no reduction — which is the truth, since
-            # nothing was dropped.
+            # rendering of the same sample only if it is STRICTLY shorter,
+            # and on a tie the bound already in force is the one that claims
+            # no reduction — which is the truth, since nothing was dropped.
+            #
+            # This used to justify the ``<`` with "a free rung really can be
+            # the shorter one", citing 40 blocks of 2 falling 6, 7, 7, 6 ->
+            # 7, 7, 7, 5. Those are the COSTLY floor rungs of that ladder, not
+            # free ones, and the claim does not follow from them. Re-measured
+            # 2026-09-19 over 22 shapes (``n`` blocks of 2, ``n`` = 2…44,
+            # budget 1 page) with a line tracer on this function: 40 free
+            # rungs reached this line, 0 were shorter, 36 were equal and 4
+            # were strictly LONGER, and the body below therefore never ran.
+            # That is measured absence, not absence of measurement — with
+            # ``page_counts`` faked to fall strictly the same tracer records
+            # the body executing.
+            #
+            # The branch STAYS. What makes a free rung never shorter is a
+            # property of ``report.typ``, not of this function: every trial
+            # carries the reduction paragraph and the rendering in force does
+            # not, so a free rung is the same sample plus strictly more prose
+            # (``tests/test_pdf_shrink_loop.py``
+            # ``test_a_free_rung_is_the_same_sample_plus_the_reduction_prose``).
+            # Delete the guard on the strength of today's template and the
+            # next edit to that template silently adopts a LONGER rendering.
             if trial_pages < pages:
                 caps, pdf, payload, pages = cursor, trial_pdf, trial, trial_pages
             continue
