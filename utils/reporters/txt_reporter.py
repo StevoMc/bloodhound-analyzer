@@ -71,7 +71,17 @@ def _format_finding_line(f: Finding, marks: tuple[str, ...] = ()) -> str:
         # a shell), and it earns that by refusing ``"`` and ``\`` in its
         # operands rather than by this line changing — changing it would rewrite
         # every pre-existing list-valued cell in every report.txt.
-        kv = ", ".join(f"{_one_line(str(k))}={_one_line(str(v))}" for k, v in f.extra.items())
+        # Last-resort cell, the same one csv/md/html carry: ``str(v)`` is plugin
+        # code and a ``__str__`` that RAISES otherwise killed the whole run here
+        # — with the raised message, credential and all, on the operator's
+        # terminal in a traceback. ``Exception`` and not the siblings'
+        # ``(TypeError, ValueError)`` because their renderer is ``json.dumps``,
+        # whose failures are those two, while this one's is arbitrary plugin
+        # code with no contract at all.
+        try:
+            kv = ", ".join(f"{_one_line(str(k))}={_one_line(str(v))}" for k, v in f.extra.items())
+        except Exception:
+            kv = _one_line(str(f.extra))
         parts.append(f"extra={{{kv}}}")
     return "  - " + " | ".join(parts)
 

@@ -312,13 +312,25 @@ def test_json_safe_leaves_ordinary_values_untouched():
 
 @pytest.mark.parametrize(
     ("reporter", "filename"),
-    [(CsvReporter, "findings.csv"), (MarkdownReporter, "report.md"), (HtmlReporter, "report.html")],
+    [
+        (CsvReporter, "findings.csv"),
+        (MarkdownReporter, "report.md"),
+        (HtmlReporter, "report.html"),
+        (TxtReporter, "report.txt"),
+    ],
 )
 def test_extra_cell_falls_back_to_str_when_json_cannot_encode(
     tmp_path: Path, reporter: type, filename: str
 ):
-    """C10 / M7 / H6: the last-resort ``str(extra)`` guard still degrades one
-    cell for a value that ``default=str`` itself cannot handle."""
+    """C10 / M7 / H6 / U4: the last-resort ``str(extra)`` guard still degrades one
+    cell for a value that ``default=str`` itself cannot handle.
+
+    ``TxtReporter`` was absent from this list and had no such guard, so the same
+    value killed the whole run out of ``_format_finding_line``'s ``str(v)`` —
+    and an exception message carrying a credential rode the traceback to the
+    operator's terminal. Its absence here is why that could go unnoticed: three
+    reporters carried the defence, the fourth was never asked for it.
+    """
     finding = Finding(query="q", severity="info", title="t", extra={"bad": _NoStr()})
     reporter().write(_one_finding_summary(finding), _ctx(tmp_path))
     text = (tmp_path / filename).read_text(encoding="utf-8")
