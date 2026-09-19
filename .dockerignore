@@ -5,8 +5,12 @@
 # Local environments and caches — a .venv copied in would shadow the one the
 # build creates, with a different interpreter and different absolute paths.
 .venv/
-__pycache__/
-*.py[cod]
+# ``**/`` on both: Docker matches a pattern against the whole relative path
+# and ``*`` does not cross ``/``, so bare ``__pycache__/`` excluded only a
+# top-level one and left 98 files / 1,672,222 B (49.5% of the context, measured
+# 2026-09-19) reaching two image layers through COPY queries/ and COPY utils/.
+**/__pycache__/
+**/*.py[cod]
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
@@ -37,12 +41,16 @@ docs/
 
 # Credentials and collection output. A BloodHound zip or a .env in the build
 # context ends up in an image layer, and a layer survives every later `rm`.
-.env
-*.env
-*.log
-*.zip
-*_computers.json
-*_users.json
-*_groups.json
-bh-report-*/
-report*.json
+# ``**/`` for the same reason as above, and here it is the security half: bare
+# ``.env`` excluded a top-level one only, so `queries/.env`, `utils/x.zip` and
+# `utils/bh-report-x/r.json` rode into the image through the COPYs that bring
+# those two directories in. Measured with docker 28.5.2, 2026-09-19.
+**/.env
+**/*.env
+**/*.log
+**/*.zip
+**/*_computers.json
+**/*_users.json
+**/*_groups.json
+**/bh-report-*/
+**/report*.json
