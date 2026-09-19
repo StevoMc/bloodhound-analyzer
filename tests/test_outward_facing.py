@@ -34,8 +34,6 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-import pytest
-
 from utils.reporters.pdf.engine import MISSING_TYPST_HINT
 
 _ROOT = Path(__file__).resolve().parent.parent
@@ -142,20 +140,76 @@ def test_the_readme_install_sections_clone_and_install_from_this_repository():
 
 
 def test_the_pinned_slug_is_the_remote_this_checkout_pushes_to():
-    """``_OWN_SLUG`` is a hand-written string, and a typo in it would replace
-    one dead URL with another while every assertion above stayed green."""
+    """``_OWN_SLUG`` is a hand-written string, and this is the ONLY assertion
+    in the module that checks it against anything outside the tree.
+
+    Every other pin above compares the shipped files to the constant or the
+    constant to the shipped files, so they all stay green when the two agree on
+    a repository that does not exist — which is exactly the defect seam B
+    fixed, eight URLs pointing at a slug nobody ever owned, with the whole
+    suite passing.
+
+    **It fails rather than skips when there is no remote**, which is the change
+    made 2026-09-19. It used to ``pytest.skip``, and a skip here reads as a
+    pass: in an exported tree the constant became entirely unchecked and the
+    class sweep then certified whatever was written in it. "Could not measure"
+    and "measured and correct" must not share an outcome. Three states, named:
+    the remote matches (pass), the remote disagrees (fail, printing both), and
+    there is no remote to ask (fail, saying so) — the last is a run in which
+    nothing keeps the constant honest, and it is better to say that loudly than
+    to certify by omission.
+    """
     result = subprocess.run(
         ["git", "-C", str(_ROOT), "remote", "get-url", "origin"],
         capture_output=True,
         text=True,
         check=False,
     )
-    if result.returncode != 0:
-        pytest.skip(f"no git remote 'origin' in this checkout: {result.stderr.strip()}")
+    assert result.returncode == 0, (
+        f"no git remote 'origin' in this checkout ({result.stderr.strip()}), so "
+        f"nothing in this suite checks _OWN_SLUG = {_OWN_SLUG!r} against the "
+        f"world. Every other pin here compares the tree to that constant. Run "
+        f"the suite from a git checkout, or correct the constant by hand and "
+        f"say here how it was verified."
+    )
     remote = result.stdout.strip()
     assert remote.removesuffix(".git").endswith(f":{_OWN_SLUG}") or remote.removesuffix(
         ".git"
     ).endswith(f"/{_OWN_SLUG}"), remote
+
+
+def test_the_install_section_states_that_the_repository_needs_access():
+    """A command a reader cannot run is the same defect class as a URL that
+    does not resolve — the document tells you to type something that does not
+    work — and repointing the URL only moved this one from "repository does
+    not exist" to "404, credentials please".
+
+    Measured 2026-09-19: ``gh api repos/StevoMc/bloodhound-analyzer`` reports
+    ``"private": true``, and ``git ls-remote`` over HTTPS with
+    ``GIT_TERMINAL_PROMPT=0`` exits 128 asking for a username. The section
+    nonetheless opened with "so the two usual one-liners work".
+
+    Asserted on the REGION, not the document: a note about access in the
+    container section below, or in the intro, would otherwise satisfy a
+    whole-file substring check while the install commands themselves stayed
+    unqualified. The non-vacuity anchor is that the region really does hand a
+    stranger a ``git+https`` command — without it this passes on a section that
+    has stopped giving one.
+    """
+    region = readme_section("## Installing without a clone")
+    commands = "\n".join(fenced_blocks(region))
+    assert f"git+https://github.com/{_OWN_SLUG}" in commands, (
+        "this section no longer offers a git+https install, so there is nothing "
+        "here for an access requirement to qualify"
+    )
+    assert "private" in region, (
+        "the section hands out install commands against a private repository "
+        "without saying that it is one"
+    )
+    assert "PyPI" in region, (
+        "and without saying that the obvious fallback — installing the "
+        "distribution by name — does not exist either"
+    )
 
 
 def test_the_readme_credits_the_project_this_one_descends_from():
