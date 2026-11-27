@@ -153,7 +153,7 @@ class RBCDQuery(BaseQuery):
         # Active RBCD edges
         print("\n[*] Resource-Based Constrained Delegation abuse")
         query = f"""
-        MATCH p=(m{self.domain_filter:m})-[r:AllowedToAct]->(n{self.domain_filter:n})
+        MATCH p=(m{self.domain_filter:m})-[r:AllowedToAct]->(n:Computer{self.domain_filter:n})
         RETURN DISTINCT m.name,n.name,m.owned,n.owned,m.objectid,n.objectid
         ORDER BY m.name,n.name
         """

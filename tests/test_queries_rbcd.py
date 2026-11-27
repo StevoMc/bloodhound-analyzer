@@ -314,7 +314,7 @@ def test_both_ends_of_every_rbcd_edge_are_domain_filtered(run_query_class):
     """
     _, _, connection = run_query_class(RBCDQuery, [], [], domain_filter="CORP.LOCAL")
 
-    m, n = domain_scoped("m"), domain_scoped("n")
+    m, n = domain_scoped("m"), domain_scoped("n:Computer")
     assert f"{m}-[r:AllowedToAct]->{n}" in connection.queries[0]
     assert domain_scoped("admins") in connection.queries[1]
     assert domain_scoped("g1:Group") in connection.queries[1]
@@ -351,18 +351,18 @@ def test_neither_statement_carries_a_hardcoded_row_cap(run_query_class):
 
 def test_can_configure_target_is_restricted_to_a_computer(run_query_class):
     """FP audit (B1): RBCD (``msDS-AllowedToActOnBehalfOfOtherIdentity``) exists
-    only on a computer/gMSA resource, so the can-configure target ``n`` is pinned
-    to ``:Computer``. Without it ~40 of 58 live rows targeted Containers / CAs /
-    GPOs / non-gMSA Users that cannot hold RBCD — a false capability. The abuse
-    section's target is deliberately left untouched (it already targets real
-    computers via the actual ``AllowedToAct`` edge)."""
+    only on a computer/gMSA resource, so BOTH targets are pinned to ``:Computer``.
+    Without that pin ~40 of 58 live rows targeted Containers / CAs / GPOs /
+    non-gMSA Users that cannot hold RBCD — a false capability. The abuse section
+    used to match ``(n)`` untyped: a real ``AllowedToAct`` edge onto a GPO was
+    reported as a high-severity RBCD abuse finding. A local Neo4j live scan
+    confirmed the false positive and its disappearance after this pin."""
     _, _, connection = run_query_class(RBCDQuery, [], [])
     abuse, configure = connection.queries
 
     assert "]->(n:Computer" in configure
-    # The abuse section still matches the untyped AllowedToAct target.
-    assert "-[r:AllowedToAct]->(n" in abuse
-    assert "]->(n:Computer" not in abuse
+    assert "-[r:AllowedToAct]->(n:Computer" in abuse
+    assert "-[r:AllowedToAct]->(n)" not in abuse
 
 
 def test_can_configure_noise_exclusion_carries_the_sid_backstop(run_query_class):
