@@ -1105,6 +1105,32 @@ def test_every_wave_e2_statement_excludes_tier0_sources() -> None:
         assert f"NOT ({_is_tier0(alias)})" in stmt, query_cls.__name__
 
 
+def test_tier_zero_sessions_uses_the_full_tier0_predicate_on_both_ends() -> None:
+    """A tag-only session check returned ZERO on label-only CE graphs and ignored
+    ``--tier0`` entirely. Both the user (include) and the host (exclude) now
+    name the shared predicate; its tag arm AND its label arm are both present.
+    """
+    (stmt,) = statements(TierZeroSessionsQuery)
+
+    assert f"({_is_tier0('u')})" in stmt, stmt
+    assert f"NOT ({_is_tier0('c')})" in stmt, stmt
+    assert "u:Tag_Tier_Zero" in stmt
+    assert "coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'" in stmt
+    assert "c:Tag_Tier_Zero" in stmt
+    assert "$tier0_sids" in stmt
+
+
+def test_protected_users_uses_the_full_tier0_predicate() -> None:
+    """Same silent-zero defect on the audit side: label-only Tier-0 users and
+    operator overrides were never audited for Protected Users membership."""
+    (stmt,) = statements(ProtectedUsersQuery)
+
+    assert f"({_is_tier0('u')})" in stmt, stmt
+    assert "u:Tag_Tier_Zero" in stmt
+    assert "coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'" in stmt
+    assert "$tier0_sids" in stmt
+
+
 def test_the_laps_computer_anchor_survives_the_var_length_rewrite() -> None:
     """``(u:Computer...)`` is load-bearing semantics, not an optimisation:
     LAPS passwords live on computer accounts, so the target anchor must not be

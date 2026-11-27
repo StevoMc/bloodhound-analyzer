@@ -23,9 +23,11 @@ from utils.chains import (
     MAX_CHAIN_DEPTH,
     MAX_CHAINS,
     MAX_EXPANSIONS,
+    PATH_ID_SCHEME,
     Chain,
     Chains,
     chain_prose,
+    path_id,
     reaches_tier0,
     stitch,
     tier0_targets,
@@ -627,3 +629,21 @@ def test_most_exposed_skips_a_chain_that_names_no_terminal() -> None:
     """A hopless chain has no terminal objectid, and a row keyed on "" would
     name an asset nobody can go and fix."""
     assert Chains(chains=(Chain(hops=()),)).most_exposed() == ()
+
+
+# ---------------------------------------------------------------------------
+# path_id field-injection collision regression
+# ---------------------------------------------------------------------------
+
+
+def test_path_id_no_longer_collides_when_an_endpoint_carries_the_old_separator() -> None:
+    """The ``\\x1f`` join let two different source/target pairs share a group key,
+    so hops from unrelated traversals were stitched into one invented chain."""
+    sep = "\x1f"
+    first = path_id("q", f"A{sep}B", "C", 2)
+    second = path_id("q", "A", f"B{sep}C", 2)
+
+    assert first != second
+    # The scheme name moved with the algorithm, so a consumer can tell the
+    # regrouping from a change in the graph.
+    assert PATH_ID_SCHEME == "bhqcPath/v2"
