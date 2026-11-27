@@ -508,7 +508,7 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
             "BloodHound already tags - an override can never unmark a node the "
             "graph tags Tier-0. SUPPRESSES FINDINGS: Tier-0 principals are "
             "excluded as attack SOURCES, so listing a SID removes that "
-            "principal's own source-side rows from 12 detections, and listing a "
+            "principal's own source-side rows from 13 detections, and listing a "
             "GROUP SID removes every member of it. The SIDs are recorded in "
             "every report. Command line only: not settable from a config file"
         ),

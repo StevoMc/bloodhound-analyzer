@@ -8,7 +8,7 @@ column — so a different implementation of the same rule still passes.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -50,7 +50,7 @@ def _recorded(**kwargs: Any) -> Finding:
 def test_a_non_string_domain_is_coerced_not_raised_out_of_hashing() -> None:
     """Directly constructed Findings are a published API; a non-str domain must
     not turn ``hash(f)`` into a TypeError at a reporter's call site."""
-    finding = Finding(query="q", severity="low", title="T", source="S", domain=123)
+    finding = Finding(query="q", severity="low", title="T", source="S", domain=cast(str, 123))
     coerced = Finding(query="q", severity="low", title="T", source="S", domain="123")
 
     assert finding.fingerprint == coerced.fingerprint
