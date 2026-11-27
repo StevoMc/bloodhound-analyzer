@@ -1,0 +1,156 @@
+{
+  "schema_version": 5,
+  "meta": {
+    "schema_version": 5,
+    "tool_version": "1.0.0",
+    "started_at": "2026-01-01T00:00:00+00:00",
+    "finished_at": "2026-01-01T00:00:01+00:00",
+    "duration_seconds": 1.0,
+    "bolt_url": "bolt://neo4j.example:7687",
+    "domain_filter": "corp.local",
+    "heavy": false,
+    "limit": 50,
+    "only": [],
+    "skip": [],
+    "host": "testhost",
+    "argv": [
+      "bhqc",
+      "-d",
+      "corp.local"
+    ],
+    "queries_attempted": 0,
+    "queries_succeeded": 0,
+    "queries_failed": 0,
+    "complete": true,
+    "truncated": false,
+    "domain_filter_matched": true,
+    "domain_filter_state": "unfiltered",
+    "baseline": "",
+    "suppress": "",
+    "fail_on_new": false,
+    "fingerprint_scheme": "bhqcFingerprint/v2",
+    "tier0": "",
+    "tier0_count": 0,
+    "owned_from_file": "",
+    "owned_count": 0,
+    "row_cap": null,
+    "config": "",
+    "tier0_sids": [],
+    "tier0_sids_truncated": false,
+    "owned_sids": [],
+    "owned_sids_truncated": false,
+    "plugins": [],
+    "population": {},
+    "attempted": [],
+    "report_lang": "en",
+    "report_lang_requested": "en",
+    "report_lang_state": "exact"
+  },
+  "summary": {
+    "critical_total": 2,
+    "high_total": 0,
+    "medium_total": 0,
+    "low_total": 0,
+    "info_total": 1,
+    "total": 3,
+    "queries": [
+      {
+        "query": "missing_laps",
+        "severity": "critical",
+        "count": 2,
+        "critical": 2,
+        "high": 0,
+        "medium": 0,
+        "low": 0,
+        "info": 0,
+        "duration_seconds": 0.0,
+        "db_rows": 0
+      },
+      {
+        "query": "protected_users",
+        "severity": "info",
+        "count": 1,
+        "critical": 0,
+        "high": 0,
+        "medium": 0,
+        "low": 0,
+        "info": 1,
+        "duration_seconds": 0.0,
+        "db_rows": 0
+      }
+    ]
+  },
+  "findings": [
+    {
+      "severity": "critical",
+      "query": "missing_laps",
+      "title": "Missing LAPS",
+      "source": "HOST01.CORP",
+      "domain": "CORP",
+      "detail": "Windows Server 2019",
+      "flags": [
+        "LAPS"
+      ],
+      "extra": {
+        "os": "Windows Server 2019"
+      },
+      "fingerprint": "0a9ff2ebcc1400ee86465b192510b66a5968c245920d94a3ae28aeb866e352cd"
+    },
+    {
+      "severity": "critical",
+      "query": "missing_laps",
+      "title": "Missing LAPS",
+      "source": "HOST02.CORP",
+      "domain": "CORP",
+      "flags": [
+        "LAPS"
+      ],
+      "fingerprint": "ad8c10a29052826dc2e1174aa3907bee9aa9fc0fd783cc334ffead5dabda8a28"
+    },
+    {
+      "severity": "info",
+      "query": "protected_users",
+      "title": "T0 not in Protected Users",
+      "source": "ADMIN@CORP",
+      "domain": "CORP",
+      "fingerprint": "9bb31dc23125dbbd6d05742a6b42aa7ebe64baf8361cd96509ec8f32b5dc118c"
+    }
+  ],
+  "run_status": {
+    "complete": true,
+    "truncated": false,
+    "queries_attempted": 0,
+    "queries_succeeded": 0,
+    "queries_failed": 0
+  },
+  "errors": [],
+  "critical_total": 2,
+  "info_total": 1,
+  "total": 3,
+  "queries": [
+    {
+      "query": "missing_laps",
+      "severity": "critical",
+      "count": 2,
+      "critical": 2,
+      "high": 0,
+      "medium": 0,
+      "low": 0,
+      "info": 0,
+      "duration_seconds": 0.0,
+      "db_rows": 0
+    },
+    {
+      "query": "protected_users",
+      "severity": "info",
+      "count": 1,
+      "critical": 0,
+      "high": 0,
+      "medium": 0,
+      "low": 0,
+      "info": 1,
+      "duration_seconds": 0.0,
+      "db_rows": 0
+    }
+  ]
+}
