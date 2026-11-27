@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 
 import neo4j.exceptions
 import pytest
+from neo4j import Driver, GraphDatabase, Session
 from neo4j.exceptions import (
     ConfigurationError,
     ConnectionAcquisitionTimeoutError,
@@ -123,8 +124,12 @@ def _mock_driver(monkeypatch, *, verify=None, driver_side_effect=None, probe=Non
     let a write through" and every ``preflight=True`` success path here would
     fail closed. Pass another exception for a different refusal, or ``False`` to
     leave the mock answering normally — the server that executes the write.
+
+    Spec'd against the real ``GraphDatabase``: a bare mock answers a typo'd
+    factory method with a fresh child, so a rename of ``.driver`` would keep
+    every one of these tests green while the module under test broke.
     """
-    gd = MagicMock()
+    gd = MagicMock(spec=GraphDatabase)
     if driver_side_effect is not None:
         gd.driver.side_effect = driver_side_effect
     elif verify is not None:
@@ -678,8 +683,16 @@ class _FakeRecord:
 
 def _session_yielding(*records, run_side_effect=None):
     """A driver ``session()`` context manager whose ``.run(query)`` yields
-    ``records`` (or raises ``run_side_effect``)."""
-    session = MagicMock()
+    ``records`` (or raises ``run_side_effect``).
+
+    The driver and session are spec'd against the official driver's own types.
+    Bare mocks accepted any method the production code spelled, so a rename of
+    ``Driver.session`` / ``Session.run`` (or a driver that stopped exposing
+    ``.session``) could not fail a test here. ``ctx`` stays bare: it is a
+    context-manager shim, not a driver/session object, and MagicMock already
+    supplies the ``__enter__``/``__exit__`` protocol it needs.
+    """
+    session = MagicMock(spec=Session)
     if run_side_effect is not None:
         session.run.side_effect = run_side_effect
     else:
@@ -687,7 +700,7 @@ def _session_yielding(*records, run_side_effect=None):
     ctx = MagicMock()
     ctx.__enter__.return_value = session
     ctx.__exit__.return_value = False
-    driver = MagicMock()
+    driver = MagicMock(spec=Driver)
     driver.session.return_value = ctx
     return driver
 

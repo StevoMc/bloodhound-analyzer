@@ -29,7 +29,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from queries import all_queries, critical_queries
-from queries.adcs import ADCSControlQuery, ADCSEscalationQuery
+from queries.adcs import ADCSControlQuery, ADCSEscalationQuery, ADCSGoldenCertQuery
 from queries.base import BaseQuery, _domain_from_principal
 from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped
 from utils.findings import UNATTRIBUTED_DOMAIN, Finding, FindingSink
@@ -916,3 +916,70 @@ def test_the_adcs_screen_line_names_the_tier_it_recorded(
         assert "CRITICAL" not in out
     # The chrome change must not move the structured title (fingerprint basis).
     assert finding.title == phrase
+
+
+# ---------------------------------------------------------------------------
+# GoldenCert — third ADCS composite, owned by test_composite_edges.py elsewhere
+# ---------------------------------------------------------------------------
+# The firing / negative / severity rows used to live only in the out-of-scope
+# ``tests/test_composite_edges.py``. They belong here too: this file is the
+# contract for ``queries/adcs.py``, and a third query whose findings can be
+# filed HIGH must be pinned beside the other two.
+
+CA_SID = "S-1-5-21-1111-2222-3333-1099"
+DOMAIN_SID = "S-1-5-21-1111-2222-3333"
+
+
+def golden_row(
+    ca_name: object = "CORP-CA01",
+    domain_name: object = "CORP.LOCAL",
+) -> tuple[object, ...]:
+    """A row shaped exactly as ``ADCSGoldenCertQuery``'s six-column RETURN
+    yields it: ca.name, d.name, ca.objectid, d.objectid, owned, d.domain."""
+    return (ca_name, domain_name, CA_SID, DOMAIN_SID, False, "CORP.LOCAL")
+
+
+def test_golden_cert_is_a_registered_query() -> None:
+    assert all_queries().get("adcs_golden_cert") is ADCSGoldenCertQuery
+
+
+def test_golden_cert_matching_row_yields_a_high_finding() -> None:
+    query, findings, out = run(ADCSGoldenCertQuery, [golden_row()])
+
+    (finding,) = findings
+    assert finding.severity == "high"
+    assert finding.title == "ADCS golden certificate"
+    assert finding.source == "CORP-CA01"
+    assert finding.target == "CORP.LOCAL"
+    assert finding.domain == "CORP.LOCAL"
+    assert finding.extra["severity_basis"] == "golden_cert_ca"
+    assert finding.extra["relation"] == "GoldenCert"
+    assert finding.extra["source_objectid"] == CA_SID
+    assert finding.extra["target_objectid"] == DOMAIN_SID
+    assert query.rows_failed == 0
+    assert "CORP-CA01" in out
+
+
+def test_golden_cert_empty_result_is_a_zero_not_a_failure() -> None:
+    """A graph uploaded without CE post-processing carries no ``GoldenCert``
+    edge; that must read as "nothing found", never as a broken query."""
+    query, findings, out = run(ADCSGoldenCertQuery, [])
+
+    assert findings == []
+    assert query.failures == []
+    assert query.rows_failed == 0
+    assert "No Enterprise CA carries a GoldenCert edge" in out
+
+
+def test_golden_cert_severity_is_fixed_at_the_call_site() -> None:
+    """The screen line and the structured finding both take the tier from the
+    one ``SEVERITY`` attribute. The label used to say CRITICAL over a HIGH
+    finding, which told an operator to act on something ``--fail-on critical``
+    exits 0 over. The escalation arm next door really is critical."""
+    assert ADCSGoldenCertQuery.SEVERITY == "high"
+
+    _, findings, out = run(ADCSGoldenCertQuery, [golden_row()])
+
+    (finding,) = findings
+    assert f"[!] {finding.severity.upper()} ADCS golden certificate" in out
+    assert "CRITICAL" not in out

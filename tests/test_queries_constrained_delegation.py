@@ -242,3 +242,60 @@ def test_no_ad_value_is_interpolated_into_either_statement(run_query_class):
     )
 
     assert all('EVIL" OR 1=1 //' not in statement for statement in connection.queries)
+
+
+# ---------------------------------------------------------------------------
+# trustedtoauth decides the tier — rows through the real classifier
+# ---------------------------------------------------------------------------
+# The HIGH/protocol-transition branch itself was pinned only in the out-of-scope
+# ``tests/test_account_flags.py``; these rows exercise the renderer here, where
+# this module's contract lives. ``trustedtoauth`` is tri-state, so the negatives
+# are data, not a Cypher substring: a string "true" or a NULL must not promote.
+
+
+def _flag_row(trustedtoauth: object) -> tuple[object, ...]:
+    return ("SVC@CORP.LOCAL", True, None, ["cifs/DC01"], None, trustedtoauth)
+
+
+def test_protocol_transition_promotes_a_row_to_high(run_query_class):
+    _, plain_sink, _ = run_query_class(ConstrainedDelegationQuery, [_flag_row(None)], [])
+    _, transition_sink, _ = run_query_class(ConstrainedDelegationQuery, [_flag_row(True)], [])
+    plain, transition = plain_sink.all(), transition_sink.all()
+
+    assert plain[0].severity == "medium"
+    assert plain[0].extra["severity_basis"] == "constrained_s4u2proxy_only"
+    assert plain[0].extra["protocol_transition"] is False
+    assert transition[0].severity == "high"
+    assert transition[0].extra["severity_basis"] == "constrained_protocol_transition"
+    assert transition[0].extra["protocol_transition"] is True
+    assert "S4U2SELF" in transition[0].flags
+
+
+@pytest.mark.parametrize(
+    "value", [None, False, "true", "", "1", 0], ids=["none", "false", "str-true", "empty", "str-1", "zero"]
+)
+def test_no_non_boolean_value_promotes_the_row(run_query_class, value):
+    """An uncollected NULL or a collector writing the *string* "true" must not
+    silently promote a row to HIGH — over-promotion makes the tier untrustworthy.
+    """
+    _, sink, _ = run_query_class(ConstrainedDelegationQuery, [_flag_row(value)], [])
+    (finding,) = sink.all()
+
+    assert finding.severity == "medium"
+    assert finding.extra["protocol_transition"] is False
+
+
+def test_an_int_encoded_flag_promotes_the_row(run_query_class):
+    """The other side of ``flag_is_set``: an unconverted LDAP Integer must not
+    lose the promotion."""
+    _, sink, _ = run_query_class(ConstrainedDelegationQuery, [_flag_row(1)], [])
+
+    assert sink.all()[0].severity == "high"
+
+
+def test_the_computer_section_reads_the_flag_too(run_query_class):
+    """Both sections share ``_render``; a column added to one statement only
+    would leave the other reading ``owned`` as ``trustedtoauth``."""
+    _, sink, _ = run_query_class(ConstrainedDelegationQuery, [], [_flag_row(True)])
+
+    assert [f.severity for f in sink.all()] == ["high"]

@@ -372,6 +372,27 @@ def test_can_configure_noise_exclusion_carries_the_sid_backstop(run_query_class)
     assert f'NOT (coalesce(m.objectid, "") =~ "{WELL_KNOWN_NOISE_SID_RE}")' in configure
 
 
+def test_can_configure_privileged_source_exclude_is_applied_to_m(run_query_class):
+    """The first MATCH collects the privileged ``exclude`` set; the point of
+    building it is the second MATCH's ``WHERE NOT m IN exclude``, which had no
+    test in the tree. A bare name-level exclusion of ``m`` would still pass the
+    existing SID-backstop test while re-admitting every admin-tier principal
+    that can write RBCD onto a computer.
+
+    Live-Cypher verification — that the generated statement excludes such a
+    source on a real Neo4j — is supplied separately by the local-container
+    scan. Offline, the exact application to ``m`` is the contract we can pin.
+    """
+    _, _, connection = run_query_class(RBCDQuery, [], [])
+    _, configure = connection.queries
+
+    assert "WITH COLLECT(admins) AS exclude" in configure
+    assert "WHERE NOT m IN exclude" in configure
+    # The gate must sit in the configure MATCH after the source ``m`` is bound,
+    # not in the exclude-building MATCH where it would filter ``admins``.
+    assert configure.index("MATCH p=(m") < configure.index("WHERE NOT m IN exclude")
+
+
 def test_can_configure_group_priv_exclude_uses_the_noise_sid_superset(run_query_class):
     """The privileged-group exclude-set MATCH ORs the noise-SID regex — the
     superset of the old ``-4/-9/-15`` ``WELL_KNOWN_SIDS_RE`` it replaced."""
