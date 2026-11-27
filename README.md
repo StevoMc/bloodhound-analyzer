@@ -661,11 +661,12 @@ Directory — an object `name`, a `description`, an `operatingSystem` — and ev
 one of those is writable by the principal it describes. When such a value
 contains a line break, the reporter **keeps it verbatim** rather than rewriting
 it, because the report is evidence and a rewritten value is a lie about what the
-directory held. Ten forms of line break can reach a field: `LF`, `CR`, `CRLF`,
-`VT` (`U+000B`), `FF` (`U+000C`), `FS`/`GS`/`RS` (`U+001C`–`U+001E`) and
-`U+2028`/`U+2029` — nine single code points plus the `CRLF` pair. (`U+0085` is
-the exception: it is a C1 control and is deleted with the rest of them before any
-reporter sees it.)
+directory held. Eight forms of line break can reach a field: `LF`, `CR`,
+`CRLF`, `VT` (`U+000B`), `FF` (`U+000C`) and `FS`/`GS`/`RS` (`U+001C`–`U+001E`)
+— seven single code points plus the `CRLF` pair. Two are normalised to a single
+space before any reporter sees them: `U+2028`/`U+2029` print no glyph but a diff
+viewer treats them as a line boundary, and deleting them would fuse two tokens
+into a false identifier. (`U+0085` is a C1 control and is deleted.)
 
 Two different mechanisms then keep each of those inside its field, and only the
 first three use the one people expect. `LF`, `CR` and `CRLF` *are* record
