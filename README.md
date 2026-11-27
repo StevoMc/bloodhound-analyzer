@@ -741,7 +741,8 @@ bhqc --baseline baselines/2026-09-01.json -r all    # next week's, compared
 bhqc --diff baselines/2026-09-01.json new/report.json   # offline, no database
 ```
 
-With `--baseline` every format gains five counts:
+With `--baseline` the six non-PDF formats each gain five counts (the client
+PDF is a fixed document, not a data-driven report, so it gains none):
 
 | Bucket | Meaning |
 | --- | --- |
@@ -889,7 +890,7 @@ The analysis blocks emitted under that rule today:
   `reaches_tier0` and the queries that named it.
 - **`remediation`** — static per-query fix guidance, restricted to the queries
   that **produced findings** (not to every query that ran: on a 278-finding
-  sample that is 20 of 25 entries, and a query that came back clean contributes
+  sample that is 30 of 30 entries, and a query that came back clean contributes
   none). It is never templated with AD data: `queries/remediation.py`
   contains no f-string and no `.format`, pinned by an AST test, and its
   references name a document rather than linking to one.

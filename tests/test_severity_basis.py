@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
+from collections.abc import Mapping
 
 import pytest
 
@@ -79,39 +80,150 @@ def _basis_expressions(tree: ast.Module) -> list[ast.expr]:
     return found
 
 
+class _SlugContext:
+    """Resolve interpolated f-string parts to string literals in the SOURCE.
+
+    The sweep must never consult ``SEVERITY_BASIS_VOCABULARY`` to decide what an
+    expression can emit: that is circular — a phantom slug sharing a real
+    prefix would be vouched for by the very vocabulary it is supposed to be
+    checked against (measured: ``guest_phantom`` passed the old sweep). Every
+    value below is read from a string literal PHYSICALLY WRITTEN in
+    ``queries/*.py``: an assignment (including both arms of a conditional), a
+    tuple unpacked from a local call, or a local function/method's returns.
+    ``.lower()`` is applied where the call site applies it.
+    """
+
+    def __init__(self, tree: ast.Module) -> None:
+        self.tree = tree
+        self.functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.functions[node.name] = node
+
+    def name_values(self, name: str, stack: frozenset[str], index: int | None = None) -> set[str]:
+        """String literals assigned to ``name`` anywhere in this module.
+
+        ``index`` carries a tuple-unpacking position through a local call: in
+        ``severity, reader_type = self._severity_for(labels)`` only element 1
+        feeds the gMSA f-string, so element 0's severity words must not leak in.
+        """
+        if name in stack:
+            return set()
+        found: set[str] = set()
+        for node in ast.walk(self.tree):
+            value: ast.expr | None = None
+            targets: list[ast.expr] = []
+            if isinstance(node, ast.Assign):
+                value, targets = node.value, node.targets
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                value, targets = node.value, [node.target]
+            if value is None:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Tuple):
+                    position = next(
+                        (
+                            i
+                            for i, elt in enumerate(target.elts)
+                            if isinstance(elt, ast.Name) and elt.id == name
+                        ),
+                        None,
+                    )
+                    if position is not None:
+                        found |= self.expr_values(value, stack | {name}, position)
+                elif isinstance(target, ast.Name) and target.id == name:
+                    found |= self.expr_values(value, stack | {name}, index)
+        return found
+
+    def expr_values(
+        self, node: ast.expr, stack: frozenset[str], index: int | None = None
+    ) -> set[str]:
+        """Concrete string values this expression can take from source alone."""
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return {node.value}
+        if isinstance(node, ast.IfExp):
+            return self.expr_values(node.body, stack, index) | self.expr_values(
+                node.orelse, stack, index
+            )
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            if index is not None:
+                return (
+                    self.expr_values(node.elts[index], stack) if index < len(node.elts) else set()
+                )
+            found: set[str] = set()
+            for element in node.elts:
+                found |= self.expr_values(element, stack)
+            return found
+        if isinstance(node, ast.Name):
+            return self.name_values(node.id, stack, index)
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "lower" and not node.args:
+                return {v.lower() for v in self.expr_values(func.value, stack)}
+            callee = (
+                func.id
+                if isinstance(func, ast.Name)
+                else func.attr
+                if isinstance(func, ast.Attribute)
+                else None
+            )
+            if callee in self.functions and callee not in stack:
+                body = self.functions[callee]
+                returned: set[str] = set()
+                for sub in ast.walk(body):
+                    if isinstance(sub, ast.Return) and sub.value is not None:
+                        returned |= self.expr_values(sub.value, stack | {callee}, index)
+                return returned
+        return set()
+
+
 def _emitted_slugs() -> set[str]:
-    """Every slug a module in ``queries/`` can record under the key."""
+    """Every slug a module in ``queries/`` can record under the key.
+
+    Derived from source literals only, so it is independent of the vocabulary
+    under test — see :class:`_SlugContext`.
+    """
     slugs: set[str] = set()
     for path in sorted(_QUERIES.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
+        ctx = _SlugContext(tree)
         for expr in _basis_expressions(tree):
-            slugs |= _slug_values(expr)
+            slugs |= _slug_values(expr, ctx)
     return slugs
 
 
-def _slug_values(node: ast.expr) -> set[str]:
+def _slug_values(node: ast.expr, ctx: _SlugContext) -> set[str]:
     """The literal slug(s) one ``severity_basis`` value expression can take."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return {node.value}
     if isinstance(node, ast.IfExp):
-        return _slug_values(node.body) | _slug_values(node.orelse)
+        return _slug_values(node.body, ctx) | _slug_values(node.orelse, ctx)
     if isinstance(node, ast.JoinedStr):
-        # ``f"guest_{status}"`` / ``f"reader_is_{reader_type.lower()}"``: the
-        # literal prefix is what a reader can group on, so every documented slug
-        # sharing it stands in for the expression.
-        prefix = "".join(
-            part.value
-            for part in node.values
-            if isinstance(part, ast.Constant) and isinstance(part.value, str)
-        )
-        matched = {slug for slug in SEVERITY_BASIS_VOCABULARY if slug.startswith(prefix)}
-        assert matched, f"no documented slug starts with {prefix!r}"
-        return matched
+        # ``f"guest_{status}"`` / ``f"reader_is_{reader_type.lower()}"``: resolve
+        # the interpolation to the literals the source can actually put there,
+        # rather than broadening to every vocabulary slug with the prefix.
+        results = {""}
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                results = {text + part.value for text in results}
+            elif isinstance(part, ast.FormattedValue):
+                assert part.conversion == -1, "a slug must not repr() an AD value"
+                values = ctx.expr_values(part.value, frozenset())
+                assert values, f"cannot resolve interpolated value {ast.dump(part.value)}"
+                results = {text + value for text in results for value in values}
+        return results
     if isinstance(node, ast.Name):
         # The slug arrives as a parameter; the literals are collected from the
         # ``severity_basis=`` keyword arguments at the call sites.
         return set()
     raise AssertionError(f"severity_basis must be a slug literal, got {ast.dump(node)}")
+
+
+def _assert_every_documented_slug_is_emitted(vocabulary: Mapping[str, str]) -> None:
+    """The bidirectional sweep's second half, parameterised so the non-vacuity
+    test can point it at a vocabulary carrying a phantom slug."""
+    missing = set(vocabulary) - _emitted_slugs()
+    assert not missing, f"documented slugs no call site emits: {sorted(missing)}"
 
 
 def test_every_emitted_slug_is_documented() -> None:
@@ -123,7 +235,26 @@ def test_every_emitted_slug_is_documented() -> None:
 def test_every_documented_slug_is_emitted() -> None:
     """The other direction, so the vocabulary can never become a rubber stamp
     of slugs no call site produces."""
-    assert set(SEVERITY_BASIS_VOCABULARY) <= _emitted_slugs()
+    _assert_every_documented_slug_is_emitted(SEVERITY_BASIS_VOCABULARY)
+
+
+def test_the_emitted_slug_sweep_is_non_vacuous() -> None:
+    """A phantom slug sharing a REAL f-string prefix must fail the sweep.
+
+    The old extractor broadened ``f"guest_{status}"`` to every documented slug
+    starting with ``guest_``, so adding ``guest_phantom`` to the vocabulary made
+    the vocabulary vouch for itself: ``test_every_documented_slug_is_emitted``
+    stayed green. The concrete resolver above knows ``status`` can only be
+    ``disabled`` or ``unknown``, so both phantoms are rejected here. This test
+    fails (via ``pytest.raises``) the moment the sweep goes circular again.
+    """
+    emitted = _emitted_slugs()
+    for phantom in ("guest_phantom", "reader_is_phantom"):
+        assert phantom not in emitted, phantom
+    fake = dict(SEVERITY_BASIS_VOCABULARY)
+    fake["guest_phantom"] = "no call site emits this"
+    with pytest.raises(AssertionError, match="guest_phantom"):
+        _assert_every_documented_slug_is_emitted(fake)
 
 
 def test_the_slugs_are_low_cardinality_and_carry_no_ad_value() -> None:
