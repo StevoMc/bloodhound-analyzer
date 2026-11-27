@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
@@ -43,7 +43,10 @@ class MissingLAPSQuery(BaseQuery):
     ACTIVE_DAYS = 90
 
     def execute(self) -> None:
-        cutoff = int((datetime.now() - timedelta(days=self.ACTIVE_DAYS)).timestamp())
+        # Aware arithmetic: naive ``datetime.now()`` is interpreted in the host's
+        # local zone, so the same graph drifted one hour under CET/NY while the
+        # rows' epoch timestamps are absolute UTC.
+        cutoff = int((datetime.now(UTC) - timedelta(days=self.ACTIVE_DAYS)).timestamp())
 
         # Skip records too incomplete to act on, keyed on ``distinguishedname``
         # — a DC-assigned attribute — and NOT on the shape of ``c.name``. Same

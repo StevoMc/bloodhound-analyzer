@@ -281,6 +281,22 @@ def test_p13_short_and_falsy_rows_are_skipped_not_counted_as_failures():
 
     assert seen == [[1, 2, 3]]
     assert (stats.seen, stats.handled, stats.skipped, stats.failed) == (4, 1, 3, 0)
+    # A partial skip stays contained — the loud banner is for total wipe-outs.
+    assert stats.total_failure is False
+
+
+def test_every_row_skipped_is_a_total_failure_not_a_clean_empty(capsys):
+    """A result set whose rows are ALL too short used to give ``failed == 0``,
+    so a total shape mismatch looked exactly like a clean domain. Skips are
+    invisible findings too: if none of the rows reached the handler, the run is
+    incomplete and must say so."""
+    stats = process_rows([None, [], (1,)], lambda row: None, min_columns=3, on_empty=None)
+
+    assert (stats.seen, stats.handled, stats.skipped, stats.failed) == (3, 0, 3, 0)
+    assert stats.total_failure is True
+    out = capsys.readouterr().out
+    assert "all 3 row(s) were skipped" in out
+    assert "incomplete" in out
 
 
 def test_p14_one_hundred_thousand_rows_are_processed_unbounded():

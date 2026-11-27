@@ -429,3 +429,40 @@ def test_query_summary_row_keeps_its_positional_contract():
     row = QuerySummaryRow("q", "critical", 3, 2, 1)
     assert (row.critical, row.info) == (2, 1)
     assert (row.duration_seconds, row.db_rows) == (0.0, 0)
+
+
+# ---------------------------------------------------------------------------
+# Field-injection collision regression (v2 -> v3)
+# ---------------------------------------------------------------------------
+
+SEP = "\x1f"
+
+
+def test_fingerprint_no_longer_collides_when_a_name_carries_the_old_separator():
+    """The exact collision the v2 ``"\\x1f".join(...)`` produced.
+
+    ``("A\\x1fB", "C")`` and ``("A", "B\\x1fC")`` joined to the SAME basis, so
+    two different findings shared one identity and one silently overwrote the
+    other in a baseline. Length-prefixed encoding makes the tuples distinct.
+    """
+    first = Finding(query="q", severity="low", title="T", source=f"A{SEP}B", target="C")
+    second = Finding(query="q", severity="low", title="T", source="A", target=f"B{SEP}C")
+
+    assert first.source != second.source and first.target != second.target
+    assert first.fingerprint != second.fingerprint
+
+
+def test_encode_basis_is_injective_over_separator_shaped_fields():
+    """One field containing the old separator cannot impersonate a field split."""
+    from utils.findings import encode_basis
+
+    assert encode_basis(("A" + SEP + "B", "C")) != encode_basis(("A", "B" + SEP + "C"))
+    assert encode_basis(("", "")) != encode_basis((SEP,))
+    assert encode_basis(("1:ab", "c")) != encode_basis(("1:a", "bc"))
+
+
+def test_the_scheme_name_changed_with_the_encoding():
+    """A basis change without a name change makes every old finding look new."""
+    from utils.findings import FINGERPRINT_SCHEME
+
+    assert FINGERPRINT_SCHEME == "bhqcFingerprint/v3"

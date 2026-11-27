@@ -85,8 +85,15 @@ class RowStats:
 
     @property
     def total_failure(self) -> bool:
-        """True when rows arrived but not one of them rendered."""
-        return self.failed > 0 and self.handled == 0
+        """True when rows arrived but not one of them reached the handler.
+
+        Skipped rows are invisible findings just as failed rows are: a result
+        set whose every row is too short (a wrong ``min_columns``, a driver that
+        changed its column shape) used to give ``failed == 0``, so the run
+        reported ``complete=true``, exit 0, over a query that rendered nothing.
+        A partial skip stays contained — it still has ``handled > 0``.
+        """
+        return self.seen > 0 and self.handled == 0
 
 
 def process_rows(
@@ -164,6 +171,13 @@ def process_rows(
         if on_empty:
             print(f"[-] {on_empty}")
     elif stats.total_failure:
-        logger.error("All %d %s(s) failed to render; results are incomplete", failed, context)
-        print(f"[!] {context}: all {failed} row(s) failed to render — results are incomplete.")
+        # Keep the established wording for the all-failed case: it is pinned in
+        # operator-facing tests. A total SKIP needs its own honest wording —
+        # "all 0 rows failed" would be a lie about what went wrong.
+        if skipped:
+            detail = f"all {seen} row(s) were skipped, none rendered"
+        else:
+            detail = f"all {failed} row(s) failed to render"
+        logger.error("%s: %s; results are incomplete", context, detail)
+        print(f"[!] {context}: {detail} — results are incomplete.")
     return stats
