@@ -1,0 +1,38 @@
+BloodHound Analyzer Report
+============================================================
+Run status: COMPLETE - 0 of 0 attempted queries succeeded, 0 failed
+Domain scope: NOT VERIFIED - --domain corp.local could not be checked against this database, so whether these totals describe the domain you named is unknown.
+Critical findings: 2
+High findings: 0
+Medium findings: 0
+Low findings: 0
+Informational findings: 1
+Queries with findings: 2
+
+Run metadata
+------------------------------------------------------------
+  Tool version   1.0.0
+  Started        2026-01-01T00:00:00+00:00
+  Finished       2026-01-01T00:00:01+00:00
+  Duration       1.000s
+  Bolt URL       bolt://neo4j.example:7687
+  Domain filter  corp.local
+  Heavy          no
+  Limit          50
+  Host           testhost
+
+Summary
+------------------------------------------------------------
+  Severity   Query                         Crit  High   Med   Low  Info  Total  Time(s)  DBrows
+  critical   missing_laps                     2     0     0     0     0      2    0.000       0
+  info       protected_users                  0     0     0     0     1      1    0.000       0
+
+Findings
+------------------------------------------------------------
+
+[critical] missing_laps (2 finding(s))
+  - Missing LAPS | source=HOST01.CORP | domain=CORP | flags=[LAPS] | Windows Server 2019 | extra={os=Windows Server 2019}
+  - Missing LAPS | source=HOST02.CORP | domain=CORP | flags=[LAPS]
+
+[info] protected_users (1 finding(s))
+  - T0 not in Protected Users | source=ADMIN@CORP | domain=CORP

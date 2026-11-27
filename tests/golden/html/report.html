@@ -1,0 +1,1092 @@
+<!doctype html>
+<html lang='en' data-theme='auto' data-width='compact'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>BloodHound Analyzer Report</title><style>
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --bg-alt: #f7f8fa;
+  --bg-elev: #ffffff;
+  --fg: #1c1f23;
+  --fg-muted: #5b6370;
+  --border: #e1e4e8;
+  --border-strong: #c8ccd1;
+  --accent: #2563eb;
+  --accent-fg: #ffffff;
+  --crit: #c81d25;
+  --crit-bg: #fdecee;
+  --high: #b64a06;
+  --high-bg: #fcece0;
+  --med: #6f570a;
+  --med-bg: #fbf4dc;
+  --low: #17606e;
+  --low-bg: #e3f3f6;
+  --info: #1a5fd0;
+  --info-bg: #e7f0ff;
+  --code-bg: #f1f3f5;
+  --shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 16px rgba(0,0,0,.04);
+  --radius: 8px;
+  --content-max: 1400px;
+}
+:root .chip.crit[aria-pressed="true"],
+:root .chip.high[aria-pressed="true"],
+:root .chip.med[aria-pressed="true"],
+:root .chip.low[aria-pressed="true"],
+:root .chip.info[aria-pressed="true"] { color: #fff; }
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"] {
+    --bg: #0d1117;
+    --bg-alt: #161b22;
+    --bg-elev: #161b22;
+    --fg: #e6edf3;
+    --fg-muted: #8b949e;
+    --border: #30363d;
+    --border-strong: #484f58;
+    --accent: #58a6ff;
+    --accent-fg: #0d1117;
+    --crit: #ff6b74;
+    --crit-bg: #2a1416;
+    --high: #ffa657;
+    --high-bg: #2a1c10;
+    --med: #e3b341;
+    --med-bg: #2a2410;
+    --low: #56d4dd;
+    --low-bg: #10262a;
+    --info: #79c0ff;
+    --info-bg: #11203b;
+    --code-bg: #1c2128;
+    --shadow: 0 1px 2px rgba(0,0,0,.5), 0 4px 16px rgba(0,0,0,.4);
+  }
+  :root[data-theme="auto"] .chip.crit[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.high[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.med[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.low[aria-pressed="true"],
+  :root[data-theme="auto"] .chip.info[aria-pressed="true"] { color: #000; }
+}
+:root[data-theme="dark"] {
+  --bg: #0d1117;
+  --bg-alt: #161b22;
+  --bg-elev: #161b22;
+  --fg: #e6edf3;
+  --fg-muted: #8b949e;
+  --border: #30363d;
+  --border-strong: #484f58;
+  --accent: #58a6ff;
+  --accent-fg: #0d1117;
+  --crit: #ff6b74;
+  --crit-bg: #2a1416;
+  --high: #ffa657;
+  --high-bg: #2a1c10;
+  --med: #e3b341;
+  --med-bg: #2a2410;
+  --low: #56d4dd;
+  --low-bg: #10262a;
+  --info: #79c0ff;
+  --info-bg: #11203b;
+  --code-bg: #1c2128;
+  --shadow: 0 1px 2px rgba(0,0,0,.5), 0 4px 16px rgba(0,0,0,.4);
+}
+:root[data-theme="dark"] .chip.crit[aria-pressed="true"],
+:root[data-theme="dark"] .chip.high[aria-pressed="true"],
+:root[data-theme="dark"] .chip.med[aria-pressed="true"],
+:root[data-theme="dark"] .chip.low[aria-pressed="true"],
+:root[data-theme="dark"] .chip.info[aria-pressed="true"] { color: #000; }
+:root[data-width="full"] { --content-max: 100%; }
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+               "Helvetica Neue", Arial, sans-serif;
+  background: var(--bg);
+  color: var(--fg);
+  line-height: 1.5;
+  font-size: 15px;
+  min-height: 100vh;
+}
+@media (prefers-reduced-motion: no-preference) {
+  * { transition: background-color .15s ease, color .15s ease,
+                  border-color .15s ease; }
+}
+code, .mono {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo,
+               Consolas, "Liberation Mono", monospace;
+  font-size: .92em;
+  background: var(--code-bg);
+  padding: .05em .35em;
+  border-radius: 4px;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover, a:focus { text-decoration: underline; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* -- Layout ------------------------------------------------------------- */
+.app {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: 0 1.25rem 4rem;
+}
+header.top {
+  position: sticky; top: 0; z-index: 20;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  backdrop-filter: saturate(140%) blur(8px);
+}
+header.top .inner {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: .9rem 1.25rem;
+  display: flex; flex-wrap: wrap; gap: .75rem; align-items: center;
+}
+.brand { font-weight: 700; font-size: 1.05rem; margin-right: auto; }
+.brand small { color: var(--fg-muted); font-weight: 400; margin-left: .35rem; }
+
+.toolbar { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+.toolbar .search {
+  appearance: none;
+  background: var(--bg-alt); color: var(--fg);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  padding: .4rem .65rem; min-width: 14rem; font: inherit;
+}
+.toolbar .search:focus { border-color: var(--accent); }
+.btn, .chip {
+  appearance: none; cursor: pointer; font: inherit;
+  background: var(--bg-alt); color: var(--fg);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  padding: .35rem .7rem;
+}
+.btn:hover, .chip:hover { border-color: var(--border-strong); }
+.chip[aria-pressed="true"] {
+  background: var(--accent); color: var(--accent-fg); border-color: var(--accent);
+}
+.chip.crit[aria-pressed="true"] { background: var(--crit); border-color: var(--crit); color: #fff; }
+.chip.high[aria-pressed="true"] { background: var(--high); border-color: var(--high); color: #fff; }
+.chip.med[aria-pressed="true"]  { background: var(--med);  border-color: var(--med);  color: #fff; }
+.chip.low[aria-pressed="true"]  { background: var(--low);  border-color: var(--low);  color: #fff; }
+.chip.info[aria-pressed="true"] { background: var(--info); border-color: var(--info); color: #fff; }
+
+/* -- Hero / totals ------------------------------------------------------ */
+h1 { font-size: 1.6rem; margin: 1.5rem 0 .25rem; }
+.subtitle { color: var(--fg-muted); margin: 0 0 1rem; }
+.totals {
+  display: grid; gap: .75rem;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  margin: 1rem 0 1.5rem;
+}
+.totals .card {
+  background: var(--bg-elev); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: .85rem 1rem;
+  box-shadow: var(--shadow);
+}
+.totals .card .num { font-size: 1.8rem; font-weight: 700; line-height: 1.1; }
+.totals .card .lbl { color: var(--fg-muted); font-size: .9rem; }
+.totals .card.crit .num { color: var(--crit); }
+.totals .card.high .num { color: var(--high); }
+.totals .card.med .num  { color: var(--med); }
+.totals .card.low .num  { color: var(--low); }
+.totals .card.info .num { color: var(--info); }
+
+/* -- Sections ---------------------------------------------------------- */
+/* Scoped to the class, not the element: the findings nav below is a <nav>,
+   not a <section>, and must get the same panel chrome. */
+.panel {
+  background: var(--bg-elev); border: 1px solid var(--border);
+  border-radius: var(--radius); margin: 1.25rem 0;
+  box-shadow: var(--shadow); overflow: hidden;
+}
+/* Descendant, not child: a query-block or panel-block details element nests
+   the header and body one level deeper (details > summary > header /
+   details > div.body), and there is never more than one of either per panel
+   for it to over-match. */
+.panel header {
+  padding: .8rem 1rem; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: .75rem; flex-wrap: wrap;
+}
+.panel header h2,
+.panel header h3 { margin: 0; font-size: 1.05rem; }
+.panel header .spacer { flex: 1; }
+.panel .body { padding: .25rem 0; }
+details.query-block > summary,
+details.panel-block > summary { list-style: none; cursor: pointer; }
+details.query-block > summary::-webkit-details-marker,
+details.panel-block > summary::-webkit-details-marker { display: none; }
+details.query-block > summary > header::before,
+details.panel-block > summary > header::before {
+  content: "\25B8"; display: inline-block; width: 1rem;
+  color: var(--fg-muted); transition: transform .15s ease;
+}
+details.query-block[open] > summary > header::before,
+details.panel-block[open] > summary > header::before { transform: rotate(90deg); }
+
+.findings-nav ul { list-style: none; margin: 0; padding: 0; }
+.findings-nav li { border-bottom: 1px solid var(--border); }
+.findings-nav a,
+.findings-nav .findings-nav-empty {
+  display: flex; gap: .5rem; align-items: center;
+  padding: .4rem .75rem; text-decoration: none; color: inherit;
+}
+.findings-nav a:hover { background: var(--bg-alt); }
+/* Zero-finding query: listed for information, not linked — there is no
+   section for it to point at. */
+.findings-nav-empty { color: var(--fg-muted); }
+
+/* -- Meta card -------------------------------------------------------- */
+.meta-card { padding: 1rem 1.1rem 1.1rem; }
+.meta-card .clusters {
+  display: grid; gap: 1.1rem;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+}
+.meta-cluster {
+  background: var(--bg-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: .85rem 1rem;
+}
+.meta-cluster h3 {
+  margin: 0 0 .55rem;
+  font-size: .72rem; font-weight: 700;
+  text-transform: uppercase; letter-spacing: .08em;
+  color: var(--fg-muted);
+}
+.meta-list { margin: 0; display: grid; gap: .35rem .9rem;
+             grid-template-columns: minmax(7rem, auto) 1fr; }
+.meta-list dt { color: var(--fg-muted); font-size: .85rem; align-self: center; }
+.meta-list dd { margin: 0; font-weight: 500; word-break: break-word;
+                font-variant-numeric: tabular-nums; }
+.meta-list dd.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .9em;
+}
+.meta-list dd.null { color: var(--fg-muted); font-weight: 400; }
+.pill {
+  display: inline-block; padding: .08rem .55rem; border-radius: 999px;
+  font-size: .78rem; font-weight: 600;
+  background: var(--bg-elev); border: 1px solid var(--border-strong);
+  color: var(--fg);
+}
+.pill.yes { background: var(--info-bg); color: var(--info);
+            border-color: var(--info); }
+.pill.no  { background: var(--bg-alt); color: var(--fg-muted);
+            border-color: var(--border); }
+.pill.schema { background: var(--bg-elev); color: var(--fg-muted); }
+.run-status {
+  margin: 0 0 20px; padding: .7rem 1rem; border-radius: var(--radius);
+  border: 1px solid var(--border); background: var(--bg-alt);
+  color: var(--fg-muted); font-size: .92rem;
+}
+.run-status strong { color: var(--fg); }
+.run-status.bad {
+  border-color: var(--crit); background: var(--crit-bg); color: var(--fg);
+}
+.run-status.bad strong { color: var(--crit); }
+.banner.bad {
+  background: var(--crit-bg); color: var(--crit);
+  border-left: 3px solid var(--crit);
+}
+.chains { margin: 0; padding-left: 1.25rem; }
+.chains li { margin: .35rem 0; line-height: 1.5; }
+.run-scope, .run-delta { color: var(--fg-muted); font-size: .9rem; }
+.no-match { color: var(--fg-muted); font-style: italic; padding: .75rem; }
+.run-errors { margin: .55rem 0 0; padding-left: 1.2rem; }
+.run-errors li { margin: .2rem 0; }
+.hero-stat {
+  display: inline-flex; align-items: baseline; gap: .35rem;
+  margin-left: auto; padding: .15rem .65rem;
+  background: var(--bg-alt); border: 1px solid var(--border);
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+.hero-stat .num { font-weight: 700; }
+.hero-stat .lbl { color: var(--fg-muted); font-size: .82rem; }
+@media (max-width: 720px) {
+  .meta-list { grid-template-columns: 1fr; gap: .15rem 0; }
+  .meta-list dt { font-size: .75rem; text-transform: uppercase;
+                  letter-spacing: .04em; }
+  .meta-list dd { margin-bottom: .35rem; }
+  .hero-stat { margin-left: 0; }
+}
+
+/* -- Tables ------------------------------------------------------------ */
+/* Load-bearing, and the reason is not visible from this line. table.findings
+   below is table-layout: fixed with an explicit column group, and fixed layout
+   cannot shrink a column below its declared col width — so the table has a
+   flat intrinsic width of 1237px at EVERY viewport width. Measured on a
+   200-finding report at 900px: the wrapper offers 843px and the table asks for
+   1237, i.e. 394px of Target/Domain/Flags/Extra that this declaration, and
+   nothing else on the page, lets a reader reach. The mobile card layout that
+   rescues the same data below 720px does not apply here. */
+.table-wrap { overflow-x: auto; }
+table {
+  width: 100%; border-collapse: collapse; font-size: .92rem;
+}
+/* table-layout: auto let a single wide cell (the Extra JSON blob, measured at
+   699px) set the row height for every column — rows measured 250-614px tall,
+   60-80% empty. Fixed layout plus the explicit column group each finding
+   table now carries takes a row from 195px to 32px. Not applied to
+   table.summary-table: its ten columns include five generated tier columns
+   whose widths are not known at author time. */
+table.findings { table-layout: fixed; }
+table.findings td {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+th, td {
+  padding: .55rem .75rem; text-align: left; vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+/* position: sticky here is INERT on screen today, and the cause is two
+   ancestors up rather than in this rule. A sticky box resolves against its
+   nearest scrollport, and a findings <thead> has two of them between it and
+   the viewport:
+
+     section.panel  overflow: hidden  (-- rounded-corner clipping)
+     .table-wrap    overflow-x: auto  (-- the 394px above; overflow-y computes
+                                         from visible to auto whenever the
+                                         other axis is not visible, so one
+                                         declared axis makes both scroll)
+
+   .table-wrap's scrollport is exactly as tall as the table inside it, so the
+   header has nothing to stick within. Measured on a 200-finding report at
+   1280x900 (Chromium, document.visibilityState 'visible' and rAF confirmed
+   firing first — a headless tab that never paints reports a blank page, not a
+   defect), scrolled 300px into a table: th.top was -278px as shipped, -278px
+   with .panel's overflow removed, -278px with .table-wrap's removed, and 0px
+   only once BOTH were gone.
+
+   Removing both is not a free win, which is why neither is removed here.
+   Without .table-wrap's scrollport the 1237px table overflows its panel
+   instead: at 1024px the rows painted 223px past the panel's right border and
+   the whole document gained a horizontal scrollbar (scrollWidth 1257 vs
+   clientWidth 1009). The change that does work is to bound this scrollport's
+   height (max-height off the sticky toolbar's measured height) so that it can
+   scroll vertically, which keeps the horizontal scroll local — a layout
+   decision, not a cleanup, so it is left to be taken deliberately. */
+thead th {
+  position: sticky; top: 0;
+  background: var(--bg-alt); color: var(--fg);
+  font-weight: 600; white-space: nowrap;
+  border-bottom: 1px solid var(--border-strong);
+}
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable::after {
+  content: " \2195"; color: var(--fg-muted); font-size: .8em; opacity: .55;
+}
+th[aria-sort="ascending"]::after  { content: " \2191"; opacity: 1; color: var(--accent); }
+th[aria-sort="descending"]::after { content: " \2193"; opacity: 1; color: var(--accent); }
+tbody tr:hover { background: var(--bg-alt); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* Severity tags */
+.sev {
+  display: inline-block; padding: .1rem .55rem; border-radius: 999px;
+  font-size: .78rem; font-weight: 600; text-transform: uppercase;
+  letter-spacing: .03em;
+}
+.sev-critical { background: var(--crit-bg); color: var(--crit); }
+.sev-high     { background: var(--high-bg); color: var(--high); }
+.sev-medium   { background: var(--med-bg);  color: var(--med); }
+.sev-low      { background: var(--low-bg);  color: var(--low); }
+.sev-info     { background: var(--info-bg); color: var(--info); }
+
+.badge {
+  display: inline-block; padding: .05rem .45rem; margin: 0 .2rem .15rem 0;
+  background: var(--bg-alt); color: var(--fg);
+  border: 1px solid var(--border); border-radius: 999px; font-size: .78rem;
+}
+.bar {
+  --pct: 0%;
+  height: .5rem; width: 6rem; max-width: 100%;
+  background: var(--bg-alt); border-radius: 999px; overflow: hidden;
+  position: relative;
+}
+.bar > span {
+  position: absolute; inset: 0 auto 0 0;
+  width: var(--pct); background: var(--accent);
+}
+.bar.crit > span { background: var(--crit); }
+.bar.high > span { background: var(--high); }
+.bar.med > span  { background: var(--med); }
+.bar.low > span  { background: var(--low); }
+.bar.info > span { background: var(--info); }
+
+.extra {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: .82em; max-width: 32rem;
+  color: var(--fg-muted);
+}
+
+.empty {
+  padding: 2rem 1rem; text-align: center; color: var(--fg-muted);
+}
+.empty.hero {
+  margin: 2rem 0; border: 1px dashed var(--border); border-radius: var(--radius);
+  background: var(--bg-elev);
+}
+
+.hidden { display: none !important; }
+.muted-small { color: var(--fg-muted); font-size: .85rem; }
+.muted { color: var(--fg-muted); }
+
+/* -- Section count badges (live) --------------------------------------- */
+.section-count {
+  display: inline-block; min-width: 1.5rem; padding: .05rem .55rem;
+  background: var(--bg-alt); color: var(--fg-muted);
+  border: 1px solid var(--border); border-radius: 999px;
+  font-size: .78rem; font-variant-numeric: tabular-nums;
+}
+
+/* -- Skip-link & noscript --------------------------------------------- */
+.skip-link {
+  position: absolute; left: -9999px; top: .5rem;
+  background: var(--accent); color: var(--accent-fg);
+  padding: .5rem .9rem; border-radius: var(--radius);
+  font-weight: 600; z-index: 100;
+}
+.skip-link:focus { left: 1rem; outline: 2px solid var(--accent-fg); }
+.noscript-banner {
+  margin: 1rem 0; padding: .75rem 1rem;
+  background: var(--info-bg); color: var(--info);
+  border: 1px solid var(--info); border-radius: var(--radius);
+}
+
+/* -- Toast confirmation ------------------------------------------------ */
+.toast {
+  position: fixed; bottom: 1.5rem; left: 50%; transform: translateX(-50%);
+  background: var(--fg); color: var(--bg);
+  padding: .55rem 1rem; border-radius: var(--radius);
+  box-shadow: var(--shadow); z-index: 200;
+  opacity: 0; pointer-events: none;
+  transition: opacity .2s ease;
+}
+.toast.show { opacity: 1; }
+
+/* Sortable TH renders as keyboard-activatable button-like control */
+th.sortable { cursor: pointer; }
+th.sortable:focus-visible { outline-offset: -2px; }
+
+/* -- Mobile: tables become labelled cards ------------------------------ */
+/* screen-only: a printed page can render narrower than 720px (Letter minus
+   margins is close), and table.findings thead { display: none } below
+   outranks the print block's bare `thead { display: table-header-group }`
+   on specificity (0,1,2 vs 0,0,1) — so without this scope, print on a narrow
+   page would silently keep column headers hidden instead of repeating them. */
+@media screen and (max-width: 720px) {
+  header.top .inner { padding: .6rem .9rem; }
+  .toolbar .search { min-width: 0; flex: 1 1 100%; }
+  table.findings, table.findings thead, table.findings tbody,
+  table.findings tr, table.findings th, table.findings td {
+    display: block; width: 100%;
+  }
+  table.findings thead { display: none; }
+  table.findings tr {
+    border: 1px solid var(--border); border-radius: var(--radius);
+    margin: .5rem .75rem; padding: .5rem .25rem; background: var(--bg-elev);
+  }
+  table.findings td {
+    border: none; padding: .25rem .75rem;
+    display: grid; grid-template-columns: 7rem 1fr; gap: .5rem;
+    /* The desktop single-line truncation (table-layout: fixed's
+       overflow/ellipsis/nowrap trio) is not reset by display: grid alone —
+       white-space still inherits into this rule's own text content, and
+       overflow/text-overflow stay in effect. Undoing it here is required,
+       not cosmetic: hover, the desktop recovery path for a clipped value,
+       does not exist on a touch device, so an un-reset cell makes that
+       value unreachable rather than just dense. overflow-wrap is required
+       alongside white-space: normal, not redundant with it: normal only
+       wraps at existing word boundaries (spaces/hyphens), and AD data is
+       routinely one unbroken token with none — a bare objectid or a long
+       DN segment between commas — which still overflowed the 334px card
+       column with white-space: normal alone (measured). */
+    white-space: normal; overflow: visible; text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+  table.findings td::before {
+    content: attr(data-label);
+    color: var(--fg-muted); font-size: .78rem; text-transform: uppercase;
+    letter-spacing: .04em; align-self: center;
+  }
+  table.findings td:empty { display: none; }
+}
+
+@media print {
+  /* Reset every theme-dependent token to its light-theme (print-safe)
+     values, not just bg/fg/border: severity is carried on --crit/--high/
+     --med/--low/--info (+ their -bg pairs) too, and several rules (e.g.
+     .run-status.bad: background var(--crit-bg), color var(--fg)) combine one
+     reset token with one un-reset token. Leaving the dark theme's near-black
+     --crit-bg in place while --fg is forced to #000 prints black text on a
+     near-black chip. Values below are the already AA-audited light palette
+     from :root, not new colours.
+
+     !important on every declaration, not style: :root[data-theme="dark"]
+     (specificity 0,2,0 — a pseudo-class plus an attribute selector) sits
+     OUTSIDE any media query, so it is a candidate in print too, and it
+     outranks a bare `:root {}` here (0,1,0) regardless of source order —
+     confirmed live: the dark theme printed with every panel still on
+     #161b22 until this was added. */
+  :root {
+    --bg: #fff !important; --bg-alt: #fff !important; --bg-elev: #fff !important;
+    --fg: #000 !important; --fg-muted: #333 !important;
+    --border: #999 !important; --border-strong: #666 !important;
+    --accent: #2563eb !important; --accent-fg: #fff !important;
+    --code-bg: #f1f3f5 !important;
+    --crit: #c81d25 !important; --crit-bg: #fdecee !important;
+    --high: #b64a06 !important; --high-bg: #fcece0 !important;
+    --med: #6f570a !important; --med-bg: #fbf4dc !important;
+    --low: #17606e !important; --low-bg: #e3f3f6 !important;
+    --info: #1a5fd0 !important; --info-bg: #e7f0ff !important;
+  }
+  header.top, .toolbar, .btn { display: none !important; }
+  /* .chip alone also hid .chip.static — the graph legend, not a filter. */
+  .chip:not(.static) { display: none !important; }
+  .panel { box-shadow: none; }
+  /* A panel is now a multi-page table (Task 6): break-inside: avoid on the
+     panel itself asks the layout engine to keep a multi-page element on one
+     page, which it cannot honour. A row is the unit that must not split. */
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; }
+  body { background: #fff; color: #000; }
+  /* Task 6's table-layout: fixed plus its 142ch column group was tuned and
+     verified at 1280px screen, where .table-wrap's overflow-x: auto lets a
+     reader scroll. Chromium lays print out at a flat 765 CSS px regardless of
+     paper size (confirmed identical at Letter/A4/A5/4in) — 38% narrower than
+     those widths assume — so the findings table measured 1174.6px inside a
+     723px page: Detail started past the clip edge and Extra collapsed to
+     0px. Reverting to auto layout plus wrapping is the same completeness-
+     over-density trade the mobile block already made for narrow screens;
+     the col widths are overridden with !important because a non-important
+     stylesheet rule cannot beat their inline style otherwise. Verified live
+     on a 408-finding scan: all 8 columns recovered, truncation marks 762 ->
+     3, page count 26 -> 66 (accepted — a reader can skip a page, never
+     recover a column that was never printed). */
+  table.findings { table-layout: auto; }
+  table.findings col { width: auto !important; }
+  table.findings td {
+    overflow: visible; text-overflow: clip; white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* -- Risk hero --------------------------------------------------------- */
+.risk-hero {
+  display: flex; align-items: center; gap: 1rem; margin: .75rem 0 1rem;
+  padding: .9rem 1.1rem; border-radius: var(--radius);
+  border: 1px solid var(--border-strong); background: var(--bg-elev);
+  box-shadow: var(--shadow);
+}
+.risk-hero h2 { margin: 0; font-size: 1.15rem; }
+.risk-hero p { margin: .2rem 0 0; }
+.risk-hero .grade {
+  font-size: 2.4rem; font-weight: 700; line-height: 1;
+  min-width: 3rem; text-align: center; border-radius: var(--radius);
+  padding: .5rem .6rem; background: var(--bg-alt);
+}
+.risk-hero.crit .grade { color: var(--crit); background: var(--crit-bg); }
+.risk-hero.high .grade { color: var(--high); background: var(--high-bg); }
+.risk-hero.med  .grade { color: var(--med);  background: var(--med-bg); }
+.risk-hero.info .grade { color: var(--info); background: var(--info-bg); }
+
+.narrative { padding: .5rem 1.1rem 1rem; }
+.narrative p { margin: .45rem 0; max-width: 80ch; }
+
+/* -- Attack graph ------------------------------------------------------ */
+.graph-legend {
+  display: flex; flex-wrap: wrap; gap: .4rem; padding: 0 1.1rem .6rem;
+}
+.chip.static { cursor: default; }
+.chip.static.crit { border-color: var(--crit); color: var(--crit); }
+.chip.static.high { border-color: var(--high); color: var(--high); }
+.chip.static.med  { border-color: var(--med);  color: var(--med); }
+.chip.static.low  { border-color: var(--low);  color: var(--low); }
+.chip.static.info { border-color: var(--info); color: var(--info); }
+.graph-wrap {
+  position: relative; margin: 0 1.1rem; height: 460px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-alt); overflow: hidden;
+}
+.graph-wrap canvas, .graph-wrap svg {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+}
+.graph-wrap svg text {
+  font-size: 10px; fill: var(--fg-muted); pointer-events: none;
+  paint-order: stroke; stroke: var(--bg-alt); stroke-width: 3px;
+}
+.graph-wrap svg .node { cursor: pointer; }
+.graph-wrap svg .node.dim { opacity: .25; }
+#graph-detail { padding: .5rem 1.1rem 1rem; margin: 0; }
+/* The graph's own row filter. Independent of report.js's .hidden so the two
+   compose: a row hidden by either stays hidden. */
+:root[data-graph-focus] tr.graph-hidden { display: none !important; }
+</style></head><body><a class='skip-link' href='#main'>Skip to content</a><header class='top'><div class='inner'><div class='brand'>BloodHound Analyzer <small>Findings report</small></div><div class='toolbar' role='toolbar' aria-label='Report controls'><input type='search' id='search' class='search' placeholder='Search findings…' aria-label='Search findings'><button class='chip' data-sev='all' aria-pressed='true' type='button'>All</button><button class='chip crit' data-sev='critical' aria-pressed='false' type='button'>Critical</button><button class='chip high' data-sev='high' aria-pressed='false' type='button'>High</button><button class='chip med' data-sev='medium' aria-pressed='false' type='button'>Medium</button><button class='chip low' data-sev='low' aria-pressed='false' type='button'>Low</button><button class='chip info' data-sev='info' aria-pressed='false' type='button'>Info</button><select id='query-filter' class='btn' aria-label='Filter by query'><option value='all'>All queries</option><option value='missing_laps'>missing_laps</option><option value='protected_users'>protected_users</option></select><button class='btn' id='expand-all' type='button' title='Expand all (e)'>Expand all</button><button class='btn' id='collapse-all' type='button' title='Collapse all (c)'>Collapse all</button><button class='btn' id='copy-json' type='button' title='Copy currently visible findings as JSON'>Copy JSON</button><span id='result-count' class='muted-small' aria-live='polite'></span><button class='btn' id='width-toggle' type='button'>Layout</button><button class='btn' id='theme-toggle' type='button'>Theme</button></div></div></header><main class='app' id='main' tabindex='-1'><noscript><div class='noscript-banner'>JavaScript is disabled — search, filtering, sorting and theme switching are unavailable, but every finding is fully rendered below.</div></noscript><h1>Findings overview</h1><p class='subtitle'>2 critical and 1 informational findings across 2 queries with hits.</p><section class='totals' aria-label='Totals'><div class='card crit'><div class='num'>2</div><div class='lbl'>Critical findings</div></div><div class='card high'><div class='num'>0</div><div class='lbl'>High findings</div></div><div class='card med'><div class='num'>0</div><div class='lbl'>Medium findings</div></div><div class='card low'><div class='num'>0</div><div class='lbl'>Low findings</div></div><div class='card info'><div class='num'>1</div><div class='lbl'>Informational findings</div></div><div class='card'><div class='num'>2</div><div class='lbl'>Queries with findings</div></div><div class='card'><div class='num'>3</div><div class='lbl'>Total findings</div></div></section><section class='run-status' role='status' aria-label='Run status'><strong>Run status: complete</strong> <span>0 of 0 attempted queries succeeded.</span></section><section class='run-status run-scope bad' role='status' aria-label='Domain scope'><strong>Domain scope: NOT VERIFIED</strong> <span>--domain corp.local could not be checked against this database, so whether these totals describe the domain you named is unknown.</span></section><section class='panel' aria-labelledby='narrative-h'><header><h2 id='narrative-h'>What this run found</h2></header><div class='body narrative'><p>This run recorded 3 finding(s): 2 critical, 0 high, 0 medium, 0 low and 1 informational, across 2 quer(y/ies) that produced hits.</p></div></section><section class='panel' aria-labelledby='meta-h'><header><h2 id='meta-h'>Run metadata</h2><span class='hero-stat' aria-label='Run duration'><span class='num'>1.00 s</span><span class='lbl'>run time</span></span></header><div class='body meta-card'><div class='clusters'><section class='meta-cluster' aria-label='Timing'><h3>Timing</h3><dl class='meta-list'><dt>Started</dt><dd><time datetime='2026-01-01T00:00:00+00:00'>2026-01-01T00:00:00+00:00</time></dd><dt>Finished</dt><dd><time datetime='2026-01-01T00:00:01+00:00'>2026-01-01T00:00:01+00:00</time></dd><dt>Duration</dt><dd>1.00 s</dd></dl></section><section class='meta-cluster' aria-label='Connection'><h3>Connection</h3><dl class='meta-list'><dt>Bolt URL</dt><dd class='mono'>bolt://neo4j.example:7687</dd><dt>Domain filter</dt><dd class='mono'>corp.local</dd><dt>Heavy queries</dt><dd><span class='pill no'>No</span></dd><dt>Row limit</dt><dd>50</dd></dl></section><section class='meta-cluster' aria-label='Environment'><h3>Environment</h3><dl class='meta-list'><dt>Tool version</dt><dd class='mono'>1.0.0</dd><dt>Host</dt><dd class='mono'>testhost</dd><dt>Schema version</dt><dd><span class='pill schema'>v5</span></dd></dl></section></div></div></section><section class='panel' aria-labelledby='summary-h'><header><h2 id='summary-h'>Summary</h2><span class='spacer'></span><small class='muted-small'>Click a column header to sort</small></header><div class='table-wrap body'><table class='sortable summary-table'><caption>Per-query finding counts by severity</caption><colgroup><col style='width:10ch'><col style='width:18ch'><col><col><col><col><col><col style='width:8ch'><col style='width:10ch'><col style='width:9ch'><col></colgroup><thead><tr><th scope='col' class='sortable'>Severity</th><th scope='col' class='sortable'>Query</th><th scope='col' class='sortable num'>Critical</th><th scope='col' class='sortable num'>High</th><th scope='col' class='sortable num'>Medium</th><th scope='col' class='sortable num'>Low</th><th scope='col' class='sortable num'>Informational</th><th scope='col' class='sortable num'>Total</th><th scope='col' class='sortable num'>Duration (s)</th><th scope='col' class='sortable num'>DB rows</th><th scope='col'>Share</th></tr></thead><tbody><tr><td data-label='Severity' data-sort='critical'><span class='sev sev-critical'>critical</span></td><td data-label='Query' data-sort='missing_laps'><a href='#q-missing_laps'><code>missing_laps</code></a></td><td class='num' data-label='Critical' data-sort='2'>2</td><td class='num' data-label='High' data-sort='0'>0</td><td class='num' data-label='Medium' data-sort='0'>0</td><td class='num' data-label='Low' data-sort='0'>0</td><td class='num' data-label='Informational' data-sort='0'>0</td><td class='num' data-label='Total' data-sort='2'><strong>2</strong></td><td class='num' data-label='Duration' data-sort='0.0'>0.000</td><td class='num' data-label='DB rows' data-sort='0'>0</td><td data-label='Share'><div class='bar crit' style='--pct:100%' role='img' aria-label='100 percent'><span></span></div></td></tr>
+<tr><td data-label='Severity' data-sort='info'><span class='sev sev-info'>info</span></td><td data-label='Query' data-sort='protected_users'><a href='#q-protected_users'><code>protected_users</code></a></td><td class='num' data-label='Critical' data-sort='0'>0</td><td class='num' data-label='High' data-sort='0'>0</td><td class='num' data-label='Medium' data-sort='0'>0</td><td class='num' data-label='Low' data-sort='0'>0</td><td class='num' data-label='Informational' data-sort='1'>1</td><td class='num' data-label='Total' data-sort='1'><strong>1</strong></td><td class='num' data-label='Duration' data-sort='0.0'>0.000</td><td class='num' data-label='DB rows' data-sort='0'>0</td><td data-label='Share'><div class='bar info' style='--pct:50%' role='img' aria-label='50 percent'><span></span></div></td></tr></tbody></table></div></section><nav aria-label='Findings' class='panel findings-nav'><header><h2>Findings by query</h2></header><ul class='body'><li><a href='#q-missing_laps'><code>missing_laps</code> <span class='sev sev-critical'>critical</span> <span class='num'>2</span></a></li><li><a href='#q-protected_users'><code>protected_users</code> <span class='sev sev-info'>info</span> <span class='num'>1</span></a></li></ul></nav><section class='panel query' id='q-missing_laps' data-query='missing_laps' role='region' aria-labelledby='qh-missing_laps'><details class='query-block' open><summary><header><h3 id='qh-missing_laps'><code>missing_laps</code> <span class='sev sev-critical'>critical</span></h3><span class='section-count' aria-label='visible findings'>2</span> <small class='muted-small'>finding(s)</small></header></summary><div class='table-wrap body'><table class='sortable findings'><caption>Findings for missing_laps</caption><colgroup><col style='width:12ch'><col style='width:32ch'><col style='width:28ch'><col style='width:28ch'><col style='width:14ch'><col style='width:10ch'><col style='width:20ch'><col></colgroup><thead><tr><th scope='col' class='sortable'>Severity</th><th scope='col' class='sortable'>Title</th><th scope='col' class='sortable'>Source</th><th scope='col' class='sortable'>Target</th><th scope='col' class='sortable'>Domain</th><th scope='col'>Flags</th><th scope='col' class='sortable'>Detail</th><th scope='col'>Extra</th></tr></thead><tbody><tr data-sev='critical' data-search='missing_laps critical missing laps host01.corp corp windows server 2019 laps {&quot;os&quot;: &quot;windows server 2019&quot;}' data-source-id='' data-target-id='' data-finding-key='missing_lapscriticalMissing LAPSHOST01.CORP' data-finding-index='0'><td data-label='Severity' data-sort='critical'><span class='sev sev-critical'>critical</span></td><td data-label='Title' data-sort='Missing LAPS' title='Missing LAPS'>Missing LAPS</td><td data-label='Source' data-sort='HOST01.CORP' title='HOST01.CORP'><code>HOST01.CORP</code></td><td data-label='Target' data-sort='' title=''></td><td data-label='Domain' data-sort='CORP' title='CORP'>CORP</td><td data-label='Flags' title='LAPS'><span class='badge'>LAPS</span></td><td data-label='Detail' title='Windows Server 2019'>Windows Server 2019</td><td data-label='Extra' title='{&quot;os&quot;: &quot;Windows Server 2019&quot;}'><span class='extra'>{&quot;os&quot;: &quot;Windows Server 2019&quot;}</span></td></tr>
+<tr data-sev='critical' data-search='missing_laps critical missing laps host02.corp corp laps' data-source-id='' data-target-id='' data-finding-key='missing_lapscriticalMissing LAPSHOST02.CORP' data-finding-index='1'><td data-label='Severity' data-sort='critical'><span class='sev sev-critical'>critical</span></td><td data-label='Title' data-sort='Missing LAPS' title='Missing LAPS'>Missing LAPS</td><td data-label='Source' data-sort='HOST02.CORP' title='HOST02.CORP'><code>HOST02.CORP</code></td><td data-label='Target' data-sort='' title=''></td><td data-label='Domain' data-sort='CORP' title='CORP'>CORP</td><td data-label='Flags' title='LAPS'><span class='badge'>LAPS</span></td><td data-label='Detail' title=''></td><td data-label='Extra' title=''></td></tr></tbody></table><div class='empty no-match hidden'>No findings match the current filters.</div></div></details></section>
+<section class='panel query' id='q-protected_users' data-query='protected_users' role='region' aria-labelledby='qh-protected_users'><details class='query-block' open><summary><header><h3 id='qh-protected_users'><code>protected_users</code> <span class='sev sev-info'>info</span></h3><span class='section-count' aria-label='visible findings'>1</span> <small class='muted-small'>finding(s)</small></header></summary><div class='table-wrap body'><table class='sortable findings'><caption>Findings for protected_users</caption><colgroup><col style='width:12ch'><col style='width:32ch'><col style='width:28ch'><col style='width:28ch'><col style='width:14ch'><col style='width:10ch'><col style='width:20ch'><col></colgroup><thead><tr><th scope='col' class='sortable'>Severity</th><th scope='col' class='sortable'>Title</th><th scope='col' class='sortable'>Source</th><th scope='col' class='sortable'>Target</th><th scope='col' class='sortable'>Domain</th><th scope='col'>Flags</th><th scope='col' class='sortable'>Detail</th><th scope='col'>Extra</th></tr></thead><tbody><tr data-sev='info' data-search='protected_users info t0 not in protected users admin@corp corp' data-source-id='' data-target-id='' data-finding-key='protected_usersinfoT0 not in Protected UsersADMIN@CORP' data-finding-index='2'><td data-label='Severity' data-sort='info'><span class='sev sev-info'>info</span></td><td data-label='Title' data-sort='T0 not in Protected Users' title='T0 not in Protected Users'>T0 not in Protected Users</td><td data-label='Source' data-sort='ADMIN@CORP' title='ADMIN@CORP'><code>ADMIN@CORP</code></td><td data-label='Target' data-sort='' title=''></td><td data-label='Domain' data-sort='CORP' title='CORP'>CORP</td><td data-label='Flags' title=''></td><td data-label='Detail' title=''></td><td data-label='Extra' title=''></td></tr></tbody></table><div class='empty no-match hidden'>No findings match the current filters.</div></div></details></section></main><div id='toast' class='toast' role='status' aria-live='polite'></div><script type='application/json' id='bha-data'>{"schema_version":5,"summary":{"critical_total":2,"high_total":0,"medium_total":0,"low_total":0,"info_total":1,"total":3,"queries":[{"query":"missing_laps","severity":"critical","count":2,"critical":2,"info":0,"high":0,"medium":0,"low":0,"duration_seconds":0.0,"db_rows":0},{"query":"protected_users","severity":"info","count":1,"critical":0,"info":1,"high":0,"medium":0,"low":0,"duration_seconds":0.0,"db_rows":0}]},"findings":[{"severity":"critical","query":"missing_laps","title":"Missing LAPS","source":"HOST01.CORP","target":"","domain":"CORP","detail":"Windows Server 2019","flags":["LAPS"],"extra":{"os":"Windows Server 2019"},"fingerprint":"0a9ff2ebcc1400ee86465b192510b66a5968c245920d94a3ae28aeb866e352cd"},{"severity":"critical","query":"missing_laps","title":"Missing LAPS","source":"HOST02.CORP","target":"","domain":"CORP","detail":"","flags":["LAPS"],"extra":{},"fingerprint":"ad8c10a29052826dc2e1174aa3907bee9aa9fc0fd783cc334ffead5dabda8a28"},{"severity":"info","query":"protected_users","title":"T0 not in Protected Users","source":"ADMIN@CORP","target":"","domain":"CORP","detail":"","flags":[],"extra":{},"fingerprint":"9bb31dc23125dbbd6d05742a6b42aa7ebe64baf8361cd96509ec8f32b5dc118c"}],"meta":{"schema_version":5,"tool_version":"1.0.0","started_at":"2026-01-01T00:00:00+00:00","finished_at":"2026-01-01T00:00:01+00:00","duration_seconds":1.0,"bolt_url":"bolt://neo4j.example:7687","domain_filter":"corp.local","heavy":false,"limit":50,"only":[],"skip":[],"host":"testhost","argv":["bhqc","-d","corp.local"],"queries_attempted":0,"queries_succeeded":0,"queries_failed":0,"complete":true,"truncated":false,"domain_filter_matched":true,"domain_filter_state":"unfiltered","baseline":"","suppress":"","fail_on_new":false,"fingerprint_scheme":"bhqcFingerprint/v2","tier0":"","tier0_count":0,"owned_from_file":"","owned_count":0,"row_cap":null,"config":"","tier0_sids":[],"tier0_sids_truncated":false,"owned_sids":[],"owned_sids_truncated":false,"plugins":[],"population":{},"attempted":[],"report_lang":"en","report_lang_requested":"en","report_lang_state":"exact"}}</script><script>
+(() => {
+  const root = document.documentElement;
+  const STORAGE = { theme: 'bha-theme', width: 'bha-width' };
+
+  // --- Theme & layout persistence -----------------------------------------
+  try {
+    const savedTheme = localStorage.getItem(STORAGE.theme) || 'auto';
+    const savedWidth = localStorage.getItem(STORAGE.width) || 'compact';
+    root.dataset.theme = savedTheme;
+    root.dataset.width = savedWidth;
+  } catch (_) { /* localStorage may be blocked */ }
+
+  const themeBtn = document.getElementById('theme-toggle');
+  const widthBtn = document.getElementById('width-toggle');
+  const updateThemeLabel = () => {
+    const t = root.dataset.theme;
+    themeBtn.textContent = t === 'auto' ? 'Theme: Auto'
+      : t === 'dark' ? 'Theme: Dark' : 'Theme: Light';
+  };
+  const updateWidthLabel = () => {
+    widthBtn.textContent = root.dataset.width === 'full'
+      ? 'Layout: Full-width' : 'Layout: Compact';
+  };
+  if (themeBtn) {
+    updateThemeLabel();
+    themeBtn.addEventListener('click', () => {
+      const order = ['auto', 'light', 'dark'];
+      const next = order[(order.indexOf(root.dataset.theme) + 1) % order.length];
+      root.dataset.theme = next;
+      try { localStorage.setItem(STORAGE.theme, next); } catch (_) {}
+      updateThemeLabel();
+    });
+  }
+  if (widthBtn) {
+    updateWidthLabel();
+    widthBtn.addEventListener('click', () => {
+      const next = root.dataset.width === 'full' ? 'compact' : 'full';
+      root.dataset.width = next;
+      try { localStorage.setItem(STORAGE.width, next); } catch (_) {}
+      updateWidthLabel();
+    });
+  }
+
+  // --- Filtering ----------------------------------------------------------
+  const search = document.getElementById('search');
+  const sevChips = document.querySelectorAll('.chip[data-sev]');
+  const queryFilter = document.getElementById('query-filter');
+  const counter = document.getElementById('result-count');
+  const sections = document.querySelectorAll('section.panel.query');
+  const state = { q: '', sev: 'all', query: 'all' };
+
+  const apply = () => {
+    let visible = 0, total = 0;
+    const needle = state.q.trim().toLowerCase();
+    sections.forEach(sec => {
+      const secName = sec.dataset.query;
+      const secMatchesQuery = state.query === 'all' || state.query === secName;
+      let rowsShown = 0;
+      let rowsTotal = 0;
+      sec.querySelectorAll('tbody tr').forEach(tr => {
+        total++; rowsTotal++;
+        const sev = tr.dataset.sev;
+        const text = tr.dataset.search || '';
+        const sevOk = state.sev === 'all' || state.sev === sev;
+        const textOk = !needle || text.includes(needle);
+        const show = secMatchesQuery && sevOk && textOk;
+        tr.classList.toggle('hidden', !show);
+        // Two filters hide rows and each owns its own class: this one writes
+        // .hidden, the graph's node click writes .graph-hidden. Counting only
+        // this one left #result-count and every .section-count badge quoting
+        // pre-click numbers over a table the reader could see was shorter.
+        if (show && !tr.classList.contains('graph-hidden')) { rowsShown++; visible++; }
+      });
+      const badge = sec.querySelector('.section-count');
+      if (badge) {
+        badge.textContent = rowsShown === rowsTotal
+          ? `${rowsTotal}` : `${rowsShown} / ${rowsTotal}`;
+      }
+      const empty = sec.querySelector('.empty.no-match');
+      if (empty) empty.classList.toggle('hidden', rowsShown !== 0);
+      sec.classList.toggle('hidden', !secMatchesQuery || rowsShown === 0);
+    });
+    if (counter) {
+      counter.textContent = visible === total
+        ? `${total} finding${total === 1 ? '' : 's'}`
+        : `${visible} of ${total} findings`;
+    }
+  };
+
+  // --- Collapse / expand all ---------------------------------------------
+  document.getElementById('expand-all')?.addEventListener('click', () => {
+    document.querySelectorAll('details.query-block').forEach(d => d.open = true);
+  });
+  document.getElementById('collapse-all')?.addEventListener('click', () => {
+    document.querySelectorAll('details.query-block').forEach(d => d.open = false);
+  });
+
+  // --- Sortable tables (mouse + keyboard) --------------------------------
+  document.querySelectorAll('table.sortable').forEach(table => {
+    const headers = table.querySelectorAll('th.sortable');
+    const sortBy = (th, idx) => {
+      const dir = th.getAttribute('aria-sort') === 'ascending'
+        ? 'descending' : 'ascending';
+      headers.forEach(h => h.removeAttribute('aria-sort'));
+      th.setAttribute('aria-sort', dir);
+      const tbody = table.tBodies[0];
+      const rows = Array.from(tbody.rows);
+      const numeric = th.classList.contains('num');
+      rows.sort((a, b) => {
+        const av = a.cells[idx]?.dataset.sort ?? a.cells[idx]?.textContent ?? '';
+        const bv = b.cells[idx]?.dataset.sort ?? b.cells[idx]?.textContent ?? '';
+        const cmp = numeric
+          ? (parseFloat(av) || 0) - (parseFloat(bv) || 0)
+          : av.localeCompare(bv, undefined, { numeric: true, sensitivity: 'base' });
+        return dir === 'ascending' ? cmp : -cmp;
+      });
+      rows.forEach(r => tbody.appendChild(r));
+    };
+    headers.forEach((th, idx) => {
+      th.tabIndex = 0;
+      th.addEventListener('click', () => sortBy(th, idx));
+      th.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault(); sortBy(th, idx);
+        }
+      });
+    });
+  });
+
+  // --- URL hash state (shareable filtered links) --------------------------
+  const readHash = () => {
+    const h = (location.hash || '').replace(/^#/, '');
+    if (!h) return;
+    const params = new URLSearchParams(h);
+    if (params.has('search') && search) {
+      search.value = params.get('search'); state.q = search.value;
+    }
+    if (params.has('sev')) {
+      state.sev = params.get('sev');
+      sevChips.forEach(c => c.setAttribute('aria-pressed',
+        String(c.dataset.sev === state.sev)));
+    }
+    if (params.has('q') && queryFilter) {
+      queryFilter.value = params.get('q'); state.query = queryFilter.value;
+    }
+  };
+  const writeHash = () => {
+    const params = new URLSearchParams();
+    if (state.q) params.set('search', state.q);
+    if (state.sev !== 'all') params.set('sev', state.sev);
+    if (state.query !== 'all') params.set('q', state.query);
+    const s = params.toString();
+    const newHash = s ? '#' + s : '';
+    if (newHash !== location.hash) {
+      history.replaceState(null, '', location.pathname + location.search + newHash);
+    }
+  };
+  // Wrap apply() to also persist hash.
+  const baseApply = apply;
+  const wrappedApply = () => { baseApply(); writeHash(); };
+  // Re-bind handlers to the wrapped version.
+  if (search) search.oninput = e => { state.q = e.target.value; wrappedApply(); };
+  sevChips.forEach(chip => chip.onclick = () => {
+    state.sev = chip.dataset.sev;
+    sevChips.forEach(c => c.setAttribute('aria-pressed',
+      String(c.dataset.sev === state.sev)));
+    wrappedApply();
+  });
+  if (queryFilter) queryFilter.onchange = e => {
+    state.query = e.target.value; wrappedApply();
+  };
+  window.addEventListener('hashchange', () => { readHash(); baseApply(); });
+  // The graph filters the same rows from the other script; it announces the
+  // change rather than duplicating the counters. baseApply, not the wrapped
+  // one: a node selection is not part of the shareable hash.
+  document.addEventListener('bha:graph-filter', () => baseApply());
+
+  // --- Toast helper -------------------------------------------------------
+  const toast = document.getElementById('toast');
+  const showToast = msg => {
+    if (!toast) return;
+    toast.textContent = msg;
+    toast.classList.add('show');
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => toast.classList.remove('show'), 1800);
+  };
+
+  // --- Copy filtered findings as JSON ------------------------------------
+  document.getElementById('copy-json')?.addEventListener('click', async () => {
+    const dataNode = document.getElementById('bha-data');
+    if (!dataNode) return;
+    let parsed;
+    try { parsed = JSON.parse(dataNode.textContent); }
+    catch (_) { showToast('Copy failed'); return; }
+    // Both hiding classes, for the same reason the counters read both: a row
+    // the graph filtered out is not on screen, and copying it would hand the
+    // analyst evidence their own filter had just excluded.
+    const visibleRows = document.querySelectorAll(
+      'section.panel.query tbody tr:not(.hidden):not(.graph-hidden)');
+    // Position in parsed.findings, emitted server-side as data-finding-index.
+    // Rebuilding a key from the payload fields silently dropped every finding
+    // whose AD data carried an escape byte: the rendered attributes are
+    // ANSI-stripped and the payload keeps the raw bytes, so they never matched.
+    const want = new Set();
+    visibleRows.forEach(r => {
+      const i = r.dataset.findingIndex;
+      if (i !== undefined) want.add(Number(i));
+    });
+    const filtered = {
+      schema_version: parsed.schema_version,
+      meta: parsed.meta,
+      findings: (parsed.findings || []).filter((_f, i) => want.has(i)),
+    };
+    const text = JSON.stringify(filtered, null, 2);
+    const got = filtered.findings.length;
+    try {
+      await navigator.clipboard.writeText(text);
+      // Never report a short copy as a plain success: silent evidence loss is
+      // exactly what the key-based mapping did.
+      showToast(got === visibleRows.length
+        ? `Copied ${got} finding(s)`
+        : `Copied ${got} of ${visibleRows.length} finding(s)`);
+    } catch (_) {
+      showToast('Clipboard blocked');
+    }
+  });
+
+  // --- Keyboard shortcuts -------------------------------------------------
+  document.addEventListener('keydown', e => {
+    const tag = (e.target?.tagName || '').toLowerCase();
+    const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+    if (e.key === '/' && !typing) {
+      e.preventDefault(); search?.focus(); search?.select();
+    } else if (e.key === 'Escape' && search && document.activeElement === search) {
+      search.value = ''; state.q = ''; wrappedApply();
+    } else if (!typing && (e.key === 'e' || e.key === 'E')) {
+      document.querySelectorAll('details.query-block').forEach(d => d.open = true);
+    } else if (!typing && (e.key === 'c' || e.key === 'C')) {
+      document.querySelectorAll('details.query-block').forEach(d => d.open = false);
+    }
+  });
+
+  readHash();
+  wrappedApply();
+})();
+</script><script>
+(() => {
+  // Offline attack graph. Every element is built with createElementNS and
+  // filled with textContent: this file renders Active Directory display names,
+  // so it must never hand a markup string to the parser. A test scans this
+  // asset's text for the whole family of parser-invoking sinks.
+  const wrap = document.querySelector('.graph-wrap');
+  const canvas = document.getElementById('graph-canvas');
+  const svg = document.getElementById('graph-svg');
+  const detail = document.getElementById('graph-detail');
+  const dataNode = document.getElementById('bha-data');
+  if (!wrap || !canvas || !svg || !dataNode) return;
+
+  let payload;
+  try { payload = JSON.parse(dataNode.textContent); } catch (_) { return; }
+  const graph = payload && payload.graph;
+  if (!graph || !Array.isArray(graph.nodes) || graph.nodes.length === 0) return;
+
+  // Read off the server-rendered element rather than written as a literal: the
+  // report must contain no absolute URL at all, and the pin that enforces that
+  // is a plain substring scan which an XML namespace would trip just as a CDN
+  // would. The parser has already assigned the right namespace here.
+  const SVGNS = svg.namespaceURI;
+  const root = document.documentElement;
+  const styles = getComputedStyle(root);
+  const colorOf = sev => (styles.getPropertyValue('--' + ({
+    critical: 'crit', high: 'high', medium: 'med', low: 'low', info: 'info',
+  }[sev] || 'info')) || '#888').trim();
+
+  // --- Model -------------------------------------------------------------
+  const index = new Map();
+  const nodes = graph.nodes.map((n, i) => {
+    const angle = (i / graph.nodes.length) * Math.PI * 2;
+    const node = {
+      id: String(n.objectid || ''),
+      name: String(n.name || ''),
+      severity: String(n.severity || 'info'),
+      tier0: !!n.tier0,
+      owned: !!n.owned,
+      degree: Number(n.degree) || 0,
+      // Deterministic ring start: two openings of the same report settle to
+      // the same picture, so a screenshot in a ticket still matches.
+      x: Math.cos(angle) * 180, y: Math.sin(angle) * 180, vx: 0, vy: 0,
+    };
+    index.set(node.id, node);
+    return node;
+  });
+  const edges = (graph.edges || [])
+    .map(e => ({ a: index.get(String(e.source)), b: index.get(String(e.target)),
+                 severity: String(e.severity || 'info') }))
+    .filter(e => e.a && e.b && e.a !== e.b);
+
+  // --- Force layout ------------------------------------------------------
+  const REPULSION = 5200, SPRING = 0.012, DAMPING = 0.82, CENTRING = 0.006;
+  const tick = () => {
+    for (let i = 0; i < nodes.length; i++) {
+      const a = nodes[i];
+      for (let j = i + 1; j < nodes.length; j++) {
+        const b = nodes[j];
+        let dx = a.x - b.x, dy = a.y - b.y;
+        let d2 = dx * dx + dy * dy;
+        if (d2 < 1) { dx = (i - j) || 1; dy = 1; d2 = 2; }
+        const f = REPULSION / d2;
+        const d = Math.sqrt(d2);
+        a.vx += (dx / d) * f; a.vy += (dy / d) * f;
+        b.vx -= (dx / d) * f; b.vy -= (dy / d) * f;
+      }
+    }
+    edges.forEach(e => {
+      const dx = e.b.x - e.a.x, dy = e.b.y - e.a.y;
+      e.a.vx += dx * SPRING; e.a.vy += dy * SPRING;
+      e.b.vx -= dx * SPRING; e.b.vy -= dy * SPRING;
+    });
+    nodes.forEach(n => {
+      n.vx = (n.vx - n.x * CENTRING) * DAMPING;
+      n.vy = (n.vy - n.y * CENTRING) * DAMPING;
+      n.x += n.vx; n.y += n.vy;
+    });
+  };
+
+  // --- Drawing -----------------------------------------------------------
+  const ctx = canvas.getContext('2d');
+  let scale = 1, offX = 0, offY = 0;
+  const fit = () => {
+    const w = wrap.clientWidth || 600, h = wrap.clientHeight || 400;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+    svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+    // Seeded from the first node, not from the unbounded numeric constants: this
+    // file is inlined into the report, and a whole-document pin forbids that
+    // spelling anywhere in it (bare, it is not valid JSON and breaks the
+    // report's own Copy-JSON button).
+    let minX = nodes[0].x, maxX = nodes[0].x, minY = nodes[0].y, maxY = nodes[0].y;
+    nodes.forEach(n => {
+      minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x);
+      minY = Math.min(minY, n.y); maxY = Math.max(maxY, n.y);
+    });
+    const pad = 28;
+    scale = Math.min((w - pad * 2) / Math.max(1, maxX - minX),
+                     (h - pad * 2) / Math.max(1, maxY - minY), 2.4);
+    offX = pad - minX * scale + (w - pad * 2 - (maxX - minX) * scale) / 2;
+    offY = pad - minY * scale + (h - pad * 2 - (maxY - minY) * scale) / 2;
+    if (ctx) { ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h); }
+    return { w, h };
+  };
+  const px = n => n.x * scale + offX;
+  const py = n => n.y * scale + offY;
+
+  const drawEdges = size => {
+    if (!ctx) return;
+    ctx.clearRect(0, 0, size.w, size.h);
+    ctx.lineWidth = 1;
+    edges.forEach(e => {
+      ctx.strokeStyle = colorOf(e.severity);
+      ctx.globalAlpha = focused && e.a.id !== focused && e.b.id !== focused ? 0.12 : 0.42;
+      ctx.beginPath();
+      ctx.moveTo(px(e.a), py(e.a));
+      ctx.lineTo(px(e.b), py(e.b));
+      ctx.stroke();
+    });
+    ctx.globalAlpha = 1;
+  };
+
+  const clear = el => { while (el.firstChild) el.removeChild(el.firstChild); };
+  const el = (name, attrs) => {
+    const node = document.createElementNS(SVGNS, name);
+    Object.keys(attrs).forEach(k => node.setAttribute(k, String(attrs[k])));
+    return node;
+  };
+
+  // Only the best-connected nodes are labelled: 400 overlapping names is not a
+  // picture, and the full list is in the tables below.
+  const LABELLED = 24;
+  const labelled = new Set(
+    nodes.slice().sort((a, b) => b.degree - a.degree).slice(0, LABELLED).map(n => n.id));
+
+  const drawNodes = () => {
+    clear(svg);
+    nodes.forEach(n => {
+      const r = Math.min(11, 4 + Math.sqrt(n.degree));
+      const g = el('g', { class: 'node' + (focused && n.id !== focused ? ' dim' : '') });
+      g.dataset.objectid = n.id;
+      if (n.tier0) {
+        g.appendChild(el('circle', { cx: px(n), cy: py(n), r: r + 4,
+          fill: 'none', stroke: colorOf('critical'), 'stroke-width': 1.5 }));
+      }
+      if (n.owned) {
+        g.appendChild(el('rect', { x: px(n) - r, y: py(n) - r, width: r * 2, height: r * 2,
+          fill: colorOf(n.severity), stroke: 'none' }));
+      } else {
+        g.appendChild(el('circle', { cx: px(n), cy: py(n), r: r,
+          fill: colorOf(n.severity), stroke: 'none' }));
+      }
+      const title = document.createElementNS(SVGNS, 'title');
+      title.textContent = (n.name || n.id) + ' — ' + n.severity;
+      g.appendChild(title);
+      if (labelled.has(n.id)) {
+        const text = el('text', { x: px(n) + r + 3, y: py(n) + 3 });
+        text.textContent = n.name || n.id;
+        g.appendChild(text);
+      }
+      svg.appendChild(g);
+    });
+  };
+
+  // --- Row filtering ------------------------------------------------------
+  const rows = document.querySelectorAll('section.panel.query tbody tr');
+  let focused = '';
+  const describe = n => {
+    if (!detail) return;
+    detail.textContent = n
+      ? (n.name || n.id) + ' (' + n.id + ') — ' + n.severity + ', ' + n.degree
+        + ' edge(s); the tables below now show only findings that name it.'
+      : 'Click a node to show only the findings that name it.';
+  };
+  const focus = id => {
+    focused = focused === id ? '' : (id || '');
+    if (focused) { root.setAttribute('data-graph-focus', '1'); }
+    else { root.removeAttribute('data-graph-focus'); }
+    rows.forEach(tr => {
+      const hit = !focused
+        || tr.dataset.sourceId === focused || tr.dataset.targetId === focused;
+      tr.classList.toggle('graph-hidden', !hit);
+    });
+    describe(focused ? index.get(focused) : null);
+    // report.js owns the row counters and the Copy-JSON selection; both read
+    // .graph-hidden, but neither re-runs on its own. Without this the badges
+    // and #result-count kept quoting pre-click numbers.
+    document.dispatchEvent(new CustomEvent('bha:graph-filter'));
+    render();
+  };
+
+  svg.addEventListener('click', e => {
+    const g = e.target.closest ? e.target.closest('g.node') : null;
+    focus(g ? g.dataset.objectid : '');
+  });
+  svg.addEventListener('mouseover', e => {
+    const g = e.target.closest ? e.target.closest('g.node') : null;
+    if (g && !focused) describe(index.get(g.dataset.objectid));
+  });
+  document.getElementById('graph-reset')?.addEventListener('click', () => {
+    if (focused) focus(focused);
+  });
+
+  // --- Run ---------------------------------------------------------------
+  const render = () => { drawEdges(fit()); drawNodes(); };
+  const reduced = window.matchMedia
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // Total work is bounded either way; reduced motion just spends it before the
+  // first paint instead of across frames.
+  const TICKS = nodes.length > 150 ? 120 : 260;
+  if (reduced) {
+    for (let i = 0; i < TICKS; i++) tick();
+    render();
+  } else {
+    let frame = 0;
+    const step = () => {
+      for (let i = 0; i < 4; i++) tick();
+      frame += 4;
+      render();
+      if (frame < TICKS) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+  window.addEventListener('resize', render);
+})();
+</script></body></html>

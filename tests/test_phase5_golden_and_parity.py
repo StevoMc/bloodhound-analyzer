@@ -75,8 +75,10 @@ def _fixed_meta() -> RunMeta:
     )
 
 
-@pytest.fixture
-def fixed_summary() -> ReportSummary:
+def make_fixed_summary() -> ReportSummary:
+    """The deterministic sample, as a plain builder so the stored golden-byte
+    test (and its regeneration command) can build the very same payload
+    without going through pytest's fixture machinery."""
     findings = (
         Finding(
             query="missing_laps",
@@ -112,6 +114,11 @@ def fixed_summary() -> ReportSummary:
     return ReportSummary.from_counts(rows, findings, meta=_fixed_meta())
 
 
+@pytest.fixture
+def fixed_summary() -> ReportSummary:
+    return make_fixed_summary()
+
+
 def _ctx(tmp_path: Path) -> ReportContext:
     return ReportContext(out_dir=tmp_path, transcript=None)
 
@@ -120,15 +127,41 @@ def _ctx(tmp_path: Path) -> ReportContext:
 # Golden snapshots
 # ---------------------------------------------------------------------------
 
+#: The COMPLETE top-level report.json contract, in insertion order (the writer
+#: does not sort keys). A "first four" pin let any number of trailing keys
+#: appear unnoticed; the exact tuple below fails on both an addition and a
+#: removal. Shared with the mutation gate immediately below.
+_JSON_TOP_LEVEL_KEYS = (
+    "schema_version",
+    "meta",
+    "summary",
+    "findings",
+    "run_status",
+    "errors",
+    "critical_total",
+    "info_total",
+    "total",
+    "queries",
+)
+
+
+def _assert_exact_json_keys(payload: dict[str, object]) -> None:
+    """Fail unless the payload has EXACTLY the pinned keys, in pinned order."""
+    assert set(payload) == set(_JSON_TOP_LEVEL_KEYS), (
+        f"report.json top-level keys changed: {sorted(payload)!r} != "
+        f"{sorted(_JSON_TOP_LEVEL_KEYS)!r}"
+    )
+    assert tuple(payload) == _JSON_TOP_LEVEL_KEYS, (
+        f"report.json top-level key order changed: {tuple(payload)!r} != {_JSON_TOP_LEVEL_KEYS!r}"
+    )
+
 
 def test_json_golden_shape(tmp_path: Path, fixed_summary: ReportSummary) -> None:
     """JSON top-level keys, finding shape and ordering are pinned."""
     JsonReporter().write(fixed_summary, _ctx(tmp_path))
     payload = json.loads((tmp_path / "report.json").read_text())
 
-    # Top-level keys appear in insertion order (no sort_keys).
-    keys = list(payload.keys())
-    assert keys[:4] == ["schema_version", "meta", "summary", "findings"]
+    _assert_exact_json_keys(payload)
     assert payload["schema_version"] == SCHEMA_VERSION
 
     # Meta is embedded and well-formed.
@@ -168,6 +201,23 @@ def test_json_golden_shape(tmp_path: Path, fixed_summary: ReportSummary) -> None
     assert "extra" not in second_laps
     assert "detail" not in second_laps
     assert "target" not in second_laps
+
+
+def test_json_exact_key_gate_rejects_an_injected_extra_key(
+    tmp_path: Path, fixed_summary: ReportSummary
+) -> None:
+    """Mutation gate for the assertion above: the real payload passes, then
+    one extra top-level key is injected WITHOUT touching any reporter, and
+    the very same helper must reject it. This is what turns "the first four
+    keys look right" into a gate that speaks for the whole key set."""
+    JsonReporter().write(fixed_summary, _ctx(tmp_path))
+    payload = json.loads((tmp_path / "report.json").read_text())
+    _assert_exact_json_keys(payload)
+
+    mutated = dict(payload)
+    mutated["injected_extra_key"] = "not written by any reporter"
+    with pytest.raises(AssertionError, match="top-level keys changed"):
+        _assert_exact_json_keys(mutated)
 
 
 def test_md_golden_sections(tmp_path: Path, fixed_summary: ReportSummary) -> None:

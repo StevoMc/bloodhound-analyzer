@@ -31,7 +31,22 @@ from utils.reporters import REPORTERS
 
 
 def _ctx(tmp_path: Path, *, transcript: str | None = None) -> ReportContext:
-    return ReportContext(out_dir=tmp_path, transcript=transcript)
+    """One shared reporter context. Every newer ``ReportContext`` field is
+    named explicitly instead of inherited from a constructor default; the
+    values are the legacy defaults on purpose, so an existing reporter
+    assertion never changes when a default upstream changes. The all-fields
+    construction gate in ``test_conftest_helpers.py`` pins this contract.
+    """
+    return ReportContext(
+        out_dir=tmp_path,
+        transcript=transcript,
+        basename=None,
+        pdf_client="",
+        pdf_doc_meta=None,
+        pdf_appendix_caps=None,
+        pdf_appendix_pages=None,
+        report_lang="en",
+    )
 
 
 def _read_csv(path: Path) -> list[list[str]]:
