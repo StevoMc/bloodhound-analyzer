@@ -97,7 +97,7 @@ class SarifReporter(Reporter):
 
     One ``run`` with ``tool.driver.name = 'bhqc'``; one ``rules`` entry per
     REGISTERED query (see :meth:`_rules`); one ``result`` per finding
-    carrying its severity level, message, ``bhqcFingerprint/v2`` partial
+    carrying its severity level, message, ``bhqcFingerprint/v3`` partial
     fingerprint and a synthetic location; and one ``invocation`` carrying the
     run's own status — both halves of it, execution AND domain scope — so
     neither a partial scan nor an empty-scope one can be read as a clean one.

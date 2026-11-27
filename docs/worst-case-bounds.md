@@ -13,7 +13,7 @@ analysed in [§6](#6-the-pdftypst-path-measured-2026-09-19).
 
 | Surface | Sites | Verdict |
 | --- | --- | --- |
-| Server-side regexes (`=~`) | 126 predicates, 34 distinct patterns, 23 of 30 queries | **graph-bounded**; 36 of them quadratic in one property's length |
+| Server-side regexes (`=~`) | 129 predicates, 34 distinct patterns, 24 of 30 queries | **graph-bounded**; 39 of them quadratic in one property's length |
 | Variable-length walks | 10 bounded, 16 unbounded (MemberOf-only) | **graph-bounded**, contract-pinned |
 | O(rows) accumulation | 12 sites | 6 **tool-bounded**, 6 **graph-bounded** |
 | Client-side regexes over the same data | 10 | 10 **tool-bounded** (linear); one was unbounded and is **fixed in this round** |
@@ -55,22 +55,30 @@ pins. No live database was available for it either.
 ### What is actually sent
 
 Harvested from the statements the 30 registered queries really issue (not from
-a grep of the source, which counts prose): **126 `=~` predicates**, in 23 of the
+a grep of the source, which counts prose): **129 `=~` predicates**, in 24 of the
 30 queries, using **34 distinct pattern texts**.
+
+> SUPERSEDED 2026-11-27 (`19f307b`): the 2026-09-04 census was 126 predicates
+> in 23 queries, with 36 in the quadratic class across 17 modules. Adopting the
+> full `_is_tier0` predicate in `protected_users` (one new site) and
+> `tier_zero_sessions` (two) moved those figures to 129 / 24 / 39 across 20
+> modules. The historical timings below are left as measured; the headline
+> table and the per-query table here are the current harvest.
 
 | Query | Predicates | Query | Predicates |
 | --- | ---: | --- | ---: |
 | `acl_analysis` | 62 | `ou_control` | 2 |
 | `rbcd` | 24 | `tier_zero_reach` | 2 |
 | `dcsync` | 8 | `unconstrained_delegation` | 2 |
-| `gpo_control` | 4 | `adcs_escalation`, `asrep_roast`, `domain_admins`, | |
-| `dnsadmins_members` | 3 | `dump_smsa_password`, `guest_account`, `krbtgt_password`, | |
-| `privilege_escalation` | 3 | `missing_laps`, `protected_users`, `read_gmsa_password`, | |
-| `spn_privileges` | 3 | `stale_accounts`, `stats`, `sync_laps_password`, `weak_password_policy` | 1 each |
+| `gpo_control` | 4 | `protected_users` | 2 |
+| `dnsadmins_members` | 3 | `tier_zero_sessions` | 2 |
+| `privilege_escalation` | 3 | `adcs_escalation`, `asrep_roast`, `domain_admins`, | |
+| `spn_privileges` | 3 | `dump_smsa_password`, `guest_account`, `krbtgt_password`, | |
+| | | `missing_laps`, `read_gmsa_password`, `stale_accounts`, | |
+| | | `stats`, `sync_laps_password`, `weak_password_policy` | 1 each |
 
-The seven queries that send none: `constrained_delegation`, `laps`,
-`sid_history`, `tier_zero_sessions`, `unsupported_os`, `adcs_control`,
-`adcs_golden_cert`.
+The six queries that send none: `constrained_delegation`, `laps`,
+`sid_history`, `unsupported_os`, `adcs_control`, `adcs_golden_cert`.
 
 > The wave brief said "`=~` appears in **18 query modules** — `constants.py` 8,
 > `acl_analysis.py` 6, `rbcd.py` 4, `spn_privileges.py` 3, and eleven more with
@@ -78,7 +86,7 @@ The seven queries that send none: `constrained_delegation`, `laps`,
 > included**. Corrected: `constants.py` contributes **2** predicate builders
 > (six of its eight hits are prose), `unsupported_os.py` contributes **0** (its
 > one hit is a comment describing the regex that `ed23715` *removed*), and the
-> operative figure is 126 predicates, not 38 source hits — `acl_analysis` alone
+> operative figure at that measurement was 126 predicates, not 38 source hits — `acl_analysis` alone
 > sends 62 because its exclusion clauses are built by joining one predicate per
 > noise name.
 
@@ -90,7 +98,7 @@ Cypher's `=~` is a **full match** (`Pattern.matches`, not `find`) on a
 
 | Class | Distinct patterns | Predicates sent | Growth |
 | --- | ---: | ---: | --- |
-| Two `.*` separated by a literal (`.*S-1-5-.*-512`) | 9 | **36** | **quadratic** |
+| Two `.*` separated by a literal (`.*S-1-5-.*-512`) | 9 | **39** | **quadratic** |
 | One `.*` (`S-1-5-.*-516`, `EXCHANGE SERVERS@.*`, `(?i).*(…)$`) | 25 | 90 | linear |
 
 Measured on `java.util.regex`, OpenJDK 25.0.4, against a crafted value made
@@ -146,7 +154,7 @@ What limits it in practice:
 **Recommended, deliberately not done here.** Adding
 `size(n.objectid) < 128 AND …` in front of each two-`.*` predicate would make
 the class O(1)-bounded. It is a *detection*-layer change (it introduces a false
-negative for any legitimately long `objectid`), it touches 36 predicates in 17
+negative for any legitimately long `objectid`), it touches 39 predicates in 20
 modules, and it needs a live precision gate. That is its own round, not a
 tool-layer bolt-on. Rewriting the patterns to a single `.*` (e.g.
 `(?i).*-(512|519|544)` with a separate `STARTS WITH`/`CONTAINS 'S-1-5-'` guard)

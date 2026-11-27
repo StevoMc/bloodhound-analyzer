@@ -1362,6 +1362,15 @@ def _coverage_surface() -> dict[str, tuple[str, ...]]:
 
 #: The graph surface the catalogue was audited against. Update it ONLY
 #: together with a re-read of ``OUT_OF_CATALOGUE``.
+#:
+#: Re-read on 2026-11-27 against the full-``_is_tier0`` tree: the ``system_tags``
+#: literal moved out of the query modules into ``queries/constants.py``'s
+#: ``_is_tier0`` builder, so this source-literal census no longer sees it (the
+#: graph property is still read at run time). ``unconstrained_delegation`` is
+#: unchanged. None of the ``OUT_OF_CATALOGUE`` sentences claims those properties
+#: are unread — the closest, about administrative practice and privileged
+#: sessions, still describes the full Tier-0 predicate — so the authored list
+#: stays as written and only this measured surface moves.
 _AUDITED_SURFACE: dict[str, tuple[str, ...]] = {
     "edges": (
         "ADCSESC1",
@@ -1435,7 +1444,6 @@ _AUDITED_SURFACE: dict[str, tuple[str, ...]] = {
         "pwdneverexpires",
         "sensitive",
         "sidhistory",
-        "system_tags",
         "trustedtoauth",
         "unconstraineddelegation",
     ),

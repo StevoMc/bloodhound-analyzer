@@ -355,7 +355,7 @@
             "text": "Missing LAPS: Windows Server 2019"
           },
           "partialFingerprints": {
-            "bhqcFingerprint/v2": "0a9ff2ebcc1400ee86465b192510b66a5968c245920d94a3ae28aeb866e352cd"
+            "bhqcFingerprint/v3": "9918bd7ccea782f46ceb5fe8872148f2d1d45fb59f978e138be9089e7cd1e68d"
           },
           "locations": [
             {
@@ -380,7 +380,7 @@
             "text": "Missing LAPS"
           },
           "partialFingerprints": {
-            "bhqcFingerprint/v2": "ad8c10a29052826dc2e1174aa3907bee9aa9fc0fd783cc334ffead5dabda8a28"
+            "bhqcFingerprint/v3": "60647b9112705887d672d7a1b0b0ac9081791be28d42eadc36db3075397d99f7"
           },
           "locations": [
             {
@@ -405,7 +405,7 @@
             "text": "T0 not in Protected Users"
           },
           "partialFingerprints": {
-            "bhqcFingerprint/v2": "9bb31dc23125dbbd6d05742a6b42aa7ebe64baf8361cd96509ec8f32b5dc118c"
+            "bhqcFingerprint/v3": "c94bc0001dbed99a04399402b2d8665ed4eb0821fa5d1cec057bf2b0ddd44774"
           },
           "locations": [
             {

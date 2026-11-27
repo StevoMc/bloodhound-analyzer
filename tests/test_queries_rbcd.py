@@ -291,13 +291,18 @@ def test_a_row_with_a_null_principal_records_nothing(run_query_class, section, n
     assert sink.all() == []
 
 
-def test_short_rows_are_skipped_not_fatal(run_query_class):
-    """A row shorter than ``min_columns`` never reaches the renderer."""
+def test_all_skipped_rows_are_recorded_as_incomplete(run_query_class):
+    """A row shorter than ``min_columns`` never reaches the renderer — but a
+    section that rendered nothing is incomplete, not clean, and is recorded as
+    a failure even though no row failed to render."""
     query, sink, _ = run_query_class(RBCDQuery, [ABUSE_ROW[:5]], [CONFIGURE_ROW[:6]])
 
     assert sink.all() == []
     assert query.rows_failed == 0
-    assert query.failures == []
+    assert query.failures == [
+        ("rows", "RBCD abuse row: all 1 row(s) were skipped, none rendered"),
+        ("rows", "RBCD configure row: all 1 row(s) were skipped, none rendered"),
+    ]
 
 
 def test_both_ends_of_every_rbcd_edge_are_domain_filtered(run_query_class):

@@ -818,6 +818,11 @@ useful part.
   folded forms and takes the stronger tier: **`lost = 0` is structural**, not a lucky corpus.
   Union measured +1,263 critical on the orchestrator's corpus, +8,532 on the builder's,
   **0 critical false positives over 295,466 / 676,139 mutated supported strings.**
+  > SUPERSEDED 2026-11-27 (`19f307b`): re-measured over the SHIPPED corpus, the
+  > union gains 40 criticals that all render as EOL release strings. The claim
+  > that survives is **0 new false positives**, not "0 critical rows". The
+  > 295,466 / 676,139 figures above stay as the historical harness measurement
+  > they were; this file does not rewrite captured numbers.
 - **Pin BOTH arms of the union, and pin gains, not just monotonicity.** The `got >= floor`
   monotonicity pin cannot see the ESU arm being de-unioned: with
   `_ESU_MATCH.fullmatch(forms[0])` both sides sink to `None` together, so it holds — and the whole

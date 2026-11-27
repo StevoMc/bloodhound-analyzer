@@ -249,25 +249,29 @@ def test_ruleid_is_query_and_fingerprint_carried(tmp_path):
     assert res["partialFingerprints"] == {FINGERPRINT_SCHEME: f.fingerprint}
     # Named by the constant, not a literal: the scheme moved to v2 in wave F
     # when ``Finding.domain`` — part of the names-branch basis — stopped being
-    # empty on 14 detections, and a hardcoded literal here would have let the
-    # SARIF key and the baseline loader's demand drift apart.
-    assert FINGERPRINT_SCHEME == "bhqcFingerprint/v2"
+    # empty on 14 detections, then to v3 when the basis switched to the shared
+    # length-prefixed encoding (a display name could previously forge a field
+    # boundary). A hardcoded literal here would let the SARIF key and the
+    # baseline loader's demand drift apart.
+    assert FINGERPRINT_SCHEME == "bhqcFingerprint/v3"
 
 
 def test_the_reporter_docstring_names_the_key_it_actually_emits():
-    """The scheme moved to v2 and the class docstring kept saying v1.
+    """The scheme moved to v2, then to v3, and the class docstring lagged both
+    times.
 
     It was edited three lines above the stale sentence in the same wave, which
     is how the miss happened: prose beside code is the one place a constant
     cannot keep itself honest. Pinned to ``FINGERPRINT_SCHEME`` so the next bump
     fails here rather than shipping a docstring that names a key no report
-    carries.
+    carries. The older scheme names are excluded separately: a docstring that
+    merely mentions the current key beside a stale one must not pass.
     """
     from utils.reporters.sarif_reporter import SarifReporter
 
     doc = SarifReporter.__doc__ or ""
     assert FINGERPRINT_SCHEME in doc, doc
-    stale = {"bhqcFingerprint/v1"} - {FINGERPRINT_SCHEME}
+    stale = {"bhqcFingerprint/v1", "bhqcFingerprint/v2"} - {FINGERPRINT_SCHEME}
     assert not [name for name in stale if name in doc]
 
 

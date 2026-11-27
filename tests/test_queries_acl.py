@@ -110,23 +110,43 @@ def test_py2neo_record_rows_still_produce_findings(run_query_class, capsys):
     assert "MICROSOFTDNS@GHOST.CORP" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("domain", [7, ("GHOST.CORP",)], ids=["int", "tuple"])
-def test_a_non_string_domain_still_reaches_every_report(run_query_class, capsys, domain):
+@pytest.mark.parametrize(
+    ("domain", "expected_domain"),
+    [
+        pytest.param(7, "7", id="int"),
+        pytest.param(("GHOST.CORP",), UNATTRIBUTED_DOMAIN, id="tuple"),
+    ],
+)
+def test_a_non_string_domain_still_reaches_every_report(
+    run_query_class, capsys, tmp_path, domain, expected_domain
+):
     """``g.domain`` is AD data of unpromised type, like ``g.name`` beside it.
 
     ``record()`` rejects a non-``str`` field and ``utils.formatting._capture``
     suppresses the rejection, so without the coercion the ACL edge is printed
     on screen, counted in the per-query summary, and reaches **no report in any
-    format** — the loudest possible way to lose a finding. ``str(domain)``
-    survived deletion because every fixture row here carries a string.
+    format** — the loudest possible way to lose a finding. Coercion alone is not
+    enough now: an explicit value is validated too, so a tuple's ``repr`` (with
+    quotes, parens and a comma) is rejected and recorded as the unattributed
+    marker rather than embedded in a domain column. The finding itself must
+    still be recorded, printed and rendered by every registered reporter.
     """
+    from tests._reporter_helpers import _one_finding_summary, _write_every_format
+
     row = (*GROUP_ROW[:4], domain, *GROUP_ROW[5:])
     query, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
 
     assert [f.source for f in sink.all()] == ["DNSADMINS@GHOST.CORP"]
-    assert sink.all()[0].domain == str(domain)
+    assert sink.all()[0].domain == expected_domain
     assert query.failures == []
     assert "MICROSOFTDNS@GHOST.CORP" in capsys.readouterr().out
+    # The hostile repr is never smuggled into a report as an attributed domain;
+    # the int case is a plain "7", so its coercion still lands in the column.
+    if expected_domain == UNATTRIBUTED_DOMAIN:
+        assert str(domain) not in sink.all()[0].domain
+    reports = tmp_path / "reports"
+    _write_every_format(_one_finding_summary(sink.all()[0]), reports)
+    assert [p for p in reports.rglob("*") if p.is_file()]
 
 
 def test_group_section_reads_domain_then_source_then_target_owned(run_query_class):
@@ -599,13 +619,18 @@ def test_the_relationship_type_survives_into_detail_and_extra(run_query_class):
     assert finding.extra["relation"] == "WriteDacl"
 
 
-def test_short_rows_are_skipped_not_fatal(run_query_class):
-    """A row shorter than ``min_columns`` never reaches the renderer."""
+def test_all_skipped_rows_are_recorded_as_incomplete(run_query_class):
+    """A row shorter than ``min_columns`` never reaches the renderer — but a
+    section that rendered nothing is incomplete, not clean, and is recorded as
+    a failure even though no row failed to render."""
     query, sink, _ = run_query_class(ACLAnalysisQuery, [GROUP_ROW[:6]], [USER_ROW[:6]])
 
     assert sink.all() == []
     assert query.rows_failed == 0
-    assert query.failures == []
+    assert query.failures == [
+        ("rows", "group ACL row: all 1 row(s) were skipped, none rendered"),
+        ("rows", "user ACL row: all 1 row(s) were skipped, none rendered"),
+    ]
 
 
 def test_every_node_in_both_sections_is_domain_filtered(run_query_class):

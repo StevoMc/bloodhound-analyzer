@@ -199,15 +199,19 @@ def test_admincount_and_owned_become_badges(run_query_class):
     assert [f.flags for f in sink.all()] == [("AdminCount", "OWNED"), ("AdminCount",), ()]
 
 
-def test_short_rows_are_skipped_not_fatal(run_query_class):
-    """A row shorter than ``min_columns`` never reaches the renderer."""
+def test_all_skipped_rows_are_recorded_as_incomplete(run_query_class):
+    """A row shorter than ``min_columns`` never reaches the renderer — but a
+    section that rendered nothing is incomplete, not clean, and is recorded as
+    a failure even though no row failed to render."""
     query, sink, _ = run_query_class(
         ConstrainedDelegationQuery, [("U", True, None, ["cifs/X"])], []
     )
 
     assert sink.all() == []
     assert query.rows_failed == 0
-    assert query.failures == []
+    assert query.failures == [
+        ("rows", "constrained user row: all 1 row(s) were skipped, none rendered")
+    ]
 
 
 @pytest.mark.parametrize(("section", "label"), [(0, "User"), (1, "Computer")])
@@ -272,7 +276,9 @@ def test_protocol_transition_promotes_a_row_to_high(run_query_class):
 
 
 @pytest.mark.parametrize(
-    "value", [None, False, "true", "", "1", 0], ids=["none", "false", "str-true", "empty", "str-1", "zero"]
+    "value",
+    [None, False, "true", "", "1", 0],
+    ids=["none", "false", "str-true", "empty", "str-1", "zero"],
 )
 def test_no_non_boolean_value_promotes_the_row(run_query_class, value):
     """An uncollected NULL or a collector writing the *string* "true" must not
