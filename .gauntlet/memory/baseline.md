@@ -587,6 +587,13 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   display-cap's "rerun with --no-limit" wording. The `UNION` ban and the cap pin sweep all 25 registered
   queries.
 
+  > SUPERSEDED 2026-11-27 (`11002b8`): the registry now holds **30** queries and the
+  > `UNION` ban / cap pin sweep all 30 (`queries/_registry.py`, `test_project_gates.py`).
+  > The figure above stays as captured: this file's premise (lines 3–4) is that every
+  > number in it was produced by execution at `48d5d28` on 2026-08-28, so rewriting it
+  > in place would falsify its own header. The *rule* — the cap pin sweeps the whole
+  > registry — is unchanged.
+
 ## Wave E2 — container-class detections (do not regress)
 
 - **Scope container detections through the Tier-0 TARGET set, never the object's own label.**
@@ -705,6 +712,12 @@ live BHCE reference DB (`critical_total` 214 → 352 after the Enroll fix; exit 
   nothing reports `errors=[]`, `complete=true`, **exit 0**. (The finding *count* is unaffected;
   `record()` bumps it directly. Do not repeat that half of the claim.) Never let the example be a
   copy that can drift from a running one.
+
+  > SUPERSEDED 2026-11-27 (`11002b8`): there are now **41** `self.process_rows` call
+  > sites in `queries/*.py`, and `docs/plugins.md` / `AGENTS.md` both say "All 41
+  > shipped call sites" (pinned by `test_the_process_rows_call_site_count_the_docs_quote_is_the_real_one`).
+  > The captured 36 stays as the figure measured at `48d5d28` on 2026-08-28; the
+  > rule — use the wrapper, never the bare function — is unchanged.
 
 ## Wave F (detection layer) — do not regress
 

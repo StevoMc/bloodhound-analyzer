@@ -1,5 +1,15 @@
 # Resume prompt
 
+> **HISTORICAL — do not execute as written.** Captured 2026-08-28 during wave 0
+> at `48d5d28`. Every status figure below is stale as of 2026-11-27
+> (`11002b8`, branch `goal/pins-docs`): the working branch is not
+> `chore/gauntlet-wave0-gate`, `master` is not `1f2e168`, `gh` IS installed
+> (`2.45.0`), CI exists, and the suite collects **6,350 tests** with a 99.5%
+> coverage floor — not 331 tests / 72.27%. Kept as captured because its value
+> is the wave-0 hand-off and the standing rules/roles, not the status table.
+> Current state lives in [`memory/baseline.md`](memory/baseline.md); live gate
+> results are in [`progress.md`](progress.md).
+
 Paste everything below the line into a fresh agent session on the new machine,
 after restoring per the "Resuming on another machine" section of `progress.md`.
 

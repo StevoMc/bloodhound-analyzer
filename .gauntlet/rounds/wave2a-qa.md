@@ -3,6 +3,11 @@
 Every claim produced by **executing** code against `master @ ef60b82` and the live
 BloodHound CE graph (5 domains, 1520 nodes). No repo file modified.
 
+> SUPERSEDED 2026-11-27 (`11002b8`): the "all 19 queries lost" figures below are
+> the registry size at wave 2a. The registry now holds **30 queries in 26
+> modules**; the defect's blast radius today is all 30. Captured figures left as
+> measured; the rule — validate at decoration, never lose the registry — stands.
+
 **Verified starting state (measured):**
 ```
 queries/base.py        66 stmts  5 missed  16 br  4 partial   89%

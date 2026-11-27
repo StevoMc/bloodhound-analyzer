@@ -5,6 +5,10 @@ gates exit 0, 1963 passed, 91.43%, floor 89 byte-identical to master). 71 indepe
 mutants: 51 killed, 20 survived (all outside the region the builder claimed), 0 broken.
 Sources verified byte-identical to baseline after every mutant.
 
+> SUPERSEDED 2026-11-27 (`11002b8`): "all 19 query modules" below was the wave-2b
+> tree; it is now **26 modules / 30 registered queries**. Captured scope left as
+> measured; the no-forbidden-file rule is unchanged.
+
 **Orchestrator decision: one short tightening round before merge.** The MEDIUM below is
 not a regression - master dropped the row entirely - so the merge bar does not block it.
 It is a three-line fix on the exact theme this effort is about, and a test currently
