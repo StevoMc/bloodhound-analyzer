@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
@@ -22,7 +22,8 @@ class StaleAccountsQuery(BaseQuery):
     def execute(self) -> None:
         # BloodHound stores ``lastlogontimestamp`` as Unix **seconds** (not
         # milliseconds), so the cutoff and renderer math both work in seconds.
-        cutoff = int((datetime.now() - timedelta(days=self.STALE_DAYS)).timestamp())
+        # UTC-aware: a naive 90-day window crosses DST and drifts by one hour.
+        cutoff = int((datetime.now(UTC) - timedelta(days=self.STALE_DAYS)).timestamp())
 
         print(f"\n[*] Stale Domain Admins (last logon > {self.STALE_DAYS} days ago)")
         # NOTE: BloodHound stores "never logged in" as -1 (sometimes 0/NULL).

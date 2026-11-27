@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from queries._registry import register_query
@@ -35,8 +35,9 @@ from utils.formatting import flag_is_set, print_critical, print_finding
 # update on any programme. Dated 2026-08-29, last update each one could get:
 # 2000 2010-07-13, 2003 2015-07-14, 2008/R2 2023-01-10 (ESU), XP 2014-04-08,
 # Vista 2017-04-11, ME 2006-07-11, NT 2004-12-31, 7 2023-01-10 (ESU),
-# 8 2016-01-12 and 8.1 2023-01-10.
-_EOL_FRAGMENTS = "2000|2003|2008|xp|vista|me|millennium|nt|7|8"
+# 8 2016-01-12 and 8.1 2023-01-10. 2012/R2 joined 2026-11-27 when its final
+# ESU year ended 2026-10-14 PT (Microsoft Learn lifecycle pages for both SKUs).
+_EOL_FRAGMENTS = "2000|2003|2008|2012|xp|vista|me|millennium|nt|7|8"
 
 # Product *lines* whose name is decisive on its own, because the line was
 # discontinued and every SKU ever shipped under it is past its last update. They
@@ -64,10 +65,10 @@ _EOL_PRODUCT_LINES = (
 # 2032-01-13) is fine. A critical row would cry wolf on the covered estate and
 # silence would hide the uncovered one; a row to check states exactly what is
 # known. Value is the last day *any* programme can still patch the fragment —
-# Server 2012/R2's final ESU year ends 2026-10-13, Windows 10 commercial ESU
-# runs year 1 2026-10-13, year 2 2027-10-12, year 3 2028-10-10. Past that date
-# the fragment belongs in _EOL_FRAGMENTS, and a test fails on the day.
-_ESU_DEADLINES: dict[str, str] = {"2012": "2026-10-13", "10": "2028-10-10"}
+# Windows 10 commercial ESU runs year 1 2026-10-13, year 2 2027-10-12, year 3
+# 2028-10-10. Server 2012/R2 left this table on 2026-11-27: their final ESU
+# year ended 2026-10-14 PT, so the fragment now belongs in _EOL_FRAGMENTS.
+_ESU_DEADLINES: dict[str, str] = {"10": "2028-10-10"}
 
 
 # A line terminator on ``operatingsystem`` (self-writable by the machine
@@ -439,7 +440,8 @@ class UnsupportedOSQuery(BaseQuery):
     ACTIVE_DAYS = 90
 
     def execute(self) -> None:
-        cutoff = int((datetime.now() - timedelta(days=self.ACTIVE_DAYS)).timestamp())
+        # UTC-aware: a naive 90-day window crosses DST and drifts by one hour.
+        cutoff = int((datetime.now(UTC) - timedelta(days=self.ACTIVE_DAYS)).timestamp())
 
         # The cursor returns every active, named, OS-bearing computer; the tier
         # is decided here, in Python, not by the server. No content pre-filter

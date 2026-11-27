@@ -147,13 +147,18 @@ WORD_BOUNDARY_CASES: tuple[tuple[str, str, bool], ...] = (
 )
 
 # Real SharpHound ``operatingsystem`` spellings. Everything here can no longer
-# receive a security update on any programme as of 2026-08-29. The ® and ™ are
-# left as literal glyphs; every concealment code point below is an escape.
+# receive a security update on any programme as of 2026-11-27, when 2012/R2
+# joined after ESU Year 3 ended 2026-10-14 PT. The ® and ™ are left as literal
+# glyphs; every concealment code point below is an escape.
 END_OF_LIFE = [
     "Windows Server 2003",
     "Windows Server 2003 R2 Standard",
     "Windows Server 2008 Standard",
     "Windows Server 2008 R2 Datacenter",
+    "Windows Server 2012 Standard",
+    "Windows Server 2012 R2 Standard",
+    "Windows Server 2012 R2 Datacenter",
+    "Windows Storage Server 2012 R2 Standard",
     "Windows Server® 2008 Standard",
     "Windows Small Business Server 2003",
     "Windows Web Server 2008 R2",
@@ -227,12 +232,9 @@ SUPPORTED = [
 
 # Past mainstream support, patched only where an extended-security-update
 # programme was paid for and enrolled in — which ``operatingsystem`` cannot say.
-# Reported at the informational tier rather than passed over in silence.
+# Reported at the informational tier rather than passed over in silence. The
+# 2012/R2 samples moved to END_OF_LIFE on 2026-11-27; only Windows 10 remains.
 ESU_ONLY = [
-    "Windows Server 2012 Standard",
-    "Windows Server 2012 R2 Standard",
-    "Windows Server 2012 R2 Datacenter",
-    "Windows Storage Server 2012 R2 Standard",
     "Windows 10 Pro",
     "Windows 10 Enterprise",
     "Windows 10 Home",
@@ -591,8 +593,8 @@ def test_the_esu_window_an_informational_fragment_rests_on_is_still_open(
 ) -> None:
     """A deliberate gap has to stop being deliberate on the day it expires.
 
-    ``STILL_PATCHED`` used to be a comment, so on 2026-10-14 nothing would have
-    broken and Server 2012 R2 would have gone on being unflagged while unpatched.
+    ``STILL_PATCHED`` used to be a comment, so on 2028-10-10 nothing would have
+    broken and Windows 10 would have gone on being unflagged while unpatched.
     """
     assert date.today() <= date.fromisoformat(deadline), (
         f"{fragment!r} sits in the informational tier only because an "
@@ -607,12 +609,12 @@ def test_the_esu_deadlines_are_the_published_dates_and_not_merely_future_ones() 
     """The test above only ever checked ``today() <= deadline``.
 
     That pins the table against expiring silently and not at all against being
-    loosened: ``{"2012": "2036-10-13"}`` passed it, and a fat-fingered decade
+    loosened: ``{"10": "2036-10-10"}`` passed it, and a fat-fingered decade
     keeps an end-of-life release in the informational tier for ten more years —
     a critical demoted to a row a reader is told to check later. The literal is
     the claim, so the literal is what is asserted.
     """
-    assert _ESU_DEADLINES == {"2012": "2026-10-13", "10": "2028-10-10"}
+    assert _ESU_DEADLINES == {"10": "2028-10-10"}
 
 
 # ---------------------------------------------------------------------------
