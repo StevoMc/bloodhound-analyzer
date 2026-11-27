@@ -22,9 +22,9 @@ duplicating a row — the failure a change touching 30-odd render sites is most
 likely to cause.
 
 **Fingerprints DO move, and that is not optional.** ``Finding.domain`` is part of
-the names-branch fingerprint basis (``utils/findings.py``), and only 2 of the 47
+the names-branch fingerprint basis (``utils/findings.py``), and only 4 of the 47
 corpus findings take the ``extra['objectid']`` branch, so filling the column
-necessarily changes 30 of the 47 identities. ``FINGERPRINT_SCHEME`` moved to
+necessarily changes the other 43 identities. ``FINGERPRINT_SCHEME`` moved to
 ``v2`` for that reason: ``utils.baseline`` refuses a baseline naming another
 scheme, which turns "every finding silently looks new" into one clear refusal.
 """
@@ -32,6 +32,7 @@ scheme, which turns "every finding silently looks new" into one clear refusal.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import pathlib
 from typing import Any
@@ -191,6 +192,23 @@ def test_the_corpus_covers_every_registered_query() -> None:
     same shape of hole (a detection nothing exercises) that let 14 modules ship
     an empty domain column in the first place."""
     assert sorted(CORPUS) == sorted(all_queries())
+
+
+def test_the_fingerprint_prose_counts_are_measured_not_recalled() -> None:
+    """The module docstring says 4 objectid-branch and 43 moved identities.
+
+    Both were written from a different corpus state (the old text said 2 and
+    30), and a count in prose has a shelf life. Re-derived here from the corpus
+    the sweeps actually run, so the sentence cannot drift again unnoticed.
+    """
+    findings = [f for name in CORPUS for f in _run(name, all_queries()[name])[1]]
+    assert len(findings) == 47
+    objectid = [f for f in findings if f.extra.get("objectid")]
+    assert len(objectid) == 4
+    assert len(findings) - len(objectid) == 43
+    moved = [f for f in findings if dataclasses.replace(f, domain="").fingerprint != f.fingerprint]
+    assert len(moved) == 43
+    assert all(not f.extra.get("objectid") for f in moved)
 
 
 @pytest.mark.parametrize("name", sorted(set(CORPUS) - _COUNTER_ONLY))
