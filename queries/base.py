@@ -277,6 +277,22 @@ _MAX_DERIVED_DOMAIN = 253  # a DNS name's presentation-form limit
 _DOMAIN_LABEL_RE = re.compile(r"[A-Za-z0-9]")
 
 
+def _valid_domain(value: str) -> bool:
+    """The one domain rule, shared by the derived and the explicit path.
+
+    ``--domain`` (operator input) needs only the allow-list; a domain read off
+    an AD name or a graph property is hostile input and needs the length and
+    alphanumeric bounds too. Both recorded-domain paths use all three so a
+    caller passing ``domain=`` explicitly cannot put a forged column value into
+    a report that the derived path would have refused.
+    """
+    return (
+        bool(DOMAIN_FILTER_RE.fullmatch(value))
+        and len(value) <= _MAX_DERIVED_DOMAIN
+        and bool(_DOMAIN_LABEL_RE.search(value))
+    )
+
+
 def _domain_from_principal(name: str) -> str:
     """The AD domain a BloodHound display name carries, or ``""`` if it carries none.
 
@@ -323,10 +339,8 @@ def _domain_from_principal(name: str) -> str:
         candidate = name.split(".", 1)[1]
     else:
         return ""
-    if not DOMAIN_FILTER_RE.fullmatch(candidate) or len(candidate) > _MAX_DERIVED_DOMAIN:
-        return ""
     # A value of nothing but separators passes the allow-list and names nothing.
-    return candidate if _DOMAIN_LABEL_RE.search(candidate) else ""
+    return candidate if _valid_domain(candidate) else ""
 
 
 # Severity tiers understood by ``utils.findings._SEVERITY_RANK``. Anything else
@@ -838,7 +852,9 @@ class BaseQuery(ABC):
                 and ``gpo_control``'s is the *GPO's*, so filling either from the
                 acting principal would invent a cross-domain answer — the exact
                 thing ``test_an_unusable_target_domain_is_omitted_not_invented``
-                pins.
+                pins. A non-empty value still clears the same allow-list, length
+                and alphanumeric bounds as a derived one; an invalid graph value
+                becomes the marker, never a derived guess.
             flags: Iterable of badge strings (``OWNED``, ``ASREP``, ...).
             detail: Free-text descriptor (e.g. ``"1398 days old"``).
             severity: Override the per-query default tier.
@@ -954,11 +970,18 @@ class BaseQuery(ABC):
         ``None`` derives; a real value is authoritative; an empty string is the
         caller saying "this field is mine and the graph gave me nothing", which
         is recorded as the explicit marker rather than filled with a guess about
-        the other end of the relationship.
+        the other end of the relationship. An authoritative value still has to
+        clear the same :func:`_valid_domain` rule the derived one does: it came
+        off a graph property an attacker can write. Failing it marks the finding
+        unattributed — never derives from the acting principal, which would
+        invent the cross-domain answer this three-state signature exists to
+        avoid.
         """
         if domain is None:
             return BaseQuery._attribute_domain(source, target)
-        return domain or UNATTRIBUTED_DOMAIN
+        if not domain:
+            return UNATTRIBUTED_DOMAIN
+        return domain if _valid_domain(domain) else UNATTRIBUTED_DOMAIN
 
     @staticmethod
     def _attribute_domain(source: str, target: str) -> str:
@@ -1239,7 +1262,14 @@ class BaseQuery(ABC):
         self.rows_shown += shown
         self.rows_failed += stats.failed
         if stats.total_failure:
-            self.failures.append(("rows", f"{label}: all {stats.failed} row(s) failed to render"))
+            # The all-failed wording is operator-facing and pinned; an all-skipped
+            # run needs a different reason because its failure count is zero.
+            detail = (
+                f"all {stats.seen} row(s) were skipped, none rendered"
+                if stats.skipped
+                else f"all {stats.failed} row(s) failed to render"
+            )
+            self.failures.append(("rows", f"{label}: {detail}"))
         if truncated:
             self.truncated = True
             self._announce_truncation(shown, stats.handled, "rows")

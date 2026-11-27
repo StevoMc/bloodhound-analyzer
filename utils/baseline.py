@@ -86,7 +86,9 @@ _SUPPORTED_SCHEMA_VERSIONS = frozenset({4, 5})
 # names no current scheme and no current schema version: an identity is
 # comparable only when the file itself says which scheme produced it AND that is
 # the scheme this build computes. A future basis change needs `FINGERPRINT_SCHEME`
-# bumped and nothing here touched.
+# bumped and nothing here touched: the v2 -> v3 encoder change (field-injection
+# collision) is refused by the generic check below, which names only the known
+# legacy v1 constant here and never echoes an attacker-supplied scheme.
 _LEGACY_FINGERPRINT_SCHEME = "bhqcFingerprint/v1"
 
 # Errors quote the operator's own path (they have to — with two files given,

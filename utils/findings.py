@@ -52,7 +52,12 @@ if TYPE_CHECKING:
 # scheme name is for: ``utils.baseline`` REFUSES a baseline naming a different
 # scheme, which turns "every finding silently looks new" into one clear refusal
 # telling the operator to re-baseline.
-FINGERPRINT_SCHEME = "bhqcFingerprint/v2"
+# v2 -> v3: the basis is now encoded by :func:`encode_basis` instead of being
+# joined with \x1f. A display name containing that separator made two distinct
+# (source, target) pairs hash to one digest; length-prefixing makes the mapping
+# injective, which changes every digest and therefore needs a new name. The
+# generic refusal in ``utils.baseline`` rejects v2 (and v1) without any edit.
+FINGERPRINT_SCHEME = "bhqcFingerprint/v3"
 
 #: What ``Finding.domain`` says when the graph supplies no domain for a finding
 #: and none can be read off the principal's name. An explicit marker, never an
@@ -66,6 +71,46 @@ UNATTRIBUTED_DOMAIN = "(unattributed)"
 # call site: a baseline is attacker-influenced input, and "../../etc/passwd" or
 # a 4 MB string must never be carried around as an identity.
 FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
+
+
+#: Stand-in for a basis field whose ``__str__`` raises or returns a non-string.
+#: ``Finding`` is a published API type and ``extra`` is plugin-filled, so a hash
+#: must not be able to kill a run over one hostile leaf. The sentinel is a str,
+#: so it cannot itself reintroduce a field-boundary collision.
+_UNRENDERABLE_BASIS = "<unrenderable>"
+
+
+def basis_field(value: object) -> str:
+    """``value`` as a hash-basis field, by one rule shared with :mod:`utils.chains`.
+
+    ``str`` passes through untouched; every other object is coerced with
+    ``str()``; a coercion that raises (or returns a non-``str``) degrades to
+    :data:`_UNRENDERABLE_BASIS` rather than aborting the hash. Coercing here and
+    nowhere else keeps ``Finding``'s published fields at their original types —
+    the mask in ``__post_init__`` deliberately leaves un-renderable leaves alone.
+    """
+    if isinstance(value, str):
+        return value
+    try:
+        text = str(value)
+    except Exception:
+        return _UNRENDERABLE_BASIS
+    return text if isinstance(text, str) else _UNRENDERABLE_BASIS
+
+
+def encode_basis(fields: Iterable[object]) -> str:
+    """Injectively encode ``fields`` for hashing: decimal length, ``:``, text.
+
+    The old ``"\\x1f".join(...)`` was not injective — ``("A\\x1fB", "C")`` and
+    ``("A", "B\\x1fC")`` produced the same string. Length-prefixing makes the
+    encoding prefix-free: a parser reads digits up to ``:``, then exactly that
+    many characters, so each field sequence has exactly one encoding. The
+    length is the character count of the already-coerced ``str``; ``surrogatepass``
+    at the hashing call site still covers lone surrogates. Shared by
+    :meth:`Finding.fingerprint` and :func:`utils.chains.path_id` so the two
+    cannot drift back into different, individually broken joiners.
+    """
+    return "".join(f"{len(text)}:{text}" for text in (basis_field(f) for f in fields))
 
 
 #: Which :class:`Finding` fields :meth:`Finding.__post_init__` masks. Every
@@ -438,17 +483,23 @@ class Finding:
           sharing a display name) from collapsing onto one fingerprint. Same
           lesson as the well-known-group RID match: key on the unforgeable value,
           not the display string.
+
+        Both bases are encoded by :func:`encode_basis`, so a field containing
+        the old ``\\x1f`` separator cannot forge a different tuple's identity.
         """
         extra = self.extra or {}
         objectid = extra.get("objectid")
         if objectid:
-            basis = f"{self.query}\x1fobjectid\x1f{objectid}"
+            basis = encode_basis(("objectid", self.query, objectid))
         else:
             src_id = extra.get("source_objectid") or self.source
             tgt_id = extra.get("target_objectid") or self.target
             relation = extra.get("relation") or ""
-            basis = "names\x1f" + "\x1f".join(
-                (self.query, str(src_id), str(tgt_id), self.domain, self.title, str(relation))
+            # A leading regime field keeps the two branches apart even though
+            # encode_basis is shared: ("objectid", q, sid) can never encode to
+            # the same string as a seven-field names basis.
+            basis = encode_basis(
+                ("names", self.query, src_id, tgt_id, self.domain, self.title, relation)
             )
         # surrogatepass: a hostile AD name can carry a lone surrogate (see the
         # reporter surrogate tests); it must hash deterministically, not raise.

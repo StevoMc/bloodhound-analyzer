@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from queries import krbtgt_password, stale_accounts
+from queries import missing_laps as missing_laps_module
 from queries.base import BaseQuery
 from queries.constants import MIN_VALID_LASTLOGON_TS
 from queries.krbtgt_password import KrbtgtPasswordQuery
@@ -197,6 +198,35 @@ def test_missing_laps_empty_and_nameless_rows() -> None:
     assert "All enabled computers have LAPS deployed" in stdout
     findings, _ = run(MissingLAPSQuery, [laps_row(RECENT_TS, name=None)])
     assert findings == []
+
+
+def test_missing_laps_active_cutoff_is_utc_aware_at_the_90_day_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The last naive ``datetime.now()`` cutoff in the tree drifted by the
+    host's UTC offset: the epoch rows are absolute, so under CET/NY a host at
+    the boundary was flagged an hour early or late. Freeze the clock and pin
+    BOTH the tz argument and the exact second on either side of the cutoff.
+    """
+    frozen = dt.datetime(2025, 6, 1, 12, 0, tzinfo=dt.UTC)
+    seen: dict[str, object] = {}
+
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> dt.datetime:
+            seen["tz"] = tz
+            # A naive call would return the same wall clock WITHOUT zone info,
+            # which under a non-UTC TZ shifts the resulting epoch cutoff.
+            return frozen if tz is not None else frozen.replace(tzinfo=None)
+
+    monkeypatch.setattr(missing_laps_module, "datetime", FrozenDateTime)
+    cutoff = int((frozen - dt.timedelta(days=MissingLAPSQuery.ACTIVE_DAYS)).timestamp())
+
+    findings, _ = run(MissingLAPSQuery, [laps_row(cutoff), laps_row(cutoff - 1)])
+
+    assert seen["tz"] is dt.UTC
+    assert "ACTIVE" in findings[0].flags
+    assert "ACTIVE" not in findings[1].flags
 
 
 @pytest.mark.parametrize("value", [2**63 - 1, float("inf"), 0, None, "abc"], ids=case_id)

@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
+from queries.constants import _is_tier0
 from utils.formatting import flag_is_set, print_critical
+
+# Precomputed at module scope so the Cypher interpolates only constants (the D9
+# no-AD-value-in-Cypher invariant). The full predicate covers BHE's tag, the
+# CE-native ``:Tag_Tier_Zero`` label, built-in Tier-0 RIDs and ``--tier0`` SIDs.
+_TIER0_USER = _is_tier0("u")
+_TIER0_COMPUTER = _is_tier0("c")
 
 
 @register_query("tier_zero_sessions", critical=True)
@@ -13,9 +20,10 @@ class TierZeroSessionsQuery(BaseQuery):
 
     A Tier-Zero session on a workstation/server means the host's local
     LSASS holds Tier-Zero secrets — any local-admin compromise of that
-    box yields domain compromise. The check uses ``CONTAINS`` rather than
-    equality on ``system_tags`` because BHE stores the field as a
-    space/comma-separated multi-tag string.
+    box yields domain compromise. Both sides use the shared
+    :func:`queries.constants._is_tier0` predicate, so a CE-native label-only
+    Tier-0 principal, a built-in Tier-0 RID or an operator ``--tier0`` SID is
+    recognised too — a tag-only test silently returned zero on such graphs.
     """
 
     title = "Critical: Tier Zero Sessions"
@@ -23,8 +31,8 @@ class TierZeroSessionsQuery(BaseQuery):
     def execute(self) -> None:
         query = f"""
         MATCH (c:Computer{self.domain_filter:c})-[:HasSession]->(u:User{self.domain_filter:u})
-        WHERE coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'
-        AND NOT coalesce(c.system_tags, '') CONTAINS 'admin_tier_0'
+        WHERE ({_TIER0_USER})
+        AND NOT ({_TIER0_COMPUTER})
         RETURN DISTINCT u.name, c.name, c.operatingsystem, u.owned, c.owned
         ORDER BY u.name ASC, c.name ASC
         """
