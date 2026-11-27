@@ -42,9 +42,20 @@ SHAPES = ("tuple", "record")
 
 
 def build_row(keys: list[str], values: list[Any], shape: str) -> Any:
-    """One result row in the requested container. ``keys`` is unused now that
-    both shapes are positional; it is kept so each call still documents the
-    columns its Cypher RETURNs."""
+    """One result row in the requested container.
+
+    ``keys`` is no longer inert documentation: the column names below are the
+    executable provenance of the row. A width mismatch or a misspelled shape
+    now fails at fixture construction, where the offending RETURN is still
+    visible, instead of surfacing later as a renderer failure (or, worse, as
+    a silently skipped row via ``row_processor``'s ``min_columns`` gate).
+    """
+    if shape not in SHAPES:
+        raise ValueError(f"unknown row shape {shape!r}; expected one of {SHAPES}")
+    if len(values) != len(keys):
+        raise ValueError(
+            f"row width mismatch: {len(keys)} key(s) {keys!r} vs {len(values)} value(s) {values!r}"
+        )
     if shape == "record":
         # What ``run_query`` actually yields: ``neo4j.Record.values()``, a list.
         return list(values)
@@ -74,8 +85,12 @@ def run_sections(
 # ---------------------------------------------------------------------------
 
 CHAIN_KEYS = ["u.name", "path_length", "target"]
-ADMIN_TO_KEYS = ["c.name", "target.name", "c.owned"]
-GENERIC_ALL_KEYS = ["u.name", "target.name", "target_type", "u.owned"]
+#: ``privilege_escalation`` computes the last column as ``_is_owned("c") AS
+#: owned`` — there is no ``c.owned`` property on this RETURN (CE graphs carry
+#: the tag as a label instead).
+ADMIN_TO_KEYS = ["c.name", "target.name", "owned"]
+#: Same computed ``owned`` here, from ``_is_owned("u") AS owned``.
+GENERIC_ALL_KEYS = ["u.name", "target.name", "target_type", "owned"]
 NESTED_KEYS = ["u.name", "g.name", "nested_depth"]
 DA_KEYS = [
     "m.name",
@@ -86,14 +101,20 @@ DA_KEYS = [
     "m.lastlogontimestamp",
     "m.owned",
 ]
-STALE_KEYS = ["m.name", "m.lastlogontimestamp", "m.enabled", "m.owned"]
+#: ``stale_accounts``' Domain-Admin section walks ``(m:User)``; its Service
+#: Account section matches ``(u:User)`` instead. Two key lists, so neither
+#: section is documented with the other's alias.
+STALE_DA_KEYS = ["m.name", "m.lastlogontimestamp", "m.enabled", "m.owned"]
+STALE_SERVICE_KEYS = ["u.name", "u.lastlogontimestamp", "u.enabled", "u.owned"]
 #: The Computer section alone projects a fifth column, ``c.domain`` — its gate
 #: admits records whose spoofed ``name`` carries no domain to derive one from.
 STALE_COMPUTER_KEYS = ["c.name", "c.lastlogontimestamp", "c.enabled", "c.owned", "c.domain"]
 LAPS_KEYS = ["c.name", "c.operatingsystem", "c.lastlogontimestamp", "c.owned", "c.domain"]
 KRBTGT_KEYS = ["u.name", "u.domain", "u.pwdlastset"]
 UD_USER_KEYS = ["u.name", "u.enabled", "u.admincount", "u.owned"]
-UD_COMPUTER_KEYS = ["dc.name", "dc.enabled", "dc.operatingsystem", "dc.owned"]
+#: The computer sections rebind the collecting node to ``c`` before RETURN;
+#: ``dc`` is only the exclude-list alias, never a returned column.
+UD_COMPUTER_KEYS = ["c.name", "c.enabled", "c.operatingsystem", "c.owned"]
 
 
 def privesc_sections(shape: str) -> list[list[Any]]:
@@ -106,9 +127,10 @@ def privesc_sections(shape: str) -> list[list[Any]]:
 
 
 def stale_sections(shape: str) -> list[list[Any]]:
-    row = build_row(STALE_KEYS, ["DA@CORP", OLD_TS, True, False], shape)
+    da_row = build_row(STALE_DA_KEYS, ["DA@CORP", OLD_TS, True, False], shape)
+    service_row = build_row(STALE_SERVICE_KEYS, ["SVC@CORP", OLD_TS, True, False], shape)
     computer = build_row(STALE_COMPUTER_KEYS, ["WS01.CORP", OLD_TS, True, False, "CORP"], shape)
-    return [[row], [row], [computer]]
+    return [[da_row], [service_row], [computer]]
 
 
 def unconstrained_sections(shape: str) -> list[list[Any]]:
@@ -337,4 +359,40 @@ def test_a_record_fed_run_is_never_reported_as_an_empty_domain(
     query, findings, stdout = run_sections(query_cls, sections("record"))
     assert query.rows_seen == expected
     assert len(findings) == expected
+    assert "failed to render" not in stdout
+
+
+# ---------------------------------------------------------------------------
+# Fixture-level gates: a bad fixture must fail HERE, not as a renderer failure.
+# ---------------------------------------------------------------------------
+
+
+def test_build_row_rejects_an_unknown_shape() -> None:
+    with pytest.raises(ValueError, match="unknown row shape"):
+        build_row(UD_USER_KEYS, ["USER1@CORP", True, False, None], "py2neo")
+
+
+def test_build_row_rejects_a_width_mismatch() -> None:
+    with pytest.raises(ValueError, match="row width mismatch"):
+        build_row(UD_USER_KEYS, ["USER1@CORP", True], "record")
+
+
+def test_malformed_results_reach_process_rows(sample_malformed_results: list) -> None:
+    """The ``sample_malformed_results`` fixture was dead code. Feed all four
+    rows through a real ``BaseQuery.process_rows`` site and check the exact
+    outcome: three malformed rows (short/None/empty) skipped, one valid row
+    rendered into the sink. A total-shape mismatch would instead be recorded
+    as a row failure, which is the false "empty domain" this gate forbids.
+    """
+    query, findings, stdout = run_sections(
+        UnconstrainedDelegationQuery, [sample_malformed_results, [], [], []]
+    )
+
+    assert len(sample_malformed_results) == 4
+    assert query.rows_seen == 4
+    assert query.rows_failed == 0
+    assert query.failures == []
+    assert [f.source for f in findings] == ["VALID_ROW"]
+    assert [f.title for f in findings] == ["Unconstrained user"]
+    assert findings[0].flags == ("OWNED",)
     assert "failed to render" not in stdout

@@ -151,11 +151,13 @@ def domain_scoped(pattern: str) -> str:
     return f"({pattern} WHERE ({pattern.split(':')[0]}.domain = $domain))"
 
 
-def neo4j_record(*values: object) -> tuple:
-    """A row as ``utils.neo4j.run_query`` now yields it: the plain tuple of a
-    ``neo4j.Record.values()``. Indexes, ``len()`` and slicing all work, so a
-    render that slices no longer drops every row."""
-    return tuple(values)
+def neo4j_record(*values: object) -> list:
+    """A row as ``utils.neo4j.run_query`` yields it: the ``list`` returned by
+    ``neo4j.Record.values()`` (see ``utils/neo4j.py`` around the comprehension
+    in ``run_query``). Indexes, ``len()`` and slicing all work, so a render
+    that slices no longer drops every row. Tuple parity is pinned separately
+    in ``test_conftest_helpers.py``."""
+    return list(values)
 
 
 @pytest.fixture

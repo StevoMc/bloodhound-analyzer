@@ -1,0 +1,439 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "bhqc",
+          "version": "1.0.0",
+          "rules": [
+            {
+              "id": "acl_analysis",
+              "shortDescription": {
+                "text": "ACL Analysis (Heavy - Groups and Users)"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "adcs_escalation",
+              "shortDescription": {
+                "text": "Critical: ADCS Domain Escalation (ESCx)"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "adcs_control",
+              "shortDescription": {
+                "text": "ADCS Control Primitives"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "adcs_golden_cert",
+              "shortDescription": {
+                "text": "ADCS Golden Certificate (CA can forge any principal)"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "asrep_roast",
+              "shortDescription": {
+                "text": "Enumerating AS-REP ROASTING Vulnerabilities"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "constrained_delegation",
+              "shortDescription": {
+                "text": "Enumerating Constrained Delegation"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "dcsync",
+              "shortDescription": {
+                "text": "Non-Admins who can DCSYNC"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "dnsadmins_members",
+              "shortDescription": {
+                "text": "DnsAdmins Members Outside Tier-0"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "domain_admins",
+              "shortDescription": {
+                "text": "Enumerating all domains admins (rid:512|519|544) (recursive)"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "gpo_control",
+              "shortDescription": {
+                "text": "Critical: GPO Control Reaching Tier-0"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "guest_account",
+              "shortDescription": {
+                "text": "Critical: Built-in Guest Account Status"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "krbtgt_password",
+              "shortDescription": {
+                "text": "Critical: KRBTGT Password Age"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "laps",
+              "shortDescription": {
+                "text": "LAPS Readers"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "missing_laps",
+              "shortDescription": {
+                "text": "Critical: Computers without LAPS"
+              },
+              "properties": {
+                "attempted": true,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "ou_control",
+              "shortDescription": {
+                "text": "OU / Container Control over Tier-0"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "privilege_escalation",
+              "shortDescription": {
+                "text": "Critical: Privilege Escalation Chains"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "protected_users",
+              "shortDescription": {
+                "text": "Protected Users Group Audit"
+              },
+              "properties": {
+                "attempted": true,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "rbcd",
+              "shortDescription": {
+                "text": "Resource-Based Constrained Delegation (RBCD)"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "read_gmsa_password",
+              "shortDescription": {
+                "text": "gMSA Password Readers"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "sync_laps_password",
+              "shortDescription": {
+                "text": "Critical: LAPS Password Sync"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "dump_smsa_password",
+              "shortDescription": {
+                "text": "Critical: sMSA Password Dump"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "sid_history",
+              "shortDescription": {
+                "text": "Populated sIDHistory (migration artefact or persistence)"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "spn_privileges",
+              "shortDescription": {
+                "text": "Enumerating SPN Privileges and Users"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "stale_accounts",
+              "shortDescription": {
+                "text": "Critical: Stale Privileged Accounts (Not logged in 90+ days)"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "stats",
+              "shortDescription": {
+                "text": "Statistics"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "tier_zero_reach",
+              "shortDescription": {
+                "text": "Critical: Tier Zero Reachability"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "tier_zero_sessions",
+              "shortDescription": {
+                "text": "Critical: Tier Zero Sessions"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "unconstrained_delegation",
+              "shortDescription": {
+                "text": "Enumerating Unconstrained Delegation"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "unsupported_os",
+              "shortDescription": {
+                "text": "Critical: Active Computers on Unsupported OS"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            },
+            {
+              "id": "weak_password_policy",
+              "shortDescription": {
+                "text": "Critical: Privileged Accounts with Weak Password Requirements"
+              },
+              "properties": {
+                "attempted": false,
+                "failed": false,
+                "registered": true
+              }
+            }
+          ]
+        }
+      },
+      "invocations": [
+        {
+          "executionSuccessful": true
+        }
+      ],
+      "results": [
+        {
+          "ruleId": "missing_laps",
+          "ruleIndex": 13,
+          "level": "error",
+          "message": {
+            "text": "Missing LAPS: Windows Server 2019"
+          },
+          "partialFingerprints": {
+            "bhqcFingerprint/v2": "0a9ff2ebcc1400ee86465b192510b66a5968c245920d94a3ae28aeb866e352cd"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bhqc://active-directory"
+                }
+              },
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "HOST01.CORP"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "ruleId": "missing_laps",
+          "ruleIndex": 13,
+          "level": "error",
+          "message": {
+            "text": "Missing LAPS"
+          },
+          "partialFingerprints": {
+            "bhqcFingerprint/v2": "ad8c10a29052826dc2e1174aa3907bee9aa9fc0fd783cc334ffead5dabda8a28"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bhqc://active-directory"
+                }
+              },
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "HOST02.CORP"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "ruleId": "protected_users",
+          "ruleIndex": 16,
+          "level": "note",
+          "message": {
+            "text": "T0 not in Protected Users"
+          },
+          "partialFingerprints": {
+            "bhqcFingerprint/v2": "9bb31dc23125dbbd6d05742a6b42aa7ebe64baf8361cd96509ec8f32b5dc118c"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bhqc://active-directory"
+                }
+              },
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "ADMIN@CORP"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "bhqcRunStatus": {
+          "complete": true,
+          "truncated": false,
+          "queries_attempted": 0,
+          "queries_succeeded": 0,
+          "queries_failed": 0,
+          "scope_state": "unfiltered",
+          "scope_matched": true
+        }
+      }
+    }
+  ]
+}
