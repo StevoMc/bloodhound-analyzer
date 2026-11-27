@@ -24,6 +24,7 @@ import pytest
 
 import cli
 import main
+from core import BloodHoundAnalyzer
 from utils import findings, hardening
 from utils.findings import QueryError, ReportSummary, RunMeta
 from utils.redaction import clear_secrets, register_secret, unregister_secret
@@ -1040,8 +1041,14 @@ def stub_analyzer(monkeypatch):
 
     ``.ctor`` is the patched class itself, so a test can assert that main()
     refused *before* it ever tried to connect.
+
+    Spec'd, not bare: a ``MagicMock()`` answers a renamed method with a fresh
+    child mock, so dropping ``print_stats`` or misspelling ``print_summary``
+    left every one of these ~89 uses green. ``main`` calls six real methods on
+    the analyzer (``list_domains``, ``run_analysis``, ``print_stats``,
+    ``print_summary``, ``record_interrupt``, ``summary_data``), all in this spec.
     """
-    analyzer = MagicMock()
+    analyzer = MagicMock(spec=BloodHoundAnalyzer)
     analyzer.summary_data.return_value = _report()
     ctor = MagicMock(return_value=analyzer)
     monkeypatch.setattr(main, "BloodHoundAnalyzer", ctor)
@@ -1053,6 +1060,28 @@ def test_main_returns_zero_on_clean_run(monkeypatch, stub_analyzer):
     monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET])
     assert main.main() == 0
     stub_analyzer.run_analysis.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("flag", "expected"),
+    [([], "info"), (["--min-severity", "high"], "high")],
+    ids=["default", "explicit"],
+)
+def test_main_prints_stats_then_a_severity_scoped_summary(
+    monkeypatch, stub_analyzer, flag, expected
+):
+    """The two end-of-run calls are ``main``'s own contract, and a bare mock
+    accepted a rename of either: ``analyzer.print_statistics()`` would have
+    created a new child mock and the suite stayed green. The spec above makes a
+    rename an AttributeError; these assertions make a *removal* or a change of
+    call shape fail too — stats takes no args, summary takes the tier by keyword
+    so a positional rewrite (or a renamed key) cannot silently pass.
+    """
+    monkeypatch.setattr(sys, "argv", ["bhqc", "-p", _SECRET, *flag])
+
+    assert main.main() == 0
+    stub_analyzer.print_stats.assert_called_once_with()
+    stub_analyzer.print_summary.assert_called_once_with(min_severity=expected)
 
 
 def _analysable_findings() -> tuple[findings.Finding, ...]:
