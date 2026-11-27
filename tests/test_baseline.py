@@ -189,6 +189,18 @@ def test_loader_refuses_a_different_fingerprint_scheme(tmp_path: Path):
         load_baseline(_write(tmp_path / "b.json", payload))
 
 
+def test_loader_refuses_a_v2_baseline_after_the_encoding_change(tmp_path: Path):
+    """v2 baselines carry pre-length-prefix digests; comparing them to v3
+    findings would report every still-live finding as ``fixed`` with no warning.
+    The refusal is actionable: it names the current scheme and says to re-baseline.
+    """
+    payload = _baseline_payload([], meta={"fingerprint_scheme": "bhqcFingerprint/v2"})
+    with pytest.raises(BaselineError) as excinfo:
+        load_baseline(_write(tmp_path / "b.json", payload))
+    assert FINGERPRINT_SCHEME in str(excinfo.value)
+    assert "re-baseline" in str(excinfo.value)
+
+
 def test_loader_accepts_the_scheme_this_build_emits(tmp_path: Path):
     payload = _baseline_payload([], meta={"fingerprint_scheme": FINGERPRINT_SCHEME})
     assert load_baseline(_write(tmp_path / "b.json", payload)).entries == {}

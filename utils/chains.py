@@ -29,7 +29,7 @@ import hashlib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from utils.findings import Finding
+from utils.findings import Finding, encode_basis
 
 # ---------------------------------------------------------------------------
 # The hop vocabulary — written by the query handlers, read back here
@@ -53,7 +53,11 @@ HOPS = "hops"
 #: Names the algorithm behind :func:`path_id`, exactly as ``FINGERPRINT_SCHEME``
 #: names the one behind ``Finding.fingerprint``: a consumer that groups on the
 #: value has to be able to tell a scheme change from a real regrouping.
-PATH_ID_SCHEME = "bhqcPath/v1"
+# v1 -> v2: path_id now uses the shared length-prefixed basis encoder from
+# utils.findings; \x1f inside an objectid could previously forge another pair's
+# group key. There is no baseline for path ids, but the scheme still names the
+# algorithm so a consumer can tell a scheme change from a real regrouping.
+PATH_ID_SCHEME = "bhqcPath/v2"
 
 # ---------------------------------------------------------------------------
 # Enumeration bounds
@@ -159,7 +163,10 @@ def path_id(query: str, source: str, target: str, path_length: int) -> str:
     rather than hidden because the lean column set cannot tell them apart —
     ``[n IN nodes(p) | n.objectid]`` could, and was measured and dropped.
     """
-    basis = "\x1f".join((PATH_ID_SCHEME, query, source, target, str(path_length)))
+    # One encoder with Finding.fingerprint, so the two cannot drift back to
+    # different joiners: a \x1f inside source or target used to collide with a
+    # different (source, target) pair.
+    basis = encode_basis((PATH_ID_SCHEME, query, source, target, path_length))
     # surrogatepass, as Finding.fingerprint does it: a hostile AD name can carry
     # a lone surrogate and must hash rather than raise.
     return hashlib.sha256(basis.encode("utf-8", "surrogatepass")).hexdigest()
