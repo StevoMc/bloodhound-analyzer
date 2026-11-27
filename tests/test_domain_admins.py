@@ -257,3 +257,17 @@ def test_domain_is_the_last_at_separated_field_not_the_first() -> None:
     _, sink, _ = run_rows([row("EVIL@ATTACKER.CORP@WRAITH.CORP", 1700000000)])
     (finding,) = sink.all()
     assert finding.domain == "WRAITH.CORP"
+
+
+def test_a_domain_admin_row_is_recorded_at_info_severity() -> None:
+    """A Domain Admin roster is enumeration, not a finding on its own.
+
+    The tier is fixed at the ``print_status_row`` call site rather than left to
+    the query's execution-tier default; nothing in this file pinned it, so a
+    change to ``critical`` (or to the inherited default) would have flipped the
+    whole roster's severity with every other test here still green.
+    """
+    _, sink, _ = run_rows([row("DA@CORP.LOCAL", 1700000000)])
+
+    (finding,) = sink.all()
+    assert finding.severity == "info"
