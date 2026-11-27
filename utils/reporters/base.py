@@ -60,10 +60,11 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 # so `grep -c critical` answers "no match" (exit 1) on a file holding two.
 # Removed rather than spaced, for the same reason the escapes are: none of them
 # prints a glyph, so deleting them is what makes the bytes on disk equal what a
-# terminal shows. TAB and space are excluded because both do print; so are the
-# ten line boundaries, which ``_LINE_BREAK_MAP`` below owns — flattening them
-# here would break the deliberate CSV divergence pinned in
-# ``test_csv_value_with_unicode_line_separators_roundtrips``.
+# terminal shows. TAB and space are excluded because both do print. U+2028 and
+# U+2029 are normalised to one space by ``strip_ansi`` instead: they print no
+# glyph, but deleting them would fuse two attacker-controlled tokens into one
+# plausible identifier. The remaining eight boundaries (plus the CRLF pair) are
+# still owned by ``_LINE_BREAK_MAP`` below for line-oriented artifacts.
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"
     r"|\x1b[@-Z\\-_]"
@@ -71,10 +72,18 @@ _ANSI_RE = re.compile(
     r"|[\x00-\x08\x0e-\x1a\x1f\x7f-\x9f]"
 )
 
+# Visible line separators print no glyph but a diff viewer treats them as a
+# boundary. Normalise them to one space at the shared cell boundary rather than
+# deleting them: ``A<LSEP>B`` must read as two tokens, never the forged ``AB``.
+_UNICODE_SEPARATOR_MAP = str.maketrans({"\u2028": " ", "\u2029": " "})
+
 
 def strip_ansi(text: str) -> str:
-    """Remove ANSI escape sequences and the other non-printing controls."""
-    return _ANSI_RE.sub("", text)
+    """Remove ANSI/non-printing controls and normalise Unicode line separators."""
+    cleaned = _ANSI_RE.sub("", text)
+    if "\u2028" in cleaned or "\u2029" in cleaned:
+        return cleaned.translate(_UNICODE_SEPARATOR_MAP)
+    return cleaned
 
 
 def join_stripped(

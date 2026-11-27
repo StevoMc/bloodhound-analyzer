@@ -1427,15 +1427,17 @@ def test_strip_ansi_removes_every_non_printing_c0_control_and_del():
 
 
 def test_strip_ansi_leaves_every_line_boundary_for_the_csv_contract():
-    """D2's counterweight, and the trap it must not spring: widening the class
-    to swallow LF/VT/FF/U+2028/U+2029 would flatten the deliberate CSV
-    divergence — one ``csv.reader`` record that ``grep`` sees as two — which
-    ``tests/test_reporters_csv.py`` pins from the other side. U+0085 is the
-    exception and stays stripped: it is a C1 control, and was before D2.
+    """D2's counterweight: LF/VT/FF/FS/GS/RS still round-trip inside one CSV
+    record. Two boundaries are deliberate exceptions: U+0085 is a C1 control and
+    is deleted; U+2028/U+2029 are normalised to one space so no invisible line
+    boundary reaches CSV or HTML. Deleting the pair would fuse ``A<LSEP>B`` into
+    the single identifier ``AB``, so normalising — not removing — is the contract.
     """
     for ch in _LINE_BOUNDARIES:
         if ch == "\x85":
             assert strip_ansi(f"a{ch}b") == "ab", repr(ch)
+        elif ch in ("\u2028", "\u2029"):
+            assert strip_ansi(f"a{ch}b") == "a b", repr(ch)
         else:
             assert strip_ansi(f"a{ch}b") == f"a{ch}b", repr(ch)
 

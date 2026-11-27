@@ -310,23 +310,34 @@ def test_csv_huge_cell_roundtrips_with_raised_field_limit(tmp_path: Path):
 
 @pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x0b", "\x0c"])
 def test_csv_value_with_unicode_line_separators_roundtrips(tmp_path: Path, sep: str):
-    """C9: these split under ``str.splitlines()`` but not under ``csv.reader``."""
+    """C9: VT/FF survive inside one record; U+2028/U+2029 become one space.
+
+    The Unicode separators used to reach CSV/HTML raw — invisible to a terminal,
+    but a line boundary to a diff viewer — which is the residual this pass closes.
+    They are normalised at the shared reporter boundary, never deleted, so
+    ``A<LSEP>B`` reads as two tokens rather than the forged ``AB``.
+    """
     finding = Finding(query="q", severity="info", title=f"before{sep}after")
     CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
     rows = _read_csv(tmp_path / "findings.csv")
     assert len(rows) == 2, "csv.reader must see exactly one data record"
-    assert rows[1][2] == f"before{sep}after"
-    # The naive parse the two legacy tests use would have corrupted this row.
-    assert len((tmp_path / "findings.csv").read_text(encoding="utf-8").splitlines()) > 2
+    expected = "before after" if sep in ("\u2028", "\u2029") else f"before{sep}after"
+    assert rows[1][2] == expected
+    # A raw Unicode separator must not reach the artifact at all.
+    assert sep not in (tmp_path / "findings.csv").read_text(encoding="utf-8") or sep in "\x0b\x0c"
+    # VT/FF still fool a line-oriented reader; the two Unicode separators no
+    # longer do, which is the point of normalising them at the boundary.
+    physical = len((tmp_path / "findings.csv").read_text(encoding="utf-8").splitlines())
+    assert physical == (2 if sep in ("\u2028", "\u2029") else 3)
 
 
-#: Every form ``str.splitlines()`` treats as a line boundary EXCEPT U+0085, which
-#: ``utils.reporters.base._ANSI_RE`` deletes as a C1 control before any reporter
-#: sees it (pinned separately below). ``str.splitlines()`` recognises exactly ten
-#: boundaries — swept exhaustively over all 1,114,112 code points — of which
-#: U+0085 is stripped, leaving NINE single code points plus the ``\r\n`` PAIR:
-#: ten forms, not ten code points. Swept as a set rather than sampled: the
-#: previous pins covered four of them, and CR, FS, GS and RS were never asserted.
+#: Every form ``str.splitlines()`` treats as a line boundary EXCEPT U+0085 (a C1
+#: control deleted by ``_ANSI_RE``) and U+2028/U+2029 (normalised to one space by
+#: ``strip_ansi`` so a raw separator never reaches CSV/HTML). ``str.splitlines()``
+#: recognises exactly ten boundaries — swept exhaustively over all 1,114,112 code
+#: points — leaving SEVEN single code points plus the ``\r\n`` PAIR: eight forms,
+#: not eight code points. Swept as a set rather than sampled: the previous pins
+#: covered four of them, and CR, FS, GS and RS were never asserted.
 CSV_SURVIVING_LINE_BOUNDARIES = (
     "\n",
     "\r",
@@ -336,8 +347,6 @@ CSV_SURVIVING_LINE_BOUNDARIES = (
     "\x1c",
     "\x1d",
     "\x1e",
-    "\u2028",
-    "\u2029",
 )
 
 
@@ -352,7 +361,7 @@ def test_the_line_boundary_corpus_is_complete_and_not_a_sample() -> None:
     to be exactly the corpus, with the ``\r\n`` pair added by hand because it is
     a form and not a code point.
     """
-    from utils.reporters.base import _ANSI_RE
+    from utils.reporters.base import strip_ansi
 
     boundaries = {
         chr(codepoint)
@@ -360,10 +369,14 @@ def test_the_line_boundary_corpus_is_complete_and_not_a_sample() -> None:
         if len(f"a{chr(codepoint)}b".splitlines()) > 1
     }
     assert len(boundaries) == 10, sorted(hex(ord(c)) for c in boundaries)
-    stripped = {c for c in boundaries if _ANSI_RE.sub("", c) == ""}
+    # Deleted (C1 control) and normalised (Unicode line separator) both disappear
+    # from a reporter cell; only the latter becomes a space so tokens stay apart.
+    stripped = {c for c in boundaries if strip_ansi(c) == ""}
+    spaced = {c for c in boundaries if strip_ansi(c) == " "}
     assert stripped == {"\x85"}, sorted(hex(ord(c)) for c in stripped)
-    assert (boundaries - stripped) | {"\r\n"} == set(CSV_SURVIVING_LINE_BOUNDARIES)
-    assert len(CSV_SURVIVING_LINE_BOUNDARIES) == 10  # 9 code points + the CRLF pair
+    assert spaced == {"\u2028", "\u2029"}, sorted(hex(ord(c)) for c in spaced)
+    assert (boundaries - stripped - spaced) | {"\r\n"} == set(CSV_SURVIVING_LINE_BOUNDARIES)
+    assert len(CSV_SURVIVING_LINE_BOUNDARIES) == 8  # 7 code points + the CRLF pair
 
 
 @pytest.mark.parametrize("sep", CSV_SURVIVING_LINE_BOUNDARIES, ids=lambda s: repr(s))
@@ -686,11 +699,12 @@ def test_csv_neutralises_controls_without_flattening_its_line_breaks(tmp_path: P
 
     ``test_csv_report_is_terminal_safe`` names the contract — ``cat
     findings.csv`` must not hijack the terminal — but only ever fed it ESC, and
-    NUL/BS/DEL reached the file. Neutralising them must not be done by widening
-    the line-break flatten: a raw LF or U+2028 stays *inside* its quoted field
-    so ``csv.reader`` returns one record, which is what RFC 4180 says and what
-    the four assertions above pin. Both properties, one finding, so a fix that
-    trades one for the other cannot pass.
+    NUL/BS/DEL reached the file. Neutralising them must not flatten the line
+    breaks CSV still round-trips: a raw LF stays *inside* its quoted field, so
+    ``csv.reader`` returns one record. U+2028 is the deliberate exception — it
+    is normalised to a space at the shared boundary, so it never reaches the
+    artifact at all. Both properties, one finding, so a fix that trades one for
+    the other cannot pass.
     """
     finding = Finding(
         query="q",
@@ -698,7 +712,7 @@ def test_csv_neutralises_controls_without_flattening_its_line_breaks(tmp_path: P
         title="CRITICAL\x08\x08\x08\x08\x08\x08\x08\x08no issues",
         source="svc\x00acct",
         target="host\x7f01",
-        detail="line one\nline two line three",
+        detail="line one\nline two\u2028line three",
     )
     CsvReporter().write(_one_finding_summary(finding), _ctx(tmp_path))
 
@@ -709,10 +723,11 @@ def test_csv_neutralises_controls_without_flattening_its_line_breaks(tmp_path: P
     assert rows[1][2] == "CRITICALno issues"
     assert rows[1][3] == "svcacct"
     assert rows[1][4] == "host01"
-    # Unchanged: the record a CSV consumer reads still holds both breaks, and a
-    # line-oriented reader still sees three lines for this one record.
-    assert rows[1][7] == "line one\nline two line three"
-    assert len(text.splitlines()) > 2
+    # The LF still round-trips inside the quoted field; U+2028 is normalised to
+    # one space and no longer fakes a second physical line for grep/diff.
+    assert rows[1][7] == "line one\nline two line three"
+    assert "\u2028" not in text
+    assert len(text.splitlines()) == 3  # header + one LF inside the quoted field
 
 
 def test_the_csv_file_set_is_all_or_nothing(tmp_path: Path):
