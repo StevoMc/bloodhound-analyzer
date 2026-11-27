@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import io
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -213,7 +214,7 @@ def test_missing_laps_active_cutoff_is_utc_aware_at_the_90_day_boundary(
 
     class FrozenDateTime(dt.datetime):
         @classmethod
-        def now(cls, tz: object = None) -> dt.datetime:
+        def now(cls, tz: object = None) -> Any:
             seen["tz"] = tz
             # A naive call would return the same wall clock WITHOUT zone info,
             # which under a non-UTC TZ shifts the resulting epoch cutoff.
