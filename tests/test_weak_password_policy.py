@@ -421,8 +421,9 @@ def test_the_domain_admin_section_follows_nested_group_membership() -> None:
         ("m.dontreqpreauth = TRUE", "AND m.enabled = TRUE"),
         ("u.dontreqpreauth = TRUE", "AND u.enabled = TRUE"),
         ("u.pwdneverexpires = TRUE", "AND u.enabled = TRUE"),
+        ("u.passwordnotreqd = TRUE", "AND u.enabled = TRUE"),
     ],
-    ids=["domain-admin", "service-account", "never-expires"],
+    ids=["domain-admin", "service-account", "never-expires", "password-not-required"],
 )
 def test_no_section_reports_a_disabled_account(marker: str, clause: str) -> None:
     """Neither AS-REP roasting nor Kerberoasting works against a disabled
@@ -431,7 +432,9 @@ def test_no_section_reports_a_disabled_account(marker: str, clause: str) -> None
     never-expires section was pinned: deleting ``AND m.enabled = TRUE`` from the
     Domain Admin section or ``AND u.enabled = TRUE`` from the SPN section left
     all 2040 tests green, and a disabled Domain Admin with ``dontreqpreauth``
-    would have been printed as critical."""
+    would have been printed as critical. Wave F added the fourth section without
+    extending this matrix: a disabled privileged account with
+    ``passwordnotreqd`` would have been reported as MEDIUM."""
     connection = section_connection()
     run(connection)
     statement = next(q for q in sent(connection) if marker in q)

@@ -135,6 +135,44 @@ def test_the_single_right_alternation_is_gone_from_the_traversal() -> None:
     assert "-[r:GetChanges|GetChangesAll|DCSync]->(u:Domain" in statement
 
 
+def test_the_privileged_source_exclude_is_applied_to_the_dcsync_source() -> None:
+    """The privileged ``exclude`` set is built from admin-tier members, but the
+    application of it to ``n1`` had no test anywhere in the tree: every offline
+    fixture feeds ``_render`` directly, by which point the server has already
+    decided who is excluded. Deleting ``NOT n1 IN exclude`` left the whole suite
+    green and would re-admit every Domain Admin as a CRITICAL DCSync attacker.
+
+    This pins the exact statement contract the live scan relies on. Live-Cypher
+    verification — that the built statement actually excludes a privileged
+    source on a real Neo4j — is supplied separately by the local-container
+    scan; offline, only the text can be checked.
+    """
+    statement = _statement()
+    assert "WITH COLLECT(admins) AS exclude" in statement
+    assert "WHERE NOT n1 IN exclude and (n1:Computer or n1:User)" in statement
+    # The gate must name the source the SECOND MATCH binds. Gating ``holder``
+    # instead would read as a pin while re-admitting every privileged source.
+    assert "MATCH (n1" in statement
+
+
+def test_a_null_named_dcsync_source_records_nothing(run_query_class) -> None:
+    """Handler-level negative where the real code path IS reachable: unlike the
+    server-side exclude above, the ``name is None`` guard runs on every row here
+    and must drop it without aborting the rows after it.
+    """
+    query, sink, _ = run_query_class(
+        DCSyncQuery,
+        [
+            (None, True, "CORP", None, RAW_PAIR),
+            ("SVC@CORP", True, "CORP", None, RAW_PAIR),
+        ],
+    )
+
+    assert [f.source for f in sink.all()] == ["SVC@CORP"]
+    assert query.rows_failed == 0
+    assert query.failures == []
+
+
 def test_the_rights_a_row_carries_are_recorded_but_never_fingerprinted() -> None:
     """``replication_rights`` is evidence, and evidence only.
 

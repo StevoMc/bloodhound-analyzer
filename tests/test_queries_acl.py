@@ -713,6 +713,48 @@ def test_the_group_source_exclude_uses_the_noise_sid_superset(run_query_class):
     assert f'dagroup.objectid =~ "{WELL_KNOWN_NOISE_SID_RE}"' in group_q
 
 
+def test_both_source_exclude_sets_are_applied_to_their_own_sources(run_query_class):
+    """Both sections build a privileged ``exclude`` set and both must APPLY it:
+    ``NOT g IN exclude`` on the group source and ``NOT u1 IN exclude`` on the
+    user source. The collection clauses were already pinned; the applications
+    were not, so dropping either left the suite green and re-admitted every
+    admin-tier principal as an ACL finding.
+
+    The aliases are load-bearing: a single copied ``NOT g IN exclude`` in the
+    user statement would reference an unbound variable and make Cypher reject
+    the whole statement. Live-Cypher verification — that the built statements
+    really exclude those sources on a real Neo4j — is supplied separately by
+    the local-container scan; offline, the exact text is what we can pin.
+    """
+    _, _, connection = run_query_class(ACLAnalysisQuery, [], [])
+    group_q, user_q = connection.queries
+
+    assert "WITH COLLECT(dagroup) AS exclude" in group_q
+    assert "WHERE NOT g IN exclude" in group_q
+    assert group_q.index("MATCH (g:Group") < group_q.index("WHERE NOT g IN exclude")
+
+    assert "WITH COLLECT(admins) AS exclude" in user_q
+    assert "WHERE NOT u1 IN exclude" in user_q
+    assert user_q.index("MATCH (u1:User") < user_q.index("WHERE NOT u1 IN exclude")
+    # The group alias must not leak into the user statement (or vice versa).
+    assert "NOT g IN exclude" not in user_q
+    assert "NOT u1 IN exclude" not in group_q
+
+
+def test_a_clean_graph_produces_zero_findings_in_both_sections(run_query_class):
+    """Both statements returning no rows is a legitimate, healthy result — the
+    whole point of the privileged-source excludes is that an admin-only estate
+    looks clean — so the empty case must yield zero findings and zero recorded
+    failures, never a fabricated finding or an exception.
+    """
+    query, sink, _ = run_query_class(ACLAnalysisQuery, [], [])
+
+    assert sink.all() == []
+    assert query.finding_count == 0
+    assert query.rows_failed == 0
+    assert query.failures == []
+
+
 # ===========================================================================
 # Output aggregation (Obs 3): relation collapse, breadth roll-up, promotion.
 #
