@@ -114,7 +114,7 @@ def test_production_registry_includes_known_queries():
 # ===========================================================================
 # §3.6 — the registry's unenforced invariants. ``core`` instantiates every
 # registered class in one dict comprehension, so a bad entry does not fail
-# alone: it takes all nineteen queries with it.
+# alone: it takes all thirty queries with it.
 # ===========================================================================
 
 # The production registry, frozen. Ordering is insertion order, which is
@@ -273,8 +273,8 @@ def test_g5_a_query_without_a_title_is_rejected(clean_registry):
 )
 def test_g6_a_non_basequery_is_rejected_at_decoration(clean_registry, bad):
     """G6/B-13: accepted at decoration, then ``core.__init__`` called it with
-    seven arguments — one TypeError inside a dict comprehension, and **all 19
-    queries were lost** with it."""
+    seven arguments — one TypeError inside a dict comprehension, and **all 30
+    queries would be lost** with it."""
     with pytest.raises(TypeError, match="expects a BaseQuery subclass"):
         register_query("bad")(bad)
     assert all_queries() == {}
@@ -311,7 +311,7 @@ def test_g8_registration_never_instantiates_the_class(clean_registry):
     """G8/B-13: the registry stores classes. A query whose ``__init__`` raises
     must be a *runtime* failure of that one query, not of registration.
 
-    ``core.__init__`` still builds all 19 in one comprehension, so the blast
+    ``core.__init__`` still builds all 30 in one comprehension, so the blast
     radius there is Wave 3's to contain; this pins that the registry is not
     the one widening it.
     """
@@ -362,7 +362,7 @@ def test_g10_the_production_registry_survives_the_mutating_tests():
 def test_g12_every_registration_error_names_what_it_rejected(clean_registry):
     """Each guard's message can lose its ``{name!r}``/``{cls!r}`` with the whole
     suite green, because every assertion above matches only the fixed substring.
-    With 19 queries registered, ``"Duplicate query registration"`` on its own
+    With 30 queries registered, ``"Duplicate query registration"`` on its own
     does not tell the author which name collided, and ``"expects a BaseQuery
     subclass"`` does not say what arrived instead.
     """

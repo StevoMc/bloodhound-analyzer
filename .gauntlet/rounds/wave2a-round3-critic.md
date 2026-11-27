@@ -4,6 +4,10 @@ All seven gates exit 0. **1857 passed**, 89.95%, floor 84 byte-identical to mast
 `queries/base.py`, `queries/_registry.py`, `utils/row_processor.py` all **100% line
 and branch**; `utils/neo4j.py` 99% (pre-existing partial).
 
+> SUPERSEDED 2026-11-27 (`11002b8`): the "19 query modules" below is the wave-2a
+> tree; there are now **26 modules holding 30 registered queries**. The captured
+> scope list is left as measured.
+
 ## 1. Attribution - holds on every path constructed
 **22 constructions** against a real `Neo4jConnection` with a fault-injecting graph.
 Nothing lost, double-reported, inherited or misattributed (single-threaded): two

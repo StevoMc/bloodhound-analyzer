@@ -12,6 +12,7 @@ would pass a parse-only check right up until ``uv sync`` reinstalled it.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -22,9 +23,31 @@ from utils.reporters.pdf.engine import MISSING_TYPST_HINT
 _ROOT = Path(__file__).resolve().parent.parent
 
 
+def _pyproject() -> dict:
+    """Declared bounds, read-only. Never written back — these tests do not sync."""
+    return tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+
 def _dependencies() -> list[str]:
-    pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    return pyproject["project"]["dependencies"]
+    return _pyproject()["project"]["dependencies"]
+
+
+def _lock() -> dict:
+    """The committed ``uv.lock``, parsed read-only, never regenerated."""
+    return tomllib.loads((_ROOT / "uv.lock").read_text(encoding="utf-8"))
+
+
+def _requirement_parts(requirement: str) -> tuple[str, str]:
+    """``"neo4j>=6.3,<7"`` -> ``("neo4j", ">=6.3,<7")``."""
+    match = re.fullmatch(r"\s*([A-Za-z0-9_.-]+)\s*(.*?)\s*", requirement)
+    assert match, requirement
+    return match.group(1), match.group(2)
+
+
+def _root_package(lock: dict) -> dict:
+    roots = [pkg for pkg in lock["package"] if pkg["name"] == "bloodhound-quickwin"]
+    assert len(roots) == 1, "the project must be locked exactly once"
+    return roots[0]
 
 
 def test_rich_is_not_a_declared_dependency():
@@ -292,3 +315,79 @@ raise SystemExit(0)
     assert seen["skip"] and "pdf" not in seen["inherited_report"], seen
     # The two answers are different sentences, not the same one twice.
     assert seen["refusal"] != seen["skip"].strip()
+
+
+# ---------------------------------------------------------------------------
+# Declared bounds vs. the committed lock. Both files are read-only here: no
+# ``uv sync``, no lock mutation — a drift is reported, never "fixed" by a test.
+# ---------------------------------------------------------------------------
+
+
+def test_uv_lock_is_present_and_parseable() -> None:
+    """A declared bound with no lock is a claim with no resolution behind it."""
+    assert (_ROOT / "uv.lock").is_file()
+    lock = _lock()
+    assert lock["version"] == 1 and lock["revision"] == 2
+    assert lock["requires-python"] == _pyproject()["project"]["requires-python"]
+    names = [pkg["name"] for pkg in lock["package"]]
+    assert len(names) == len(set(names)), "the lock resolves a package twice"
+
+
+def test_declared_runtime_dependencies_are_locked_with_matching_bounds() -> None:
+    """Every runtime requirement in ``pyproject.toml`` must appear in the root
+    package's lock entry with the SAME specifier and a concrete resolution.
+
+    Comparing the specifier text (not just the name) is the pin: a hand-edited
+    ``pyproject.toml`` that changed ``>=6.3,<7`` without a lock refresh fails
+    here instead of silently installing something else on the next sync.
+    """
+    declared = dict(map(_requirement_parts, _dependencies()))
+    root = _root_package(_lock())
+    assert {dep["name"] for dep in root["dependencies"]} == set(declared)
+    metadata = {dep["name"]: dep.get("specifier") for dep in root["metadata"]["requires-dist"]}
+    for name, specifier in declared.items():
+        assert metadata.get(name) == specifier, (name, metadata.get(name), specifier)
+    resolved = {pkg["name"]: pkg for pkg in _lock()["package"]}
+    for name in declared:
+        assert resolved[name].get("version"), name
+        assert resolved[name].get("source"), name
+
+
+def test_the_pdf_extra_and_dev_group_are_locked_with_matching_bounds() -> None:
+    """The optional extra and the dev group are declared bounds too; a lock
+    that carries only the runtime pair would pass the test above and still drift."""
+    project = _pyproject()["project"]
+    root = _root_package(_lock())
+    declared_pdf = dict(map(_requirement_parts, project["optional-dependencies"]["pdf"]))
+    locked_pdf = {dep["name"] for dep in root["optional-dependencies"]["pdf"]}
+    assert locked_pdf == set(declared_pdf)
+    metadata = {dep["name"]: dep.get("specifier") for dep in root["metadata"]["requires-dist"]}
+    for name, specifier in declared_pdf.items():
+        assert metadata.get(name) == specifier, (name, metadata.get(name), specifier)
+    assert root["metadata"]["provides-extras"] == ["pdf"]
+
+    declared_dev = dict(map(_requirement_parts, _pyproject()["dependency-groups"]["dev"]))
+    locked_dev = {dep["name"] for dep in root["dev-dependencies"]["dev"]}
+    assert locked_dev == set(declared_dev)
+    dev_metadata = {
+        dep["name"]: dep.get("specifier") for dep in root["metadata"]["requires-dev"]["dev"]
+    }
+    for name, specifier in declared_dev.items():
+        assert dev_metadata.get(name) == specifier, (name, dev_metadata.get(name), specifier)
+
+
+def test_the_build_backend_is_bounded_and_deliberately_absent_from_the_lock() -> None:
+    """``pyproject.toml`` bounds ``hatchling>=1.24,<2`` and says why it is NOT in
+    ``uv.lock``. Pin both halves: an unbounded backend or a surprise locked copy
+    changes the build inputs without any dependency line looking different.
+    """
+    declared = _pyproject()["build-system"]
+    assert declared["build-backend"] == "hatchling.build"
+    assert len(declared["requires"]) == 1
+    name, specifier = _requirement_parts(declared["requires"][0])
+    assert name == "hatchling"
+    assert ">" in specifier and "<" in specifier, specifier
+    assert name not in {pkg["name"] for pkg in _lock()["package"]}
+    # uv itself is bounded too — an unbounded uv would silently re-resolve the
+    # lock on every machine.
+    assert ">" in _pyproject()["tool"]["uv"]["required-version"]

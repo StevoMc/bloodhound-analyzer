@@ -15,7 +15,7 @@ analysed in [§6](#6-the-pdftypst-path-measured-2026-09-19).
 | --- | --- | --- |
 | Server-side regexes (`=~`) | 126 predicates, 34 distinct patterns, 23 of 30 queries | **graph-bounded**; 36 of them quadratic in one property's length |
 | Variable-length walks | 10 bounded, 16 unbounded (MemberOf-only) | **graph-bounded**, contract-pinned |
-| O(rows) accumulation | 11 sites | 6 **tool-bounded**, 5 **graph-bounded** |
+| O(rows) accumulation | 12 sites | 6 **tool-bounded**, 6 **graph-bounded** |
 | Client-side regexes over the same data | 10 | 10 **tool-bounded** (linear); one was unbounded and is **fixed in this round** |
 | PDF: the `sys_inputs` channel (§6) | 1 | **tool-bounded** — the template is a 57,938-byte constant, hash-pinned at `engine.TEMPLATE_SHA256`; hostile data is a data argument, never interpolated |
 | PDF: the Unicode scrubber `render_safe` (§6) | 1 | **graph-bounded**, linear — 86.6% of the code space is denied and the widest respelling is 10 chars |

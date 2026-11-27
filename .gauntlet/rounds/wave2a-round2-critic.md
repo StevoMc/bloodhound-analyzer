@@ -5,6 +5,11 @@ All seven gates exit 0. **1844 passed**, 89.92%, floor 84 byte-identical to mast
 Per-module: `queries/base.py` 113/30 **100%**, `_registry.py` 34/12 **100%**,
 `row_processor.py` 49/18 **100%**, `utils/neo4j.py` 169/46 99% (pre-existing partial).
 
+> SUPERSEDED 2026-11-27 (`11002b8`): "19 queries registered" below was the wave-2a
+> registry; it is now **30**. The captured reasoning and figures are left as
+> measured — the invariant it defends (name the rejected input in every error) is
+> unchanged.
+
 ## 1. Both halves hold - reproduced
 
 | raised by `graph.run` | `utils.neo4j.run_query` | `base.run_query` | `base.failures` |

@@ -1,15 +1,20 @@
-"""The runtime statement lint in ``queries/base.py``.
+"""The runtime statement lint in ``queries/base.py`` — it reads Cypher, not docs.
 
 Every other cost guard in this tree is a file-glob sweep over ``queries/*.py``
 and therefore physically cannot see a ``--plugins`` module's source. This one
 runs on the statement text immediately before it is sent, so it covers a plugin
 and a built-in identically — which is also why the shipped statements are swept
 through it here: a rule that would break a real detection must not ship.
+
+The files this module pins are Cypher statements harvested from the live
+registry. Prose counts (README/AGENTS/docs/`.gauntlet`) are swept by
+``tests/test_docs_consistency.py`` instead; nothing here reads documentation.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -18,7 +23,10 @@ import pytest
 import main
 from queries import base as queries_base
 from queries.base import STATEMENT_LINT_FAILURE_KIND, BaseQuery, _lint_statement
-from tests.test_queries_cypher_contract import every_registered_statement
+from tests.test_queries_cypher_contract import (
+    _VAR_LENGTH_DETAIL_RE,
+    every_registered_statement,
+)
 from utils.findings import Finding, QueryError, QuerySummaryRow, ReportSummary
 from utils.neo4j import Neo4jConnection
 
@@ -35,6 +43,74 @@ def _query(*, debug: bool = False) -> tuple[_Query, MagicMock]:
     connection.run_query.return_value = [("row",)]
     connection.last_statement_error = None
     return _Query(connection=connection, debug=debug), connection
+
+
+# Exact corpus shape, derived from the 49 statements the live 30-query registry
+# actually sends. A floor (``>=44`` / ``>=40``) let a whole query's statements
+# vanish from the harvest and still pass; the shape pins the size AND which
+# queries contribute how many, without lowering either old floor.
+_EXPECTED_CORPUS_SIZE = 49
+_EXPECTED_CORPUS_SHAPE: dict[str, int] = {
+    "acl_analysis": 2,
+    "adcs_control": 1,
+    "adcs_escalation": 1,
+    "adcs_golden_cert": 1,
+    "asrep_roast": 2,
+    "constrained_delegation": 2,
+    "dcsync": 1,
+    "dnsadmins_members": 1,
+    "domain_admins": 1,
+    "dump_smsa_password": 1,
+    "gpo_control": 1,
+    "guest_account": 1,
+    "krbtgt_password": 1,
+    "laps": 1,
+    "missing_laps": 1,
+    "ou_control": 1,
+    "privilege_escalation": 4,
+    "protected_users": 1,
+    "rbcd": 2,
+    "read_gmsa_password": 1,
+    "sid_history": 2,
+    "spn_privileges": 2,
+    "stale_accounts": 3,
+    "stats": 3,
+    "sync_laps_password": 1,
+    "tier_zero_reach": 1,
+    "tier_zero_sessions": 1,
+    "unconstrained_delegation": 4,
+    "unsupported_os": 1,
+    "weak_password_policy": 4,
+}
+
+# 21 statements carry neither a ``=~`` predicate nor a variable-length walk, so
+# neither cost census in ``test_worst_case_bounds.py`` ever looks at them. They
+# are still part of the linted corpus; pin their shape here so a change that
+# stops harvesting one of them fails rather than passing over the other 28.
+_EXPECTED_PLAIN_SHAPE: dict[str, int] = {
+    "adcs_control": 1,
+    "adcs_golden_cert": 1,
+    "asrep_roast": 1,
+    "constrained_delegation": 2,
+    "privilege_escalation": 2,
+    "rbcd": 1,
+    "sid_history": 2,
+    "stale_accounts": 2,
+    "stats": 2,
+    "tier_zero_sessions": 1,
+    "unconstrained_delegation": 2,
+    "unsupported_os": 1,
+    "weak_password_policy": 3,
+}
+
+
+def _plain_statements(corpus: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Statements invisible to both cost censuses: no regex, no typed walk."""
+    return [
+        (name, statement)
+        for name, statement in corpus
+        if "=~" not in statement and not _VAR_LENGTH_DETAIL_RE.search(statement)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -187,9 +263,11 @@ def test_every_shipped_statement_passes_the_lint(monkeypatch) -> None:
     corpus = every_registered_statement()
     monkeypatch.undo()
 
-    # The count is pinned so a corpus that quietly collapses fails here rather
-    # than passing over whatever survived.
-    assert len(corpus) >= 44
+    # Exact shape, not a floor: a corpus that quietly collapses fails here even
+    # if whatever survived still linted clean.
+    assert len(corpus) == _EXPECTED_CORPUS_SIZE, len(corpus)
+    shape = dict(Counter(name for name, _ in corpus))
+    assert shape == _EXPECTED_CORPUS_SHAPE, shape
     offenders = [
         (name, reason)
         for name, statement in corpus
@@ -481,6 +559,27 @@ def test_no_shipped_statement_trips_the_new_rules() -> None:
     additions' zero-false-positive claim a measurement rather than a note.
     """
     harvested = every_registered_statement()
-    assert len(harvested) >= 40, "the harvester stopped finding statements"
+    assert len(harvested) == _EXPECTED_CORPUS_SIZE, len(harvested)
+    assert dict(Counter(name for name, _ in harvested)) == _EXPECTED_CORPUS_SHAPE
     for name, statement in harvested:
+        assert _lint_statement(statement) is None, (name, statement[:120])
+
+
+def test_the_twenty_one_plain_statements_invisible_to_the_cost_censuses_are_linted() -> None:
+    """The worst-case-bounds censuses count ``=~`` predicates and walks. The
+    remaining 21 statements are in NEITHER table, so a harvest that dropped one
+    of them had no other gate to catch it: this file is their only cover.
+
+    Both the size and the per-query shape are derived from the live corpus, so
+    a query that stops sending a plain statement fails here even when the other
+    28 plain statements and all 28 cost-bearing ones are still present.
+    """
+    corpus = every_registered_statement()
+    assert len(corpus) == _EXPECTED_CORPUS_SIZE
+    plain = _plain_statements(corpus)
+    assert len(plain) == 21, len(plain)
+    assert dict(Counter(name for name, _ in plain)) == _EXPECTED_PLAIN_SHAPE
+    # They are linted, not merely counted: the whole reason to keep them in the
+    # corpus is that this sweep is the only one that reaches them.
+    for name, statement in plain:
         assert _lint_statement(statement) is None, (name, statement[:120])

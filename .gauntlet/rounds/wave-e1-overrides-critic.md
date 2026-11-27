@@ -12,6 +12,12 @@ projection pins hold. Fingerprints byte-identical (`7fad0024…` both sides). 20
 **0 descriptor leaks over 3,000 refused loads.** FIFO refused instantly. `--row-cap` exit 3 end-to-end
 with `capped` in all six formats.
 
+> SUPERSEDED 2026-11-27 (`11002b8`): the harvest is now **all 30 registered
+> queries / 49 statements**, and the six-format set is now **seven** (`pdf`
+> joined `all`/`-oA`). The captured 25-query / six-format figures are left as
+> measured in wave E1; the *rule* — diff every shipped statement before a
+> projection change — is unchanged.
+
 **The escalation.** `--tier0` moves a principal off the *source* side of nine detections. The **plan**
 specified exactly that; the **brief** I gave the critic forbade it. The critic refused to pick a side.
 

@@ -27,6 +27,12 @@ have started feeding `hop_index` to the reader-tier classifier once every row gr
 | D7 | `extra['hops']` order non-deterministic — churns run-over-run diffs now that `--diff` exists | low |
 | D8 | README said "queries that ran"; the code passes queries that **produced findings** (20 of 25) | low |
 
+> SUPERSEDED 2026-11-27 (`11002b8`): the registry holds **30** queries, and the
+> README now says the block is restricted to the queries that *produced findings*
+> (30 of 30 on the sample it quotes). The 20-of-25 figure above is the captured
+> finding from wave C and is left as measured; the **rule** — findings, not
+> queries that ran — is unchanged.
+
 **D2 was the serious one.** Measured: with one RETURN column dropped, `min_columns` exceeds the arity, so
 `process_rows` **skips every row** -> `findings=0, rows_failed=0, failures=[], complete=true, exit 0` on
 gMSA / SyncLAPS / DumpSMSA. The identical class had just been closed for `rbcd` one file away.
