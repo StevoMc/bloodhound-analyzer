@@ -14,6 +14,13 @@ client-facing **pdf** report from the optional `pdf` extra.
 It descends from https://github.com/kaluche/bloodhound-quickwin; the detections,
 reports and CLI here have diverged from it since.
 
+## Version provenance
+
+`1.0.0` is a compatibility label, not a freshness marker: the authoritative build
+identity is the git commit SHA. A local `v1.0.0` tag marks the commit that
+implements it. See [VERSION_POLICY.md](VERSION_POLICY.md) and verify the checkout
+with `./scripts/verify-version.sh`.
+
 ## Requirements
 
 - Python **3.12+**
