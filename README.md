@@ -670,19 +670,21 @@ contains a line break, the reporter **keeps it verbatim** rather than rewriting
 it, because the report is evidence and a rewritten value is a lie about what the
 directory held. Eight forms of line break can reach a field: `LF`, `CR`,
 `CRLF`, `VT` (`U+000B`), `FF` (`U+000C`) and `FS`/`GS`/`RS` (`U+001C`–`U+001E`)
-— seven single code points plus the `CRLF` pair. Two are normalised to a single
-space before any reporter sees them: `U+2028`/`U+2029` print no glyph but a diff
-viewer treats them as a line boundary, and deleting them would fuse two tokens
-into a false identifier. (`U+0085` is a C1 control and is deleted.)
+— seven single code points plus the `CRLF` pair. Two more, `U+2028` and
+`U+2029`, are normalised to a single space before any reporter sees them: they
+print no glyph but a diff viewer treats them as a line boundary, and deleting
+them would fuse two tokens into a false identifier. (`U+0085` is a C1 control and
+is deleted.)
 
 Two different mechanisms then keep each of those inside its field, and only the
 first three use the one people expect. `LF`, `CR` and `CRLF` *are* record
 separators to a CSV parser, so the writer quotes the field and RFC 4180 quoting
-is what contains them. The other seven are written **unquoted** and survive for a
+is what contains them. The other five are written **unquoted** and survive for a
 different reason: a CSV parser never treated them as record separators at all, so
-there is nothing to contain. `str.splitlines()` treats all ten as boundaries —
-which is precisely the divergence that makes a line-oriented tool the wrong
-reader here, whether or not the field happens to be quoted.
+there is nothing to contain. `str.splitlines()` treats all ten as boundaries, but
+the two Unicode separators are normalised away first — which is precisely the
+divergence that makes a line-oriented tool the wrong reader here, whether or not
+the field happens to be quoted.
 
 What is guaranteed, and pinned by
 `test_a_line_boundary_in_a_hostile_field_never_breaks_out_of_that_field` and
