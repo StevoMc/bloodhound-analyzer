@@ -22,6 +22,7 @@ import pytest
 from queries import all_queries, critical_queries
 from queries.asrep_roast import ASRepRoastQuery
 from queries.base import BaseQuery
+from queries.constants import _is_tier0
 from queries.dcsync import DCSyncQuery
 from queries.guest_account import GuestAccountQuery
 from queries.protected_users import ProtectedUsersQuery
@@ -174,12 +175,17 @@ class TestTierZeroSessions:
 
         Without the exclusion, a Tier Zero admin logged on to a DC — normal,
         compliant behaviour — is reported CRITICAL and feeds ``--fail-on
-        critical``. On the live graph that is 3 of 28 rows.
+        critical``. On the live graph that is 3 of 28 rows. Both sides now use
+        the full ``_is_tier0`` predicate (label, tag, built-in RIDs and the
+        operator's SID list), not just the tag: a tag-only pin would let a host
+        or user that is Tier Zero by SID back into the report.
         """
         (body,) = cypher_of(TierZeroSessionsQuery)
-        assert "AND NOT coalesce(c.system_tags, '') CONTAINS 'admin_tier_0'" in body
-        # ...and the user side is still required to *be* Tier Zero.
-        assert "WHERE coalesce(u.system_tags, '') CONTAINS 'admin_tier_0'" in body
+        assert f"WHERE ({_is_tier0('u')})" in body
+        assert f"AND NOT ({_is_tier0('c')})" in body
+        # The old tag-only statements must be gone from both ends.
+        assert "WHERE coalesce(u.system_tags" not in body
+        assert "AND NOT coalesce(c.system_tags" not in body
 
     def test_both_ends_of_the_session_carry_the_domain_filter(self) -> None:
         (body,) = cypher_of(TierZeroSessionsQuery, "CORP.LOCAL")
@@ -502,11 +508,20 @@ class TestDCSync:
         assert "-->" not in findings[0].domain
         assert "\x1b" not in findings[0].domain
 
-    def test_a_hostile_target_domain_is_captured_verbatim(self) -> None:
-        """Escaping belongs to the reporters; the sink holds the AD value."""
+    def test_a_hostile_target_domain_is_rejected_before_it_reaches_a_report(self) -> None:
+        """An explicit domain is AD data an attacker can write.
+
+        It used to be captured verbatim and left escaping to the reporters.
+        Validation now refuses the CR/LF/ANSI payload and records the marker —
+        but the finding is still emitted, so the relationship is not lost and
+        no control character rides into any report's domain column.
+        """
         hostile = "P.CORP\x1b[31m\n|="
         _, findings, _ = run(DCSyncQuery, [["DOMAINUSER@P.CORP", True, hostile, None, RIGHTS]])
-        assert findings[0].domain == hostile
+        assert len(findings) == 1
+        assert findings[0].domain == UNATTRIBUTED_DOMAIN
+        assert "\x1b" not in findings[0].domain
+        assert "\n" not in findings[0].domain
 
     def test_owned_principal_is_flagged_only_on_a_true(self) -> None:
         _, owned, _ = run(DCSyncQuery, [["A@P.CORP", True, "P.CORP", True, RIGHTS]])

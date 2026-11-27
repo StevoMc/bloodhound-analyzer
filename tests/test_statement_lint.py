@@ -83,10 +83,12 @@ _EXPECTED_CORPUS_SHAPE: dict[str, int] = {
     "weak_password_policy": 4,
 }
 
-# 21 statements carry neither a ``=~`` predicate nor a variable-length walk, so
+# 20 statements carry neither a ``=~`` predicate nor a variable-length walk, so
 # neither cost census in ``test_worst_case_bounds.py`` ever looks at them. They
 # are still part of the linted corpus; pin their shape here so a change that
-# stops harvesting one of them fails rather than passing over the other 28.
+# stops harvesting one of them fails rather than passing over the other 29.
+# ``tier_zero_sessions`` LEFT this set in 19f307b: the full ``_is_tier0``
+# predicate adds a regex site, so it is now visible to the regex census.
 _EXPECTED_PLAIN_SHAPE: dict[str, int] = {
     "adcs_control": 1,
     "adcs_golden_cert": 1,
@@ -97,7 +99,6 @@ _EXPECTED_PLAIN_SHAPE: dict[str, int] = {
     "sid_history": 2,
     "stale_accounts": 2,
     "stats": 2,
-    "tier_zero_sessions": 1,
     "unconstrained_delegation": 2,
     "unsupported_os": 1,
     "weak_password_policy": 3,
@@ -565,19 +566,21 @@ def test_no_shipped_statement_trips_the_new_rules() -> None:
         assert _lint_statement(statement) is None, (name, statement[:120])
 
 
-def test_the_twenty_one_plain_statements_invisible_to_the_cost_censuses_are_linted() -> None:
+def test_the_twenty_plain_statements_invisible_to_the_cost_censuses_are_linted() -> None:
     """The worst-case-bounds censuses count ``=~`` predicates and walks. The
-    remaining 21 statements are in NEITHER table, so a harvest that dropped one
+    remaining 20 statements are in NEITHER table, so a harvest that dropped one
     of them had no other gate to catch it: this file is their only cover.
 
     Both the size and the per-query shape are derived from the live corpus, so
     a query that stops sending a plain statement fails here even when the other
-    28 plain statements and all 28 cost-bearing ones are still present.
+    19 plain statements and all 29 cost-bearing ones are still present. The
+    corpus itself stays at 49: ``tier_zero_sessions`` moved from this set into
+    the regex census when it adopted the full ``_is_tier0`` predicate.
     """
     corpus = every_registered_statement()
     assert len(corpus) == _EXPECTED_CORPUS_SIZE
     plain = _plain_statements(corpus)
-    assert len(plain) == 21, len(plain)
+    assert len(plain) == 20, len(plain)
     assert dict(Counter(name for name, _ in plain)) == _EXPECTED_PLAIN_SHAPE
     # They are linted, not merely counted: the whole reason to keep them in the
     # corpus is that this sweep is the only one that reaches them.

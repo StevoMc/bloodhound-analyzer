@@ -163,12 +163,12 @@ principal to the Tier-0 or owned set and can never unmark one the graph already
 tags. That is a statement about set *membership*, not about finding *counts*:
 detections that name an attacking **source** exclude Tier-0 principals as
 tautological noise ("a Domain Admin can compromise the domain"), so listing a
-SID in `--tier0` removes that principal's own source-side rows from **twelve**
+SID in `--tier0` removes that principal's own source-side rows from **thirteen**
 registered detections: `adcs_escalation`, `read_gmsa_password`,
 `sync_laps_password`, `dump_smsa_password`, `privilege_escalation`,
-`tier_zero_reach`, `gpo_control`, `ou_control` and `dnsadmins_members` negate
-it directly, and `acl_analysis`, `dcsync` and `rbcd` collect Tier-0 principals
-into an exclusion set. Those collectors walk
+`tier_zero_reach`, `tier_zero_sessions`, `gpo_control`, `ou_control` and
+`dnsadmins_members` negate it directly, and `acl_analysis`, `dcsync` and `rbcd`
+collect Tier-0 principals into an exclusion set. Those collectors walk
 `MemberOf*0..`, so listing one **group** SID removes every member of that group
 as a source. That is what declaring a principal Tier-0
 means — but it is a subtraction, so treat the file as part of the finding count

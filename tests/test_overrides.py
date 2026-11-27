@@ -422,9 +422,10 @@ def test_a_run_without_the_flags_records_nothing_and_announces_nothing(capsys):
 
 
 #: Every registered detection a ``--tier0`` SID can remove rows from, measured
-#: by :func:`_tier0_source_suppressors` over the real generated Cypher. Nine
-#: negate the predicate directly; three collect Tier-0 principals into an
-#: exclusion set through a ``MemberOf*0..`` closure, so listing one GROUP SID
+#: by :func:`_tier0_source_suppressors` over the real generated Cypher. Ten
+#: negate the predicate directly (``tier_zero_sessions`` joined them in 19f307b
+#: when it adopted the full ``_is_tier0``); three collect Tier-0 principals into
+#: an exclusion set through a ``MemberOf*0..`` closure, so listing one GROUP SID
 #: there removes every member of that group as a source.
 TIER0_SOURCE_SUPPRESSED = {
     "acl_analysis",
@@ -439,6 +440,7 @@ TIER0_SOURCE_SUPPRESSED = {
     "read_gmsa_password",
     "sync_laps_password",
     "tier_zero_reach",
+    "tier_zero_sessions",
 }
 
 
@@ -489,9 +491,9 @@ def test_a_tier0_sid_suppresses_sources_in_exactly_the_documented_detections():
     Adding a principal to the Tier-0 set removes it from the SOURCE side of
     every detection that treats a Tier-0 attacker as tautological noise. That is
     what the declaration means, and it is why the README, the ``--tier0`` help
-    and this set all have to name the same twelve detections: a thirteenth site
-    added later would make all three quietly wrong about how much a one-line file
-    can take away.
+    and this set all have to name the same thirteen detections: a fourteenth
+    site added later would make all three quietly wrong about how much a
+    one-line file can take away.
 
     Mutation target: adding ``$tier0_sids`` to another source exclusion (or
     dropping one) without updating the docs — the set moves and this fails.
@@ -521,7 +523,7 @@ def test_the_flag_help_and_the_readme_both_admit_the_suppression():
     """
     help_text = _tier0_help()
     assert "SUPPRESSES FINDINGS" in help_text
-    assert "SOURCES" in help_text and "12 detections" in help_text
+    assert "SOURCES" in help_text and "13 detections" in help_text
     assert "GROUP SID removes every member" in help_text
 
     readme = pathlib.Path(__file__).resolve().parent.parent / "README.md"
@@ -529,7 +531,7 @@ def test_the_flag_help_and_the_readme_both_admit_the_suppression():
     # them at 80 columns wherever an edit happens to leave the break.
     body = " ".join(readme.read_text(encoding="utf-8").split())
     assert "additive, never subtractive" not in body
-    assert "removes that principal's own source-side rows from **twelve**" in body
+    assert "removes that principal's own source-side rows from **thirteen**" in body
     assert "listing one **group** SID removes every member of that group" in body
 
 

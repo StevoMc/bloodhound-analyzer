@@ -1,3 +1,3 @@
 severity,query,title,source,target,domain,flags,detail,extra_json,fingerprint,baseline_state,suppressed
-critical,missing_laps,Missing LAPS,HOST01.CORP,,CORP,LAPS,Windows Server 2019,"{""os"":""Windows Server 2019""}",0a9ff2ebcc1400ee86465b192510b66a5968c245920d94a3ae28aeb866e352cd,,0
-critical,missing_laps,Missing LAPS,HOST02.CORP,,CORP,LAPS,,,ad8c10a29052826dc2e1174aa3907bee9aa9fc0fd783cc334ffead5dabda8a28,,0
+critical,missing_laps,Missing LAPS,HOST01.CORP,,CORP,LAPS,Windows Server 2019,"{""os"":""Windows Server 2019""}",9918bd7ccea782f46ceb5fe8872148f2d1d45fb59f978e138be9089e7cd1e68d,,0
+critical,missing_laps,Missing LAPS,HOST02.CORP,,CORP,LAPS,,,60647b9112705887d672d7a1b0b0ac9081791be28d42eadc36db3075397d99f7,,0

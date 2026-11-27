@@ -414,10 +414,13 @@ def _classify(value: str) -> str | None:
 
     Matching BOTH forms and taking the stronger tier is instead monotone: a union
     can never drop a match the unfolded form already had, so ``lost = 0`` is
-    structural rather than lucky. Same corpus, union: 8,532 gained, 0 lost. And
-    676,139 mutated *supported* strings (23 real supported/localised OS names x
-    613 sources x every position) yield 0 critical rows under master and 0 under
-    the union.
+    structural rather than lucky. Same corpus, union: 8,532 gained, 0 lost.
+    Historical harness measurement: 676,139 mutated *supported* strings (23
+    real supported/localised OS names x 613 sources x every position) read 0
+    critical rows under master and 0 under the union. Re-measured over the
+    shipped corpus that is NOT "0 critical rows": 40 union-gained criticals all
+    render as EOL release strings, so the claim that survives is **0 new false
+    positives** (``tests/test_unsupported_os.py``).
 
     Cost: one extra ``str.translate`` + NFKC + casefold + fullmatch, all O(n) at C
     speed behind ``_MATCH_CAP``. Worst case re-measured at 0.43 ms on an 8 MB
