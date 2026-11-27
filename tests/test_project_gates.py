@@ -817,9 +817,10 @@ def test_the_readme_names_the_sanctioned_csv_reader_and_disowns_line_tools() -> 
 
     The mechanism sentence is pinned too, because the first draft of this page
     got it wrong. RFC 4180 quoting contains only ``LF``/``CR``/``CRLF``; the
-    other seven forms are written UNQUOTED and survive because a CSV parser
-    never treated them as record separators at all. A page that names the wrong
-    mechanism teaches a reader the wrong fix.
+    other five surviving forms are written UNQUOTED because a CSV parser never
+    treated them as record separators, while U+2028/U+2029 are normalised to a
+    space before any reporter sees them. A page that names the wrong mechanism
+    teaches a reader the wrong fix.
     """
     reporter = (_ROOT / "utils" / "reporters" / "csv_reporter.py").read_text(encoding="utf-8")
     assert "quoting=csv.QUOTE_MINIMAL" in reporter
@@ -828,8 +829,8 @@ def test_the_readme_names_the_sanctioned_csv_reader_and_disowns_line_tools() -> 
     body = " ".join((_ROOT / "README.md").read_text(encoding="utf-8").split())
     assert "`csv.reader` (RFC 4180) is the sanctioned reader" in body
     assert "are **unsupported**" in body
-    assert "nine single code points plus the `CRLF` pair" in body
-    assert "The other seven are written **unquoted**" in body
+    assert "seven single code points plus the `CRLF` pair" in body
+    assert "The other five are written **unquoted**" in body
 
 
 # ---------------------------------------------------------------------------
