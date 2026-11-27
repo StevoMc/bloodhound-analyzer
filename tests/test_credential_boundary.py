@@ -124,6 +124,11 @@ from utils.reporters.writer import ReportWriter
 
 SECRET = "Sup3rSecret-Passw0rd!"
 
+#: Harmless, deliberately fake credential for the parsed-argv probe below. It
+#: is never used against a database: it exists only to be a value that MUST be
+#: masked once ``cli.parse_args`` has resolved it onto ``args.password``.
+ARGV_SECRET = "F4keArgv-Passw0rd!"
+
 #: ``report.pdf`` is compiled binary, not valid UTF-8 -- ``read_text()`` raises
 #: on it. Guarded the same way ``tests/test_reporters_base.py`` guards its own
 #: pdftotext-gated checks: skip only the pdf leg, never launder the decode with
@@ -389,6 +394,98 @@ def test_every_report_format_is_swept_for_the_credential(secret, tmp_path):
 
     if unchecked:
         pytest.skip(f"pdftotext not installed; these files are UNCHECKED: {unchecked}")
+
+
+def test_an_argv_password_never_reaches_artifacts_stderr_or_fingerprints(tmp_path):
+    """The credential enters through PARSED ARGV, the way an operator supplies it.
+
+    The sweep above registers ``SECRET`` directly, which cannot see a mistake in
+    the path from ``-p`` to ``args.password`` to :func:`register_secret`. Here
+    ``cli.parse_args`` resolves the fake password from a real argument list, and
+    the rest of the test uses only that parsed value — the same handoff
+    ``main.py`` makes. Three sinks are checked, with anchors so an empty result
+    cannot read as clean: all seven report formats render the finding, stderr
+    really receives the masked line, and the fingerprint basis is masked too.
+    """
+    import cli
+    import main
+
+    argv = [
+        "bhqc",
+        "-p",
+        ARGV_SECRET,
+        "--only",
+        "dcsync",
+        "-r",
+        "all",
+        "-o",
+        str(tmp_path),
+    ]
+    args = cli.parse_args(argv[1:])
+    assert args.password == ARGV_SECRET, "the premise: argv really carried the credential"
+    register_secret(args.password)
+    try:
+        finding = Finding(
+            query="q1",
+            severity="critical",
+            title=_SWEPT_TITLE,
+            source=f"src-{args.password}",
+            target=f"tgt-{args.password}",
+            domain=f"dom-{args.password}",
+            flags=(f"flag-{args.password}",),
+            detail=f"detail {args.password}",
+            extra={f"key-{args.password}": f"value-{args.password}"},
+        )
+        assert finding.source != f"src-{ARGV_SECRET}", "the argv password was not masked"
+        assert ARGV_SECRET not in json.dumps(finding.as_dict())
+        assert ARGV_SECRET not in finding.fingerprint
+
+        report = ReportSummary.from_counts(
+            rows=[("q1", "critical", 1)],
+            findings=[finding],
+            errors=(QueryError(query="q1", kind="network", message=f"boom {args.password}"),),
+            meta=RunMeta(tool_version="test"),
+        )
+        written = ReportWriter(tuple(REPORTERS)).write_all(report, tmp_path)
+        assert written, "the writer produced no files, so the sweep would pass vacuously"
+        texts: dict[str, str | None] = {
+            path.name: None if path.suffix == ".pdf" and _PDFTOTEXT is None else _report_text(path)
+            for path in sorted(written)
+        }
+        rendered = {
+            pathlib.Path(name).suffix.lstrip(".")
+            for name, text in texts.items()
+            if text is not None and _SWEPT_TITLE in text
+        }
+        unchecked_formats = {
+            pathlib.Path(name).suffix.lstrip(".") for name, text in texts.items() if text is None
+        }
+        assert rendered | unchecked_formats == set(REPORTERS), (
+            "these formats rendered no finding at all: "
+            f"{sorted(set(REPORTERS) - rendered - unchecked_formats)}"
+        )
+        leaking = {
+            name: text.count(ARGV_SECRET)
+            for name, text in texts.items()
+            if text is not None and ARGV_SECRET in text
+        }
+        assert leaking == {}, f"argv credential in report files: {leaking}"
+
+        # A real handler on the tool's own stderr, so the line is formatted by
+        # the production RedactingFormatter and the record passes the filter.
+        buffer = io.StringIO()
+        handler = main._console_handler
+        saved = handler.stream
+        handler.setStream(buffer)
+        try:
+            logging.getLogger("core").error("argv credential %s", args.password)
+        finally:
+            handler.setStream(saved)
+        stderr = buffer.getvalue()
+        assert "argv credential" in stderr, "stderr received nothing; the check is vacuous"
+        assert MASK in stderr and ARGV_SECRET not in stderr, stderr
+    finally:
+        clear_secrets()
 
 
 def _function_named(name: str, module: pathlib.Path) -> ast.FunctionDef:

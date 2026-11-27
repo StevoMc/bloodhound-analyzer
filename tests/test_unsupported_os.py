@@ -195,14 +195,14 @@ END_OF_LIFE_BY_PRODUCT_NAME = [
     ("Windows Thin PC", "2021-10-12"),
 ]
 
-# Everything here still receives security updates on 2026-08-29 with nothing
-# bought or enrolled in, so neither tier of this query may name it. This corpus
-# staying 0-FP is the load-bearing anti-cry-wolf guarantee — never weaken it.
-SUPPORTED = [
+# Releases still receiving security updates on 2026-11-27 with nothing bought
+# or enrolled in — the "real supported releases" the 0-FP guarantee is ABOUT.
+# Non-Windows values stay here too: this query must not name them either.
+REAL_SUPPORTED = [
     "Windows Server 2016 Datacenter",
     "Windows Server 2016 Standard",
     "Windows Server 2019 Standard",
-    "WINDOWS SERVER 2019 STANDARD",
+    "WINDOWS SERVER 2019 STANDARD",  # case variant of the release above
     "Windows Server 2019 Datacenter",
     "Windows Server 2022",
     "Windows Server 2022 Datacenter",
@@ -216,32 +216,53 @@ SUPPORTED = [
     "Windows 11 Home",
     "Windows 11 IoT Enterprise",
     "Ubuntu 22.04",
-    "Mac OS X 10.15",
     "Linux Debian 12",
+]
+
+# Pinned guards, NOT supported releases, and therefore excluded from the claim
+# above and from the historical 23-string mutation measurement. A version
+# fragment, a bare brand, a non-OS product, version-less SKUs whose "me" must
+# not be read as Windows ME, two brand-boundary fakes, and a real but long-EOL
+# macOS spelling the Windows matcher must ignore. They still have to classify
+# None: a guard that fires is as much a false positive as one on a real release.
+SYNTHETIC_SUPPORTED_GUARDS = [
+    "Mac OS X 10.15",
     "Windows 7000",
     "Windows",
     "Windows Admin Center",
-    # Version-less SKU names: ``[^0-9]*`` would otherwise stop inside "Home"
-    # and read the "me" left over as Windows ME.
     "Windows Home Basic",
     "Windows Home Premium",
-    # The brand's own boundaries: "MyWindows" and "WindowsX" are not the brand.
     "MyWindows XP",
     "WindowsX XP",
 ]
 
+SUPPORTED = REAL_SUPPORTED + SYNTHETIC_SUPPORTED_GUARDS
+
 # Past mainstream support, patched only where an extended-security-update
 # programme was paid for and enrolled in — which ``operatingsystem`` cannot say.
 # Reported at the informational tier rather than passed over in silence. The
-# 2012/R2 samples moved to END_OF_LIFE on 2026-11-27; only Windows 10 remains.
+# 2012/R2 samples moved to END_OF_LIFE on 2026-11-27; only the non-LTSC Windows
+# 10 editions remain. LTSC has its own lifecycle below and is NOT an ESU row.
 ESU_ONLY = [
     "Windows 10 Pro",
     "Windows 10 Enterprise",
     "Windows 10 Home",
     "Windows 10 Education",
-    "Windows 10 Enterprise LTSC 2021",
-    "Windows 10 IoT Enterprise LTSC 2021",
 ]
+
+# Informational TIER only, not ESU-only: the shared ``"10"`` fragment makes the
+# classifier report these at ``info``, but each SKU's own fixed lifecycle still
+# covered 2026-11-27, so calling them unpatched-without-ESU would be false.
+# Dates are the PT end dates on Microsoft's lifecycle pages, read 2026-11-27:
+# learn.microsoft.com/en-us/lifecycle/products/windows-10-enterprise-ltsc-2021
+# (mainstream 2027-01-13; ESU years 1-3 run to 2030-01-08) and
+# learn.microsoft.com/en-us/lifecycle/products/windows-10-iot-enterprise-ltsc-2021
+# (extended end 2032-01-14). The date test below is the time-bomb: on those
+# dates these rows must be reconsidered, not quietly left at ``info``.
+LTSC_STILL_SUPPORTED: tuple[tuple[str, str], ...] = (
+    ("Windows 10 Enterprise LTSC 2021", "2027-01-13"),
+    ("Windows 10 IoT Enterprise LTSC 2021", "2032-01-14"),
+)
 
 # An invisible code point one position *inside* a token. ``_normalise`` strips
 # escape sequences and drops invisibles, so every ``True`` value here renders as
@@ -491,6 +512,39 @@ def test_a_release_inside_an_esu_window_is_reported_at_the_lower_tier(os_name: s
     """Not silence and not critical: see ESU_ONLY for why the signal is ambiguous."""
     assert not is_eol(os_name), os_name
     assert is_esu(os_name), os_name
+
+
+@pytest.mark.parametrize(("os_name", "supported_until"), LTSC_STILL_SUPPORTED)
+def test_an_ltsc_row_is_informational_but_is_not_an_esu_row(
+    os_name: str, supported_until: str
+) -> None:
+    """The tier is the classifier's, the lifecycle is Microsoft's.
+
+    ``info`` here is imprecision from the shared ``"10"`` fragment, not
+    evidence that an ESU contract was bought. Pin the published end date too:
+    when it passes, this test fails and the row has to be re-tiered.
+    """
+    assert date.today() <= date.fromisoformat(supported_until), os_name
+    assert os_name not in ESU_ONLY
+    assert classify(os_name) == "info", os_name
+
+
+def test_the_os_corpora_are_disjoint_and_the_supported_split_is_exhaustive() -> None:
+    """The corpus split and all four tiers are pinned, not implied by prose."""
+    assert SUPPORTED == REAL_SUPPORTED + SYNTHETIC_SUPPORTED_GUARDS
+    assert set(REAL_SUPPORTED).isdisjoint(SYNTHETIC_SUPPORTED_GUARDS)
+    assert len(SUPPORTED) == len(set(SUPPORTED)) == 26
+    assert (len(REAL_SUPPORTED), len(SYNTHETIC_SUPPORTED_GUARDS)) == (18, 8)
+    assert len(END_OF_LIFE) + len(END_OF_LIFE_BY_PRODUCT_NAME) == 37
+    assert len(ESU_ONLY) == 4
+    assert len(LTSC_STILL_SUPPORTED) == 2
+    for left, right in (
+        (SUPPORTED, END_OF_LIFE),
+        (SUPPORTED, ESU_ONLY),
+        (SUPPORTED + ESU_ONLY, [name for name, _ in LTSC_STILL_SUPPORTED]),
+        (ESU_ONLY, END_OF_LIFE),
+    ):
+        assert set(left).isdisjoint(right), (left, right)
 
 
 @pytest.mark.parametrize("value", DETECTED_NON_ASCII_PREFIX)
@@ -805,12 +859,16 @@ def test_a_homoglyph_inserted_after_the_brand_does_not_hide_the_host(
     ASCII letter *inside* the token, ``windows`` stops being a token, and the
     value classifies None.
 
-    Measured over 32 real EOL strings x 613 sources x every position, folding in
-    place scored 0 gained / 83,552 lost on insertion: it would have handed an
-    attacker 613 fresh single-character evasions per position in exchange for a
-    smaller substitution set. Swept here over all 613 sources at the position
-    that breaks — every one of them fails this test against a fold-in-place
-    build, and none against the union.
+    Historical harness measurement (the earlier 32-string EOL corpus, before
+    the 37 shipped strings below): folding in place scored 0 gained / 83,552
+    lost on insertion — it would have handed an attacker 613 fresh
+    single-character evasions per position in exchange for a smaller
+    substitution set. The number is labelled, not re-swept here; the shipped
+    corpus and its own counts are pinned by
+    ``test_the_os_corpora_are_disjoint_and_the_supported_split_is_exhaustive``.
+    Swept here over all 613 sources at the position that breaks — every one of
+    them fails this test against a fold-in-place build, and none against the
+    union.
     """
     for source in _ALL_CONFUSABLE_SOURCES:
         value = base[: len("Windows")] + source + base[len("Windows") :]
@@ -876,6 +934,54 @@ def test_the_confusables_fold_also_strengthens_the_esu_tier(base: str) -> None:
         assert classify(value) == "info", value
 
 
+def _rendered_intents(value: str) -> tuple[str, str]:
+    """The two renderings that decide whether a critical verdict is a false positive.
+
+    A non-ASCII lookalike is a token boundary to the unfolded matcher (the
+    property ``_classify``'s union is built around), so spelling every non-ASCII
+    code point as a space exposes the EOL token a human reads. The second
+    rendering is what the TR39 skeleton says the glyph stands in for.
+    """
+    return "".join(" " if ord(ch) > 127 else ch for ch in value), _normalise(
+        value, confusables=True
+    )
+
+
+def test_no_confusable_mutation_adds_a_false_positive_over_the_shipped_corpus() -> None:
+    """Re-derives the disputed "0 critical rows" sentence instead of quoting it.
+
+    Historical harness measurement (23 real supported strings x 613 sources x
+    every position = 676,139 mutants) read 0 critical rows. Re-measured over
+    the 26 SHIPPED strings x 613 sources x every insertion and substitution
+    position = 723,340 mutants: 6,170 verdicts are critical. All 6,170 render
+    as an EOL release — 6,130 through a non-ASCII token boundary and 40 through
+    the TR39 skeleton — so none is a NEW FALSE POSITIVE. "0 critical rows" was
+    false of this corpus; "0 new false positives" is the claim that survives.
+    """
+    total = critical = by_boundary = by_fold = 0
+    for base in SUPPORTED:
+        for source in _ALL_CONFUSABLE_SOURCES:
+            variants = [base[:i] + source + base[i:] for i in range(len(base) + 1)]
+            variants += [base[:i] + source + base[i + 1 :] for i in range(len(base))]
+            for value in variants:
+                total += 1
+                if classify(value) != "critical":
+                    continue
+                critical += 1
+                boundary, folded = _rendered_intents(value)
+                through_boundary = classify(boundary) == "critical"
+                through_fold = classify(folded) == "critical"
+                assert through_boundary or through_fold, (
+                    repr(base),
+                    hex(ord(source)),
+                    repr(value),
+                    "a critical verdict with no EOL rendering is a new false positive",
+                )
+                by_boundary += through_boundary
+                by_fold += through_fold
+    assert (total, critical, by_boundary, by_fold) == (723340, 6170, 6130, 40)
+
+
 def test_the_confusables_fold_runs_before_nfkc_and_not_after() -> None:
     """ORDER PIN, measured rather than assumed.
 
@@ -883,9 +989,11 @@ def test_the_confusables_fold_runs_before_nfkc_and_not_after() -> None:
     so a fold applied AFTER NFKC silently loses them. Folding first — while
     still after the ``_DROP`` sweep, so the drop policy keeps winning — costs
     nothing (NFKC runs next and resolves anything the table left alone) and
-    gains exactly these three. Over the 32-string EOL corpus x 613 sources x
-    every position the difference is 8,532 gains against 8,487, and no source
-    gains only under the later order.
+    gains exactly these three. The 8,532-gains / 8,487-losses difference is a
+    historical harness measurement over that earlier 32-string EOL corpus, not
+    over the 37 shipped strings, and is kept as provenance rather than as a
+    live assertion. The three sources and their NFKC spellings below are
+    measured here and are the load-bearing half.
     """
     for source, nfkc_becomes in (
         ("\u03f2", "\u03c2"),  # GREEK LUNATE SIGMA SYMBOL -> final sigma

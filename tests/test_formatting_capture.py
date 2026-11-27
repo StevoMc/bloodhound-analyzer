@@ -538,6 +538,59 @@ def test_the_sink_keeps_the_raw_bytes_the_screen_refuses_to_render():
         assert value == _HOSTILE
 
 
+#: Look-alikes on the shell side of ``queries/exploit_commands.py``'s accepted
+#: residual: Cyrillic o/A and Greek omicron/iota draw as ASCII letters, U+0301
+#: draws an accent on the preceding letter, and U+3164/U+2800 draw nothing at
+#: all. All are printable, so neither the operand rule nor the terminal's
+#: control scrubber refuses them. The guarantee tested here is LOSSLESSNESS:
+#: the screen and report.json must keep the exact glyphs a human will compare
+#: against the objectid, never fold them into a different principal.
+_CONFUSABLE_HOSTILE = "SVC\u043e\u0410\u03bf\u0399\u0301\u3164\u3164\u2800\u2800ADMIN"
+
+
+def test_a_confusable_name_is_not_silently_folded_on_screen_or_in_the_sink():
+    """No Unicode fold on the evidence path, and no invisible-mark rewrite here.
+
+    These code points are not Cf/Cs, so ``_mark_invisible`` deliberately leaves
+    them alone. A blanket "mark every non-ASCII glyph" change would look like a
+    security win while rewriting the very bytes an investigator needs.
+    """
+    from utils.formatting import display_text
+
+    out, recorded = _emit_all(_CONFUSABLE_HOSTILE, color="never")
+    assert display_text(_CONFUSABLE_HOSTILE) == _CONFUSABLE_HOSTILE
+    assert out.count(_CONFUSABLE_HOSTILE) == 17, "a field stopped spelling the raw principal"
+    assert "<U+043E>" not in out and "<U+0301>" not in out
+    assert len(recorded) >= 4
+    for finding in recorded:
+        assert finding.source == _CONFUSABLE_HOSTILE
+        assert finding.target in ("", _CONFUSABLE_HOSTILE)
+        assert finding.flags == (_CONFUSABLE_HOSTILE,)
+    assert sum(f.target == _CONFUSABLE_HOSTILE for f in recorded) >= 2
+
+
+def test_report_json_round_trips_the_confusable_name_byte_for_byte(tmp_path):
+    """The other half of lost=0: the operator's file, not just the in-memory sink."""
+    import json
+
+    from utils.findings import Finding, ReportContext, ReportSummary
+    from utils.reporters.json_reporter import JsonReporter
+
+    report = ReportSummary(
+        critical_total=1,
+        info_total=0,
+        queries=(),
+        findings=(
+            Finding(
+                query="acl_analysis", severity="critical", title="t", source=_CONFUSABLE_HOSTILE
+            ),
+        ),
+    )
+    JsonReporter().write(report, ReportContext(out_dir=tmp_path))
+    payload = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert payload["findings"][0]["source"] == _CONFUSABLE_HOSTILE
+
+
 def test_report_json_round_trips_the_raw_name_the_terminal_marked(tmp_path):
     """The other end of lost=0, read off the artefact rather than off the sink."""
     import json
