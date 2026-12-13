@@ -1,0 +1,11 @@
+# CodeQL configuration for advanced setup (see .github/workflows/codeql.yml).
+#
+# tests/** is excluded: alerts there are fixture code that deliberately logs
+# synthetic secrets to assert the redaction boundary (e.g.
+# tests/test_credential_boundary.py). Seven such alerts were dismissed as
+# "used in tests" on 2026-12-14; excluding the tree stops them recurring.
+# Production paths (api/cli/core/main/queries/utils) remain fully scanned.
+name: "bhqc CodeQL config"
+
+paths-ignore:
+  - "tests/**"
