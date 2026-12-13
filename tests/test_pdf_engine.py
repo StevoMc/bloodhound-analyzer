@@ -617,4 +617,4 @@ def test_typsterror_is_defined_even_when_the_extra_is_absent() -> None:
     # The installed case is the one this suite runs in, and it must NOT be the
     # fallback — otherwise the alias would be vacuous in both worlds.
     assert engine.TypstError is typst.TypstError
-    assert engine.TypstError is not engine.MissingTypstError
+    assert engine.TypstError is not engine.MissingTypstError  # type: ignore[comparison-overlap]

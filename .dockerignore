@@ -43,6 +43,18 @@ Dockerfile
 tests/
 docs/
 
+# Agent handoff / analysis docs — not needed at runtime.
+HANDOFF.md
+PUBLICATION_PLAN.md
+PUBLICATION_READINESS_REPORT.md
+
+# Community / metadata files — not needed at runtime.
+CITATION.cff
+CONTRIBUTING.md
+SECURITY.md
+CODE_OF_CONDUCT.md
+LICENSE
+
 # Credentials and collection output. A BloodHound zip or a .env in the build
 # context ends up in an image layer, and a layer survives every later `rm`.
 # ``**/`` for the same reason as above, and here it is the security half: bare

@@ -1,0 +1,31 @@
+name: Question
+description: Ask a question about using bhqc
+title: "[Question] "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have a question about bhqc? Ask away!
+  - type: textarea
+    id: question
+    attributes:
+      label: Your Question
+      description: What would you like to know?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: What are you trying to achieve? What have you tried?
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Version (if relevant)
+      description: Output of `bhqc --version`
+      placeholder: "bhqc 1.0.0"
+    validations:
+      required: false

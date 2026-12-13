@@ -1,0 +1,41 @@
+name: Security Vulnerability
+description: Report a security vulnerability (private)
+title: "[Security] "
+labels: ["security"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **⚠️ Do not report security vulnerabilities in public issues.**
+
+        Please use one of these private channels:
+
+        1. **GitHub Security Advisory** (preferred): https://github.com/StevoMc/bloodhound-analyzer/security/advisories/new
+        2. **Email**: stevenmc59@gmail.com (PGP key available on request)
+
+        If you must use this form, understand it will be publicly visible.
+  - type: textarea
+    id: description
+    attributes:
+      label: Vulnerability Description
+      description: Describe the vulnerability and its impact
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps
+      description: How to reproduce (if safe to share)
+    validations:
+      required: false
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Estimated Severity
+      options:
+        - Critical
+        - High
+        - Medium
+        - Low
+    validations:
+      required: true

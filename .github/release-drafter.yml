@@ -1,0 +1,80 @@
+name-template: "v$RESOLVED_VERSION"
+tag-template: "v$RESOLVED_VERSION"
+version-resolver:
+  major:
+    labels:
+      - "major"
+  minor:
+    labels:
+      - "minor"
+  patch:
+    labels:
+      - "patch"
+  default: patch
+
+template: |
+  ## Changes in $RESOLVED_VERSION
+
+  ### 🔧 Fixes
+  {{#each fixes}}
+  - {{this}}
+  {{/each}}
+
+  ### ✨ Features
+  {{#each features}}
+  - {{this}}
+  {{/each}}
+
+  ### 🧪 Tests
+  {{#each tests}}
+  - {{this}}
+  {{/each}}
+
+  ### 📦 Dependencies
+  {{#each deps}}
+  - {{this}}
+  {{/each}}
+
+  ### 📝 Documentation
+  {{#each docs}}
+  - {{this}}
+  {{/each}}
+
+  ### ♻️ Chores
+  {{#each chores}}
+  - {{this}}
+  {{/each}}
+
+categories:
+  - title: "🔧 Fixes"
+    labels:
+      - "fix"
+      - "bug"
+  - title: "✨ Features"
+    labels:
+      - "feat"
+      - "feature"
+  - title: "🧪 Tests"
+    labels:
+      - "test"
+  - title: "📦 Dependencies"
+    labels:
+      - "dependencies"
+  - title: "📝 Documentation"
+    labels:
+      - "docs"
+      - "documentation"
+  - title: "♻️ Chores"
+    labels:
+      - "chore"
+      - "refactor"
+      - "ci"
+
+label-extractor: "#([a-z-]+)"
+
+exclude-labels:
+  - "skip-changelog"
+
+change-template: "- $TITLE @$AUTHOR (#$NUMBER)"
+no-changes-template: "No changes"
+template-labels: ""
