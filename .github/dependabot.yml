@@ -48,3 +48,10 @@ updates:
       prefix: "ci"
     labels:
       - "dependencies"
+    ignore:
+      # Same policy as the uv ecosystem above: major action bumps can change
+      # inputs/filesystems wholesale (e.g. setup-uv 5 -> 10) and are reviewed
+      # and landed manually, one at a time, never as an unreviewed batch
+      # immediately before a release. Minor/patch pin updates still flow.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
