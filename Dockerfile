@@ -13,7 +13,7 @@
 # OpenSSL/zlib/glibc CVEs this project does not itself patch, and a pin that is
 # never refreshed is a pin to a known-vulnerable image.
 # Resolved 2026-09-04 for python:3.12-slim (Debian trixie, Python 3.12.12).
-FROM python:3.12-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 # ---- build ---------------------------------------------------------------
 # uv is copied from its own digest-pinned image rather than curl|sh'd: an
