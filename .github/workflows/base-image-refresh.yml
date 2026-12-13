@@ -24,33 +24,47 @@ jobs:
         id: pull
         run: |
           docker pull python:3.12-slim
-          DIGEST=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
-          echo "DIGEST=$DIGEST" >> $GITHUB_OUTPUT
+          # RepoDigests[0] is "python@sha256:<hex>", not a bare digest.
+          # Substituting it verbatim produced "python:3.12-slim@python@sha256:…",
+          # an invalid reference that failed the build step below. Strip the
+          # repository prefix so DIGEST is exactly "sha256:<hex>".
+          RAW_DIGEST=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
+          DIGEST="${RAW_DIGEST##*@}"
+          echo "Latest digest: $DIGEST"
+          echo "DIGEST=$DIGEST" >> "$GITHUB_OUTPUT"
+          if grep -q "python:3.12-slim@${DIGEST}" Dockerfile; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Dockerfile already pins the latest digest; nothing to do."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Update Dockerfile
+        if: steps.pull.outputs.changed == 'true'
         run: |
           sed -i "s|python:3.12-slim@sha256:[a-f0-9]*|python:3.12-slim@${{ steps.pull.outputs.DIGEST }}|" Dockerfile
+          grep "^FROM" Dockerfile
 
       - name: Build and test
+        if: steps.pull.outputs.changed == 'true'
         run: |
           docker build --tag bhqc:test .
           docker run --rm bhqc:test --version
 
       - name: Create PR
-        uses: peter-evans/create-pull-request@v7
+        if: steps.pull.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@84ae59a2cdc2258d6fa0732dd66352dddae2a412 # v7.0.9
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           title: "ci(docker): refresh base image to ${{ steps.pull.outputs.DIGEST }}"
           body: |
             Automated base image refresh.
 
-            New digest: ${{ steps.pull.outputs.DIGEST }}
+            New digest: `${{ steps.pull.outputs.DIGEST }}`
 
             This PR updates the `FROM` line in `Dockerfile` to the latest `python:3.12-slim` digest.
             The image was built and smoke-tested (`bhqc --version`) successfully.
           branch: ci/base-image-refresh
           labels: |
             dependencies
-            automated
-            ci
           commit-message: "ci(docker): refresh base image to ${{ steps.pull.outputs.DIGEST }}"

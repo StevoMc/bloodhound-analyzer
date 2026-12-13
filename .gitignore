@@ -66,3 +66,10 @@ bh-report-*/
 # `.claude/`, so a future tracked `.claude/settings.json` still works.
 /.claude/worktrees/
 /.superpowers/
+
+# Agent audit/handoff notes kept outside the published tree (see
+# ~/Dev/bloodhound-analyzer/audit/). Root-anchored so a future tracked
+# docs/ page with a similar name is unaffected.
+/HANDOFF*.md
+/PUBLICATION_*.md
+/REANALYSIS*.md
