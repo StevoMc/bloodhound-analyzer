@@ -1,0 +1,56 @@
+name: Base Image Refresh
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 0"  # weekly Sunday 06:00 UTC
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh:
+    name: Refresh Base Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Pull latest python:3.12-slim
+        id: pull
+        run: |
+          docker pull python:3.12-slim
+          DIGEST=$(docker image inspect python:3.12-slim --format '{{index .RepoDigests 0}}')
+          echo "DIGEST=$DIGEST" >> $GITHUB_OUTPUT
+
+      - name: Update Dockerfile
+        run: |
+          sed -i "s|python:3.12-slim@sha256:[a-f0-9]*|python:3.12-slim@${{ steps.pull.outputs.DIGEST }}|" Dockerfile
+
+      - name: Build and test
+        run: |
+          docker build --tag bhqc:test .
+          docker run --rm bhqc:test --version
+
+      - name: Create PR
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          title: "ci(docker): refresh base image to ${{ steps.pull.outputs.DIGEST }}"
+          body: |
+            Automated base image refresh.
+
+            New digest: ${{ steps.pull.outputs.DIGEST }}
+
+            This PR updates the `FROM` line in `Dockerfile` to the latest `python:3.12-slim` digest.
+            The image was built and smoke-tested (`bhqc --version`) successfully.
+          branch: ci/base-image-refresh
+          labels: |
+            dependencies
+            automated
+            ci
+          commit-message: "ci(docker): refresh base image to ${{ steps.pull.outputs.DIGEST }}"

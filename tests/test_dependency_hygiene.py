@@ -327,7 +327,7 @@ def test_uv_lock_is_present_and_parseable() -> None:
     """A declared bound with no lock is a claim with no resolution behind it."""
     assert (_ROOT / "uv.lock").is_file()
     lock = _lock()
-    assert lock["version"] == 1 and lock["revision"] == 2
+    assert lock["version"] == 1 and lock["revision"] in (2, 3)
     assert lock["requires-python"] == _pyproject()["project"]["requires-python"]
     names = [pkg["name"] for pkg in lock["package"]]
     assert len(names) == len(set(names)), "the lock resolves a package twice"

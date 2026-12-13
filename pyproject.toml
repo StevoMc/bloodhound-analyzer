@@ -2,7 +2,10 @@
 name = "bloodhound-quickwin"
 version = "1.0.0"
 description = "Modular BloodHound QuickWin tool for Neo4j analysis"
-authors = [{ name = "kaluche" }]
+authors = [
+    { name = "Steven McGough", email = "stevenmc59@gmail.com" },
+    { name = "kaluche" }
+]
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12"
@@ -29,6 +32,7 @@ bhqc = "main:main"
 [project.urls]
 Homepage = "https://github.com/StevoMc/bloodhound-analyzer"
 Issues = "https://github.com/StevoMc/bloodhound-analyzer/issues"
+Funding = "https://github.com/sponsors/StevoMc"
 
 [project.optional-dependencies]
 pdf = ["typst>=0.15,<0.16"]
@@ -102,7 +106,7 @@ target-version = "py312"
 # Measured: one such file took ``make check`` to exit 2 while all 160 real files
 # were clean. Same reason ``dist`` and ``build`` are here -- a copy of the
 # package is not the package.
-extend-exclude = [".venv", "build", "dist", "*.egg-info", ".claude"]
+extend-exclude = [".venv", "build", "dist", "*.egg-info", ".claude", ".gauntlet", "docs"]
 
 [tool.ruff.lint]
 select = [

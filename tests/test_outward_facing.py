@@ -51,6 +51,7 @@ _OWN_SLUG = "StevoMc/bloodhound-analyzer"
 _FOREIGN_SLUGS = {
     "SpecterOps/BloodHound": "the collector whose graph this tool reads",
     "kaluche/bloodhound-quickwin": "the upstream project this one descends from",
+    "sponsors/StevoMc": "GitHub Sponsors funding link (not a repo, but matches slug pattern)",
 }
 
 #: ``github.com/<owner>/<repo>``, stopping at ``.git`` or the next delimiter so
