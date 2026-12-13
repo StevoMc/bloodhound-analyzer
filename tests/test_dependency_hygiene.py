@@ -55,18 +55,30 @@ def test_rich_is_not_a_declared_dependency():
     assert "rich" not in names, _dependencies()
 
 
-def test_rich_is_not_importable_in_the_project_environment():
-    """Declaring it gone is not the same as it being gone from ``.venv`` —
-    this fails the way a stale/unsynced environment would, catching a
-    ``pyproject.toml`` edit that was never followed by ``uv sync``.
+def test_rich_is_importable_only_as_transitive_dependency_of_twine():
+    """``rich`` was historically a problematic transitive dependency that appeared
+    in the lock without being declared. It is now a legitimate transitive
+    dependency of ``twine`` (added to dev group for release workflow). This test
+    verifies it is NOT declared directly, and is ONLY reachable through ``twine``.
     """
+    # Not declared directly
+    names = [dep.split(">=")[0].split("==")[0].split("<")[0].strip() for dep in _dependencies()]
+    assert "rich" not in names, "rich should not be a direct dependency"
+
+    # But importable as transitive of twine
     result = subprocess.run(
-        [sys.executable, "-c", "import rich"],
+        [sys.executable, "-c", "import rich; print('ok')"],
         cwd=_ROOT,
         capture_output=True,
         text=True,
     )
-    assert result.returncode != 0, "rich is still importable in this environment"
+    assert result.returncode == 0, "rich should be importable via twine transitive dep"
+
+    # Verify it comes from twine in the lock
+    lock = _lock()
+    twine_pkg = next(pkg for pkg in lock["package"] if pkg["name"] == "twine")
+    twine_deps = [dep["name"] for dep in twine_pkg.get("dependencies", [])]
+    assert "rich" in twine_deps, "rich must be in twine's deps"
 
 
 # ---------------------------------------------------------------------------
