@@ -17,9 +17,14 @@ on:
 permissions:
   contents: read
 
+# Grouping by workflow as well as ref matters on a tag push: the direct CI
+# run and the Release workflow's reusable (workflow_call) CI run share
+# github.ref but are different workflows. With a ref-only group they cancel
+# each other (tag runs 49116370404 / 49116370427, both cancelled). Only PR
+# runs should auto-cancel a superseded predecessor; a tag's gate must finish.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:

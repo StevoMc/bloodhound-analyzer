@@ -1,0 +1,16 @@
+# Normalise text to LF in the repo and in checkouts; mark binary artefacts so
+# git never tries line-ending conversion or diffs on them. The golden PDF
+# under tests/golden/ is a compiled typst artefact and must stay byte-exact.
+* text=auto eol=lf
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.zip binary
+*.gz binary
+*.whl binary
+*.pyc binary
+.coverage binary
+uv.lock text eol=lf
