@@ -35,7 +35,7 @@ jobs:
       # Third-party actions run on fork pull requests, so pin them to an
       # immutable commit SHA rather than a tag an upstream owner can move.
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Otherwise the job token is written into .git/config and stays
           # readable by every later step, including third-party actions.
@@ -103,7 +103,7 @@ jobs:
       # untested against an image, because no job had ever run `docker build`.
       # A Dockerfile that no longer builds would have shipped green.
       - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
