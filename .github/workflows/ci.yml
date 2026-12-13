@@ -10,6 +10,8 @@ on:
   # Dockerfile asks for a deliberate base-image refresh; without this there was
   # no way to run the gate (and rebuild the image) by hand at all.
   workflow_dispatch:
+  # Allow reuse from release.yml
+  workflow_call:
 
 # Least privilege: the gate only needs to read the checked-out tree.
 permissions:
