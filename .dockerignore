@@ -50,6 +50,7 @@ PUBLICATION_READINESS_REPORT.md
 
 # Community / metadata files — not needed at runtime.
 CITATION.cff
+CHANGELOG.md
 CONTRIBUTING.md
 SECURITY.md
 CODE_OF_CONDUCT.md
