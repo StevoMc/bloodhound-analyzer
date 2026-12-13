@@ -87,6 +87,7 @@ dev = [
     "types-pyyaml>=6.0.12.20260815",
     "xenon>=0.9.3",
     "typst>=0.15,<0.16",
+    "twine>=7.0.0",
 ]
 
 [tool.uv]
