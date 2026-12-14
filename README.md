@@ -16,8 +16,8 @@ reports and CLI here have diverged from it since.
 
 ## Version provenance
 
-`1.0.1` is a compatibility label, not a freshness marker: the authoritative build
-identity is the git commit SHA. A local `v1.0.1` tag marks the commit that
+`1.0.2` is a compatibility label, not a freshness marker: the authoritative build
+identity is the git commit SHA. A local `v1.0.2` tag marks the commit that
 implements it. See [VERSION_POLICY.md](VERSION_POLICY.md) and verify the checkout
 with `./scripts/verify-version.sh`.
 
@@ -30,7 +30,10 @@ with `./scripts/verify-version.sh`.
   include):** the optional `pdf` extra (`typst`). Everything else — every other
   report format, `--version`, `--list-queries` — works without it.
   Install it with `uv sync --extra pdf` (the `dev` group installs it too, so a
-  `uv sync` clone already has it)
+  `uv sync` clone already has it). (poppler may print a harmless
+  `Suspects object is wrong type (boolean)` syntax warning when reading
+  typst-generated PDFs — reproduced on a minimal typst document, so it is
+  upstream typst output; text extraction is unaffected.)
 
 > Don't have `uv` yet?
 >
