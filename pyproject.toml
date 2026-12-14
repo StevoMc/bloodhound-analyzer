@@ -1,6 +1,6 @@
 [project]
 name = "bloodhound-quickwin"
-version = "1.0.2"
+version = "1.0.3"
 description = "Modular BloodHound QuickWin tool for Neo4j analysis"
 authors = [
     { name = "Steven McGough", email = "stevenmc59@gmail.com" },
