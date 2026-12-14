@@ -139,6 +139,22 @@ def _data_quality_warnings(counts: Mapping[str, int]) -> tuple[dict[str, object]
     unless something names the gap. Present == 0 with total > 0 is the
     precise shape: a property no row carries is not a posture measurement.
     """
+    if counts.get("users_all", 0) == 0 and counts.get("computers_all", 0) == 0:
+        # A wholly empty scope is the one shape the per-property checks
+        # cannot name (their totals are 0), yet it is exactly what a failed
+        # ingest looks like downstream: complete:true over zero objects.
+        return (
+            {
+                "kind": "Graph",
+                "property": "objects",
+                "missing": 0,
+                "total": 0,
+                "hint": (
+                    "no User or Computer objects in scope — check ingestion "
+                    "and the domain filter (see collector-version caveats)"
+                ),
+            },
+        )
     checks = (
         (
             "Computer",
@@ -215,6 +231,9 @@ class StatsQuery(BaseQuery):
                 f"the table above is incomplete: " + ", ".join(unreadable)
             )
         for warning in self.data_quality:
+            if warning["kind"] == "Graph":
+                print(f"[!] Data quality: {warning['hint']}")
+                continue
             print(
                 f"[!] Data quality: {warning['property']} is present on 0 of "
                 f"{warning['total']} {warning['kind']} rows — {warning['hint']}"
