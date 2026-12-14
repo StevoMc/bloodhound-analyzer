@@ -30,8 +30,10 @@ PRIVILEGED_RIDS_RE = r"(?i).*S-1-5-.*-(512|516|518|519|520|544|548|549|551|553)"
 # `(?i)` needs a live-DB A/B first; do not "fix" the string in place.
 DOMAIN_ADMIN_RIDS_RE = r".*(?i)S-1-5-.*-(512|519|544)"
 
-# Domain Controllers group SID.
-DC_GROUP_SID_RE = r"S-1-5-.*-516"
+# Domain Controllers group SID. The bounded prefix tolerates a domain-prefixed
+# objectid (`CORP.LOCAL-S-1-5-…`) at the DNS name length cap without adding an
+# unbounded `.*` — see docs/worst-case-bounds.md for the cost-class accounting.
+DC_GROUP_SID_RE = r".{0,253}S-1-5-.*-516"
 
 
 def _is_dc(alias: str) -> str:
