@@ -815,7 +815,7 @@ def test_missing_laps_excludes_domain_controllers_and_rodcs() -> None:
     the RETURN arity and ``min_columns`` sweeps above are unaffected.
     """
     statement = statements(MissingLAPSQuery)[0]
-    assert 'g1.objectid =~ "S-1-5-.*-(516|521)"' in statement
+    assert 'g1.objectid =~ ".{0,253}S-1-5-.*-(516|521)"' in statement
     assert "WITH COLLECT(dc) AS exclude" in statement
     # OR-ed, not replaced: BloodHound's own ``isdc`` boolean is the second,
     # independent DC signal, because SharpHound does not always collect the
