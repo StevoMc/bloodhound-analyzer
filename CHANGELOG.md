@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-14
+
+### Fixed
+
+- Importing the installed package on Python 3.13 raised `UnicodeEncodeError`
+  (`'utf-8' codec can't encode character '\ud800'`) while Python wrote the
+  `utils.baseline` bytecode cache: the module embedded literal lone-surrogate
+  string constants (its surrogate-range regex and a docstring example), which
+  3.13 cannot marshal to bytecode. The regex is now built with `chr()` and the
+  docstring spells the escape without producing a surrogate constant. A gate
+  test now rejects any production string constant containing a lone surrogate.
+  Python 3.12 was unaffected; 3.13 users should upgrade from 1.0.0 to 1.0.1.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added
