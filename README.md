@@ -16,8 +16,8 @@ reports and CLI here have diverged from it since.
 
 ## Version provenance
 
-`1.0.2` is a compatibility label, not a freshness marker: the authoritative build
-identity is the git commit SHA. A local `v1.0.2` tag marks the commit that
+`1.0.3` is a compatibility label, not a freshness marker: the authoritative build
+identity is the git commit SHA. A local `v1.0.3` tag marks the commit that
 implements it. See [VERSION_POLICY.md](VERSION_POLICY.md) and verify the checkout
 with `./scripts/verify-version.sh`.
 

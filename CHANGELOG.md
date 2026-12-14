@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-14
+
+### Added
+
+- Data-quality warnings when a detection-critical property is absent on every row (`meta.data_quality` plus stdout lines in the Statistics transcript): e.g. `haslaps`/`enabled`/`distinguishedname` NULL on all computers after a legacy-format CE ingest, which otherwise blinds `missing_laps`/stale-computer detections on a `complete:true` run. Warnings only — no finding, fingerprint, severity, or exit-code changes (additive meta; schema remains 5).
+
+### Fixed
+
+- `--serve` startup announcement (the token URL) is now flushed immediately; under redirected stdout it was block-buffered and invisible until exit.
+
+### Documentation
+
+- Collector-version caveats: current CE ingests v5/v6 computer properties complete (BOM-prefixed JSON included) but v4 computers lose `haslaps`/`enabled`/`distinguishedname`/`lastlogon` and v3 computers ingest to nothing, so finding counts are not comparable across collector versions. Reference-forest figures date-stamped to their measurement; shipped-tree references to the maintainer-local gauntlet baseline reworded.
+
 ## [1.0.2] - 2026-12-14
 
 ### Fixed
