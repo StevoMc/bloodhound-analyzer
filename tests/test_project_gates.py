@@ -176,6 +176,28 @@ def test_the_version_the_tool_reports_is_the_version_it_ships():
     assert main._CLI_VERSION == cli.__version__
 
 
+def test_no_production_module_embeds_a_lone_surrogate_string_constant():
+    """A string constant carrying a lone surrogate (U+D800..U+DFFF) cannot be
+    marshalled to bytecode on Python 3.13: importing the installed module then
+    raises UnicodeEncodeError while writing its .pyc, even though the same
+    source imports fine on 3.12 and runs uncompiled anywhere. Surrogates this
+    tool must handle are built with chr() at runtime instead (see
+    utils.baseline._SURROGATE_RE). Test fixtures are exempt — they construct
+    surrogates deliberately; production code must not embed them.
+    """
+    offenders: list[str] = []
+    paths = [(_ROOT / name).with_suffix(".py") for name in ("api", "cli", "core", "main")]
+    paths += sorted((_ROOT / "queries").glob("*.py"))
+    paths += sorted((_ROOT / "utils").rglob("*.py"))
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if any(0xD800 <= ord(ch) <= 0xDFFF for ch in node.value):
+                    offenders.append(f"{path.relative_to(_ROOT)}:{node.lineno}")
+    assert offenders == [], offenders
+
+
 def test_ci_runs_on_the_branches_where_work_actually_happens():
     """AGENTS.md forbids committing to master and there is no PR automation
     here, so any push filter means the gate runs on close to no branch at all.
