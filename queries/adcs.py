@@ -41,8 +41,8 @@ That argument covers the ESCs BHCE *does* post-process. ESC2, ESC7, ESC8, ESC11
 and ESC15 it does not, so "we would duplicate BHCE" is not the reason those are
 absent — they were measured against a live forest and each failed on its own
 terms. Recorded here because the next author to reach for them will read this
-docstring, not the ledger (full numbers in
-``.gauntlet/rounds/wave-j-esc-critic.md``):
+docstring, not the ledger (full numbers in the
+maintainer-local gauntlet rounds, not shipped):
 
 * **ESC2 / ESC15 — the ``Enroll`` signature, again.** Both derive to a row set a
   single raw ``Enroll`` grant dominates 100%. ESC15's 36 candidate rows have

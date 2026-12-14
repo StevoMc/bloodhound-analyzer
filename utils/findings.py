@@ -179,7 +179,7 @@ class MaskedLeaf:
     defences read off a masked value.
 
     ``utils.chains.reaches_tier0`` ignores a ``severity_basis`` that is not a
-    ``str`` (recorded in ``.gauntlet/memory/baseline.md``), so an object whose
+    ``str`` (recorded in the maintainer-local gauntlet baseline), so an object whose
     ``__str__`` returns a Tier-0 slug and whose ``__repr__`` carries a
     credential was turned INTO that slug — lifting a risk weight, marking a
     principal and terminating a chain. Measured: ``True`` on 4f3779f for a dirty
@@ -339,7 +339,7 @@ def _mask_deep(value: object, path: set[int], depth: int) -> object:
     point, and the "only if" is not a half-measure: coercing unconditionally
       destroys the one fact two shipped defences read off these values.
       ``utils.chains.reaches_tier0`` ignores a ``severity_basis`` that is not a
-      ``str`` (recorded in ``.gauntlet/memory/baseline.md``), so an object whose
+      ``str`` (recorded in the maintainer-local gauntlet baseline), so an object whose
       ``__str__`` returns a Tier-0 slug must stay a non-``str`` or it escalates
       the finding; and ``tests/test_reporters_base.py``'s ``_NoStr`` pins the
       reporters' own last-resort cell, which never runs again if this coerces
