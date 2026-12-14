@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import MIN_VALID_LASTLOGON_TS, _is_dc
+from queries.constants import MIN_VALID_LASTLOGON_TS, _is_dc, _is_owned
 from utils.formatting import flag_is_set, print_critical
 from utils.timestamp import describe_lastlogon
 
@@ -29,6 +29,9 @@ _DC_RODC_SID_RE = r".{0,253}S-1-5-.*-(516|521)"
 # administrator, so excluding it is correct and this only makes the exclusion
 # robust. Precomputed at module scope so the Cypher stays D9-clean.
 _IS_DC = _is_dc("c")
+
+
+_OWNED_C = _is_owned("c")
 
 
 @register_query("missing_laps", critical=True)
@@ -86,7 +89,7 @@ class MissingLAPSQuery(BaseQuery):
         RETURN c.name,
                c.operatingsystem,
                c.lastlogontimestamp,
-               c.owned,
+               {_OWNED_C} AS owned,
                c.domain
         ORDER BY c.lastlogontimestamp DESC
         """

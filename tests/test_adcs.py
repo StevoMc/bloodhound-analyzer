@@ -31,6 +31,7 @@ import pytest
 from queries import all_queries, critical_queries
 from queries.adcs import ADCSControlQuery, ADCSEscalationQuery, ADCSGoldenCertQuery
 from queries.base import BaseQuery, _domain_from_principal
+from queries.constants import _is_owned
 from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped
 from utils.findings import UNATTRIBUTED_DOMAIN, Finding, FindingSink
 from utils.formatting import reset_active_query, set_active_query
@@ -246,7 +247,8 @@ def test_escalation_return_clause_carries_the_source_objectid() -> None:
     inserted before it would silently re-point every ADCS identity."""
     esc = statement(ADCSEscalationQuery)
     assert (
-        "RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,g.objectid," in esc
+        f"RETURN g.name,u.name,type(rr),u.admincount,{_is_owned('g')} AS g_owned,"
+        f"{_is_owned('u')} AS u_owned,u.objectid,g.objectid," in esc
     )
     assert esc.strip().endswith(
         "hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid,u.domain"
@@ -254,7 +256,8 @@ def test_escalation_return_clause_carries_the_source_objectid() -> None:
 
     ctl = statement(ADCSControlQuery)
     assert ctl.strip().endswith(
-        "RETURN g.name,u.name,type(r),u.admincount,g.owned,u.owned,u.objectid"
+        f"RETURN g.name,u.name,type(r),u.admincount,{_is_owned('g')} AS g_owned,"
+        f"{_is_owned('u')} AS u_owned,u.objectid"
     )
 
 
@@ -320,7 +323,9 @@ def test_the_source_is_untyped_and_the_filter_lands_on_both_ends(
     assert "MATCH (g:" not in unfiltered
     assert "((g:" not in unfiltered
     assert "p=(g:" not in unfiltered
-    assert "(u:" not in unfiltered
+    # Every ``(u:`` occurrence must be the _is_owned superset's Tag_Owned label
+    # test in a RETURN, never a pattern label on the target node.
+    assert unfiltered.count("(u:") == unfiltered.count("(u:Tag_Owned")
 
     filtered = statement(cls, domain_filter="CORP.LOCAL")
     assert DOMAIN_SELECTOR_RE.findall(filtered) == ["g", "u"]

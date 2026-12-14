@@ -27,8 +27,8 @@ COLUMNS = [
     "u.name",
     "type(rr)",
     "u.admincount",
-    "g.owned",
-    "u.owned",
+    "g_owned",
+    "u_owned",
     "hop_index",
     "path_length",
     "startNode(rr).objectid",
@@ -49,10 +49,15 @@ def return_columns(statement: str) -> list[str]:
     columns: list[str] = []
     current: list[str] = []
     quoted = False
+    depth = 0
     for char in body:
         if char == "'":
             quoted = not quoted
-        if char == "," and not quoted:
+        elif not quoted and char == "(":
+            depth += 1
+        elif not quoted and char == ")":
+            depth -= 1
+        if char == "," and not quoted and depth == 0:
             columns.append("".join(current))
             current = []
             continue

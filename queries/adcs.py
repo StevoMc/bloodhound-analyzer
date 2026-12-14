@@ -101,6 +101,8 @@ _TIER0_SOURCE = _is_tier0("g")
 
 # Owned superset for the GoldenCert source, precomputed for the same reason.
 _OWNED_CA = _is_owned("ca")
+_OWNED_G = _is_owned("g")
+_OWNED_U = _is_owned("u")
 
 # Most hop endpoint pairs one per-principal roll-up renders. A principal with a
 # wide ESC surface would otherwise put an unbounded list into every report
@@ -402,7 +404,7 @@ class ADCSEscalationQuery(_ADCSQuery):
         AND NOT ({_TIER0_SOURCE})
         UNWIND range(0, size(r) - 1) AS i
         WITH g, u, r[i] AS rr, i AS hop_index, size(r) AS path_length
-        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,g.objectid,
+        RETURN g.name,u.name,type(rr),u.admincount,{_OWNED_G} AS g_owned,{_OWNED_U} AS u_owned,u.objectid,g.objectid,
                hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid,u.domain
         """
         principals: dict[str, _EscalationAccumulator] = {}
@@ -562,7 +564,7 @@ class ADCSControlQuery(_ADCSQuery):
         AND g.name IS NOT NULL
         AND u.name IS NOT NULL
         AND coalesce(g.enabled, true) = true
-        RETURN g.name,u.name,type(r),u.admincount,g.owned,u.owned,u.objectid
+        RETURN g.name,u.name,type(r),u.admincount,{_OWNED_G} AS g_owned,{_OWNED_U} AS u_owned,u.objectid
         """
         self._scan(query)
 
