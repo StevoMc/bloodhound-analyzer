@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import _is_tier0
+from queries.constants import _is_owned, _is_tier0
 from utils.formatting import flag_is_set, print_critical
 
 # Precomputed at module scope so the Cypher interpolates only constants (the D9
@@ -12,6 +12,10 @@ from utils.formatting import flag_is_set, print_critical
 # CE-native ``:Tag_Tier_Zero`` label, built-in Tier-0 RIDs and ``--tier0`` SIDs.
 _TIER0_USER = _is_tier0("u")
 _TIER0_COMPUTER = _is_tier0("c")
+
+
+_OWNED_C = _is_owned("c")
+_OWNED_U = _is_owned("u")
 
 
 @register_query("tier_zero_sessions", critical=True)
@@ -33,7 +37,7 @@ class TierZeroSessionsQuery(BaseQuery):
         MATCH (c:Computer{self.domain_filter:c})-[:HasSession]->(u:User{self.domain_filter:u})
         WHERE ({_TIER0_USER})
         AND NOT ({_TIER0_COMPUTER})
-        RETURN DISTINCT u.name, c.name, c.operatingsystem, u.owned, c.owned
+        RETURN DISTINCT u.name, c.name, c.operatingsystem, {_OWNED_U} AS u_owned, {_OWNED_C} AS c_owned
         ORDER BY u.name ASC, c.name ASC
         """
         results = self.run_query(query)

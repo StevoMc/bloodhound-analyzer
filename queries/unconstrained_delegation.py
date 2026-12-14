@@ -56,6 +56,8 @@ _IS_DC = _is_dc("c")
 # this wave's to change — but a new row must not add a fourth dead read.
 # Precomputed at module scope so the statement interpolates only a constant (D9).
 _OWNED_N = _is_owned("n")
+_OWNED_C = _is_owned("c")
+_OWNED_U = _is_owned("u")
 
 
 def _status(enabled: bool | None) -> tuple[str, str]:
@@ -87,7 +89,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
         query = f"""
         MATCH (u:User{self.domain_filter:u})
         WHERE u.unconstraineddelegation = TRUE
-        RETURN u.name,u.enabled,u.admincount,u.owned
+        RETURN u.name,u.enabled,u.admincount,{_OWNED_U} AS owned
         ORDER BY u.enabled DESC,u.name
         """
         self.process_rows(
@@ -105,7 +107,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
         WHERE g1.objectid =~ "{DC_GROUP_SID_RE}" WITH COLLECT(dc) AS exclude
         MATCH (c:Computer{self.domain_filter:c})
         WHERE c.unconstraineddelegation = TRUE AND (c IN exclude OR {_IS_DC})
-        RETURN DISTINCT c.name,c.enabled,c.operatingsystem,c.owned
+        RETURN DISTINCT c.name,c.enabled,c.operatingsystem,{_OWNED_C} AS owned
         ORDER BY c.enabled DESC,c.name
         """
         self.process_rows(
@@ -128,7 +130,7 @@ class UnconstrainedDelegationQuery(BaseQuery):
         WHERE g1.objectid =~ "{DC_GROUP_SID_RE}" WITH COLLECT(dc) AS exclude
         MATCH p=(c:Computer{self.domain_filter:c})
         WHERE NOT (c IN exclude OR {_IS_DC}) AND c.unconstraineddelegation = TRUE
-        RETURN DISTINCT c.name,c.enabled,c.operatingsystem,c.owned
+        RETURN DISTINCT c.name,c.enabled,c.operatingsystem,{_OWNED_C} AS owned
         ORDER BY c.enabled DESC,c.name
         """
         self.process_rows(

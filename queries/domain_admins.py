@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import DOMAIN_ADMIN_RIDS_RE
+from queries.constants import DOMAIN_ADMIN_RIDS_RE, _is_owned
 from utils.formatting import flag_is_set, print_status_row
 from utils.timestamp import describe_lastlogon
+
+_OWNED_M = _is_owned("m")
 
 
 @register_query("domain_admins")
@@ -21,7 +23,7 @@ class DomainAdminsQuery(BaseQuery):
         WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}"
         AND (m:User OR m:Computer)
         RETURN DISTINCT m.name,m.enabled,m.hasspn,m.dontreqpreauth,
-                       m.unconstraineddelegation,m.lastlogontimestamp,m.owned
+                       m.unconstraineddelegation,m.lastlogontimestamp,{_OWNED_M} AS owned
         ORDER BY m.enabled DESC,m.name
         """
         self.process_rows(

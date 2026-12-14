@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import _is_tier0
+from queries.constants import _is_owned, _is_tier0
 from utils.formatting import flag_is_set, print_critical, print_finding, print_no_findings
 
 # Constant-only Cypher text, as in the other Tier-0 detections: tag, CE label,
 # built-in RID and the operator's ``--tier0`` SID list all count.
 _TIER0_USER = _is_tier0("u")
+
+
+_OWNED_U = _is_owned("u")
 
 
 @register_query("protected_users")
@@ -32,7 +35,7 @@ class ProtectedUsersQuery(BaseQuery):
         OPTIONAL MATCH (u)-[:MemberOf*1..]->(g:Group{self.domain_filter:g})
             WHERE g.objectid =~ '(?i).*S-1-5-.*-525$'
         WITH u, count(g) AS protected
-        RETURN u.name, u.owned, protected, u.sensitive
+        RETURN u.name, {_OWNED_U} AS owned, protected, u.sensitive
         ORDER BY protected ASC, u.name ASC
         """
         results = self.run_query(query)

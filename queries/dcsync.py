@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import PRIVILEGED_GROUP_NAMES_RE, PRIVILEGED_RIDS_RE, _is_tier0
+from queries.constants import PRIVILEGED_GROUP_NAMES_RE, PRIVILEGED_RIDS_RE, _is_owned, _is_tier0
 from utils.colors import C
 from utils.formatting import display_text, flag_is_set, print_status_row
 
@@ -46,6 +46,9 @@ def _detail(held: list[str], enabled: object) -> str:
     return "; ".join(parts)
 
 
+_OWNED_N1 = _is_owned("n1")
+
+
 @register_query("dcsync")
 class DCSyncQuery(BaseQuery):
     title = "Non-Admins who can DCSYNC"
@@ -61,7 +64,7 @@ class DCSyncQuery(BaseQuery):
         WITH n1, u, collect(DISTINCT type(r)) AS rights
         WHERE "DCSync" IN rights
            OR ("GetChanges" IN rights AND "GetChangesAll" IN rights)
-        RETURN DISTINCT n1.name,n1.enabled,u.name,n1.owned,rights
+        RETURN DISTINCT n1.name,n1.enabled,u.name,{_OWNED_N1} AS owned,rights
         ORDER BY u.name,n1.name
         """
         self.process_rows(

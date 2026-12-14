@@ -6,9 +6,13 @@ from datetime import UTC, datetime, timedelta
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import DOMAIN_ADMIN_RIDS_RE
+from queries.constants import DOMAIN_ADMIN_RIDS_RE, _is_owned
 from utils.formatting import flag_is_set, print_critical
 from utils.timestamp import _now, describe_lastlogon
+
+_OWNED_C = _is_owned("c")
+_OWNED_M = _is_owned("m")
+_OWNED_U = _is_owned("u")
 
 
 @register_query("stale_accounts", critical=True)
@@ -37,7 +41,7 @@ class StaleAccountsQuery(BaseQuery):
             OR m.lastlogontimestamp < {cutoff}
         )
         AND m.enabled = TRUE
-        RETURN DISTINCT m.name, m.lastlogontimestamp, m.enabled, m.owned
+        RETURN DISTINCT m.name, m.lastlogontimestamp, m.enabled, {_OWNED_M} AS owned
         ORDER BY m.lastlogontimestamp ASC
         """
         self._render("Domain Admin", self.run_query(query))
@@ -52,7 +56,7 @@ class StaleAccountsQuery(BaseQuery):
             OR u.lastlogontimestamp < {cutoff}
         )
         AND u.enabled = TRUE
-        RETURN DISTINCT u.name, u.lastlogontimestamp, u.enabled, u.owned
+        RETURN DISTINCT u.name, u.lastlogontimestamp, u.enabled, {_OWNED_U} AS owned
         ORDER BY u.lastlogontimestamp ASC
         """
         self._render("Service Account", self.run_query(query))
@@ -108,7 +112,7 @@ class StaleAccountsQuery(BaseQuery):
         )
         AND c.enabled = TRUE
         AND c.distinguishedname IS NOT NULL
-        RETURN DISTINCT c.name, c.lastlogontimestamp, c.enabled, c.owned, c.domain
+        RETURN DISTINCT c.name, c.lastlogontimestamp, c.enabled, {_OWNED_C} AS owned, c.domain
         ORDER BY c.lastlogontimestamp ASC
         """
         self._render("Computer", self.run_query(query), domain_column=4)

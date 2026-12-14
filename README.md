@@ -184,6 +184,20 @@ and read the SIDs back out of the report.
 `--owned-from-file` carries no such consequence: it reaches only the *positive*
 owned reads (the `OWNED` badge), never the one exclusion predicate in the tree,
 so it can add a badge and can never make a row disappear from a detection.
+Every positive owned read in every detection computes the badge from the same
+superset — `:Tag_Owned` label, legacy `owned` property, or the
+`--owned-from-file` list (`constants._is_owned`) — for whichever principal(s)
+the finding badges: `acl_analysis`, `adcs_escalation`, `adcs_control`,
+`adcs_golden_cert`, `asrep_roast`, `constrained_delegation`, `dcsync`,
+`dnsadmins_members`, `domain_admins`, `gpo_control`, `guest_account`, `laps`,
+`missing_laps`, `ou_control`, `privilege_escalation` (its two owned-returning
+sections), `protected_users`, `rbcd`, `read_gmsa_password`,
+`sync_laps_password`, `dump_smsa_password`, `sid_history`, `spn_privileges`,
+`stale_accounts`, `tier_zero_reach`, `tier_zero_sessions` and
+`unconstrained_delegation`. The single deliberate exception is not a badge:
+`privilege_escalation`'s computer-to-computer section excludes targets by
+BloodHound's own two markings only, so a file-supplied SID can never delete
+that row — it can only add the `OWNED` badge to its source.
 
 **They are untrusted input.** A SID list is normally committed to a shared
 repository, so it gets `--baseline`'s hardening: opened non-blocking and

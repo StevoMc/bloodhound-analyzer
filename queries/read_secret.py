@@ -26,7 +26,7 @@ from typing import Any
 
 from queries._registry import register_query
 from queries.base import BaseQuery
-from queries.constants import _is_tier0
+from queries.constants import _is_owned, _is_tier0
 from utils.chains import path_shape
 from utils.colors import C
 from utils.formatting import admincount_owned_flags, flag_is_set, print_relationship_row
@@ -220,6 +220,10 @@ class _ReadSecretQuery(BaseQuery):
         )
 
 
+_OWNED_G = _is_owned("g")
+_OWNED_U = _is_owned("u")
+
+
 @register_query("read_gmsa_password", critical=True)
 class ReadGMSAPasswordQuery(_ReadSecretQuery):
     title = "gMSA Password Readers"
@@ -257,7 +261,7 @@ class ReadGMSAPasswordQuery(_ReadSecretQuery):
         AND NOT ({_TIER0_SOURCE})
         UNWIND range(0, size(r) - 1) AS i
         WITH g, u, r[i] AS rr, i AS hop_index, size(r) AS path_length
-        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,
+        RETURN g.name,u.name,type(rr),u.admincount,{_OWNED_G} AS g_owned,{_OWNED_U} AS u_owned,u.objectid,
                hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid,labels(g)
         """
         self._scan(query)
@@ -281,7 +285,7 @@ class SyncLAPSPasswordQuery(_ReadSecretQuery):
         AND NOT ({_TIER0_SOURCE})
         UNWIND range(0, size(r) - 1) AS i
         WITH g, u, r[i] AS rr, i AS hop_index, size(r) AS path_length
-        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,
+        RETURN g.name,u.name,type(rr),u.admincount,{_OWNED_G} AS g_owned,{_OWNED_U} AS u_owned,u.objectid,
                hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid
         """
         self._scan(query)
@@ -305,7 +309,7 @@ class DumpSMSAPasswordQuery(_ReadSecretQuery):
         AND NOT ({_TIER0_SOURCE})
         UNWIND range(0, size(r) - 1) AS i
         WITH g, u, r[i] AS rr, i AS hop_index, size(r) AS path_length
-        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,u.objectid,
+        RETURN g.name,u.name,type(rr),u.admincount,{_OWNED_G} AS g_owned,{_OWNED_U} AS u_owned,u.objectid,
                hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid
         """
         self._scan(query)
