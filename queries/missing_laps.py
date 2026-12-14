@@ -13,9 +13,12 @@ from utils.timestamp import describe_lastlogon
 # Domain Controllers (RID 516) and Read-Only Domain Controllers (RID 521)
 # group SIDs. LAPS does not manage a DC's local administrator, so a DC/RODC
 # without LAPS is not a finding — key on the unforgeable RID tail, not a name.
+# The bounded prefix tolerates domain-prefixed objectids at the DNS length
+# cap without a second unbounded `.*` (docs/worst-case-bounds.md).
 # CYPHER/JAVA-REGEX ONLY (interpolated into ``=~``), never passed to Python
-# ``re``; a module-level constant so the Cypher body stays D9-clean.
-_DC_RODC_SID_RE = r"S-1-5-.*-(516|521)"
+# ``re`` in production code; a module-level constant so the Cypher body stays
+# D9-clean. (Tests fullmatch it in Python only to pin bare/prefixed parity.)
+_DC_RODC_SID_RE = r".{0,253}S-1-5-.*-(516|521)"
 
 # Second, independent DC signal, OR-ed onto the membership collect below — never
 # swapped for it. The membership edge is missing whenever SharpHound did not
