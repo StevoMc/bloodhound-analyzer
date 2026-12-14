@@ -13,6 +13,7 @@ from queries.constants import (
     PRIVILEGED_GROUP_NAMES_RE,
     PRIVILEGED_RIDS_RE,
     WELL_KNOWN_NOISE_SID_RE,
+    _is_owned,
     _is_tier0,
     _wellknown_noise,
 )
@@ -145,6 +146,10 @@ class _PairRollup:
         control.add(rel_type, m_owned, n_owned, path_length)
 
 
+_OWNED_M = _is_owned("m")
+_OWNED_N = _is_owned("n")
+
+
 @register_query("rbcd")
 class RBCDQuery(BaseQuery):
     title = "Resource-Based Constrained Delegation (RBCD)"
@@ -154,7 +159,7 @@ class RBCDQuery(BaseQuery):
         print("\n[*] Resource-Based Constrained Delegation abuse")
         query = f"""
         MATCH p=(m{self.domain_filter:m})-[r:AllowedToAct]->(n:Computer{self.domain_filter:n})
-        RETURN DISTINCT m.name,n.name,m.owned,n.owned,m.objectid,n.objectid
+        RETURN DISTINCT m.name,n.name,{_OWNED_M} AS m_owned,{_OWNED_N} AS n_owned,m.objectid,n.objectid
         ORDER BY m.name,n.name
         """
         self.process_rows(
@@ -192,7 +197,7 @@ class RBCDQuery(BaseQuery):
         WITH m, n, relationships(p) AS hops
         UNWIND range(0, size(hops) - 1) AS i
         WITH m, n, hops[i] AS rr, i AS hop_index, size(hops) AS path_length
-        RETURN DISTINCT m.name,n.name,m.owned,n.owned,type(rr),m.objectid,n.objectid,
+        RETURN DISTINCT m.name,n.name,{_OWNED_M} AS m_owned,{_OWNED_N} AS n_owned,type(rr),m.objectid,n.objectid,
                hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid
         ORDER BY m.name,n.name
         """

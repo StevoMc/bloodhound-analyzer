@@ -12,7 +12,7 @@ import re
 
 import pytest
 
-from queries.constants import WELL_KNOWN_NOISE_SID_RE
+from queries.constants import WELL_KNOWN_NOISE_SID_RE, _is_owned
 from queries.rbcd import RBCDQuery
 from tests.conftest import DOMAIN_SELECTOR_RE, domain_scoped, neo4j_record
 
@@ -96,15 +96,56 @@ def test_the_distinct_key_carries_an_object_id_for_both_ends(run_query_class, se
     assert {"m.objectid", "n.objectid"} <= {c.strip() for c in projection.split(",")}
 
 
+@pytest.mark.parametrize("section", [0, 1])
+def test_owned_badges_use_the_superset_not_the_raw_property(run_query_class, section):
+    """``--owned-from-file`` must badge RBCD sources/targets like the other
+    superset queries (gpo_control, tier_zero_reach, …): both owned columns
+    are computed by ``_is_owned`` (``:Tag_Owned`` label, legacy property, or
+    the file list), not read from the raw ``owned`` property alone."""
+    _, _, connection = run_query_class(RBCDQuery, [], [])
+    statement = connection.queries[section]
+    assert ":Tag_Owned" in statement
+    assert "$owned_sids" in statement
+
+
+def _split_top_level_commas(text: str) -> tuple[str, ...]:
+    """Split a RETURN projection on commas above parenthesis depth 0 — the
+    ``_is_owned`` superset expressions contain their own commas."""
+    parts: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+    tail = "".join(current).strip()
+    if tail:
+        parts.append(tail)
+    return tuple(parts)
+
+
 #: Every column each statement projects, in the order the server emits them.
 #: The handlers index positionally (``row[0]``..``row[10]``), so the order is the
 #: contract and the width is what ``min_columns`` has to equal.
-ABUSE_COLUMNS = ("m.name", "n.name", "m.owned", "n.owned", "m.objectid", "n.objectid")
+ABUSE_COLUMNS = (
+    "m.name",
+    "n.name",
+    f"{_is_owned('m')} AS m_owned",
+    f"{_is_owned('n')} AS n_owned",
+    "m.objectid",
+    "n.objectid",
+)
 CONFIGURE_COLUMNS = (
     "m.name",
     "n.name",
-    "m.owned",
-    "n.owned",
+    f"{_is_owned('m')} AS m_owned",
+    f"{_is_owned('n')} AS n_owned",
     "type(rr)",
     "m.objectid",
     "n.objectid",
@@ -141,7 +182,7 @@ def test_each_projection_matches_its_column_list_and_its_fixture_width(
     # ``re.S``: the can-configure projection wraps onto a second line, and a
     # pattern that stops at the newline would silently pin only its first half.
     (projection,) = re.findall(r"RETURN DISTINCT (.+?)\n\s*ORDER BY", statement, re.S)
-    assert tuple(c.strip() for c in " ".join(projection.split()).split(",")) == columns
+    assert _split_top_level_commas(" ".join(projection.split())) == columns
     # The fixtures every other test in this file drives the handler with are
     # only evidence while they are the shape the server actually sends.
     assert len(fixture) == len(columns)

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
-from queries.constants import DOMAIN_ADMIN_RIDS_RE
+from queries.constants import DOMAIN_ADMIN_RIDS_RE, _is_owned
 from utils.formatting import admincount_owned_flags, print_status_row
+
+_OWNED_M = _is_owned("m")
+_OWNED_U = _is_owned("u")
 
 
 @register_query("asrep_roast")
@@ -18,7 +21,7 @@ class ASRepRoastQuery(BaseQuery):
         query = f"""
         MATCH p=(n:Group{self.domain_filter:n})<-[:MemberOf*1..]-(m{self.domain_filter:m})
         WHERE n.objectid =~ "{DOMAIN_ADMIN_RIDS_RE}" AND m.dontreqpreauth = TRUE
-        RETURN DISTINCT m.name,m.enabled,m.owned
+        RETURN DISTINCT m.name,m.enabled,{_OWNED_M} AS owned
         ORDER BY m.enabled DESC,m.name
         """
         self.process_rows(
@@ -33,7 +36,7 @@ class ASRepRoastQuery(BaseQuery):
         query = f"""
         MATCH (u:User{self.domain_filter:u})
         WHERE u.dontreqpreauth = TRUE
-        RETURN u.name,u.enabled,u.admincount,u.owned
+        RETURN u.name,u.enabled,u.admincount,{_OWNED_U} AS owned
         ORDER BY u.enabled DESC,u.name
         """
         self.process_rows(

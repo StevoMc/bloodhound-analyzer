@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
+from queries.constants import _is_owned
 from utils.formatting import flag_is_set, print_critical, print_finding
+
+_OWNED_U = _is_owned("u")
 
 
 @register_query("guest_account", critical=True)
@@ -22,7 +25,7 @@ class GuestAccountQuery(BaseQuery):
         query = f"""
         MATCH (u:User{self.domain_filter:u})
         WHERE u.objectid =~ '(?i).*S-1-5-.*-501$'
-        RETURN u.name, u.domain, u.enabled, u.owned
+        RETURN u.name, u.domain, u.enabled, {_OWNED_U} AS owned
         ORDER BY u.domain ASC
         """
         results = self.run_query(query)
