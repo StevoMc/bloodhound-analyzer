@@ -160,22 +160,26 @@ class _SchemaNotificationFilter(logging.Filter):
     tagged owned, ACL edge types a forest never produced). The driver logs
     each as a WARNING carrying the full Cypher text, so one ordinary run
     buries stderr under dozens of multi-line repeats (measured: 63 records,
-    129 KB, on a 76-node graph). Below DEBUG the records are counted and
-    dropped, and :meth:`take_summary` surfaces one line on close; at DEBUG
-    (``-v``) every record passes through exactly as the driver emitted it.
+    129 KB, on a 76-node graph). Unless verbose, the records are counted and
+    dropped, and :meth:`take_summary` surfaces one line on close; verbose
+    (``-v``) passes every record through exactly as the driver emitted it.
     Anything that is not a recognisable UNRECOGNIZED notification passes
     untouched — suppression must never eat a warning it does not understand.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, verbose: bool = False) -> None:
         super().__init__()
+        # Explicit, captured at construction: reading the ambient logger
+        # level per record made suppression depend on whatever any earlier
+        # code in the process (a test, an embedder) set DEBUG to.
+        self.verbose = verbose
         self.suppressed = 0
         self.first_example: str | None = None
 
     def filter(self, record: logging.LogRecord) -> bool:
         if not self._is_unrecognized_schema(record):
             return True
-        if logging.getLogger("neo4j.notifications").isEnabledFor(logging.DEBUG):
+        if self.verbose:
             return True
         self.suppressed += 1
         if self.first_example is None:
@@ -259,6 +263,7 @@ class Neo4jConnection:
         query_timeout: float | None = None,
         *,
         preflight: bool = True,
+        verbose: bool = False,
     ):
         """Initialize Neo4j connection with retry logic.
 
@@ -288,6 +293,11 @@ class Neo4jConnection:
                 touch the network — a test, or an embedder with its own
                 reachability check — passes ``False``: the lazy driver is built
                 and nothing is dialled.
+            verbose: Show every driver schema notification individually
+                (default: False). When false (the default), repeated
+                UNRECOGNIZED missing-label/type notifications are collapsed
+                into one summary line at close; see
+                :class:`_SchemaNotificationFilter`.
 
         Raises:
             Neo4jConnectionError: If connection fails after all retries, or if
@@ -325,7 +335,7 @@ class Neo4jConnection:
         # rather than process-global: a leaked/unclosed connection then holds
         # only its own filter, never a share of somebody else's summary.
         self._notifications_released = False
-        self._notification_filter = _SchemaNotificationFilter()
+        self._notification_filter = _SchemaNotificationFilter(verbose=verbose)
         _install_notification_filter(self._notification_filter)
         # The CLI path never closes this connection on success (the process
         # exit is its cleanup), so without this hook the suppressed-count

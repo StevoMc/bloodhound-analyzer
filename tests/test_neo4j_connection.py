@@ -1320,16 +1320,12 @@ def test_other_notifications_and_malformed_records_pass_through():
     assert filt.take_summary() is None
 
 
-def test_unrecognized_schema_notifications_pass_at_debug():
-    """At DEBUG (`-v`) the operator asked for driver detail: nothing is held."""
-    filt = neo4j_mod._SchemaNotificationFilter()
-    notifications = logging.getLogger("neo4j.notifications")
-    previous = notifications.level
-    notifications.setLevel(logging.DEBUG)
-    try:
-        assert filt.filter(_notification_record("UNRECOGNIZED", "warn: x")) is True
-    finally:
-        notifications.setLevel(previous)
+def test_unrecognized_schema_notifications_pass_when_verbose():
+    """Verbose (`-v`, threaded through as the connection's explicit flag —
+    never the ambient logger level, which earlier tests may have left at
+    DEBUG) passes every record through: nothing is held."""
+    filt = neo4j_mod._SchemaNotificationFilter(verbose=True)
+    assert filt.filter(_notification_record("UNRECOGNIZED", "warn: x")) is True
     assert filt.take_summary() is None
 
 
