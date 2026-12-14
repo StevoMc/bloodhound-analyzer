@@ -58,13 +58,14 @@ USER_KEYS = [
     "pwd_gt_2y",
     "pwd_gt_5y",
     "pwd_gt_10y",
+    "users_lastlogon_present",
 ]
 
 
 def fake_connection(
     *,
-    user_row: Any = (99, 74, 22, 51, 47, 5, 1, 72, 72, 0, 0),
-    computer_row: Any = (34, 1),
+    user_row: Any = (99, 74, 22, 51, 47, 5, 1, 72, 72, 0, 0, 99),
+    computer_row: Any = (34, 1, 34, 34, 34),
     da_row: Any = (25,),
     scoped: bool = False,
 ) -> MagicMock:
@@ -74,6 +75,30 @@ def fake_connection(
     selector, so a test can prove the filter is *used* and not merely built.
     """
 
+    def _pad_user(row: Any) -> Any:
+        # Legacy-shaped rows (pre-dq-counter statement) read as fully
+        # present, so older tests keep their intent: the new trailing
+        # present-count defaults to the row's own total.
+        if isinstance(row, dict):
+            fill = row.get("users_all")
+            fill = fill if isinstance(fill, int) else 1
+            return {**row, "users_lastlogon_present": row.get("users_lastlogon_present", fill)}
+        if isinstance(row, tuple) and len(row) == 11:
+            fill = row[0] if isinstance(row[0], int) else 1
+            return (*row, fill)
+        return row
+
+    def _pad_computer(row: Any) -> Any:
+        keys = ("computers_haslaps_present", "computers_enabled_present", "computers_dn_present")
+        if isinstance(row, dict):
+            fill = row.get("computers_all")
+            fill = fill if isinstance(fill, int) else 1
+            return {**row, **{k: row.get(k, fill) for k in keys}}
+        if isinstance(row, tuple) and len(row) < 5:
+            fill = row[0] if isinstance(row[0], int) else 1
+            return (*row, *((fill,) * (5 - len(row))))
+        return row
+
     def dispatch(query: str, *, parameters: dict | None = None) -> list[Any]:
         # ``scoped=True`` proves the filter is *used*: the statement must carry
         # the constant selector AND the parameter map must bind the value.
@@ -82,9 +107,9 @@ def fake_connection(
         ):
             return [(0,) * len(USER_KEYS)]
         if "count(u) AS users_all" in query:
-            return [] if user_row is None else [user_row]
+            return [] if user_row is None else [_pad_user(user_row)]
         if "count(c) AS computers_all" in query:
-            return [] if computer_row is None else [computer_row]
+            return [] if computer_row is None else [_pad_computer(computer_row)]
         return [] if da_row is None else [da_row]
 
     connection = MagicMock(spec=Neo4jConnection)
@@ -256,6 +281,13 @@ class _Cond:
             if left is None:
                 return None
             return any(left == member for member in members)
+        if token.upper() == "IS":
+            self._take()
+            negated = (self._peek() or "").upper() == "NOT"
+            if negated:
+                self._take()
+            self._take()
+            return left is not None if negated else left is None
         operator = self._take()
         right = self._expr()
         if left is None or right is None:
@@ -581,7 +613,12 @@ def test_each_user_count_arrives_under_the_alias_it_was_named_for() -> None:
 
     probe = fake_connection(user_row=tuple(range(len(aliases))))
     parsed = totals(render(probe))
+    spec_keys = {spec.count_key for spec in _STAT_SPECS}
     for index, alias in enumerate(aliases):
+        # Present-count columns (users_lastlogon_present) are not table
+        # rows by design - no label exists to read them back under.
+        if alias not in spec_keys:
+            continue
         assert parsed[label_for(alias)] == index, alias
 
 
@@ -711,7 +748,7 @@ def test_positional_tuple_rows_are_read_positionally() -> None:
 
 def test_dict_rows_are_read_by_key() -> None:
     connection = fake_connection(
-        user_row=dict(zip(USER_KEYS, [99, 74, 22, 51, 47, 5, 1, 72, 72, 0, 0], strict=True)),
+        user_row=dict(zip(USER_KEYS, [99, 74, 22, 51, 47, 5, 1, 72, 72, 0, 0, 99], strict=True)),
         computer_row={"computers_all": 34, "computers_laps": 1},
         da_row={"count(DISTINCT m)": 25},
     )
@@ -1083,3 +1120,68 @@ def test_a_run_that_never_reached_stats_carries_an_empty_population(monkeypatch:
     meta = analyzer.summary_data(meta=RunMeta()).meta
     assert meta is not None
     assert meta.population == {}
+
+
+def test_data_quality_warns_when_computer_properties_absent_everywhere() -> None:
+    """A legacy-format ingest lands computers with haslaps/enabled/DN all
+    NULL (measured 504/504): every such detection is blind, and the run
+    must say so instead of reporting a clean zero."""
+    query, out = run(fake_connection(computer_row=(504, 0, 0, 0, 0)))
+
+    assert {w["property"] for w in query.data_quality} == {
+        "haslaps",
+        "enabled",
+        "distinguishedname",
+    }
+    assert all(w["missing"] == 504 and w["total"] == 504 for w in query.data_quality)
+    assert "[!] Data quality: haslaps is present on 0 of 504 Computer rows" in out
+
+
+def test_data_quality_silent_when_properties_present() -> None:
+    query, out = run(fake_connection())
+
+    assert query.data_quality == ()
+    assert "Data quality" not in out
+
+
+def test_data_quality_warns_when_user_lastlogon_absent_everywhere() -> None:
+    row = (99, 74, 22, 51, 47, 5, 1, 72, 72, 0, 0, 0)
+    query, out = run(fake_connection(user_row=row))
+
+    assert [w["property"] for w in query.data_quality] == ["lastlogon"]
+    assert "[!] Data quality: lastlogon is present on 0 of 99 User rows" in out
+
+
+def test_data_quality_travels_into_the_report_meta(monkeypatch: Any) -> None:
+    from utils.findings import RunMeta
+
+    connection = fake_connection(computer_row=(34, 1, 0, 0, 0))
+    monkeypatch.setattr(core, "Neo4jConnection", lambda **kwargs: connection)
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    with contextlib.redirect_stdout(io.StringIO()):
+        analyzer.print_stats()
+
+    meta = analyzer.summary_data(meta=RunMeta()).meta
+    assert meta is not None
+    assert {w["property"] for w in meta.data_quality} == {
+        "haslaps",
+        "enabled",
+        "distinguishedname",
+    }
+    # And it serialises, or no reporter can render it.
+    assert meta.as_dict()["data_quality"] == [dict(d) for d in meta.data_quality]
+
+
+def test_a_run_that_never_reached_stats_carries_no_data_quality_warnings(
+    monkeypatch: Any,
+) -> None:
+    from utils.findings import RunMeta
+
+    connection = fake_connection()
+    monkeypatch.setattr(core, "Neo4jConnection", lambda **kwargs: connection)
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+
+    meta = analyzer.summary_data(meta=RunMeta()).meta
+    assert meta is not None
+    assert meta.data_quality == ()
+    assert meta.as_dict()["data_quality"] == []

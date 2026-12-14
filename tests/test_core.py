@@ -3293,7 +3293,7 @@ def test_the_sweep_above_cannot_pass_by_finding_nothing():
     # stayed green and the live probe said REPORT LOST. An equality makes any
     # read leaving the set a failure, and the count is a deliberate decision to
     # re-state whenever core gains or loses a plugin read.
-    assert len(reads) == 9, sorted(reads)
+    assert len(reads) == 10, sorted(reads)
     # ...and ``population`` is named here for the same reason: it is the one
     # attribute in the set that RULE-A cannot reach on its own.
     assert {
@@ -3304,6 +3304,7 @@ def test_the_sweep_above_cannot_pass_by_finding_nothing():
         "finding_count",
         "db_rows",
         "population",
+        "data_quality",
     } <= {attr for _line, attr, _guarded in reads}
 
 
