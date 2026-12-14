@@ -1185,3 +1185,28 @@ def test_a_run_that_never_reached_stats_carries_no_data_quality_warnings(
     assert meta is not None
     assert meta.data_quality == ()
     assert meta.as_dict()["data_quality"] == []
+
+
+def test_data_quality_warns_once_on_a_wholly_empty_scope() -> None:
+    """A failed ingest leaves an empty graph, which every per-property
+    check skips (their totals are 0) — yet the run still certifies
+    complete. The empty scope itself is the warning worth naming."""
+    query, out = run(fake_connection(user_row=(0,) * 12, computer_row=(0, 0, 0, 0, 0)))
+
+    assert [w["kind"] for w in query.data_quality] == ["Graph"]
+    assert "[!] Data quality: no User or Computer objects in scope" in out
+
+
+def test_data_quality_empty_scope_travels_into_meta(monkeypatch: Any) -> None:
+    from utils.findings import RunMeta
+
+    connection = fake_connection(user_row=(0,) * 12, computer_row=(0, 0, 0, 0, 0))
+    monkeypatch.setattr(core, "Neo4jConnection", lambda **kwargs: connection)
+    analyzer = core.BloodHoundAnalyzer(bolt_url="bolt://x", username="u", password="p")
+    with contextlib.redirect_stdout(io.StringIO()):
+        analyzer.print_stats()
+
+    meta = analyzer.summary_data(meta=RunMeta()).meta
+    assert meta is not None
+    assert meta.data_quality and meta.data_quality[0]["kind"] == "Graph"
+    assert meta.as_dict()["data_quality"] == [dict(d) for d in meta.data_quality]

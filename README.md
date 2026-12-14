@@ -884,7 +884,7 @@ load failure aborts the run before it connects rather than degrading to
   always-present basis: they record the operator inputs that make two runs of
   the same command line different runs. `meta` keys are additive under v5 —
   read the ones you know, tolerate the ones you do not.
-- **`meta.data_quality`** — warnings for detection-critical properties absent on *every* row (e.g. `haslaps` NULL on all computers after a legacy-format ingest; see the collector-version caveat in Key flags). Each entry names kind/property/missing/total plus a hint; empty when nothing is missing or stats did not run. Warnings only — no finding, fingerprint or exit code reads them.
+- **`meta.data_quality`** — warnings for detection-critical properties absent on *every* row (e.g. `haslaps` NULL on all computers after a legacy-format ingest; see the collector-version caveat in Key flags). Each entry names kind/property/missing/total plus a hint; empty when nothing is missing or stats did not run; an entirely empty scope warns once (kind `Graph`) so a failed ingest does not read as a clean result. Warnings only — no finding, fingerprint or exit code reads them.
 - **SARIF gained `runs[0].invocations[0]`**, carrying
   `executionSuccessful` (bound to the same `complete and scope_matched` that
   decides exit `3`) and one `toolExecutionNotifications` entry per recorded
