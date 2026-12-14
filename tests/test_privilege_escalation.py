@@ -371,6 +371,20 @@ def test_chain_excludes_a_tier0_source_user() -> None:
     ) in chain
 
 
+def test_nested_section_excludes_existing_domain_admins() -> None:
+    """Section 4 must not re-report direct/indirect Domain Admins as an
+    escalation: a user already in the 512 group reaching a Tier-0 group by
+    membership is a forest admin by design, the same tautology section 1
+    excludes via its ``existing_das`` collect. DNSAdmins-style nesting (the
+    section's real target) is unaffected — those members are not in the 512
+    group. ``u.admincount = FALSE`` alone does not cover this: admincount is
+    only set when AdminSDHolder ran, so an unstuck DA member kept firing."""
+    nested = statements()[3]
+    assert 'da512.objectid =~ ".*(?i)S-1-5-.*-512"' in nested
+    assert "COLLECT(DISTINCT existing_da) AS existing_das" in nested
+    assert "AND NOT u IN existing_das" in nested
+
+
 def test_nested_gate_is_a_genuine_privileged_group_not_admincount() -> None:
     """A2: ``g.admincount = TRUE`` over-selected — DOMAIN USERS (RID 513),
     REPLICATORS, DNSUPDATEPROXY and RODCs carry the sticky AdminSDHolder bit, so
