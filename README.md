@@ -447,7 +447,7 @@ report's `meta.argv` marker becomes `bhqc.api.analyze(exploit_commands=True)`.
 An unarmed one is unchanged, marker included.
 
 ```sh
-bhqc -b bolt://neo4j:7687 -u neo4j -p "$PW" --exploit-commands -r json,txt
+bhqc -b bolt://neo4j:7687 -u neo4j -p "$PW" --exploit-commands -r json -r txt
 ```
 
 **The commands are for POSIX `sh` / `bash` / `zsh`, and only those.** No
@@ -714,6 +714,21 @@ same findings, and JSON escapes a line break inside a string so one record is
 always one line. The same warning applies to `errors.csv`, whose message column
 carries a server-supplied exception string.
 
+### The `report.json` finding schema
+
+Each entry in `findings[]` always carries `severity`, `query`, `title`,
+`source`, `domain` and `fingerprint`. Four further keys are present **only
+when the detection produced them** — `target` (absent on source-only checks
+such as AS-REP or stale-account rows), `detail` (the human-readable qualifier
+the check recorded), `extra` (check-specific evidence: relation type,
+objectids, path length, remediation text…) and `flags` (badges such as
+`OWNED` when they apply). Consumers must therefore treat those four as
+optional and read them with `.get(...)` rather than assuming a fixed shape;
+a full sweep of one report's shapes is a documented, tested property of the
+v5 schema, not drift. `meta.json`, written beside `report.json` whenever JSON
+is requested, holds the same `meta` object plus the run `totals` for
+lightweight consumers — `report.json` remains the canonical full document.
+
 ### Fingerprints and run-over-run deltas
 
 Every finding carries a `fingerprint` — a sha256 over the *identity* of the
@@ -721,8 +736,8 @@ thing found, never over its display text. Where the finding is about one
 principal the basis is `(query, objectid)`; otherwise it is
 `(query, source-id, target-id, domain, title, relation)`, preferring the
 captured objectids over the display names so a rename does not fork the
-identity. The algorithm is named by the constant `bhqcFingerprint/v2`, which
-v5 reports emit as `meta.fingerprint_scheme` and SARIF has always used as its
+identity. The algorithm is named by the constant `bhqcFingerprint/v3`, which
+v5 reports emit as `meta.fingerprint_scheme` and SARIF carries as its
 `partialFingerprints` key.
 
 **`v1` baselines are refused, on purpose.** The algorithm did not change; its
@@ -1070,6 +1085,15 @@ and after every domain-compromise path is gone answers no question worth asking,
 so severity now decides the letter and volume decides only the number: the same
 report reads **F(94)** as-is, **D(64)** with the criticals fixed, **C(37)** with
 the highs fixed too, and **B(19)** as pure hygiene.
+
+**Headline totals are per-detection instances, not deduplicated attack paths.**
+One `GenericAll` edge can legitimately be counted by `acl_analysis`,
+`rbcd`, `privilege_escalation` and `tier_zero_reach` at once — each check
+answers a different question about the same edge — so the summary totals
+(and volume-driven parts of the grade) inflate with detection overlap, by
+design. The risk *units* above already group by principal for scoring; the
+raw totals do not. Read the per-query breakdown, not just the headline
+number, when judging how many distinct problems a run found.
 
 ### The offline attack graph
 
