@@ -82,7 +82,7 @@ def test_the_regex_census_is_harvested_not_hand_kept() -> None:
     avoid.
     """
     patterns = _sent_patterns()
-    assert len(patterns) == 129, len(patterns)
+    assert len(patterns) == 130, len(patterns)
     assert len(set(patterns)) == 34, sorted(set(patterns))
     assert len(_queries_using_regex()) == 24
     assert len(queries.all_queries()) == 30
@@ -92,7 +92,7 @@ def test_the_document_states_the_regex_census_it_was_written_from(doc: str) -> N
     """The counts move every wave. When they do, the analysis is stale and has
     to be re-read rather than silently carried forward."""
     body = " ".join(doc.split())
-    assert "**129 `=~` predicates**" in body
+    assert "**130 `=~` predicates**" in body
     assert "in 24 of the 30 queries" in body
     assert "**34 distinct pattern texts**" in body
 
@@ -128,12 +128,12 @@ def test_the_quadratic_and_linear_regex_classes_are_the_ones_documented(doc: str
     a predicate between cost classes, and the document's headline numbers with
     it."""
     two = _two_wildcard_patterns()
-    assert len(two) == 39, len(two)
+    assert len(two) == 40, len(two)
     assert len(set(two)) == 9, sorted(set(two))
     assert len(_sent_patterns()) - len(two) == 90
 
     assert (
-        "| Two `.*` separated by a literal (`.*S-1-5-.*-512`) | 9 | **39** | **quadratic** |" in doc
+        "| Two `.*` separated by a literal (`.*S-1-5-.*-512`) | 9 | **40** | **quadratic** |" in doc
     )
     assert (
         "| One `.*` (`.{0,253}S-1-5-.*-516`, `EXCHANGE SERVERS@.*`, `(?i).*(…)$`) | 25 | 90 | linear |"
@@ -184,8 +184,8 @@ def _walks() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
 
 def test_the_walk_census_matches_the_document(doc: str) -> None:
     bounded, unbounded = _walks()
-    assert (len(bounded), len(unbounded)) == (10, 16)
-    assert "**26 walks, 10 bounded and 16 unbounded**" in " ".join(doc.split())
+    assert (len(bounded), len(unbounded)) == (10, 17)
+    assert "**27 walks, 10 bounded and 17 unbounded**" in " ".join(doc.split())
 
 
 def test_every_query_carrying_a_walk_is_named_in_the_document(doc: str) -> None:
