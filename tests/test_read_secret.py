@@ -22,6 +22,7 @@ import pytest
 
 from queries import all_queries, critical_queries
 from queries.base import BaseQuery
+from queries.constants import _is_owned
 from queries.read_secret import (
     DumpSMSAPasswordQuery,
     ReadGMSAPasswordQuery,
@@ -245,17 +246,40 @@ def test_the_query_carries_no_hardcoded_row_cap(
 # The projection every handler indexes positionally
 # ---------------------------------------------------------------------------
 
+
 #: The eleven columns every one of the three statements projects, in the order
 #: the server emits them. ``_render`` indexes them positionally
 #: (``row[0]``..``row[10]``), so the ORDER is as much of the contract as the
 #: width, and the width is what ``MIN_COLUMNS`` has to equal.
+def _split_top_level_commas(text: str) -> tuple[str, ...]:
+    """Split a RETURN projection on commas above parenthesis depth 0 — the
+    ``_is_owned`` superset expressions contain their own commas."""
+    parts: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+    tail = "".join(current).strip()
+    if tail:
+        parts.append(tail)
+    return tuple(parts)
+
+
 BASE_COLUMNS = (
     "g.name",
     "u.name",
     "type(rr)",
     "u.admincount",
-    "g.owned",
-    "u.owned",
+    f"{_is_owned('g')} AS g_owned",
+    f"{_is_owned('u')} AS u_owned",
     "u.objectid",
     "hop_index",
     "path_length",
@@ -288,7 +312,7 @@ def test_each_projection_matches_its_column_list_and_its_fixture_width(
     into every report and mislabels which hop of the chain a row is.
     """
     (clause,) = re.findall(r"RETURN (.+)", statement(cls), re.S)
-    assert tuple(c.strip() for c in " ".join(clause.split()).split(",")) == columns
+    assert _split_top_level_commas(" ".join(clause.split())) == columns
     assert cls.MIN_COLUMNS == len(columns)
     # The fixture every other test in this file drives ``_render`` with is only
     # evidence while it is the shape the server actually sends.

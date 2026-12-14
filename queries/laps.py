@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from queries._registry import register_query
 from queries.base import BaseQuery, Row
+from queries.constants import _is_owned
 from utils.chains import path_shape
 from utils.formatting import admincount_owned_flags, flag_is_set, print_relationship_row
+
+_OWNED_G = _is_owned("g")
+_OWNED_U = _is_owned("u")
 
 
 @register_query("laps")
@@ -33,7 +37,7 @@ class LAPSQuery(BaseQuery):
         AND u.name IS NOT NULL
         UNWIND range(0, size(r) - 1) AS i
         WITH g, u, r[i] AS rr, i AS hop_index, size(r) AS path_length
-        RETURN g.name,u.name,type(rr),u.admincount,g.owned,u.owned,
+        RETURN g.name,u.name,type(rr),u.admincount,{_OWNED_G} AS g_owned,{_OWNED_U} AS u_owned,
                hop_index,path_length,startNode(rr).objectid,endNode(rr).objectid
         """
         self.process_rows(

@@ -7,7 +7,7 @@ from typing import Any
 
 from queries._registry import register_query
 from queries.base import BaseQuery
-from queries.constants import KRBTGT_RID_RE
+from queries.constants import KRBTGT_RID_RE, _is_owned
 from utils.formatting import admincount_owned_flags, print_status_row
 
 # Privileged-SPN groups: Domain Admins (512) + built-in Administrators (544).
@@ -15,6 +15,10 @@ from utils.formatting import admincount_owned_flags, print_status_row
 # all-SPN section's de-dup exclusion so a DA/Admin with an SPN is reported once
 # (in the privileged section) rather than again in the all-SPN list.
 _SPN_PRIV_GROUP_RE = r".*(?i)S-1-5-.*-(512|544)"
+
+
+_OWNED_M = _is_owned("m")
+_OWNED_U = _is_owned("u")
 
 
 @register_query("spn_privileges")
@@ -27,7 +31,7 @@ class SPNPrivilegesQuery(BaseQuery):
         query = f"""
         MATCH p=(n:Group{self.domain_filter:n})<-[:MemberOf*1..]-(m{self.domain_filter:m})
         WHERE n.objectid =~ "{_SPN_PRIV_GROUP_RE}" AND m.hasspn = TRUE
-        RETURN DISTINCT m.name,m.enabled,m.owned
+        RETURN DISTINCT m.name,m.enabled,{_OWNED_M} AS owned
         ORDER BY m.enabled DESC,m.name
         """
         self.process_rows(
@@ -47,7 +51,7 @@ class SPNPrivilegesQuery(BaseQuery):
             MATCH (u)-[:MemberOf*1..]->(g:Group)
             WHERE g.objectid =~ "{_SPN_PRIV_GROUP_RE}"
         }}
-        RETURN u.name,u.enabled,u.admincount,u.owned
+        RETURN u.name,u.enabled,u.admincount,{_OWNED_U} AS owned
         ORDER BY u.enabled DESC,u.name
         """
         self.process_rows(

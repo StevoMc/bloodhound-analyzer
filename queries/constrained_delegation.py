@@ -25,6 +25,7 @@ from typing import Any
 
 from queries._registry import register_query
 from queries.base import BaseQuery
+from queries.constants import _is_owned
 from utils.colors import C
 from utils.formatting import (
     admincount_owned_flags,
@@ -32,6 +33,8 @@ from utils.formatting import (
     flag_is_set,
     print_status_row,
 )
+
+_OWNED_U = _is_owned("u")
 
 
 @register_query("constrained_delegation")
@@ -47,7 +50,7 @@ class ConstrainedDelegationQuery(BaseQuery):
         query = f"""
         MATCH (u:User{self.domain_filter:u})
         WHERE u.allowedtodelegate IS NOT NULL AND size(u.allowedtodelegate) > 0
-        RETURN u.name,u.enabled,u.admincount,u.allowedtodelegate,u.owned,u.trustedtoauth
+        RETURN u.name,u.enabled,u.admincount,u.allowedtodelegate,{_OWNED_U} AS owned,u.trustedtoauth
         ORDER BY u.enabled DESC,u.name
         """
         self.process_rows(
@@ -62,7 +65,7 @@ class ConstrainedDelegationQuery(BaseQuery):
         query = f"""
         MATCH (u:Computer{self.domain_filter:u})
         WHERE u.allowedtodelegate IS NOT NULL AND size(u.allowedtodelegate) > 0
-        RETURN u.name,u.enabled,u.admincount,u.allowedtodelegate,u.owned,u.trustedtoauth
+        RETURN u.name,u.enabled,u.admincount,u.allowedtodelegate,{_OWNED_U} AS owned,u.trustedtoauth
         ORDER BY u.enabled DESC,u.name
         """
         self.process_rows(
