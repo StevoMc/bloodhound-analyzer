@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-14
+
+### Added
+
+- Empty-scope data-quality warning: when a run sees no User or Computer objects at all (e.g. after a failed ingest left an empty graph), `meta.data_quality` carries one `Graph` warning and the Statistics transcript prints it, so a failed ingest no longer reads as a clean `complete:true` result. Warnings only — no finding, fingerprint, or exit-code changes.
+
 ## [1.0.3] - 2026-12-14
 
 ### Added
