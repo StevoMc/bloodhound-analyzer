@@ -22,6 +22,7 @@ import io
 import logging
 import os
 import re
+import select
 import socket
 import subprocess
 import sys
@@ -1377,6 +1378,56 @@ def test_the_shipped_cli_actually_serves_and_stops(tmp_path):
             process.kill()
         stdout.close()
         stderr.close()
+
+
+def test_the_announcement_reaches_a_pipe_before_the_server_stops(tmp_path):
+    """INC-04 regression: the startup URL must reach a redirected stdout
+    while the server is still running, not only when the process exits.
+
+    The shipped-CLI test above spawns ``python -u`` (unbuffered), which
+    masks block buffering entirely: with stdout redirected to a pipe or
+    file, plain ``print`` buffers in 8 KiB blocks, so the one line the
+    operator (or a wrapper script) needs — the token URL — stays
+    invisible until exit. Spawned here WITHOUT ``-u``, the announcement
+    must arrive on the pipe while the process is provably still alive.
+    """
+    directory = build_corpus(tmp_path / "report-dir-flush")
+    env = {k: v for k, v in os.environ.items() if "PASSWORD" not in k}
+    process = subprocess.Popen(
+        [sys.executable, "main.py", "--serve", str(directory), "--color=never"],
+        cwd=REPO,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+    )
+    assert process.stdout is not None and process.stderr is not None
+    fd = process.stdout.fileno()
+    buf = b""
+    deadline = time.time() + 30
+    try:
+        while time.time() < deadline and b"http://" not in buf:
+            if process.poll() is not None:
+                break
+            ready, _, _ = select.select([fd], [], [], 0.5)
+            if not ready:
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+        assert b"http://" in buf, (
+            "the announcement never reached the pipe while the server was running"
+        )
+        assert process.poll() is None, "the server exited before announcing its URL"
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+            process.kill()
+        process.stdout.close()
+        process.stderr.close()
 
 
 # ---------------------------------------------------------------------------

@@ -712,15 +712,19 @@ def _warn_masked(resources: Sequence[_Resource], directory: Path) -> None:
     if total:
         print(
             f"[!] {total} occurrence(s) of a registered credential masked in the served copy. "
-            f"The unredacted originals are unchanged on disk in {redact(str(directory))}."
+            f"The unredacted originals are unchanged on disk in {redact(str(directory))}.",
+            flush=True,
         )
 
 
 def _announce(server: _ReportServer, resources: Sequence[_Resource], directory: Path) -> None:
     """What the operator needs before they switch to the browser."""
-    print(f"[*] Serving {len(resources)} report file(s) from {redact(str(directory))}")
-    print(f"[*] {server.url}")
-    print("[*] Loopback only, read-only, no database. Stop with Ctrl-C.")
+    print(
+        f"[*] Serving {len(resources)} report file(s) from {redact(str(directory))}",
+        flush=True,
+    )
+    print(f"[*] {server.url}", flush=True)
+    print("[*] Loopback only, read-only, no database. Stop with Ctrl-C.", flush=True)
     _warn_masked(resources, directory)
 
 
