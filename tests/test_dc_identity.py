@@ -40,8 +40,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from queries.base import BaseQuery
-from queries.constants import _is_dc
-from queries.missing_laps import MissingLAPSQuery
+from queries.constants import DC_GROUP_SID_RE, _is_dc
+from queries.missing_laps import _DC_RODC_SID_RE, MissingLAPSQuery
 from queries.unconstrained_delegation import UnconstrainedDelegationQuery
 from tests.test_queries_record_rows import run_sections
 from utils.neo4j import Neo4jConnection
@@ -110,12 +110,36 @@ def test_the_dc_section_still_includes_a_computer_only_the_group_identifies() ->
     the membership half is pinned explicitly.
     """
     _, dcs, _, _coercion = statements(UnconstrainedDelegationQuery)
-    assert 'g1.objectid =~ "S-1-5-.*-516"' in dcs
+    assert 'g1.objectid =~ ".{0,253}S-1-5-.*-516"' in dcs
     assert "WITH COLLECT(dc) AS exclude" in dcs
     # Collected AND consulted: leaving the MATCH in place while dropping the
     # ``c IN exclude`` term from the predicate is exactly how a "replace, not
     # OR" edit would look, and it must not pass.
     assert "c IN exclude" in dcs
+
+
+def test_dc_group_patterns_tolerate_domain_prefixed_objectids() -> None:
+    """Both DC collects key on group objectids with start-anchored patterns
+    (unlike every other RID regex here, which carries a leading ``.*``).
+    A collector that prefixes the domain to the SID — ``CORP.LOCAL-S-1-5-…``
+    — therefore silently defeated both collects: RODCs surfaced as missing
+    LAPS and membership-only DCs were classified non-DC. The patterns must
+    match bare and prefixed SIDs alike (Cypher ``=~`` is a full match, hence
+    ``fullmatch`` here), and must still reject non-DC RIDs.
+    """
+    bare_516 = "S-1-5-21-1111111111-2222222222-3333333333-516"
+    bare_521 = "S-1-5-21-1111111111-2222222222-3333333333-521"
+    bare_512 = "S-1-5-21-1111111111-2222222222-3333333333-512"
+    for pattern in (DC_GROUP_SID_RE, _DC_RODC_SID_RE):
+        assert re.fullmatch(pattern, bare_516), pattern
+        assert re.fullmatch(pattern, "CORP.LOCAL-" + bare_516), pattern
+        assert re.fullmatch(pattern, "corp.local-" + bare_516), pattern
+        assert not re.fullmatch(pattern, bare_512), pattern
+        assert not re.fullmatch(pattern, "CORP.LOCAL-" + bare_512), pattern
+    assert re.fullmatch(_DC_RODC_SID_RE, bare_521)
+    assert re.fullmatch(_DC_RODC_SID_RE, "CORP.LOCAL-" + bare_521)
+    assert not re.fullmatch(DC_GROUP_SID_RE, bare_521)
+    assert not re.fullmatch(DC_GROUP_SID_RE, "CORP.LOCAL-" + bare_521)
 
 
 def test_the_non_dc_section_excludes_exactly_what_the_dc_section_includes() -> None:
@@ -174,7 +198,7 @@ def test_missing_laps_still_excludes_a_dc_only_the_group_identifies() -> None:
     """The membership half is additive, not replaced — the RID-521 RODC arm has
     no ``isdc`` equivalent at all, so losing it would reinstate every RODC."""
     (statement,) = statements(MissingLAPSQuery)
-    assert 'g1.objectid =~ "S-1-5-.*-(516|521)"' in statement
+    assert 'g1.objectid =~ ".{0,253}S-1-5-.*-(516|521)"' in statement
     assert "WITH COLLECT(dc) AS exclude" in statement
 
 
