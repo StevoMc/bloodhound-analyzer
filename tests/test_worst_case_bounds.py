@@ -136,7 +136,7 @@ def test_the_quadratic_and_linear_regex_classes_are_the_ones_documented(doc: str
         "| Two `.*` separated by a literal (`.*S-1-5-.*-512`) | 9 | **39** | **quadratic** |" in doc
     )
     assert (
-        "| One `.*` (`S-1-5-.*-516`, `EXCHANGE SERVERS@.*`, `(?i).*(…)$`) | 25 | 90 | linear |"
+        "| One `.*` (`.{0,253}S-1-5-.*-516`, `EXCHANGE SERVERS@.*`, `(?i).*(…)$`) | 25 | 90 | linear |"
         in doc
     )
 

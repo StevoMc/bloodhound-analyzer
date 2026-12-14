@@ -99,7 +99,7 @@ Cypher's `=~` is a **full match** (`Pattern.matches`, not `find`) on a
 | Class | Distinct patterns | Predicates sent | Growth |
 | --- | ---: | ---: | --- |
 | Two `.*` separated by a literal (`.*S-1-5-.*-512`) | 9 | **39** | **quadratic** |
-| One `.*` (`S-1-5-.*-516`, `EXCHANGE SERVERS@.*`, `(?i).*(…)$`) | 25 | 90 | linear |
+| One `.*` (`.{0,253}S-1-5-.*-516`, `EXCHANGE SERVERS@.*`, `(?i).*(…)$`) | 25 | 90 | linear |
 
 Measured on `java.util.regex`, OpenJDK 25.0.4, against a crafted value made
 entirely of the literal the inner walk hunts for (`"S-1-5-" * n`, so every start
@@ -112,7 +112,7 @@ position is a live candidate). Each 4× in input length:
 | `DOMAIN_ADMIN_RIDS_RE` | 0.6 ms | 8.8 ms | 141 ms | **2 262 ms** | ×16.0 |
 | `KRBTGT_RID_RE` | 0.3 ms | 5.3 ms | 85 ms | 1 372 ms | ×16.2 |
 | `(?i).*S-1-5-.*-501$` (guest) | 0.3 ms | 5.3 ms | 84 ms | 1 368 ms | ×16.3 |
-| `DC_GROUP_SID_RE` (one `.*`) | 0.12 ms | 0.19 ms | 0.18 ms | **0.49 ms** | ×2.8 |
+| `DC_GROUP_SID_RE` (bounded prefix + one `.*`) | <1 ms | 3 ms | 3 ms | **14 ms** | ~linear |
 | `WELL_KNOWN_NOISE_SID_RE` (one `.*`) | 0.02 ms | 0.07 ms | 0.26 ms | **1.15 ms** | ×4.4 |
 
 ×16 per 4× input is quadratic; ×4 is linear. The ceiling, same pattern and
@@ -120,6 +120,14 @@ engine: a **128 000-character `objectid` costs 19.9 s**, and a 256 000-character
 one **79.7 s** — *per node, per predicate*. Python's `re` reproduces the same
 classification (the pure-Python figures are ~4× cheaper, so the Java numbers
 above are the ones that matter).
+
+`DC_GROUP_SID_RE` gained a **bounded** prefix (`.{0,253}`, the DNS name length
+cap) in 1.0.2 so domain-prefixed objectids (`CORP.LOCAL-S-1-5-…-516`) match
+like every other RID pattern. Re-measured 2026-12-14 (OpenJDK 21, jshell,
+best of 3, same crafted input): <1 / 3 / 3 / 14 ms — linear with a ≤253-start
+constant factor, where the unbounded `.*S-1-5-.*-516` variant measured
+6 / 110 / 1 790 ms at 4 k/16 k/64 k (quadratic). The bounded form keeps this
+pattern in the one-`.*` class above without changing its counts.
 
 ### Why this is graph-bounded, not tool-bounded
 
