@@ -24,7 +24,7 @@ one ``OWNED``-badged finding in a heavy run is ``T1_TONYMONTANA -> NOPREAUTH``,
 the badge belongs to the **target** (``NOPREAUTH`` carries ``:Tag_Owned`` on the
 live graph and ``T1_TONYMONTANA`` does not), and the drawing marked the
 ATTACKING principal compromised. Inventing a compromise is the one error this
-marker may never make — ``.gauntlet/memory/baseline.md`` records it as a
+marker may never make — the maintainer-local gauntlet baseline records it as a
 do-not-regress defence and ``utils.export`` refuses the same derivation.
 
 ``RunMeta.owned_sids`` is the honest route, and it is SID-keyed: it is the set
