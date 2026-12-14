@@ -13,8 +13,8 @@ analysed in [§6](#6-the-pdftypst-path-measured-2026-09-19).
 
 | Surface | Sites | Verdict |
 | --- | --- | --- |
-| Server-side regexes (`=~`) | 129 predicates, 34 distinct patterns, 24 of 30 queries | **graph-bounded**; 39 of them quadratic in one property's length |
-| Variable-length walks | 10 bounded, 16 unbounded (MemberOf-only) | **graph-bounded**, contract-pinned |
+| Server-side regexes (`=~`) | 130 predicates, 34 distinct patterns, 24 of 30 queries | **graph-bounded**; 40 of them quadratic in one property's length |
+| Variable-length walks | 10 bounded, 17 unbounded (MemberOf-only) | **graph-bounded**, contract-pinned |
 | O(rows) accumulation | 12 sites | 6 **tool-bounded**, 6 **graph-bounded** |
 | Client-side regexes over the same data | 10 | 10 **tool-bounded** (linear); one was unbounded and is **fixed in this round** |
 | PDF: the `sys_inputs` channel (§6) | 1 | **tool-bounded** — the template is a 57,938-byte constant, hash-pinned at `engine.TEMPLATE_SHA256`; hostile data is a data argument, never interpolated |
@@ -55,7 +55,7 @@ pins. No live database was available for it either.
 ### What is actually sent
 
 Harvested from the statements the 30 registered queries really issue (not from
-a grep of the source, which counts prose): **129 `=~` predicates**, in 24 of the
+a grep of the source, which counts prose): **130 `=~` predicates**, in 24 of the
 30 queries, using **34 distinct pattern texts**.
 
 > SUPERSEDED 2026-11-27 (`19f307b`): the 2026-09-04 census was 126 predicates
@@ -72,7 +72,7 @@ a grep of the source, which counts prose): **129 `=~` predicates**, in 24 of the
 | `dcsync` | 8 | `unconstrained_delegation` | 2 |
 | `gpo_control` | 4 | `protected_users` | 2 |
 | `dnsadmins_members` | 3 | `tier_zero_sessions` | 2 |
-| `privilege_escalation` | 3 | `adcs_escalation`, `asrep_roast`, `domain_admins`, | |
+| `privilege_escalation` | 4 | `adcs_escalation`, `asrep_roast`, `domain_admins`, | |
 | `spn_privileges` | 3 | `dump_smsa_password`, `guest_account`, `krbtgt_password`, | |
 | | | `missing_laps`, `read_gmsa_password`, `stale_accounts`, | |
 | | | `stats`, `sync_laps_password`, `weak_password_policy` | 1 each |
@@ -98,7 +98,7 @@ Cypher's `=~` is a **full match** (`Pattern.matches`, not `find`) on a
 
 | Class | Distinct patterns | Predicates sent | Growth |
 | --- | ---: | ---: | --- |
-| Two `.*` separated by a literal (`.*S-1-5-.*-512`) | 9 | **39** | **quadratic** |
+| Two `.*` separated by a literal (`.*S-1-5-.*-512`) | 9 | **40** | **quadratic** |
 | One `.*` (`.{0,253}S-1-5-.*-516`, `EXCHANGE SERVERS@.*`, `(?i).*(…)$`) | 25 | 90 | linear |
 
 Measured on `java.util.regex`, OpenJDK 25.0.4, against a crafted value made
@@ -162,7 +162,7 @@ What limits it in practice:
 **Recommended, deliberately not done here.** Adding
 `size(n.objectid) < 128 AND …` in front of each two-`.*` predicate would make
 the class O(1)-bounded. It is a *detection*-layer change (it introduces a false
-negative for any legitimately long `objectid`), it touches 39 predicates in 20
+negative for any legitimately long `objectid`), it touches 40 predicates in 20
 modules, and it needs a live precision gate. That is its own round, not a
 tool-layer bolt-on. Rewriting the patterns to a single `.*` (e.g.
 `(?i).*-(512|519|544)` with a separate `STARTS WITH`/`CONTAINS 'S-1-5-'` guard)
@@ -172,17 +172,17 @@ is the cheaper variant and has the same requirement: measure it live first.
 
 ## 2. Variable-length walks
 
-Harvested from every statement every registered query sends: **26 walks, 10
-bounded and 16 unbounded**.
+Harvested from every statement every registered query sends: **27 walks, 10
+bounded and 17 unbounded**.
 
-**All 16 unbounded walks traverse `MemberOf` only**, and that is a contract, not
+**All 17 unbounded walks traverse `MemberOf` only**, and that is a contract, not
 an observation: `tests/test_queries_cypher_contract.py`'s
 `_KNOWN_NON_MEMBEROF_UNBOUNDED` is `frozenset()` — zero exemptions — and a
 future offender has to argue its case there by name.
 
 | Bound | Sites |
 | --- | --- |
-| `*0..` / `*1..` (unbounded, `MemberOf` only) | `acl_analysis`, `asrep_roast`, `dcsync` ×2, `domain_admins`, `missing_laps`, `privilege_escalation`, `protected_users`, `rbcd`, `spn_privileges` ×2, `stale_accounts`, `stats`, `unconstrained_delegation` ×2, `weak_password_policy` |
+| `*0..` / `*1..` (unbounded, `MemberOf` only) | `acl_analysis`, `asrep_roast`, `dcsync` ×2, `domain_admins`, `missing_laps`, `privilege_escalation` ×2, `protected_users`, `rbcd`, `spn_privileges` ×2, `stale_accounts`, `stats`, `unconstrained_delegation` ×2, `weak_password_policy` |
 | `*1..3` (typed) | `adcs_escalation`, `dnsadmins_members`, `dump_smsa_password`, `laps`, `privilege_escalation`, `read_gmsa_password`, `sync_laps_password`, `tier_zero_reach` |
 | `*2..3` (typed) | `privilege_escalation` (the 13-type escalation walk; the `MemberOf*1..3` one is in the row above) |
 | `*1..5` (typed) | `ou_control` |
@@ -193,7 +193,8 @@ future offender has to argue its case there by name.
   legitimately deep, so an upper hop count would buy a false negative. The
   closure is a DAG in a well-formed directory and is anchored at every site on a
   group-SID or Tier-0 predicate; the wave-B census measured all sixteen at
-  ~150 ms combined on the reference forest. A hostile *cyclic* `MemberOf` graph
+  ~150 ms combined on the reference forest (seventeen now, with
+  `privilege_escalation` §4's existing-da collect in the same shape). A hostile *cyclic* `MemberOf` graph
   is the residual: Neo4j's expander does not revisit a relationship within one
   path, so a cycle cannot produce an infinite walk, but a densely nested group
   hierarchy can still produce exponentially many *paths*. The tool sets no bound
@@ -399,7 +400,7 @@ No Neo4j was available to this round. These need the live gate:
    ceiling drops to that bound and the class stops mattering; if it does not,
    the 79.7 s-per-node figure stands. This is a property of the BHCE ingest
    pipeline, not of `bhqc`.
-3. **The real cost of the 16 unbounded `MemberOf` closures on a deeply nested
+3. **The real cost of the 17 unbounded `MemberOf` closures on a deeply nested
    directory.** The ~150 ms figure is from the reference forest, whose nesting is
    shallow. A synthetic hostile nesting was not built.
 4. **Whether Neo4j's own `db.transaction.timeout` (or `dbms.transaction.timeout`

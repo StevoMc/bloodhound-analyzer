@@ -1225,12 +1225,12 @@ def test_every_unbounded_var_length_walk_traverses_only_memberof() -> None:
 
 def test_the_unbounded_walk_harvest_still_sees_the_known_sites() -> None:
     """Anti-blindness pin for the sweep above: a regex drift that stops
-    matching the real patterns would pass it vacuously. The sixteen sites
-    known on 2026-09-03 (the nine ``*1..`` MemberOf closures and the seven
-    ``*0..`` ones — dcsync's former alternation is now the second of its two
-    MemberOf closures) must all still be found; the bounded ``*1..3`` sites
-    (laps, read_secret, adcs, tier_zero_reach, privilege_escalation's chain)
-    must NOT be."""
+    matching the real patterns would pass it vacuously. The seventeen sites
+    known on 2026-09-03 plus the §4 existing-da collect added later (the ten
+    ``*1..`` MemberOf closures and the seven ``*0..`` ones — dcsync's former
+    alternation is now the second of its two MemberOf closures) must all
+    still be found; the bounded ``*1..3`` sites (laps, read_secret, adcs,
+    tier_zero_reach, privilege_escalation's chain) must NOT be."""
     walks = _unbounded_walks()
     by_query: dict[str, int] = {}
     for name, _types, _pattern in walks:
@@ -1241,7 +1241,7 @@ def test_the_unbounded_walk_harvest_still_sees_the_known_sites() -> None:
         "dcsync": 2,
         "domain_admins": 1,
         "missing_laps": 1,
-        "privilege_escalation": 1,
+        "privilege_escalation": 2,
         "protected_users": 1,
         "rbcd": 1,
         "spn_privileges": 2,
