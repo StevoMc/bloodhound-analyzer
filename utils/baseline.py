@@ -17,7 +17,7 @@ second party can edit it. Everything here therefore
   dropped rather than ``str()``-ed into one,
 * caps every text field it keeps,
 * replaces every lone surrogate it keeps, because a valid-UTF-8 file may still
-  spell ``"\ud800"`` as a JSON escape and that string cannot be encoded back
+  spell ``"\\ud800"`` as a JSON escape and that string cannot be encoded back
   out again by a reporter or a ``print``, and
 * never reconstitutes an entry as a :class:`~utils.findings.Finding`, whose
   fingerprint would be recomputed and disagree with the stored one.
@@ -147,8 +147,11 @@ class Baseline:
 
 # A lone surrogate survives `json.loads` of a legal UTF-8 file (`"\ud800"` is
 # an escape, not a byte) and `os.fsdecode` of an argv path, and then raises
-# UnicodeEncodeError in every consumer that writes it out.
-_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+# UnicodeEncodeError in every consumer that writes it out. Built with chr()
+# rather than a literal surrogate range: a surrogate string constant cannot
+# be marshalled to bytecode on Python 3.13, which made this module unimportable
+# from an installed wheel there (py_compile/UnicodeEncodeError on import).
+_SURROGATE_RE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
 
 # Characters ``str.splitlines()`` treats as line breaks but a reviewer's eye,
 # ``cat`` and ``wc -l`` do not. Shared by every loader that parses one entry per
