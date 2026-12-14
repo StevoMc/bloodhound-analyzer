@@ -213,6 +213,7 @@ class BloodHoundAnalyzer:
             password=password,
             connect_timeout=connect_timeout,
             query_timeout=query_timeout,
+            verbose=debug,
         )
         self.domain_filter = domain_filter
         self.debug = debug

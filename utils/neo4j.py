@@ -1,3 +1,4 @@
+import atexit
 import logging
 from collections.abc import Mapping, Sequence
 from time import sleep
@@ -151,6 +152,89 @@ def _mask(text: str, secrets: Sequence[str]) -> str:
     return cleaned
 
 
+class _SchemaNotificationFilter(logging.Filter):
+    """Collapse repeated UNRECOGNIZED schema notifications into one summary.
+
+    Queries legitimately reference labels and relationship types a given
+    graph may not have at all (``Tag_Owned`` on a graph where nothing is
+    tagged owned, ACL edge types a forest never produced). The driver logs
+    each as a WARNING carrying the full Cypher text, so one ordinary run
+    buries stderr under dozens of multi-line repeats (measured: 63 records,
+    129 KB, on a 76-node graph). Unless verbose, the records are counted and
+    dropped, and :meth:`take_summary` surfaces one line on close; verbose
+    (``-v``) passes every record through exactly as the driver emitted it.
+    Anything that is not a recognisable UNRECOGNIZED notification passes
+    untouched — suppression must never eat a warning it does not understand.
+    """
+
+    def __init__(self, *, verbose: bool = False) -> None:
+        super().__init__()
+        # Explicit, captured at construction: reading the ambient logger
+        # level per record made suppression depend on whatever any earlier
+        # code in the process (a test, an embedder) set DEBUG to.
+        self.verbose = verbose
+        self.suppressed = 0
+        self.first_example: str | None = None
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not self._is_unrecognized_schema(record):
+            return True
+        if self.verbose:
+            return True
+        self.suppressed += 1
+        if self.first_example is None:
+            self.first_example = self._describe(record)
+        return False
+
+    @staticmethod
+    def _printer(record: logging.LogRecord) -> Any:
+        args = record.args
+        if isinstance(args, tuple) and args:
+            return args[0]
+        return None
+
+    @classmethod
+    def _is_unrecognized_schema(cls, record: logging.LogRecord) -> bool:
+        notification = getattr(cls._printer(record), "notification", None)
+        classification = getattr(notification, "classification", None)
+        value = getattr(classification, "value", classification)
+        return isinstance(value, str) and value == "UNRECOGNIZED"
+
+    @classmethod
+    def _describe(cls, record: logging.LogRecord) -> str:
+        notification = getattr(cls._printer(record), "notification", None)
+        desc = getattr(notification, "status_description", None)
+        text = desc if isinstance(desc, str) and desc else str(notification or "")
+        return text[:160]
+
+    def take_summary(self) -> tuple[int, str] | None:
+        """Return (count, first example) and reset, or None when nothing was held."""
+        if not self.suppressed:
+            return None
+        summary = (self.suppressed, self.first_example or "")
+        self.suppressed = 0
+        self.first_example = None
+        return summary
+
+
+def _install_notification_filter(filt: _SchemaNotificationFilter) -> None:
+    logging.getLogger("neo4j.notifications").addFilter(filt)
+
+
+def _release_notification_filter(filt: _SchemaNotificationFilter, secrets: Sequence[str]) -> None:
+    logging.getLogger("neo4j.notifications").removeFilter(filt)
+    summary = filt.take_summary()
+    if summary is not None:
+        count, example = summary
+        logger.warning(
+            "Suppressed %d Neo4j schema notification(s) (labels/relationship "
+            "types the queries reference but this graph does not have; "
+            "first: %s); re-run with -v to see each.",
+            count,
+            _mask(example, secrets),
+        )
+
+
 class Neo4jConnection:
     """A Neo4j connection with classified failures and a bounded pre-flight.
 
@@ -179,6 +263,7 @@ class Neo4jConnection:
         query_timeout: float | None = None,
         *,
         preflight: bool = True,
+        verbose: bool = False,
     ):
         """Initialize Neo4j connection with retry logic.
 
@@ -208,6 +293,11 @@ class Neo4jConnection:
                 touch the network — a test, or an embedder with its own
                 reachability check — passes ``False``: the lazy driver is built
                 and nothing is dialled.
+            verbose: Show every driver schema notification individually
+                (default: False). When false (the default), repeated
+                UNRECOGNIZED missing-label/type notifications are collapsed
+                into one summary line at close; see
+                :class:`_SchemaNotificationFilter`.
 
         Raises:
             Neo4jConnectionError: If connection fails after all retries, or if
@@ -240,6 +330,18 @@ class Neo4jConnection:
         )
         if preflight:
             self._require_read_only(self._driver, safe_url=safe_url)
+        # Installed only once construction has succeeded, so a failed connect
+        # can never leak the filter (there is no object to close). Per-instance
+        # rather than process-global: a leaked/unclosed connection then holds
+        # only its own filter, never a share of somebody else's summary.
+        self._notifications_released = False
+        self._notification_filter = _SchemaNotificationFilter(verbose=verbose)
+        _install_notification_filter(self._notification_filter)
+        # The CLI path never closes this connection on success (the process
+        # exit is its cleanup), so without this hook the suppressed-count
+        # summary would be lost there; the API path closes in a finally and
+        # unregisters via _release_notifications on the way through.
+        atexit.register(self._release_notifications)
 
     @staticmethod
     def _validate_init_args(
@@ -433,12 +535,28 @@ class Neo4jConnection:
         to retry a release that failed instead of finding nothing left to
         release.
         """
+        self._release_notifications()
         driver = self._driver
         self._closed = True
         if driver is None:
             return
         driver.close()
         self._driver = None
+
+    def _release_notifications(self) -> None:
+        """Remove this connection's notification filter and flush its summary.
+
+        Registered with ``atexit`` at construction because the CLI never
+        closes the connection on a successful run; unregistering here keeps
+        a long-lived host process (the API loop) from accumulating hooks.
+        """
+        if getattr(self, "_notifications_released", True):
+            return
+        self._notifications_released = True
+        atexit.unregister(self._release_notifications)
+        filt = getattr(self, "_notification_filter", None)
+        if filt is not None:
+            _release_notification_filter(filt, getattr(self, "_secrets", ()))
 
     def __enter__(self) -> "Neo4jConnection":
         return self
