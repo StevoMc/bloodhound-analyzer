@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-14
+
+### Fixed
+
+- Domain Controller / RODC group SID patterns were start-anchored and silently missed domain-prefixed objectids (`CORP.LOCAL-S-1-5-…-516`): RODCs could surface as false Missing LAPS findings and membership-only DCs were classified as non-DCs. Both patterns now carry a bounded `.{0,253}` prefix (DNS length cap; re-measured on Java regex — stays in the documented linear cost class, `docs/worst-case-bounds.md`). Bare-SID graphs are unchanged.
+- `privilege_escalation` §4 no longer reports users who are already Domain Admins as nested-group escalations (mirrors §1's existing-DA exclusion); DNSAdmins-style nesting still fires.
+- `OWNED` badges are now computed from the same `_is_owned` superset in every detection, including `rbcd` and the read-secret checks, so `--owned-from-file` badges consistently. Finding fingerprints are unchanged (badges are not part of any fingerprint basis).
+- `read_gmsa_password` no longer emits a bloodyad exploit command for `:Computer` readers (the designated member host, filed info).
+
+### Changed
+
+- Repeated Neo4j schema notifications (missing labels/relationship types) are collapsed into a single summary line at default verbosity instead of one multi-line warning per query; `-v` still shows every record. Verbosity is threaded explicitly (`Neo4jConnection(verbose=…)`) rather than read from ambient logger state.
+
+### Documentation
+
+- Fixed the exploit-commands example (`-r` is repeatable, not comma-separated), documented the `report.json` finding schema (optional keys + `meta.json`), and noted that headline totals are per-detection instances rather than deduplicated attack paths.
+
 ## [1.0.1] - 2026-12-14
 
 ### Fixed
