@@ -896,8 +896,8 @@ class BloodHoundAnalyzer:
         totality: a sixth WAS shipped through ``getattr(query, <computed
         name>)``, with the sweep's anchor still reading exactly 9 and the suite
         green, and live it cost exit 1 and ZERO report files. That residual is
-        recorded in ``.gauntlet/memory/baseline.md``; this reader is still the
-        one place a plugin attribute may be read from.
+        recorded in the maintainer-local gauntlet baseline (not shipped);
+        this reader is still the one place a plugin attribute may be read from.
 
         Three decisions, each load-bearing and each measured:
 
