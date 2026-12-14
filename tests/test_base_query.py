@@ -421,7 +421,8 @@ def test_d12b_the_alias_check_admits_every_alias_this_tree_writes(mock_neo4j_con
         if path.name != "base.py"
         for alias in re.findall(r"\{self\.domain_filter:([^}]*)\}", path.read_text("utf-8"))
     ]
-    assert len(aliases) == 86
+    # +2 for privilege_escalation §4's existing-da collect (da512, existing_da).
+    assert len(aliases) == 88
     for alias in aliases:
         assert format(fragment, alias) == f" WHERE ({alias}.domain = $domain)"
 
