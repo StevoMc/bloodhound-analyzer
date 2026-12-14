@@ -98,12 +98,21 @@ class HighPrivilegeChainQuery(BaseQuery):
         # every ordinary user as a "dangerous nested admin group" member of
         # DOMAIN USERS. ``_TIER0_G`` keys on the Tier-0 tag or the unforgeable
         # built-in RID (512/519/544) instead, keeping only real tier-0/DA nests.
+        # Existing Domain Admins are excluded with section 1's collect: a user
+        # already in the 512 group reaching a Tier-0 group by membership is a
+        # forest admin by design, not an escalation — and ``u.admincount``
+        # alone misses DA members AdminSDHolder never stamped.
         print("\n[*] Dangerous nested group memberships")
         query = f"""
+        MATCH (da512:Group{self.domain_filter:da512})
+        WHERE da512.objectid =~ ".*(?i)S-1-5-.*-512"
+        OPTIONAL MATCH (existing_da:User{self.domain_filter:existing_da})-[:MemberOf*1..]->(da512)
+        WITH COLLECT(DISTINCT existing_da) AS existing_das
         MATCH p=(u:User{self.domain_filter:u})-[r:MemberOf*1..3]->(g:Group{self.domain_filter:g})
         WHERE ({_TIER0_G})
         AND u.admincount = FALSE
         AND u.enabled = TRUE
+        AND NOT u IN existing_das
         RETURN DISTINCT u.name, g.name, length(p) as nested_depth
         ORDER BY nested_depth ASC, u.name
         """
