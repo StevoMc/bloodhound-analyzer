@@ -12,38 +12,16 @@ version-resolver:
       - "patch"
   default: patch
 
+# Release Drafter (v6) substitutes $VARIABLES; there is no Handlebars
+# templating. $CHANGES expands to the categorised PR list (categories
+# below); the previous {{#each …}} blocks rendered literally into the
+# 1.0.2 draft and had to be replaced by hand before publishing.
 template: |
   ## Changes in $RESOLVED_VERSION
 
-  ### 🔧 Fixes
-  {{#each fixes}}
-  - {{this}}
-  {{/each}}
+  $CHANGES
 
-  ### ✨ Features
-  {{#each features}}
-  - {{this}}
-  {{/each}}
-
-  ### 🧪 Tests
-  {{#each tests}}
-  - {{this}}
-  {{/each}}
-
-  ### 📦 Dependencies
-  {{#each deps}}
-  - {{this}}
-  {{/each}}
-
-  ### 📝 Documentation
-  {{#each docs}}
-  - {{this}}
-  {{/each}}
-
-  ### ♻️ Chores
-  {{#each chores}}
-  - {{this}}
-  {{/each}}
+  [Full Changelog](https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...$RESOLVED_TAG)
 
 categories:
   - title: "🔧 Fixes"
@@ -69,12 +47,12 @@ categories:
       - "chore"
       - "refactor"
       - "ci"
-
-label-extractor: "#([a-z-]+)"
+  # Catch-all (no labels): maintainer PRs usually carry no labels, and
+  # uncategorised changes are otherwise omitted from $CHANGES.
+  - title: "Other changes"
 
 exclude-labels:
   - "skip-changelog"
 
 change-template: "- $TITLE @$AUTHOR (#$NUMBER)"
 no-changes-template: "No changes"
-template-labels: ""
