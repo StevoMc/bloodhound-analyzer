@@ -1274,3 +1274,89 @@ def test_the_probe_never_touches_the_network_when_preflight_is_off(monkeypatch):
 
     gd.driver.return_value.verify_connectivity.assert_not_called()
     gd.driver.return_value.session.assert_not_called()
+
+
+def _notification_record(classification: str, description: str) -> logging.LogRecord:
+    """A record shaped like the driver's: args[0] is its notification printer."""
+    from types import SimpleNamespace
+
+    notification = SimpleNamespace(
+        classification=SimpleNamespace(value=classification),
+        status_description=description,
+    )
+    printer = SimpleNamespace(notification=notification, query="MATCH (n) RETURN n")
+    return logging.LogRecord(
+        name="neo4j.notifications",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg="%s",
+        args=(printer,),
+        exc_info=None,
+    )
+
+
+def test_unrecognized_schema_notifications_are_suppressed_and_counted():
+    """Below DEBUG, UNRECOGNIZED (missing label/type) records are held back
+    and counted — the flood a sparse graph otherwise produces per query."""
+    filt = neo4j_mod._SchemaNotificationFilter()
+    record = _notification_record(
+        "UNRECOGNIZED", "warn: label does not exist. The label `Tag_Owned`"
+    )
+    assert filt.filter(record) is False
+    assert filt.filter(record) is False
+    assert filt.take_summary() == (2, "warn: label does not exist. The label `Tag_Owned`")
+    # The summary is taken once: a second take has nothing left to report.
+    assert filt.take_summary() is None
+
+
+def test_other_notifications_and_malformed_records_pass_through():
+    """Suppression must never eat a warning it does not understand: other
+    classifications and records without the printer shape pass untouched."""
+    filt = neo4j_mod._SchemaNotificationFilter()
+    assert filt.filter(_notification_record("DEPRECATION", "warn: deprecated")) is True
+    odd = logging.LogRecord("neo4j.notifications", logging.WARNING, __file__, 1, "plain", (), None)
+    assert filt.filter(odd) is True
+    assert filt.take_summary() is None
+
+
+def test_unrecognized_schema_notifications_pass_when_verbose():
+    """Verbose (`-v`, threaded through as the connection's explicit flag —
+    never the ambient logger level, which earlier tests may have left at
+    DEBUG) passes every record through: nothing is held."""
+    filt = neo4j_mod._SchemaNotificationFilter(verbose=True)
+    assert filt.filter(_notification_record("UNRECOGNIZED", "warn: x")) is True
+    assert filt.take_summary() is None
+
+
+def test_connection_installs_the_notification_filter_and_close_releases_it(monkeypatch):
+    """Each connection installs its own filter on success and removes exactly
+    that instance on close, so summary state can never leak across
+    connections (or across unclosed test connections)."""
+    _mock_driver(monkeypatch, verify=None)
+    notifications = logging.getLogger("neo4j.notifications")
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET)
+    filt = conn._notification_filter
+    try:
+        assert filt in notifications.filters
+    finally:
+        conn.close()
+    assert filt not in notifications.filters
+    # Idempotent: a second close releases nothing further and does not error.
+    conn.close()
+    assert filt not in notifications.filters
+
+
+def test_notification_summary_flushes_at_exit_when_never_closed(monkeypatch, caplog):
+    """The CLI never closes its connection on success, so the suppressed
+    summary must still surface — via the atexit hook the constructor
+    registers — instead of being lost with the process."""
+    _mock_driver(monkeypatch, verify=None)
+    notifications = logging.getLogger("neo4j.notifications")
+    conn = Neo4jConnection(_URL, "neo4j", _SECRET)
+    filt = conn._notification_filter
+    assert filt.filter(_notification_record("UNRECOGNIZED", "warn: label `Tag_Owned`")) is False
+    with caplog.at_level(logging.WARNING, logger="utils.neo4j"):
+        conn._release_notifications()
+    assert filt not in notifications.filters
+    assert "Suppressed 1 Neo4j schema notification(s)" in caplog.text
