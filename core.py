@@ -1029,6 +1029,24 @@ class BloodHoundAnalyzer:
             return {}
         return self._plugin_read(_STATS_QUERY, stats, "population", {}, lambda v: dict(v or {}))
 
+    def _data_quality(self) -> tuple[dict[str, object], ...]:
+        """The statistics query's data-quality warnings, for ``meta``.
+
+        Same guarded read as :meth:`_population`: a stats query that never
+        ran (skipped, failed, plugin without the attribute) leaves no
+        warnings, and an empty tuple is the honest answer there.
+        """
+        stats = self.queries.get(_STATS_QUERY)
+        if stats is None:
+            return ()
+        return self._plugin_read(
+            _STATS_QUERY,
+            stats,
+            "data_quality",
+            (),
+            lambda v: tuple(dict(d) for d in (v or ())),
+        )
+
     # ------------------------------------------------------------------
     def summary_data(self, *, meta: RunMeta | None = None) -> ReportSummary:
         """Return findings as an immutable :class:`ReportSummary`."""
@@ -1061,6 +1079,7 @@ class BloodHoundAnalyzer:
             name: self._plugin_read(name, q, "db_rows", 0, int) for name, q in self.queries.items()
         }
         population = self._population()
+        data_quality = self._data_quality()
         errors = self.errors()
         failed = {e.query for e in errors}
         if meta is not None:
@@ -1073,6 +1092,7 @@ class BloodHoundAnalyzer:
                 truncated=truncated,
                 domain_filter_state=self.domain_filter_state,
                 population=population,
+                data_quality=data_quality,
                 attempted=tuple(self.attempted),
             )
         # ``include_empty=True`` is the whole zero-finding fix: without it,

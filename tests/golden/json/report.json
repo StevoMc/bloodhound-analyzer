@@ -41,6 +41,7 @@
     "owned_sids_truncated": false,
     "plugins": [],
     "population": {},
+    "data_quality": [],
     "attempted": [],
     "report_lang": "en",
     "report_lang_requested": "en",

@@ -66,6 +66,10 @@ _USER_COUNT_KEYS: tuple[str, ...] = (
     "users_spn",
     "users_asrep",
     *(_pwd_key(y) for y in _PWD_AGE_BUCKET_YEARS),
+    # Presence counts for the data-quality check below. Not table rows:
+    # ``population`` stays exactly the printed table (a pinned contract), so
+    # these travel only into ``data_quality``.
+    "users_lastlogon_present",
 )
 
 
@@ -125,6 +129,56 @@ def _format_pct(part: int, total: int) -> float | str:
     return round(part * 100 / total, 2)
 
 
+def _data_quality_warnings(counts: Mapping[str, int]) -> tuple[dict[str, object], ...]:
+    """Warnings for detection-critical properties absent on *every* row.
+
+    A legacy-format ingest can land nodes stripped of the properties whole
+    detections read (measured 2026-12-14: v4 computers with haslaps, enabled,
+    distinguishedname and lastlogon NULL on 504/504). The run then reports
+    zero findings for outright-blind detections and calls itself complete
+    unless something names the gap. Present == 0 with total > 0 is the
+    precise shape: a property no row carries is not a posture measurement.
+    """
+    checks = (
+        (
+            "Computer",
+            "haslaps",
+            "computers_all",
+            "computers_haslaps_present",
+            "LAPS detections cannot fire; legacy (v<=4) CE ingestion drops this property",
+        ),
+        (
+            "Computer",
+            "enabled",
+            "computers_all",
+            "computers_enabled_present",
+            "enabled-gated detections cannot tell enabled from disabled",
+        ),
+        (
+            "Computer",
+            "distinguishedname",
+            "computers_all",
+            "computers_dn_present",
+            "missing_laps skips computers without a distinguished name",
+        ),
+        (
+            "User",
+            "lastlogon",
+            "users_all",
+            "users_lastlogon_present",
+            "stale-account detections cannot fire on users without it",
+        ),
+    )
+    warnings: list[dict[str, object]] = []
+    for kind, prop, total_key, present_key, hint in checks:
+        total = counts.get(total_key, 0)
+        if total > 0 and counts.get(present_key, 0) == 0:
+            warnings.append(
+                {"kind": kind, "property": prop, "missing": total, "total": total, "hint": hint}
+            )
+    return tuple(warnings)
+
+
 @register_query("stats")
 class StatsQuery(BaseQuery):
     title = "Statistics"
@@ -140,11 +194,17 @@ class StatsQuery(BaseQuery):
     #: reporting a population every other instance then shares.
     population: Mapping[str, int] = MappingProxyType({})
 
+    #: Data-quality warnings derived from the same counts in ``execute``
+    #: (see :func:`_data_quality_warnings`). Plain dicts of ints and fixed
+    #: literal strings only — generated here, never echoed from an argument.
+    data_quality: tuple[dict[str, object], ...] = ()
+
     def execute(self) -> None:
         counts = self._gather_counts()
         # Exactly the "Total" column of the table below, in row order, so the
         # two cannot disagree cell for cell.
         self.population = {spec.count_key: counts.get(spec.count_key, 0) for spec in _STAT_SPECS}
+        self.data_quality = _data_quality_warnings(counts)
         print(self._build_table(counts, self._scope()))
         # A table of zeroes and a clean run is the failure mode this reports:
         # every cell that could not be read is named here and in self.failures.
@@ -153,6 +213,11 @@ class StatsQuery(BaseQuery):
             print(
                 f"[!] {len(unreadable)} statistic(s) could not be read; "
                 f"the table above is incomplete: " + ", ".join(unreadable)
+            )
+        for warning in self.data_quality:
+            print(
+                f"[!] Data quality: {warning['property']} is present on 0 of "
+                f"{warning['total']} {warning['kind']} rows — {warning['hint']}"
             )
 
     def _scope(self) -> str:
@@ -217,7 +282,9 @@ class StatsQuery(BaseQuery):
              sum(CASE WHEN u.enabled = TRUE
                        AND u.dontreqpreauth = TRUE
                       THEN 1 ELSE 0 END) AS users_asrep,
-             {pwd_buckets}
+             {pwd_buckets},
+             sum(CASE WHEN u.lastlogon IS NOT NULL THEN 1 ELSE 0 END)
+               AS users_lastlogon_present
         """
         return self._first_row_as_dict(query, _USER_COUNT_KEYS)
 
@@ -225,9 +292,24 @@ class StatsQuery(BaseQuery):
         query = f"""
         MATCH (c:Computer{self.domain_filter:c})
         RETURN count(c) AS computers_all,
-               sum(CASE WHEN c.haslaps = TRUE THEN 1 ELSE 0 END) AS computers_laps
+               sum(CASE WHEN c.haslaps = TRUE THEN 1 ELSE 0 END) AS computers_laps,
+               sum(CASE WHEN c.haslaps IS NOT NULL THEN 1 ELSE 0 END)
+                 AS computers_haslaps_present,
+               sum(CASE WHEN c.enabled IS NOT NULL THEN 1 ELSE 0 END)
+                 AS computers_enabled_present,
+               sum(CASE WHEN c.distinguishedname IS NOT NULL THEN 1 ELSE 0 END)
+                 AS computers_dn_present
         """
-        return self._first_row_as_dict(query, ["computers_all", "computers_laps"])
+        return self._first_row_as_dict(
+            query,
+            [
+                "computers_all",
+                "computers_laps",
+                "computers_haslaps_present",
+                "computers_enabled_present",
+                "computers_dn_present",
+            ],
+        )
 
     # ----- rendering ------------------------------------------------------
 

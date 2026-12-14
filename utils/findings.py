@@ -1232,6 +1232,13 @@ class RunMeta:
     # did not run — ``--skip stats``, an aborted sweep, a library caller — and
     # empty is the honest answer there, not zeroes.
     population: Mapping[str, int] = field(default_factory=dict)
+    # Detection-critical properties absent on every row of their kind (see
+    # ``queries.stats._data_quality_warnings``): generated from this
+    # process's own aggregates — ints and fixed literal strings only, never
+    # argument input — so it joins ``population`` in main's generated-fields
+    # scrub exemption. Empty when stats did not run or nothing is missing:
+    # absence of warnings is not itself a finding, and no exit code reads it.
+    data_quality: tuple[dict[str, object], ...] = ()
     # Wave F. Every query identity the run reached, in the order it reached
     # them. ``queries_attempted`` above is the count of exactly this list and
     # was the only record of it, which left "did this check run" answerable for
@@ -1351,6 +1358,7 @@ class RunMeta:
             "owned_sids_truncated": self.owned_sids_truncated,
             "plugins": list(self.plugins),
             "population": dict(self.population),
+            "data_quality": [dict(d) for d in self.data_quality],
             "attempted": list(self.attempted),
             "report_lang": self.report_lang,
             "report_lang_requested": self.report_lang_requested,

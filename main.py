@@ -263,6 +263,7 @@ _GENERATED_META_FIELDS = frozenset(
         # against, and a run that could take them from an argument could
         # report "5 of 5000" over a five-object graph.
         "population",
+        "data_quality",
         # Registry query names plus the three identities the run invents for its
         # own incompleteness. Every string is authored in this repository (or in
         # a plugin's source), never echoed from an argument — ``--only``/
