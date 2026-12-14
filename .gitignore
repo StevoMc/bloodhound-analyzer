@@ -53,12 +53,10 @@ credentials.json
 *.log
 bh-report-*/
 
-# Gauntlet Loop per-round artefacts. Scratch is transient, but critic verdicts
-# are the durable record of what still needs fixing - keep those tracked.
-.gauntlet/rounds/*
-!.gauntlet/rounds/README.md
-!.gauntlet/rounds/*-critic.md
-.gauntlet/tmp/
+# Gauntlet Loop records are maintainer-local only: never publish them.
+# (They were tracked until 2026-12-14; see the audit folder outside this repo
+# for the removal record.)
+/.gauntlet/
 
 # Agent scratch. `.superpowers/` is invisible to git today only by accident, via
 # a nested `.superpowers/sdd/.gitignore` containing `*`; anything written beside

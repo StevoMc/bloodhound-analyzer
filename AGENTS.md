@@ -109,10 +109,12 @@ CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml); it runs the same
 it; without it 166 PDF assertions **skip instead of failing**, so `make check`
 still exits 0 on a tree they would have caught.
 
-[`.gauntlet/memory/baseline.md`](.gauntlet/memory/baseline.md) is the
-do-not-regress record and `.gauntlet/rounds/` is its evidence. Never weaken a
-defence recorded there; if one is genuinely superseded, append a dated line
-saying so rather than editing the captured figure.
+`.gauntlet/` is maintainer-local only and is **not shipped** in this
+repository (it is git-ignored in a maintainer checkout). Where it exists,
+`.gauntlet/memory/baseline.md` is the do-not-regress record and
+`.gauntlet/rounds/` is its evidence. Never weaken a defence recorded
+there; if one is genuinely superseded, append a dated line saying so
+rather than editing the captured figure.
 
 ## Style
 

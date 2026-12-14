@@ -8,8 +8,9 @@ sentence in a test would go stale exactly as the docs do, so the sources of
 truth are the modules under test.
 
 Scope: ``README.md``, ``AGENTS.md``, ``docs/*.md`` are LIVE docs and must agree
-with the tree. ``.gauntlet/**`` is a captured record: its figures are left as
-measured and must instead carry a dated supersession line where a figure moved.
+with the tree. ``.gauntlet/**`` is a maintainer-local captured record (not
+shipped in this repository): where present, its figures are left as measured
+and must instead carry a dated supersession line where a figure moved.
 """
 
 from __future__ import annotations
@@ -103,13 +104,16 @@ def test_process_rows_call_site_count_in_live_docs_matches_the_source() -> None:
     assert sites == 41, sites
     for relative in ("AGENTS.md", "docs/plugins.md"):
         assert f"All {sites} shipped call sites" in _norm(_read(relative)), relative
-    # The captured 36 stays in baseline.md but is explicitly superseded.
-    baseline = _read(".gauntlet/memory/baseline.md")
-    assert "all 36 shipped call sites" in baseline
-    assert "SUPERSEDED 2026-11-27" in baseline
-    # Drop the blockquote markers before whitespace-normalising: the sentence
-    # wraps inside the quote, so "call > sites" must read back as "call sites".
-    assert f"**{sites}** `self.process_rows` call sites" in _norm(baseline.replace("> ", ""))
+    # The captured 36 stays in the maintainer-local baseline.md but is
+    # explicitly superseded there. Absent in a published checkout.
+    baseline_path = _ROOT / ".gauntlet/memory/baseline.md"
+    if baseline_path.exists():
+        baseline = baseline_path.read_text(encoding="utf-8")
+        assert "all 36 shipped call sites" in baseline
+        assert "SUPERSEDED 2026-11-27" in baseline
+        # Drop the blockquote markers before normalising: the sentence
+        # wraps inside the quote, so "call > sites" must read back as "call sites".
+        assert f"**{sites}** `self.process_rows` call sites" in _norm(baseline.replace("> ", ""))
 
 
 def test_report_format_count_and_the_pdf_baseline_exclusion() -> None:
@@ -205,6 +209,9 @@ def test_severity_basis_section_points_at_the_live_vocabulary() -> None:
 def test_captured_gauntlet_figures_carry_a_dated_supersession(relative: str, marker: str) -> None:
     """Where a captured figure moved, the file keeps the figure and gains a
     dated line saying what supersedes it — never a silent rewrite."""
-    text = _read(f".gauntlet/{relative}")
+    path = _ROOT / ".gauntlet" / relative
+    if not path.exists():  # maintainer-local record; absent when published
+        pytest.skip(f"local-only gauntlet record absent: {relative}")
+    text = path.read_text(encoding="utf-8")
     assert marker in text, relative
     assert "2026-11-27" in text, relative
