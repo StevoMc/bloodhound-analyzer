@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from cli import __version__ as _CLI_VERSION  # noqa: N812 - a module constant
-from cli import ambient_password, parse_args
+from cli import ambient_password, completion_script, parse_args
 from core import BloodHoundAnalyzer, list_queries
 from queries.plugins import LoadedPlugin, PluginError, load_plugins
 from queries.remediation import remediation_for_queries
@@ -783,6 +783,16 @@ def _run_serve(args: argparse.Namespace) -> int:
         raise SystemExit(redact(str(e))) from e
 
 
+def _run_print_completion(args: argparse.Namespace) -> int:
+    """``--print-completion SHELL``: print the committed completion script.
+
+    Offline like its siblings and before the stdout tee: the script is
+    the payload, so nothing else may write to stdout around it.
+    """
+    sys.stdout.write(completion_script(str(args.print_completion)))
+    return 0
+
+
 def _offline_runner(args: argparse.Namespace) -> Callable[[argparse.Namespace], int] | None:
     """The runner for a file-reading offline action, or ``None`` for a real run.
 
@@ -811,6 +821,8 @@ def _offline_runner(args: argparse.Namespace) -> Callable[[argparse.Namespace], 
         return _run_export
     if args.serve is not None:
         return _run_serve
+    if getattr(args, "print_completion", None) is not None:
+        return _run_print_completion
     return None
 
 

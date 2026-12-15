@@ -81,6 +81,33 @@ A [`Makefile`](Makefile) wraps the most common targets (`make install`,
 `make test`, `make lint`, `make fmt`, `make typecheck`, `make check`,
 `make build`, `make clean`).
 
+## Shell completion
+
+`bhqc` ships completion scripts for bash, zsh, fish, PowerShell and tcsh,
+generated from the live parser (every flag and choice, including query
+names for `--only`/`--skip`). Print yours and install it:
+
+```bash
+# zsh (current shell, no file to keep in sync)
+eval "$(bhqc --print-completion zsh)"
+
+# bash (current shell)
+source <(bhqc --print-completion bash)
+
+# fish (persistent)
+bhqc --print-completion fish > ~/.config/fish/completions/bhqc.fish
+```
+
+```powershell
+# PowerShell (append to, or source from, $PROFILE)
+bhqc --print-completion powershell >> $PROFILE
+```
+
+The scripts are committed under `completions/` in a checkout and embedded
+in the package, so `--print-completion` works identically from a pip,
+wheel or container install. They are regenerated from the parser by
+`scripts/generate-completions.py`; a test fails CI when they drift.
+
 ## Usage
 
 ```text
