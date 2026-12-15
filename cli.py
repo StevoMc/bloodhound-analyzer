@@ -70,6 +70,40 @@ _DEFAULT_TIMEOUT = 10.0
 _REPORT_FORMATS: tuple[str, ...] = ("txt", "csv", "md", "json", "html", "sarif", "pdf")
 _REPORT_CHOICES: tuple[str, ...] = (*_REPORT_FORMATS, "all")
 
+#: Shells ``--print-completion`` can emit, mapped to the extension of the
+#: committed script each one serves. The scripts are generated from this
+#: parser by ``scripts/generate-completions.py`` (shtab, dev-only) and
+#: shipped pre-generated inside the package, so printing one needs no
+#: runtime dependency and always matches the installed parser version —
+#: ``tests/test_completions.py`` pins all three copies (repo-root
+#: ``completions/``, embedded ``utils/completions/``, regenerated).
+COMPLETION_SHELLS: dict[str, str] = {
+    "bash": "bash",
+    "fish": "fish",
+    "powershell": "ps1",
+    "tcsh": "csh",
+    "zsh": "zsh",
+}
+
+
+def completion_script(shell: str) -> str:
+    """The committed completion script for ``shell``, or a :class:`CliError`.
+
+    Served from inside the package so a pip/wheel/Docker install (no
+    checkout) completes identically to a clone.
+    """
+    extension = COMPLETION_SHELLS.get(shell)
+    if extension is None:
+        raise CliError(
+            f"unknown completion shell: {shell} (choose from {', '.join(sorted(COMPLETION_SHELLS))})"
+        )
+    path = Path(__file__).parent / "utils" / "completions" / f"bhqc.{extension}"
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise CliError(f"completion script missing from this install: {path} ({e})") from e
+
+
 #: ``--pdf-appendix-n``'s tiers, in the order the ``C:H:M:L:I`` value names
 #: them, and its default. Matches ``utils.reporters.pdf.payload.DEFAULT_CAPS``
 #: (validated there against the real 408-finding archive) so a run that never
@@ -597,6 +631,19 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
             "bind another interface and no way to turn the token off"
         ),
     )
+    actions.add_argument(
+        "--print-completion",
+        choices=sorted(COMPLETION_SHELLS),
+        default=None,
+        metavar="SHELL",
+        help=(
+            "print the shell completion script for SHELL to stdout and exit; "
+            "offline, no database connection and no password resolved. The "
+            "script completes every flag and choice: source it (bash/zsh) or "
+            "drop it in your completions directory (fish/PowerShell); see "
+            "the README's Shell completion section"
+        ),
+    )
 
     # -- Output -----------------------------------------------------------
     out = parser.add_argument_group(
@@ -1087,9 +1134,13 @@ def _reject_reports_on_terminal_actions(
             "not write one. Write it first with -r html -o DIR, then --serve DIR "
             "without -r/-o/-oA"
         )
+    if getattr(args, "print_completion", None) is not None:
+        parser.error(
+            "--print-completion writes a script to stdout, not to a report. Drop -r/-o/-oA"
+        )
 
 
-#: The seven top-level actions, each with the spelling a refusal must quote.
+#: The eight top-level actions, each with the spelling a refusal must quote.
 #: The ``Actions`` group's own description has called them mutually exclusive
 #: since it was written; nothing enforced it.
 _ACTIONS: tuple[tuple[str, str], ...] = (
@@ -1100,6 +1151,7 @@ _ACTIONS: tuple[tuple[str, str], ...] = (
     ("tui", "--tui"),
     ("export", "--export"),
     ("serve", "--serve"),
+    ("print_completion", "--print-completion"),
 )
 
 
@@ -1664,6 +1716,7 @@ def _is_offline_action(args: argparse.Namespace) -> bool:
         or args.tui is not None
         or args.export is not None
         or args.serve is not None
+        or getattr(args, "print_completion", None) is not None
     )
 
 

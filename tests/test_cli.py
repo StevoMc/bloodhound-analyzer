@@ -1833,6 +1833,7 @@ _ACTION_ARGV: dict[str, list[str]] = {
     "tui": ["--tui", "r.json"],
     "export": ["--export", "owned", "r.json"],
     "serve": ["--serve", "reports"],
+    "print_completion": ["--print-completion", "bash"],
 }
 
 
