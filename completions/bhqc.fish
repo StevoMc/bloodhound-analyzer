@@ -51,23 +51,23 @@ function _shtab_bhqc_using
 end
 
 set -g _shtab_bhqc_commands 
-set -g _shtab_bhqc_opts_with_value --assessor --baseline --bolt --classification --client --color --config --connect-timeout --diff --doc-status --domain --export --fail-on --limit --log-file --min-severity --only --output-all --output-dir --owned-from-file --password --pdf-appendix-n --pdf-appendix-pages --pdf-paper --plugin-dir --print-completion --profile --query-timeout --report --report-lang --row-cap --serve --skip --suppress --tier0 --tui --username -b -d -n -o -oA -p -r -u
+set -g _shtab_bhqc_opts_with_value --assessor --baseline --bolt --classification --client --color --config --connect-timeout --diff --doc-status --domain --export --fail-on --limit --log-file --min-severity --only --output-all --output-dir --owned-from-file --password --pdf-appendix-n --pdf-appendix-pages --pdf-paper --plugin-dir --print-completion --profile --query-timeout --report --row-cap --serve --skip --suppress --tier0 --tui --username -b -d -n -o -oA -p -r -u
 
 complete -c bhqc -e
 complete -c bhqc -f
 
 complete -c bhqc -n _shtab_bhqc_using -s h -l help -d 'show this help message and exit'
 complete -c bhqc -n _shtab_bhqc_using -s V -l version -d 'show version and exit'
-complete -c bhqc -n _shtab_bhqc_using -s b -l bolt -x -d 'Neo4j bolt URL (env: BLOODHOUND_BOLT)'
-complete -c bhqc -n _shtab_bhqc_using -s u -l username -x -d 'Neo4j username (env: BLOODHOUND_USERNAME)'
+complete -c bhqc -n _shtab_bhqc_using -s b -l bolt -x -d 'Neo4j bolt URL (default: bolt://127.0.0.1:7687; env: BLOODHOUND_BOLT)'
+complete -c bhqc -n _shtab_bhqc_using -s u -l username -x -d 'Neo4j username (default: neo4j; env: BLOODHOUND_USERNAME)'
 complete -c bhqc -n _shtab_bhqc_using -s p -l password -x -d 'Neo4j password (insecure: visible in `ps`; prefer --password-stdin)'
 complete -c bhqc -n _shtab_bhqc_using -l password-stdin -d 'read password from stdin (one line)'
-complete -c bhqc -n _shtab_bhqc_using -l connect-timeout -x -d 'connection timeout in seconds (>0)'
+complete -c bhqc -n _shtab_bhqc_using -l connect-timeout -x -d 'connection timeout in seconds (>0; default: 10.0)'
 complete -c bhqc -n _shtab_bhqc_using -l query-timeout -x -d 'per-query timeout in seconds (>0; default: unbounded); a timed-out query is recorded as that query'"'"'s failure and the run exits 3 (incomplete) instead of hanging. The bound is enforced by the server, so a value above its db.transaction.timeout is capped to that setting rather than honoured'
 complete -c bhqc -n _shtab_bhqc_using -s d -l domain -x -d 'restrict analysis to one AD domain, case-sensitive (e.g. CORP.LOCAL)'
 complete -c bhqc -n _shtab_bhqc_using -s H -l heavy -d 'include expensive queries (ACL paths, relationships)'
-complete -c bhqc -n _shtab_bhqc_using -l only -xka "acl_analysis adcs_control adcs_escalation adcs_golden_cert asrep_roast constrained_delegation dcsync dnsadmins_members domain_admins dump_smsa_password gpo_control guest_account krbtgt_password laps missing_laps ou_control privilege_escalation protected_users rbcd read_gmsa_password sid_history spn_privileges stale_accounts stats sync_laps_password tier_zero_reach tier_zero_sessions unconstrained_delegation unsupported_os weak_password_policy" -d 'run only these queries, comma-separated (see --list-queries)'
-complete -c bhqc -n _shtab_bhqc_using -l skip -xka "acl_analysis adcs_control adcs_escalation adcs_golden_cert asrep_roast constrained_delegation dcsync dnsadmins_members domain_admins dump_smsa_password gpo_control guest_account krbtgt_password laps missing_laps ou_control privilege_escalation protected_users rbcd read_gmsa_password sid_history spn_privileges stale_accounts stats sync_laps_password tier_zero_reach tier_zero_sessions unconstrained_delegation unsupported_os weak_password_policy" -d 'skip these queries, comma-separated (see --list-queries)'
+complete -c bhqc -n _shtab_bhqc_using -l only -xka "acl_analysis adcs_control adcs_escalation adcs_golden_cert asrep_roast constrained_delegation dcsync dnsadmins_members domain_admins dump_smsa_password gpo_control guest_account krbtgt_password laps missing_laps ou_control privilege_escalation protected_users rbcd read_gmsa_password sid_history spn_privileges stale_accounts stats sync_laps_password tier_zero_reach tier_zero_sessions unconstrained_delegation unsupported_os weak_password_policy" -d 'run only these queries, comma-separated (see Actions below)'
+complete -c bhqc -n _shtab_bhqc_using -l skip -xka "acl_analysis adcs_control adcs_escalation adcs_golden_cert asrep_roast constrained_delegation dcsync dnsadmins_members domain_admins dump_smsa_password gpo_control guest_account krbtgt_password laps missing_laps ou_control privilege_escalation protected_users rbcd read_gmsa_password sid_history spn_privileges stale_accounts stats sync_laps_password tier_zero_reach tier_zero_sessions unconstrained_delegation unsupported_os weak_password_policy" -d 'skip these queries, comma-separated (see Actions below)'
 complete -c bhqc -n _shtab_bhqc_using -l tier0 -x -d 'extra Tier-0 SIDs, one per line ('"'"'#'"'"' comments). ADDED to what BloodHound already tags - an override can never unmark a node the graph tags Tier-0. SUPPRESSES FINDINGS: Tier-0 principals are excluded as attack SOURCES, so listing a SID removes that principal'"'"'s own source-side rows from 13 detections, and listing a GROUP SID removes every member of it. The SIDs are recorded in every report. Command line only: not settable from a config file'
 complete -c bhqc -n _shtab_bhqc_using -l owned-from-file -x -d 'extra owned SIDs, one per line ('"'"'#'"'"' comments), added to BloodHound'"'"'s own :Tag_Owned marking. Adds the OWNED badge; never removes a row'
 complete -c bhqc -n _shtab_bhqc_using -s l -l list-domains -d 'list domains visible in the database and exit'
@@ -82,7 +82,6 @@ complete -c bhqc -n _shtab_bhqc_using -s r -l report -xka "txt csv md json html 
 complete -c bhqc -n _shtab_bhqc_using -s o -l output-dir -x -d 'directory for reports (default: ./bh-report-<UTC-timestamp>)'
 complete -c bhqc -n _shtab_bhqc_using -s oA -l output-all -x -d 'nmap-style: write all 7 formats as <BASENAME>.{txt,md,json,html,sarif,pdf} and <BASENAME>-*.csv. The pdf is a client-facing deliverable and is written with no --client: an unnamed run renders the recipient as '"'"'not specified'"'"'. BASENAME may be a path. Mutually exclusive with -r/--report and -o/--output-dir.'
 complete -c bhqc -n _shtab_bhqc_using -s f -l force -d 'allow --output-dir to point at a non-empty directory'
-complete -c bhqc -n _shtab_bhqc_using -l report-lang -x -d 'language for the sentences the reports are written in (default: en). Only '"'"'en'"'"' ships today: any other value is NOT an error and NOT a silent default - the run falls back to English and says so on the terminal. The client PDF'"'"'s authored wording is en whatever this is set to'
 complete -c bhqc -n _shtab_bhqc_using -l client -x -d 'the client name shown on the client PDF'"'"'s cover and running header. Optional: a run that leaves it unset renders the recipient as '"'"'not specified'"'"' - a named state, never a blank line where a name should be'
 complete -c bhqc -n _shtab_bhqc_using -l classification -x -d 'a classification marking (e.g. CONFIDENTIAL) for the client PDF'"'"'s cover page. NEVER defaults: an unmarked document is the caller'"'"'s choice, not this tool'"'"'s assumption'
 complete -c bhqc -n _shtab_bhqc_using -l doc-status -x -d 'a document status (e.g. DRAFT) for the client PDF'"'"'s cover page'
@@ -96,7 +95,7 @@ complete -c bhqc -n _shtab_bhqc_using -l row-cap -x -d 'bound each Cypher statem
 complete -c bhqc -n _shtab_bhqc_using -s q -l quiet -d 'suppress stdout (logging still goes to stderr)'
 complete -c bhqc -n _shtab_bhqc_using -s v -l debug -l verbose -d 'verbose diagnostics on stderr (DEBUG log level)'
 complete -c bhqc -n _shtab_bhqc_using -l color -xka "auto always never" -d 'colorize output: auto (default, only when stdout is a TTY) | always | never (NO_COLOR env always wins over this)'
-complete -c bhqc -n _shtab_bhqc_using -l no-color -d 'disable colour; the same as --color never (NO_COLOR env still wins)'
+complete -c bhqc -n _shtab_bhqc_using -l no-color -d 'disable color; the same as --color never (NO_COLOR env still wins)'
 complete -c bhqc -n _shtab_bhqc_using -l log-file -x -d 'also mirror stderr logs to PATH'
 complete -c bhqc -n _shtab_bhqc_using -l fail-on -xka "never critical high medium low any" -d 'exit-code policy: never | critical | high | medium | low | any (default: never). A tier trips exit 2 on any finding at that tier or above (critical > high > medium > low > info); '"'"'any'"'"' trips on any finding, '"'"'never'"'"' on none.'
 complete -c bhqc -n _shtab_bhqc_using -l baseline -x -d 'a previous report.json to compare this run against by finding fingerprint. Every format then reports new / escalated / persisting / fixed counts; the run itself is unchanged'

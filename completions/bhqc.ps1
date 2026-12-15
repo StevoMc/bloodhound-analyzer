@@ -10,7 +10,7 @@
 $_shtab_bhqc_subparsers = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
 $_shtab_bhqc_option_strings = & {
   $table = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
-  $table['_shtab_bhqc'] = @('-h', '--help', '-V', '--version', '-b', '--bolt', '-u', '--username', '-p', '--password', '--password-stdin', '--connect-timeout', '--query-timeout', '-d', '--domain', '-H', '--heavy', '--only', '--skip', '--tier0', '--owned-from-file', '-l', '--list-domains', '--list-queries', '--show-config', '--diff', '--tui', '--export', '--serve', '--print-completion', '-r', '--report', '-o', '--output-dir', '-oA', '--output-all', '-f', '--force', '--report-lang', '--client', '--classification', '--doc-status', '--assessor', '--pdf-paper', '--pdf-appendix-n', '--pdf-appendix-pages', '-n', '--limit', '--no-limit', '--row-cap', '-q', '--quiet', '-v', '--debug', '--verbose', '--color', '--no-color', '--log-file', '--fail-on', '--baseline', '--fail-on-new', '--suppress', '--exploit-commands', '--min-severity', '--json', '--plugins', '--plugin-dir', '--config', '--profile')
+  $table['_shtab_bhqc'] = @('-h', '--help', '-V', '--version', '-b', '--bolt', '-u', '--username', '-p', '--password', '--password-stdin', '--connect-timeout', '--query-timeout', '-d', '--domain', '-H', '--heavy', '--only', '--skip', '--tier0', '--owned-from-file', '-l', '--list-domains', '--list-queries', '--show-config', '--diff', '--tui', '--export', '--serve', '--print-completion', '-r', '--report', '-o', '--output-dir', '-oA', '--output-all', '-f', '--force', '--client', '--classification', '--doc-status', '--assessor', '--pdf-paper', '--pdf-appendix-n', '--pdf-appendix-pages', '-n', '--limit', '--no-limit', '--row-cap', '-q', '--quiet', '-v', '--debug', '--verbose', '--color', '--no-color', '--log-file', '--fail-on', '--baseline', '--fail-on-new', '--suppress', '--exploit-commands', '--min-severity', '--json', '--plugins', '--plugin-dir', '--config', '--profile')
   $table
 }
 $_shtab_bhqc_compgens = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
@@ -63,12 +63,12 @@ $_shtab_bhqc_help = & {
   $table['_shtab_bhqc__V'] = 'show version and exit'
   $table['_shtab_bhqc___assessor'] = 'the assessor''s name for the client PDF''s cover page'
   $table['_shtab_bhqc___baseline'] = 'a previous report.json to compare this run against by finding fingerprint. Every format then reports new / escalated / persisting / fixed counts; the run itself is unchanged'
-  $table['_shtab_bhqc___bolt'] = 'Neo4j bolt URL (env: BLOODHOUND_BOLT)'
+  $table['_shtab_bhqc___bolt'] = 'Neo4j bolt URL (default: bolt://127.0.0.1:7687; env: BLOODHOUND_BOLT)'
   $table['_shtab_bhqc___classification'] = 'a classification marking (e.g. CONFIDENTIAL) for the client PDF''s cover page. NEVER defaults: an unmarked document is the caller''s choice, not this tool''s assumption'
   $table['_shtab_bhqc___client'] = 'the client name shown on the client PDF''s cover and running header. Optional: a run that leaves it unset renders the recipient as ''not specified'' - a named state, never a blank line where a name should be'
   $table['_shtab_bhqc___color'] = 'colorize output: auto (default, only when stdout is a TTY) | always | never (NO_COLOR env always wins over this)'
   $table['_shtab_bhqc___config'] = 'read defaults from this TOML file, layered over ./.bhqc.toml and ~/.config/bhqc/config.toml. Settable keys: bolt, color, connect_timeout, debug, fail_on, heavy, limit, min_severity, no_limit, only, pdf_appendix_n, pdf_appendix_pages, pdf_paper, query_timeout, quiet, report, row_cap, skip, username'
-  $table['_shtab_bhqc___connect_timeout'] = 'connection timeout in seconds (>0)'
+  $table['_shtab_bhqc___connect_timeout'] = 'connection timeout in seconds (>0; default: 10.0)'
   $table['_shtab_bhqc___debug'] = 'verbose diagnostics on stderr (DEBUG log level)'
   $table['_shtab_bhqc___diff'] = 'compare two report.json files by finding fingerprint and exit; offline, no database connection and no report files'
   $table['_shtab_bhqc___doc_status'] = 'a document status (e.g. DRAFT) for the client PDF''s cover page'
@@ -86,9 +86,9 @@ $_shtab_bhqc_help = & {
   $table['_shtab_bhqc___list_queries'] = 'list every registered query (name, critical/heavy) and exit; no database connection'
   $table['_shtab_bhqc___log_file'] = 'also mirror stderr logs to PATH'
   $table['_shtab_bhqc___min_severity'] = 'hide rows below this tier in the end-of-run Summary roll-up (default: info = show all); the live per-query finding lines printed during the scan are not filtered. Display only: on-disk reports and --fail-on always see every finding.'
-  $table['_shtab_bhqc___no_color'] = 'disable colour; the same as --color never (NO_COLOR env still wins)'
+  $table['_shtab_bhqc___no_color'] = 'disable color; the same as --color never (NO_COLOR env still wins)'
   $table['_shtab_bhqc___no_limit'] = 'disable the per-section row limit'
-  $table['_shtab_bhqc___only'] = 'run only these queries, comma-separated (see --list-queries)'
+  $table['_shtab_bhqc___only'] = 'run only these queries, comma-separated (see Actions below)'
   $table['_shtab_bhqc___output_all'] = 'nmap-style: write all 7 formats as <BASENAME>.{txt,md,json,html,sarif,pdf} and <BASENAME>-*.csv. The pdf is a client-facing deliverable and is written with no --client: an unnamed run renders the recipient as ''not specified''. BASENAME may be a path. Mutually exclusive with -r/--report and -o/--output-dir.'
   $table['_shtab_bhqc___output_dir'] = 'directory for reports (default: ./bh-report-<UTC-timestamp>)'
   $table['_shtab_bhqc___owned_from_file'] = 'extra owned SIDs, one per line (''#'' comments), added to BloodHound''s own :Tag_Owned marking. Adds the OWNED badge; never removes a row'
@@ -104,18 +104,17 @@ $_shtab_bhqc_help = & {
   $table['_shtab_bhqc___query_timeout'] = 'per-query timeout in seconds (>0; default: unbounded); a timed-out query is recorded as that query''s failure and the run exits 3 (incomplete) instead of hanging. The bound is enforced by the server, so a value above its db.transaction.timeout is capped to that setting rather than honoured'
   $table['_shtab_bhqc___quiet'] = 'suppress stdout (logging still goes to stderr)'
   $table['_shtab_bhqc___report'] = 'write a report file. Repeatable. choices: {txt,csv,md,json,html,sarif,pdf,all} (''all'' = txt+csv+md+json+html+sarif+pdf; requesting ''pdf'' always implies ''csv''+''json'': its ledger cites findings.csv as the complete evidence set. On an install without the optional pdf extra a ''pdf'' that arrived only through ''all''/-oA is skipped with a warning, while a typed -r pdf is refused)'
-  $table['_shtab_bhqc___report_lang'] = 'language for the sentences the reports are written in (default: en). Only ''en'' ships today: any other value is NOT an error and NOT a silent default - the run falls back to English and says so on the terminal. The client PDF''s authored wording is en whatever this is set to'
   $table['_shtab_bhqc___row_cap'] = 'bound each Cypher statement to N rows SERVER-side (1..1000000000; default: unbounded). Unlike -n/--limit this changes what is fetched, so a statement that hits the cap makes the run partial: it is recorded as a ''capped'' failure and the run exits 3. Nothing is truncated silently'
   $table['_shtab_bhqc___serve'] = 'serve a finished report directory in a browser over loopback and exit on Ctrl-C. Read-only, no database connection, no password resolved: it publishes report files a run already wrote. The URL printed at start-up carries a per-run token, fresh every run and valid for the life of the process; there is no way to bind another interface and no way to turn the token off'
   $table['_shtab_bhqc___show_config'] = 'print the effective configuration and the source of every setting, then exit; offline, no database connection and no password resolved'
-  $table['_shtab_bhqc___skip'] = 'skip these queries, comma-separated (see --list-queries)'
+  $table['_shtab_bhqc___skip'] = 'skip these queries, comma-separated (see Actions below)'
   $table['_shtab_bhqc___suppress'] = 'fingerprints to drop from the --fail-on gate: one 64-character sha256 per line, ''#'' comments allowed. Suppressed findings stay in every report: the six operator formats flag each one ''suppressed'', and the client PDF states how many were listed and how many this run silenced, without a per-finding flag. A malformed line is an error'
   $table['_shtab_bhqc___tier0'] = 'extra Tier-0 SIDs, one per line (''#'' comments). ADDED to what BloodHound already tags - an override can never unmark a node the graph tags Tier-0. SUPPRESSES FINDINGS: Tier-0 principals are excluded as attack SOURCES, so listing a SID removes that principal''s own source-side rows from 13 detections, and listing a GROUP SID removes every member of it. The SIDs are recorded in every report. Command line only: not settable from a config file'
   $table['_shtab_bhqc___tui'] = 'browse and triage a report.json in a full-screen terminal UI, then exit; offline, no database connection and no report files. Triage state is written to <REPORT>.triage.json beside it'
-  $table['_shtab_bhqc___username'] = 'Neo4j username (env: BLOODHOUND_USERNAME)'
+  $table['_shtab_bhqc___username'] = 'Neo4j username (default: neo4j; env: BLOODHOUND_USERNAME)'
   $table['_shtab_bhqc___verbose'] = 'verbose diagnostics on stderr (DEBUG log level)'
   $table['_shtab_bhqc___version'] = 'show version and exit'
-  $table['_shtab_bhqc__b'] = 'Neo4j bolt URL (env: BLOODHOUND_BOLT)'
+  $table['_shtab_bhqc__b'] = 'Neo4j bolt URL (default: bolt://127.0.0.1:7687; env: BLOODHOUND_BOLT)'
   $table['_shtab_bhqc__d'] = 'restrict analysis to one AD domain, case-sensitive (e.g. CORP.LOCAL)'
   $table['_shtab_bhqc__f'] = 'allow --output-dir to point at a non-empty directory'
   $table['_shtab_bhqc__h'] = 'show this help message and exit'
@@ -126,7 +125,7 @@ $_shtab_bhqc_help = & {
   $table['_shtab_bhqc__p'] = 'Neo4j password (insecure: visible in `ps`; prefer --password-stdin)'
   $table['_shtab_bhqc__q'] = 'suppress stdout (logging still goes to stderr)'
   $table['_shtab_bhqc__r'] = 'write a report file. Repeatable. choices: {txt,csv,md,json,html,sarif,pdf,all} (''all'' = txt+csv+md+json+html+sarif+pdf; requesting ''pdf'' always implies ''csv''+''json'': its ledger cites findings.csv as the complete evidence set. On an install without the optional pdf extra a ''pdf'' that arrived only through ''all''/-oA is skipped with a warning, while a typed -r pdf is refused)'
-  $table['_shtab_bhqc__u'] = 'Neo4j username (env: BLOODHOUND_USERNAME)'
+  $table['_shtab_bhqc__u'] = 'Neo4j username (default: neo4j; env: BLOODHOUND_USERNAME)'
   $table['_shtab_bhqc__v'] = 'verbose diagnostics on stderr (DEBUG log level)'
   $table
 }

@@ -659,6 +659,85 @@ def test_version_flag(monkeypatch, capsys):
 
 
 # ---------------------------------------------------------------------------
+# Typo handling: no silent abbreviation, suggestions, short refusals
+# ---------------------------------------------------------------------------
+
+
+def test_abbreviated_long_flags_are_not_accepted(monkeypatch, capsys):
+    """``--serv`` used to silently launch the server (argparse's
+    ``allow_abbrev`` default): a near-miss spelling changed what ran, with
+    no signal. Abbreviation is off; the refusal names the intended flag
+    and argparse's own parse errors still carry the full usage."""
+    _set_argv(monkeypatch, ["--serv", "reports"])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "did you mean --serve?" in err
+    assert "usage:" in err
+
+
+def test_a_misspelled_flag_suggests_the_intended_one(monkeypatch, capsys):
+    _set_argv(monkeypatch, ["--exploit-command"])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == cli.EXIT_USAGE
+    assert "did you mean --exploit-commands?" in capsys.readouterr().err
+
+
+def test_a_misspelled_choice_suggests_the_intended_one(monkeypatch, capsys):
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--fail-on", "critcal"])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == cli.EXIT_USAGE
+    assert "did you mean 'critical'?" in capsys.readouterr().err
+
+
+def test_an_unrelated_unknown_flag_gets_no_suggestion(monkeypatch, capsys):
+    _set_argv(monkeypatch, ["--badflag"])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == cli.EXIT_USAGE
+    assert "did you mean" not in capsys.readouterr().err
+
+
+def test_validator_refusals_are_short(monkeypatch, capsys):
+    """A cross-flag refusal knows exactly what is wrong; it prints the
+    refusal and where the full usage lives, not the usage block itself."""
+    _set_argv(monkeypatch, ["--tui", "r.json", "--serve", "reports"])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "are alternative actions; run one at a time" in err
+    assert "Run 'bhqc --help' for usage and examples." in err
+    assert "usage:" not in err
+
+
+def test_bare_help_word_shows_help(monkeypatch, capsys):
+    """``bhqc help`` is the first thing a newcomer types; with no
+    subcommands to speak of it is the help request renamed."""
+    _set_argv(monkeypatch, ["help"])
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args()
+    assert exc.value.code == 0
+    assert "Triage BloodHound data" in capsys.readouterr().out
+
+
+def test_report_lang_is_hidden_from_help_but_still_accepted(monkeypatch):
+    """Only ``en`` ships today. The flag is suppressed from --help (and
+    from completion) until a second locale is real, without breaking
+    scripts that pass a value: whatever they pass still parses, and the
+    downstream fallback (English + terminal warning) is unchanged."""
+    assert "--report-lang" not in cli._build_parser(env={}).format_help()
+    monkeypatch.setenv("BLOODHOUND_PASSWORD", "pw")
+    _set_argv(monkeypatch, ["--report-lang", "de", "--list-queries"])
+    args = cli.parse_args()
+    assert args.report_lang == "de"
+
+
+# ---------------------------------------------------------------------------
 # nmap-style report selection: --report all and -oA/--output-all
 # ---------------------------------------------------------------------------
 
@@ -1249,12 +1328,7 @@ def test_help_documents_every_exit_code_main_can_return(monkeypatch, capsys):
 # with the whole suite green. A golden is the only thing that kills an arbitrary
 # rewrite. Update it deliberately when the epilog changes.
 _EPILOG_GOLDEN = """\
-Password resolution (first hit wins):
-  1. -p / --password
-  2. --password-stdin            (one line read from stdin)
-  3. $BLOODHOUND_PASSWORD
-  4. $BLOODHOUND_PASSWORD_FILE   (path to a file; first line)
-  5. interactive prompt          (only when stdin is a TTY)
+Support: https://github.com/StevoMc/bloodhound-analyzer (documentation and issues)
 
 Examples:
   bhqc -u neo4j --password-stdin <<< "$PW"
@@ -1263,6 +1337,13 @@ Examples:
   bhqc --baseline last/report.json --fail-on critical --fail-on-new
   bhqc --diff last/report.json new/report.json   # offline, no database
   bhqc --export owned report.json > owned.txt    # then: --owned-from-file owned.txt
+
+Password resolution (first hit wins):
+  1. -p / --password
+  2. --password-stdin            (one line read from stdin)
+  3. $BLOODHOUND_PASSWORD
+  4. $BLOODHOUND_PASSWORD_FILE   (path to a file; first line)
+  5. interactive prompt          (only when stdin is a TTY)
 
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,

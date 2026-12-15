@@ -945,7 +945,7 @@ def _run_analysis_within(
     quiet: bool,
     gate: _GateInputs,
 ) -> int | BloodHoundAnalyzer:
-    """Run banner → connect → analysis → summary inside the capture ``ctx``.
+    """Run connect → banner → analysis → summary inside the capture ``ctx``.
 
     Returns an ``int`` exit code only when ``--list-domains`` short-circuits the
     run (0 on a successful listing, 1 on a dead connection); otherwise returns
@@ -956,8 +956,6 @@ def _run_analysis_within(
     """
     overrides = gate.overrides
     with ctx:
-        print_banner()
-
         if args.debug:
             logging.getLogger().setLevel(logging.DEBUG)
             logger.debug("Debug mode enabled")
@@ -981,6 +979,11 @@ def _run_analysis_within(
             row_cap=getattr(args, "row_cap", None),
             exploit_commands=bool(getattr(args, "exploit_commands", False)),
         )
+        # After construction, i.e. after a successful connect: on a dead
+        # bolt the failure is the whole output, and a banner + legend over
+        # it reads as decoration on an error. Successful runs see the
+        # banner in the same place relative to every finding.
+        print_banner()
         _announce_overrides(overrides)
 
         if args.list_domains:
@@ -1197,8 +1200,12 @@ def main() -> int:
         return _finalize_run(args, result, cfg, out_dir, stdout_sink, started_at, gate)
 
     except Neo4jConnectionError as e:
-        # utils.neo4j already sanitises; redact again so a future raiser cannot regress this.
-        logger.error(f"Connection Error: {redact(str(e))}")
+        # utils.neo4j already sanitises and logs this failure at ERROR with
+        # the attempt history; logging it again here printed the same text
+        # twice at the same level. The connection module's line is the one
+        # ERROR record; this handler's full text stays available at DEBUG
+        # (--debug), and the red one-liner below is the human message.
+        logger.debug(f"Connection Error: {redact(str(e))}")
         print(
             f"\n{C.RED}[!] Failed to connect to Neo4j. Run with --debug for details.{C.RESET}",
             file=sys.stderr,
