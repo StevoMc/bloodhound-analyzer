@@ -1302,3 +1302,45 @@ def test_the_broad_control_rollup_screen_line_names_its_tier(run_query_class, ca
     (finding,) = sink.all()
     assert finding.severity == ("critical" if tier0 else "high")
     assert f"[!] {finding.severity.upper()} broad object control" in out
+
+
+def test_target_labels_are_recorded_on_pair_findings(run_query_class):
+    """The trailing labels(u) column (11th) lands in extra as
+    target_labels — the exploit catalogue's acl cells key on it, since
+    the display name cannot tell a User from a Group."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "DC01@CORP.LOCAL",
+        "GenericAll",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        "S-1-5-21-11-22-33-2001",
+        True,
+        "S-1-5-21-11-22-33-1001",
+        ["Computer", "Base"],
+    )
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+    (finding,) = sink.all()
+    assert finding.extra["target_labels"] == ["Computer", "Base"]
+
+
+def test_historic_rows_without_labels_record_no_target_labels(run_query_class):
+    """A 9-column row (the pre-labels shape) still renders, carries no
+    target_labels key, and so renders no acl exploit command — the
+    flag-off report gains the key only where the graph supplied labels."""
+    row = (
+        "SRC@CORP.LOCAL",
+        "DC01@CORP.LOCAL",
+        "GenericAll",
+        None,
+        "CORP.LOCAL",
+        None,
+        None,
+        "S-1-5-21-11-22-33-2001",
+        True,
+    )
+    _, sink, _ = run_query_class(ACLAnalysisQuery, [row], [])
+    (finding,) = sink.all()
+    assert "target_labels" not in (finding.extra or {})
