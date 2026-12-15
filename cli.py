@@ -42,7 +42,7 @@ from utils.reporters.prose import CANONICAL_LOCALE
 
 __all__ = ["EXIT_USAGE", "CliError", "ambient_password", "parse_args", "resolve_password"]
 
-__version__ = "1.0.4"
+__version__ = "1.1.0"
 
 # ---------------------------------------------------------------------------
 # Defaults & validators
@@ -874,7 +874,8 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         action="store_true",
         help=(
             "attach the catalogued tool invocation to each finding that has one "
-            "(impacket / bloodyAD, POSIX sh only). Off by default: without it "
+            "(impacket / bloodyAD, Kali POSIX and Windows PowerShell pairs). "
+            "Off by default: without it "
             "every report is byte-identical, and a deliverable carrying "
             "ready-to-run attacks against the client's own directory is a "
             "different artifact from an audit report. An object name that fails "

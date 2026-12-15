@@ -155,18 +155,50 @@ def test_an_oversized_field_is_capped_with_a_label_not_an_ellipsis() -> None:
 
 
 def test_no_exploit_command_reaches_the_payload() -> None:
-    """User decision 2026-09-15: the PDF carries no commands at all. Pinned
-    at payload level because the repo's text sweeps cannot inspect a PDF."""
-    f = Finding(
+    """Provenance pin (superseding the 2026-09-15 absence rule): the payload
+    carries a command ONLY when bhqc itself rendered it under
+    ``extra["exploit_commands"]`` — and nothing filed under any other
+    ``extra`` key reaches the payload, whatever tool name it contains.
+    Pinned at payload level because the repo's text sweeps cannot inspect
+    a compiled PDF.
+    """
+    armed = Finding(
         query="laps",
         severity="info",
         title="t",
-        source="A",
+        source="A@CORP.LOCAL",
         target="B",
-        extra={"exploit_commands": ["impacket-secretsdump a:b@c"]},
+        domain="CORP.LOCAL",
+        extra={
+            "exploit_commands": [
+                "impacket-secretsdump a:b@c",
+                "python -m impacket.examples.secretsdump a:b@c",
+            ]
+        },
     )
-    raw = build_payload(_analysed((f,)), caps=CAPS, client="Acme")
+    data = json.loads(build_payload(_analysed((armed,)), caps=CAPS, client="Acme"))
+    views = [f for f in data["findings"] if f.get("exploit_commands")]
+    assert views, "the armed finding's commands never reached the payload"
+    carried = views[0]["exploit_commands"]
+    assert [c["command"] for c in carried] == [
+        "impacket-secretsdump a:b@c",
+        "python -m impacket.examples.secretsdump a:b@c",
+    ]
+    assert [c["platform"] for c in carried] == ["kali", "windows"]
+
+    smuggled = Finding(
+        query="laps",
+        severity="info",
+        title="t",
+        source="A@CORP.LOCAL",
+        target="B",
+        domain="CORP.LOCAL",
+        extra={"other_key": ["impacket-secretsdump a:b@c"]},
+    )
+    raw = build_payload(_analysed((smuggled,)), caps=CAPS, client="Acme")
     assert "impacket-" not in raw and "bloodyAD" not in raw
+    plain = json.loads(build_payload(_analysed((smuggled,)), caps=CAPS, client="Acme"))
+    assert all("exploit_commands" not in f for f in plain["findings"])
 
 
 def test_blocks_covers_every_block_including_fully_printed_ones(

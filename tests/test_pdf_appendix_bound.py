@@ -235,7 +235,9 @@ def _record_tag_and_gutter_pt() -> tuple[float, float]:
     quantities the value column is the REST of. ``1fr`` is asserted, because a
     second column with a width of its own would leave the value less than the
     rest and the subtraction below would overstate what is available."""
-    args = _call_args(_record_source(), "\n  grid(")
+    # The grid now sits inside record()'s commands-present conditional,
+    # so the opener is matched bare: it is still record()'s only grid.
+    args = _call_args(_record_source(), "grid(")
     columns = [c.strip() for c in _arg(args, "columns").strip("()").split(",")]
     assert len(columns) == 2 and columns[1] == "1fr", columns
     return _length_token_pt(columns[0]), _length_token_pt(_arg(args, "column-gutter"))

@@ -180,11 +180,55 @@ def _extra_json(extra: object) -> str:
         return render_text(extra)
 
 
+def _exploit_commands(extra: object) -> list[str]:
+    """The finding's rendered exploit commands, when bhqc attached any.
+
+    Same lazy-import reason as the Markdown reporter: the key spelling is
+    the catalogue's, and this reporter must not restate it by hand.
+    """
+    from queries.exploit_commands import EXPLOIT_COMMANDS_KEY
+
+    if not isinstance(extra, dict):
+        return []
+    commands = extra.get(EXPLOIT_COMMANDS_KEY)
+    if not isinstance(commands, list) or not all(isinstance(c, str) for c in commands):
+        return []
+    return commands
+
+
+def _extra_without_commands(extra: object) -> object:
+    """``extra`` minus the exploit-commands key, for the generic JSON cell.
+
+    The commands render beside that cell as literal text (below), because
+    the cell's JSON serialisation is display for everything else in it —
+    ``ensure_ascii`` rewrites a non-ASCII operand to ``\\uXXXX`` on screen.
+    The key is dropped only here, and only when usable commands are present
+    to render in its place.
+    """
+    if not isinstance(extra, dict) or not _exploit_commands(extra):
+        return extra
+    from queries.exploit_commands import EXPLOIT_COMMANDS_KEY
+
+    return {k: v for k, v in extra.items() if k != EXPLOIT_COMMANDS_KEY}
+
+
 def _extra_cell(extra: object) -> str:
-    text = _extra_json(extra)
-    if not text:
-        return ""
-    return f"<span class='extra'>{_esc(text)}</span>"
+    parts: list[str] = []
+    text = _extra_json(_extra_without_commands(extra))
+    if text:
+        parts.append(f"<span class='extra'>{_esc(text)}</span>")
+    # Each command is its own element holding the literal text — what the
+    # browser shows is what the clipboard receives, byte for byte. The
+    # platform rides in attributes (even catalogue positions are Kali, odd
+    # are Windows PowerShell), never in the visible text, so a copied
+    # command carries no label to strip.
+    for index, command in enumerate(_exploit_commands(extra)):
+        platform = "kali" if index % 2 == 0 else "windows"
+        parts.append(
+            f"<span class='exploit-cmd' data-platform='{platform}' title='{_esc(platform)}'>"
+            f"<code>{_esc(command)}</code></span>"
+        )
+    return "<br>".join(parts)
 
 
 def _search_blob(f: Finding) -> str:
@@ -1248,7 +1292,7 @@ def _findings_section(report: ReportSummary, p: Prose) -> str:
                 f"<td data-label='Flags' title='{_esc(join_stripped(f.flags))}'>"
                 f"{_flag_badges(f.flags)}</td>"
                 f"<td data-label='Detail' title='{_esc(f.detail)}'>{_esc(f.detail)}</td>"
-                f"<td data-label='Extra' title='{_esc(_extra_json(f.extra))}'>"
+                f"<td data-label='Extra' title='{_esc(_extra_json(_extra_without_commands(f.extra)))}'>"
                 f"{_extra_cell(f.extra)}</td>"
                 "</tr>"
             )

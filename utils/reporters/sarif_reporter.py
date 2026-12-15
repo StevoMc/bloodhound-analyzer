@@ -390,8 +390,20 @@ class SarifReporter(Reporter):
         # close. The whole point of the vocabulary is that it is closed,
         # low-cardinality and carries no AD-derived value, so it is safe here.
         basis = (f.extra or {}).get("severity_basis")
+        properties: dict[str, object] = {}
         if isinstance(basis, str) and basis:
-            result["properties"] = {"severity_basis": basis}
+            properties["severity_basis"] = basis
+        # Exploit commands ride along when bhqc rendered them: they are
+        # bhqc's own allow-listed strings, not a graph-derived free value,
+        # so the closed-vocabulary point above does not apply to them — and
+        # a SARIF consumer is still a consumer a customer validates from.
+        from queries.exploit_commands import EXPLOIT_COMMANDS_KEY
+
+        commands = (f.extra or {}).get(EXPLOIT_COMMANDS_KEY)
+        if isinstance(commands, list) and commands and all(isinstance(c, str) for c in commands):
+            properties[EXPLOIT_COMMANDS_KEY] = list(commands)
+        if properties:
+            result["properties"] = properties
         state = _BASELINE_STATES.get(report.baseline_state(f))
         if state is not None:
             result["baselineState"] = state
