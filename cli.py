@@ -42,7 +42,7 @@ from utils.reporters.prose import CANONICAL_LOCALE
 
 __all__ = ["EXIT_USAGE", "CliError", "ambient_password", "parse_args", "resolve_password"]
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 # ---------------------------------------------------------------------------
 # Defaults & validators
