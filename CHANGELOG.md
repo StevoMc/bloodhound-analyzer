@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-15
+
+### Fixed
+
+- Windows exploit commands for GetNPUsers, GetUserSPNs and getST used `python -m impacket.examples.*`, which does not exist in pip-installed impacket (0.11.0–0.13.1 all ship those tools as loose `Scripts\*.py` files; only `secretsdump` is an `impacket.examples` module). The Windows lines now use `python (Get-Command <Tool>.py).Source …`, verified end-to-end on a Windows host with impacket 0.13.1 (usage + full-argument smokes reach the network layer). The `secretsdump` `-m` form was correct and is unchanged. No Kali-line, operand, or rendering changes.
+
 ## [1.2.0] - 2026-12-15
 
 ### Added
