@@ -652,13 +652,20 @@ layouts the arguments are unchanged and only the program name differs:
 | Upstream git clone | `examples/GetNPUsers.py`, … | `bloodyAD.py` in the clone |
 
 **On Windows (PowerShell)** the paired line spells the same tools as
-`python -m impacket.examples.GetNPUsers`, `python -m
-impacket.examples.GetUserSPNs`, `python -m impacket.examples.secretsdump`
-and `python -m impacket.examples.getST` — the module paths a pip-installed
-impacket provides on any OS — and `bloodyAD` capitalised, the console
-script its Windows install registers. Arguments are identical to the Kali
-line; only the program name differs, exactly as between the Kali layouts
-above.
+`python (Get-Command GetNPUsers.py).Source`,
+`python (Get-Command GetUserSPNs.py).Source`,
+`python -m impacket.examples.secretsdump` and
+`python (Get-Command getST.py).Source` — measured on Windows against a
+pip-installed impacket (0.13.1): pip ships those tools as loose
+`Scripts\*.py` files, so the `python -m impacket.examples.*` module
+form does not exist for them (only `secretsdump` lives in the
+`impacket.examples` package), and a bare `GetNPUsers.py` does not
+execute under PowerShell. With impacket's `Scripts` directory on
+`PATH` (the normal case inside an activated venv), the `Get-Command`
+form resolves the script wherever it was installed. `bloodyAD` is
+capitalised, matching the console script its Windows install
+registers. Arguments are identical to the Kali line; only the program
+name differs, exactly as between the Kali layouts above.
 
 The name is **not** resolved at render time, deliberately: that would make a
 report's content depend on the `PATH` of the machine that wrote it rather than
