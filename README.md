@@ -620,8 +620,10 @@ naming an account that may not exist is worse than none.
 well-known, publicly documented invocation genuinely follows from what the
 finding records — `asrep_roast`, `spn_privileges`, `dcsync`,
 `read_gmsa_password`, `constrained_delegation` (one `getST` pair per
-recorded allowed SPN) and `laps` (the bloodyAD read, final hop of the path
-only) today. Every other registered
+recorded allowed SPN), `laps` (the bloodyAD read, final hop of the path
+only) and `acl_analysis` (one bloodyAD pair dispatched on the finding's
+relations × the target's graph label; broad roll-ups and unmapped cells
+render nothing) today. Every other registered
 detection names its reason in `NO_EXPLOIT_COMMAND` in
 `queries/exploit_commands.py`, and a test sweeps both directions off the live
 registry, so a detection added later fails the suite until someone decides

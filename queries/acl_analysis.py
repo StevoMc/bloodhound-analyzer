@@ -271,6 +271,13 @@ class _TargetControl:
     admincount: bool = False
     owned: bool = False
     tier0: bool = False
+    # The target's graph labels (User/Group/Computer/… plus CE's synthetic
+    # Tag_* labels), appended as a trailing RETURN column for the exploit
+    # catalogue: commands_for's acl cells key on the target's primary
+    # label, which the display name cannot tell (User and Group both
+    # render NAME@DOMAIN). None on historic row shapes — those findings
+    # simply carry no commands.
+    target_labels: tuple[str, ...] | None = None
 
     def add(
         self,
@@ -334,6 +341,7 @@ class _SourceControl:
         domain: object,
         target_objectid: object,
         target_tier0: object,
+        target_labels: object = None,
     ) -> None:
         self.owned = self.owned or flag_is_set(source_owned)
         if not self.domain and domain:
@@ -349,6 +357,11 @@ class _SourceControl:
         if control is None:
             control = _TargetControl(target=str(target), target_objectid=target_objectid)
             self.targets[key] = control
+        if control.target_labels is None and isinstance(target_labels, (list, tuple)):
+            # Defensive coercion: labels() hands back a list of str from the
+            # driver, but a fallback row shape may carry anything — only a
+            # real sequence is recorded, coerced element-wise.
+            control.target_labels = tuple(str(label) for label in target_labels)
         control.add(rel_type, admincount, target_owned, target_tier0)
 
 
@@ -376,6 +389,7 @@ class _SectionRollup:
         target_objectid: object,
         target_tier0: object,
         source_objectid: object,
+        target_labels: object = None,
     ) -> None:
         if source is None or target is None or rel_type is None:
             # 18 of 1520 live nodes have a null ``name``; there is no edge to
@@ -397,6 +411,7 @@ class _SectionRollup:
             domain=domain,
             target_objectid=target_objectid,
             target_tier0=target_tier0,
+            target_labels=target_labels,
         )
 
 
@@ -438,7 +453,7 @@ class ACLAnalysisQuery(BaseQuery):
             MATCH (g)-[rr]->(u{self.domain_filter:u})
                 WHERE NOT g.name = u.name AND type(rr) <> "MemberOf"
                 AND {_TARGET_EXCLUDE_CLAUSE} AND NOT ({_NOISE_SID_U})
-            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,{_OWNED_G},{_OWNED_U},u.objectid,{_TIER0_TARGET_U},g.objectid
+            RETURN DISTINCT g.name,u.name,type(rr),u.admincount,g.domain,{_OWNED_G},{_OWNED_U},u.objectid,{_TIER0_TARGET_U},g.objectid,labels(u)
             ORDER BY g.domain,g.name
         """
         groups = _SectionRollup()
@@ -455,6 +470,7 @@ class ACLAnalysisQuery(BaseQuery):
                 target_objectid=row[7],
                 target_tier0=(row[8] if len(row) > 8 else None),
                 source_objectid=(row[9] if len(row) > 9 else None),
+                target_labels=(row[10] if len(row) > 10 else None),
             )
 
         self.process_rows(
@@ -479,7 +495,7 @@ class ACLAnalysisQuery(BaseQuery):
             MATCH (u1)-[rr]->(u2{self.domain_filter:u2})
                 WHERE NOT u1.name = u2.name AND type(rr) <> "MemberOf"
                 AND {_TARGET_EXCLUDE_CLAUSE.replace("u.name", "u2.name")} AND NOT ({_NOISE_SID_U2})
-            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,{_OWNED_U1},{_OWNED_U2},u1.domain,u2.objectid,{_TIER0_TARGET_U2},u1.objectid
+            RETURN DISTINCT u1.name,u2.name,type(rr),u2.admincount,{_OWNED_U1},{_OWNED_U2},u1.domain,u2.objectid,{_TIER0_TARGET_U2},u1.objectid,labels(u2)
             ORDER BY u1.domain,u1.name
         """
         users = _SectionRollup()
@@ -496,6 +512,7 @@ class ACLAnalysisQuery(BaseQuery):
                 target_objectid=row[7],
                 target_tier0=(row[8] if len(row) > 8 else None),
                 source_objectid=(row[9] if len(row) > 9 else None),
+                target_labels=(row[10] if len(row) > 10 else None),
             )
 
         self.process_rows(
@@ -557,6 +574,13 @@ class ACLAnalysisQuery(BaseQuery):
             # INFO. See ``queries/severity_basis.py``.
             "severity_basis": "privileged_target" if high else "unprivileged_target",
         }
+        if control.target_labels is not None:
+            # Graph labels verbatim: the exploit catalogue keys its acl
+            # cells on the primary label, which the display name cannot
+            # tell (User vs Group). Additive key — fingerprint basis
+            # (objectid/source_objectid/target_objectid/relation) does
+            # not read it, so flag-off identity is unchanged.
+            extra["target_labels"] = list(control.target_labels)
         self._add_objectids(extra, accumulator, control)
         self.record(
             # Chrome-stripped form of the on-screen label, as
