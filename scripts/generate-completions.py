@@ -24,6 +24,7 @@ users never need it, because the scripts ship pre-generated.
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -39,7 +40,7 @@ SHELLS: dict[str, str] = {
 }
 
 
-def _parser_with_query_choices():  # type: ignore[no-untyped-def]
+def _parser_with_query_choices() -> argparse.ArgumentParser:
     """The live parser with query names as --only/--skip choices (generation only)."""
     import cli
 
