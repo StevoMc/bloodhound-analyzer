@@ -204,9 +204,11 @@ class _UsageErrorParser(argparse.ArgumentParser):
                 if close:
                     hints.append(f"  did you mean {close[0]}?")
             return "\n".join(hints)
-        choice = re.search(r"invalid choice: '([^']+)' \(choose from ([^)]+)\)", message)
+        # Both argparse spellings occur in the wild: older Pythons quote the
+        # choices ('never', 'critical'), newer ones do not (never, critical).
+        choice = re.search(r"invalid choice: '?([^',\s]+)'? \(choose from ([^)]+)\)", message)
         if choice:
-            choices = re.findall(r"'([^']+)'", choice.group(2))
+            choices = [c.strip().strip("'\"") for c in choice.group(2).split(",")]
             close = difflib.get_close_matches(choice.group(1), choices, n=1, cutoff=0.6)
             if close:
                 return f"  did you mean '{close[0]}'?"

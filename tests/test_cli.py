@@ -694,6 +694,19 @@ def test_a_misspelled_choice_suggests_the_intended_one(monkeypatch, capsys):
     assert "did you mean 'critical'?" in capsys.readouterr().err
 
 
+def test_choice_suggestions_survive_both_argparse_message_formats():
+    """Older Pythons quote choices in the invalid-choice message, newer
+    ones do not (`(choose from 'never', …)` vs `(choose from never, …)`);
+    the suggestion parser must read both — CI runs a newer patch level
+    than the dev box and caught exactly this."""
+    parser = cli._build_parser(env={})
+    for message in (
+        "argument --fail-on: invalid choice: 'critcal' (choose from 'never', 'critical', 'any')",
+        "argument --fail-on: invalid choice: 'critcal' (choose from never, critical, any)",
+    ):
+        assert "did you mean 'critical'?" in parser._suggestion_for(message), message
+
+
 def test_an_unrelated_unknown_flag_gets_no_suggestion(monkeypatch, capsys):
     _set_argv(monkeypatch, ["--badflag"])
     with pytest.raises(SystemExit) as exc:
