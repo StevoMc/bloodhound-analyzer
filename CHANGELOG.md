@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-15
+
+### Added
+
+- Shell completion: `bhqc --print-completion {bash,zsh,fish,powershell,tcsh}` prints a generated completion script (every flag and choice, query names for `--only`/`--skip`); scripts are committed under `completions/` and embedded in the package, with a freshness test against the live parser.
+- “Did you mean…?” suggestions on typo'd flags and choices (e.g. `--exploit-command` → `--exploit-commands`, `critcal` → `'critical'`), in both parse errors and validator refusals.
+- Bare `bhqc help` shows help, like every subcommanded tool trains users to type.
+
+### Changed
+
+- Validator refusals (conflicting flags, missing password source, …) are short-form: the refusal, an optional suggestion, and a `--help` pointer — no full usage block. Argparse parse errors keep full usage. Exit code stays 64.
+- Connection failures are logged once at ERROR (the duplicate in `main` is now DEBUG-only), and the banner/legend print only after a successful connect — a dead bolt now produces no stdout at all.
+- `TERM=dumb` disables colour like `NO_COLOR` does, including over `--color=always`.
+- Help: Examples and a support URL lead the epilog; `--bolt`/`--username`/`--connect-timeout` show their defaults; colour spelling unified.
+- `--report-lang` is hidden from `--help` until a second locale ships (only `en` exists today). It still parses and falls back to English with a terminal warning, so existing scripts do not break.
+
+### Breaking
+
+- Long-flag abbreviations are no longer accepted: `--serv`, `--exploit-command` and similar prefixes now fail with a suggestion instead of silently matching. Use full flag spellings.
+
 ## [1.1.0] - 2026-12-15
 
 ### Added
