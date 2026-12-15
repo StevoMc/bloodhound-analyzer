@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-15
+
+### Added
+
+- `acl_analysis` exploit commands: pair findings now record the target's graph labels (`extra["target_labels"]`, appended `labels()` columns — historic row shapes still render) and render one bloodyAD Kali/Windows pair dispatched on relations × target primary label (gMSA/LAPS reads, groupMember, set password for User targets, shadowCredentials, set SPN, set owner, add genericAll, add dcsync). Broad roll-ups, Container/OU targets, Computer set-password cells, GenericWrite without WriteSPN, AllExtendedRights and the DCSync family refuse by design. Additive extra key only — no finding, fingerprint, or exit-code changes (seed fingerprint hash unchanged armed and unarmed).
+
 ## [1.2.1] - 2026-12-15
 
 ### Fixed
