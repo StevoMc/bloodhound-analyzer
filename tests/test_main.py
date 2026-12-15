@@ -1594,7 +1594,13 @@ def test_main_unexpected_error_message_carries_ansi_when_color_always(monkeypatc
 
 
 def test_main_connection_error_is_not_logged_with_credentials(monkeypatch, stderr_log):
-    """The connection error carries the bolt URL; stderr must not carry the password."""
+    """The connection error carries the bolt URL; stderr must not carry the password.
+
+    Dedupe contract (2026-12-15): the connection module's own ERROR line
+    is the single error record at default level; main's handler keeps the
+    full text at DEBUG only, so at default level no ``Connection Error``
+    line is logged here at all — and no credential either way.
+    """
     from utils.neo4j import Neo4jConnectionError
 
     url = f"bolt://neo4j:{_SECRET}@dc01.corp.local:7687"
@@ -1606,7 +1612,7 @@ def test_main_connection_error_is_not_logged_with_credentials(monkeypatch, stder
     monkeypatch.setattr(sys, "argv", ["bhqc", "-b", url, "-p", _SECRET])
     assert main.main() == 1
     logged = stderr_log.getvalue()
-    assert "Connection Error" in logged
+    assert "Connection Error" not in logged
     assert _SECRET not in logged
 
 
@@ -1622,10 +1628,14 @@ def test_main_connection_error_is_not_written_to_the_log_file(monkeypatch, tmp_p
         MagicMock(side_effect=Neo4jConnectionError(f"cannot reach {url}")),
     )
     monkeypatch.setattr(
-        sys, "argv", ["bhqc", "-b", url, "-p", _SECRET, "--log-file", str(log_file)]
+        sys,
+        "argv",
+        ["bhqc", "-b", url, "-p", _SECRET, "--log-file", str(log_file), "--debug"],
     )
     assert main.main() == 1
     contents = log_file.read_text(encoding="utf-8")
+    # At --debug the handler's full (redacted) text reaches the log file;
+    # at default level it does not (see the dedupe contract above).
     assert "Connection Error" in contents
     assert _SECRET not in contents
 

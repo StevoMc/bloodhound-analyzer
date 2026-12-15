@@ -162,14 +162,76 @@ EXIT_USAGE = 64
 class _UsageErrorParser(argparse.ArgumentParser):
     """``ArgumentParser`` whose usage errors exit :data:`EXIT_USAGE`, not 2.
 
-    Output is argparse's own (usage on stderr, then the message); only the
-    status changes. ``-h``/``--version`` still exit 0 — they go through
-    ``exit()``, not ``error()``.
+    Two deliberate deviations from argparse defaults, both measured:
+
+    * ``allow_abbrev`` defaults **off**. With it on, ``--serv`` silently
+      launched the server and ``--exploit-command`` silently armed the
+      flag — a near-miss spelling changing what runs, with no signal.
+      Off, a misspelling is an error, and the suggestion below names the
+      intended flag. (Abbreviations were never documented; scripts that
+      relied on them now fail loudly instead of silently changing
+      meaning when a same-prefix flag is added.)
+    * Errors carry a “did you mean” line when the typed token is close
+      to a real option or choice. Validators call :meth:`error_short`
+      (message + help pointer, no usage wall); argparse's own parse
+      errors keep the full usage via :meth:`error`.
+
+    ``-h``/``--version`` still exit 0 — they go through ``exit()``, not
+    ``error()``.
     """
 
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _suggestion_for(self, message: str) -> str:
+        """A ``did you mean`` line for a typo'd flag or choice, or ``""``."""
+        import difflib
+
+        unrecognized = re.search(r"unrecognized arguments: (.+)$", message)
+        if unrecognized:
+            long_options = [
+                option
+                for action in self._actions
+                for option in action.option_strings
+                if option.startswith("--")
+            ]
+            hints = []
+            for token in unrecognized.group(1).split():
+                if not token.startswith("--"):
+                    continue
+                close = difflib.get_close_matches(token, long_options, n=1, cutoff=0.6)
+                if close:
+                    hints.append(f"  did you mean {close[0]}?")
+            return "\n".join(hints)
+        # Both argparse spellings occur in the wild: older Pythons quote the
+        # choices ('never', 'critical'), newer ones do not (never, critical).
+        choice = re.search(r"invalid choice: '?([^',\s]+)'? \(choose from ([^)]+)\)", message)
+        if choice:
+            choices = [c.strip().strip("'\"") for c in choice.group(2).split(",")]
+            close = difflib.get_close_matches(choice.group(1), choices, n=1, cutoff=0.6)
+            if close:
+                return f"  did you mean '{close[0]}'?"
+        return ""
+
     def error(self, message: str) -> NoReturn:
+        hint = self._suggestion_for(message)
+        if hint:
+            message = f"{message}\n{hint}"
         self.print_usage(sys.stderr)
         self.exit(EXIT_USAGE, f"{self.prog}: error: {message}\n")
+
+    def error_short(self, message: str) -> NoReturn:
+        """A validator refusal: the message, a suggestion if any, and where
+        the full usage lives — not the usage block itself. Validators know
+        exactly what is wrong; re-printing 14 lines of usage over a
+        one-line refusal buries the actionable sentence."""
+        hint = self._suggestion_for(message)
+        text = f"{self.prog}: error: {message}\n"
+        if hint:
+            text += f"{hint}\n"
+        text += f"Run '{self.prog} --help' for usage and examples.\n"
+        self.exit(EXIT_USAGE, text)
 
 
 class CliError(Exception):
@@ -357,12 +419,7 @@ def _pdf_appendix_pages(value: str) -> int:
 _DESCRIPTION = "Triage BloodHound data in Neo4j and surface AD attack paths."
 
 _EPILOG = """\
-Password resolution (first hit wins):
-  1. -p / --password
-  2. --password-stdin            (one line read from stdin)
-  3. $BLOODHOUND_PASSWORD
-  4. $BLOODHOUND_PASSWORD_FILE   (path to a file; first line)
-  5. interactive prompt          (only when stdin is a TTY)
+Support: https://github.com/StevoMc/bloodhound-analyzer (documentation and issues)
 
 Examples:
   bhqc -u neo4j --password-stdin <<< "$PW"
@@ -371,6 +428,13 @@ Examples:
   bhqc --baseline last/report.json --fail-on critical --fail-on-new
   bhqc --diff last/report.json new/report.json   # offline, no database
   bhqc --export owned report.json > owned.txt    # then: --owned-from-file owned.txt
+
+Password resolution (first hit wins):
+  1. -p / --password
+  2. --password-stdin            (one line read from stdin)
+  3. $BLOODHOUND_PASSWORD
+  4. $BLOODHOUND_PASSWORD_FILE   (path to a file; first line)
+  5. interactive prompt          (only when stdin is a TTY)
 
 Environment:
   BLOODHOUND_BOLT, BLOODHOUND_USERNAME, BLOODHOUND_PASSWORD,
@@ -420,7 +484,7 @@ rejected. Prefer --password-stdin, which keeps the credential out of the URL.
 """
 
 
-def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParser:
+def _build_parser(env: Mapping[str, str] | None = None) -> _UsageErrorParser:
     """Build the argparse parser. ``env`` allows test isolation from os.environ."""
     env = env if env is not None else os.environ
     bolt_default = env.get("BLOODHOUND_BOLT", _DEFAULT_BOLT)
@@ -452,7 +516,7 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         type=_bolt_url,
         default=bolt_default,
         metavar="URL",
-        help="Neo4j bolt URL (env: BLOODHOUND_BOLT)",
+        help="Neo4j bolt URL (default: %(default)s; env: BLOODHOUND_BOLT)",
     )
     conn.add_argument(
         "-u",
@@ -460,7 +524,7 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         type=str,
         default=user_default,
         metavar="USER",
-        help="Neo4j username (env: BLOODHOUND_USERNAME)",
+        help="Neo4j username (default: %(default)s; env: BLOODHOUND_USERNAME)",
     )
     conn.add_argument(
         "-p",
@@ -480,7 +544,7 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         type=_positive_float,
         default=_DEFAULT_TIMEOUT,
         metavar="SECS",
-        help="connection timeout in seconds (>0)",
+        help="connection timeout in seconds (>0; default: %(default)s)",
     )
     conn.add_argument(
         "--query-timeout",
@@ -523,14 +587,14 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         type=_query_selection,
         default=None,
         metavar="NAME[,NAME,...]",
-        help="run only these queries, comma-separated (see --list-queries)",
+        help="run only these queries, comma-separated (see Actions below)",
     )
     scope.add_argument(
         "--skip",
         type=_query_selection,
         default=None,
         metavar="NAME[,NAME,...]",
-        help="skip these queries, comma-separated (see --list-queries)",
+        help="skip these queries, comma-separated (see Actions below)",
     )
     scope.add_argument(
         "--tier0",
@@ -704,18 +768,18 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
         action="store_true",
         help="allow --output-dir to point at a non-empty directory",
     )
+    # Hidden from --help until a second locale actually ships: advertising
+    # a language selector that only falls back to English teaches users to
+    # set a value nothing honours. The flag keeps working (any value falls
+    # back to CANONICAL_LOCALE with a terminal warning — see
+    # utils.reporters.prose.resolve), so existing scripts do not break the
+    # day a real locale lands and the flag is unhidden.
     out.add_argument(
         "--report-lang",
         type=str,
         default=CANONICAL_LOCALE,
         metavar="LANG",
-        help=(
-            "language for the sentences the reports are written in (default: "
-            f"{CANONICAL_LOCALE}). Only '{CANONICAL_LOCALE}' ships today: any "
-            "other value is NOT an error and NOT a silent default - the run "
-            "falls back to English and says so on the terminal. The client "
-            f"PDF's authored wording is {CANONICAL_LOCALE} whatever this is set to"
-        ),
+        help=argparse.SUPPRESS,
     )
 
     # -- Client PDF ---------------------------------------------------------
@@ -860,7 +924,7 @@ def _build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentPars
     behav.add_argument(
         "--no-color",
         action="store_true",
-        help="disable colour; the same as --color never (NO_COLOR env still wins)",
+        help="disable color; the same as --color never (NO_COLOR env still wins)",
     )
     behav.add_argument(
         "--log-file",
@@ -1051,7 +1115,7 @@ def _expand_report_formats(values: list[str]) -> list[str]:
     return imply_pdf_evidence(deduped)
 
 
-def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+def _apply_output_all(args: argparse.Namespace, parser: _UsageErrorParser) -> None:
     """Translate ``-oA BASENAME`` into the equivalent ``--report``/``--output-dir``.
 
     Expands to ``_REPORT_FORMATS``, the same set ``all`` does and for the same
@@ -1063,13 +1127,13 @@ def _apply_output_all(args: argparse.Namespace, parser: argparse.ArgumentParser)
     # Only a TYPED conflict is an error. A config-supplied ``report`` /
     # ``output_dir`` is a default, and -oA is an explicit override of one.
     if args.report and _was_typed(args, "report"):
-        parser.error("-oA/--output-all is mutually exclusive with -r/--report")
+        parser.error_short("-oA/--output-all is mutually exclusive with -r/--report")
     if args.output_dir is not None and _was_typed(args, "output_dir"):
-        parser.error("-oA/--output-all is mutually exclusive with -o/--output-dir")
+        parser.error_short("-oA/--output-all is mutually exclusive with -o/--output-dir")
 
     target = Path(args.output_all).expanduser()
     if not target.name:
-        parser.error("-oA/--output-all requires a basename, not a bare directory")
+        parser.error_short("-oA/--output-all requires a basename, not a bare directory")
 
     args.output_basename = target.name
     parent = str(target.parent)
@@ -1105,7 +1169,7 @@ def _report_was_typed(args: argparse.Namespace) -> bool:
 
 
 def _reject_reports_on_terminal_actions(
-    args: argparse.Namespace, parser: argparse.ArgumentParser
+    args: argparse.Namespace, parser: _UsageErrorParser
 ) -> None:
     """-l/--list-domains and --list-queries exit before any reporter runs, so
     a report flag alongside them would silently do nothing. Catch that here,
@@ -1114,28 +1178,28 @@ def _reject_reports_on_terminal_actions(
     if not wants_report or not _report_was_typed(args):
         return
     if args.list_domains:
-        parser.error("-l/--list-domains does not produce reports; drop -r/-o/-oA")
+        parser.error_short("-l/--list-domains does not produce reports; drop -r/-o/-oA")
     if args.list_queries:
-        parser.error("--list-queries does not produce reports; drop -r/-o/-oA")
+        parser.error_short("--list-queries does not produce reports; drop -r/-o/-oA")
     if args.show_config:
-        parser.error("--show-config does not produce reports; drop -r/-o/-oA")
+        parser.error_short("--show-config does not produce reports; drop -r/-o/-oA")
     if args.diff is not None:
-        parser.error("--diff does not produce reports; drop -r/-o/-oA")
+        parser.error_short("--diff does not produce reports; drop -r/-o/-oA")
     if args.tui is not None:
-        parser.error("--tui reads a report; it does not write one. Drop -r/-o/-oA")
+        parser.error_short("--tui reads a report; it does not write one. Drop -r/-o/-oA")
     if args.export is not None:
-        parser.error("--export writes to stdout, not to a report. Drop -r/-o/-oA")
+        parser.error_short("--export writes to stdout, not to a report. Drop -r/-o/-oA")
     if args.serve is not None:
         # Unlike its two siblings, the fix here is a SECOND command, not just
         # dropping flags: utils.serve.load_report refuses a directory that is
         # missing, empty, or holds no servable file, and never writes one.
-        parser.error(
+        parser.error_short(
             "--serve publishes a report directory a previous run wrote; it does "
             "not write one. Write it first with -r html -o DIR, then --serve DIR "
             "without -r/-o/-oA"
         )
     if getattr(args, "print_completion", None) is not None:
-        parser.error(
+        parser.error_short(
             "--print-completion writes a script to stdout, not to a report. Drop -r/-o/-oA"
         )
 
@@ -1179,7 +1243,7 @@ def _typed_actions(args: argparse.Namespace) -> list[str]:
     ]
 
 
-def _reject_multiple_actions(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+def _reject_multiple_actions(args: argparse.Namespace, parser: _UsageErrorParser) -> None:
     """Refuse two top-level actions at once, as the ``Actions`` group promises.
 
     Measured: ``--list-queries --show-config`` ran the listing and dropped the
@@ -1198,7 +1262,9 @@ def _reject_multiple_actions(args: argparse.Namespace, parser: argparse.Argument
     """
     chosen = _typed_actions(args)
     if len(chosen) > 1:
-        parser.error(f"{chosen[0]} and {chosen[1]} are alternative actions; run one at a time")
+        parser.error_short(
+            f"{chosen[0]} and {chosen[1]} are alternative actions; run one at a time"
+        )
 
 
 def _fail_on_tier_was_typed(args: argparse.Namespace) -> bool:
@@ -1224,7 +1290,7 @@ def _fail_on_tier_was_typed(args: argparse.Namespace) -> bool:
     return args.fail_on != "never" and _was_typed(args, "fail_on")
 
 
-def _validate_export_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+def _validate_export_flags(args: argparse.Namespace, parser: _UsageErrorParser) -> None:
     """Refuse an unknown ``--export`` KIND, and the flags it would ignore.
 
     ``nargs=2`` cannot carry ``choices`` per position, so the kind is checked
@@ -1242,14 +1308,12 @@ def _validate_export_flags(args: argparse.Namespace, parser: argparse.ArgumentPa
     # have, and this message reaches a terminal before any secret is registered
     # and so before ``redact`` can scrub one out of a mistyped token.
     if args.export[0] not in EXPORT_KINDS:
-        parser.error(f"--export KIND must be one of {', '.join(EXPORT_KINDS)}")
+        parser.error_short(f"--export KIND must be one of {', '.join(EXPORT_KINDS)}")
     if args.baseline is not None or args.suppress is not None:
-        parser.error("--export reads the one report it is given; drop --baseline/--suppress")
+        parser.error_short("--export reads the one report it is given; drop --baseline/--suppress")
 
 
-def _reject_gate_flags_on_actions(
-    args: argparse.Namespace, parser: argparse.ArgumentParser
-) -> None:
+def _reject_gate_flags_on_actions(args: argparse.Namespace, parser: _UsageErrorParser) -> None:
     """Refuse a gate flag typed beside a top-level action, whichever one it is.
 
     ``main._exit_code_for`` is called from exactly one place — the tail of a
@@ -1281,12 +1345,12 @@ def _reject_gate_flags_on_actions(
     # first is the only one.
     spelling = actions[0]
     if args.fail_on_new:
-        parser.error(f"{spelling} gates nothing and always exits 0; drop --fail-on-new")
+        parser.error_short(f"{spelling} gates nothing and always exits 0; drop --fail-on-new")
     if _fail_on_tier_was_typed(args):
-        parser.error(f"{spelling} gates nothing and always exits 0; drop the --fail-on tier")
+        parser.error_short(f"{spelling} gates nothing and always exits 0; drop the --fail-on tier")
 
 
-def _validate_gate_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+def _validate_gate_flags(args: argparse.Namespace, parser: _UsageErrorParser) -> None:
     """Refuse the ``--fail-on`` / ``--fail-on-new`` / ``--diff`` combinations
     that do nothing.
 
@@ -1298,29 +1362,29 @@ def _validate_gate_flags(args: argparse.Namespace, parser: argparse.ArgumentPars
     """
     narrowed = args.baseline is not None or args.suppress is not None
     if args.diff is not None and narrowed:
-        parser.error("--diff compares the two files it is given; drop --baseline/--suppress")
+        parser.error_short("--diff compares the two files it is given; drop --baseline/--suppress")
     # Same refusal, same reason: --tui returns before ``_load_gate_inputs`` ever
     # runs, so a baseline or a suppress file alongside it would be read by
     # nothing and change nothing, silently.
     if args.tui is not None and narrowed:
-        parser.error("--tui reads the one report it is given; drop --baseline/--suppress")
+        parser.error_short("--tui reads the one report it is given; drop --baseline/--suppress")
     _validate_export_flags(args, parser)
     _reject_gate_flags_on_actions(args, parser)
     if not args.fail_on_new:
         return
     if args.baseline is None:
-        parser.error(
+        parser.error_short(
             "--fail-on-new requires --baseline: with nothing to compare against, "
             "every finding is new and the flag changes nothing"
         )
     if args.fail_on == "never":
-        parser.error(
+        parser.error_short(
             "--fail-on-new needs --fail-on with a tier: under 'never' the gate "
             "can never trip, which is a silent pass rather than a new-findings gate"
         )
 
 
-def _validate_plugin_flags(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+def _validate_plugin_flags(args: argparse.Namespace, parser: _UsageErrorParser) -> None:
     """``--plugin-dir`` without ``--plugins`` is a refusal, not a no-op.
 
     Without the opt-in nothing out of tree is imported at all, so the directory
@@ -1329,7 +1393,7 @@ def _validate_plugin_flags(args: argparse.Namespace, parser: argparse.ArgumentPa
     refuses everywhere else (``--fail-on-new`` without ``--baseline``).
     """
     if args.plugin_dir and not args.plugins:
-        parser.error(
+        parser.error_short(
             "--plugin-dir requires --plugins: without the opt-in no out-of-tree "
             "code is imported, so the directory would be silently ignored"
         )
@@ -1365,7 +1429,7 @@ def _pdf_was_named(args: argparse.Namespace) -> bool:
     return bool(args.report) and "pdf" in args.report
 
 
-def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+def _post_validate(args: argparse.Namespace, parser: _UsageErrorParser) -> None:
     """Apply cross-argument validation and normalise the namespace."""
     _reject_multiple_actions(args, parser)
     _reject_reports_on_terminal_actions(args, parser)
@@ -1391,7 +1455,7 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         # it as a directory NAME: it created ./- in the working directory,
         # wrote six report files into it, and said nothing. Refused rather than
         # implemented, because six files have no single stdout to go to.
-        parser.error(
+        parser.error_short(
             "-o - is not stdout: -o names a DIRECTORY, and '-' would be created "
             "as one. For a report on stdout use --json; otherwise name a directory"
         )
@@ -1415,7 +1479,7 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
             # OUTDIR unset is exactly how the empty string arrives.
             # No ``_was_typed``: ``output_dir`` is a refused config key with no
             # env binding, so "" can only have been typed.
-            parser.error(
+            parser.error_short(
                 "-o/--output-dir requires a directory name: an empty value is "
                 "not one, and the reports would go to ./bh-report-<UTC-timestamp>"
             )
@@ -1430,7 +1494,7 @@ def _post_validate(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
             # load-bearing: output_dir is a refused config key with no env
             # binding, so nothing in tree can reach here with it False, and no
             # test covers it.
-            parser.error(
+            parser.error_short(
                 "-o/--output-dir requires -r/--report: with no format nothing "
                 "is written, so the directory would be silently ignored"
             )
@@ -1487,7 +1551,7 @@ def _config_selection(argv: list[str]) -> tuple[str | None, str]:
     return cast("str | None", known.config), cast(str, known.profile)
 
 
-def _cli_supplied_dests(parser: argparse.ArgumentParser, argv: list[str]) -> frozenset[str]:
+def _cli_supplied_dests(parser: _UsageErrorParser, argv: list[str]) -> frozenset[str]:
     """Which settings the operator actually typed on the command line.
 
     ``--show-config`` has to be able to say "this value came from the command
@@ -1522,7 +1586,7 @@ def _cli_supplied_dests(parser: argparse.ArgumentParser, argv: list[str]) -> fro
     return frozenset(seen)
 
 
-def _apply_config(parser: argparse.ArgumentParser, argv: list[str]) -> Config:
+def _apply_config(parser: _UsageErrorParser, argv: list[str]) -> Config:
     """Resolve the config layers and install them as parser defaults.
 
     ``set_defaults`` is the mechanism on purpose: precedence then holds
@@ -1541,7 +1605,7 @@ def _apply_config(parser: argparse.ArgumentParser, argv: list[str]) -> Config:
     try:
         config = load_config(explicit=explicit, profile=profile)
     except ConfigError as e:
-        parser.error(str(e))
+        parser.error_short(str(e))
     parser.set_defaults(**config.defaults)
     return config
 
@@ -1727,6 +1791,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     used by ``main.py``.
     """
     tokens = list(sys.argv[1:] if argv is None else argv)
+    # ``bhqc help`` is what a first-time user types (every subcommanded tool
+    # trains it); bhqc has no subcommands, so a leading bare ``help`` is the
+    # help request, not an argument — rewrite it before anything reads argv.
+    if tokens[:1] == ["help"]:
+        tokens = ["--help", *tokens[1:]]
     parser = _build_parser()
     config = _apply_config(parser, tokens)
     args = parser.parse_args(tokens)
@@ -1747,5 +1816,5 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     try:
         args.password = resolve_password(args)
     except CliError as e:
-        parser.error(str(e))
+        parser.error_short(str(e))
     return args

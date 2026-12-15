@@ -7,7 +7,7 @@
 
 
 
-_shtab_bhqc_option_strings=(-h --help -V --version -b --bolt -u --username -p --password --password-stdin --connect-timeout --query-timeout -d --domain -H --heavy --only --skip --tier0 --owned-from-file -l --list-domains --list-queries --show-config --diff --tui --export --serve --print-completion -r --report -o --output-dir -oA --output-all -f --force --report-lang --client --classification --doc-status --assessor --pdf-paper --pdf-appendix-n --pdf-appendix-pages -n --limit --no-limit --row-cap -q --quiet -v --debug --verbose --color --no-color --log-file --fail-on --baseline --fail-on-new --suppress --exploit-commands --min-severity --json --plugins --plugin-dir --config --profile)
+_shtab_bhqc_option_strings=(-h --help -V --version -b --bolt -u --username -p --password --password-stdin --connect-timeout --query-timeout -d --domain -H --heavy --only --skip --tier0 --owned-from-file -l --list-domains --list-queries --show-config --diff --tui --export --serve --print-completion -r --report -o --output-dir -oA --output-all -f --force --client --classification --doc-status --assessor --pdf-paper --pdf-appendix-n --pdf-appendix-pages -n --limit --no-limit --row-cap -q --quiet -v --debug --verbose --color --no-color --log-file --fail-on --baseline --fail-on-new --suppress --exploit-commands --min-severity --json --plugins --plugin-dir --config --profile)
 
 
 

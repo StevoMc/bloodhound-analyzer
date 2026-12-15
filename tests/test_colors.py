@@ -114,6 +114,23 @@ def test_no_color_env_wins_over_color_always(monkeypatch):
     assert colors.color("hi", colors.C.RED) == "hi"
 
 
+def test_term_dumb_wins_over_color_always(monkeypatch):
+    # TERM=dumb is the terminal declaring it cannot render colour at all;
+    # like NO_COLOR it wins over --color=always, because "always" overrides
+    # autodetection, not the terminal's own declaration.
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "dumb")
+    import utils.colors as colors
+
+    colors.configure("always", stream=_Stream(True))
+    assert colors.C.RED == ""
+    assert colors.color("hi", colors.C.RED) == "hi"
+    # ...and a capable TERM restores the always behaviour immediately.
+    monkeypatch.setenv("TERM", "xterm-256color")
+    colors.configure("always", stream=_Stream(True))
+    assert colors.C.RED == "\033[91m"
+
+
 def test_configure_is_idempotent_across_repeated_toggles(monkeypatch):
     # Core mechanism: the raw escape codes are kept once and every call
     # rebinds C.* from that same table, so alternating modes never degrades

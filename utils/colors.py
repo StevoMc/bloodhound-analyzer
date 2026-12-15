@@ -8,6 +8,9 @@ Two independent controls decide whether ``C.*`` carries a real escape code:
 
 * ``NO_COLOR=1`` in the environment (https://no-color.org) strips all
   sequences at import time, and always wins — see :func:`configure`.
+  ``TERM=dumb`` wins the same way: a terminal that declares itself dumb
+  cannot render colour, so ``--color=always`` must not force escapes
+  into it.
 * :func:`configure`, called once from ``main()`` with the parsed
   ``--color`` mode and the output stream, applies TTY autodetection for
   ``auto`` and lets ``always``/``never`` override it outright.
@@ -39,10 +42,11 @@ _RAW_CODES: dict[str, str] = {
     "ITALIC": "\033[3m",
 }
 
-# Import-time default: honor NO_COLOR before anything else runs (e.g. code
-# that imports ``C`` without ever calling ``configure``, such as tests).
-# ``configure()`` recomputes this from ``mode``/``stream`` once main() runs.
-_enabled = not bool(os.environ.get("NO_COLOR"))
+# Import-time default: honor NO_COLOR (and TERM=dumb) before anything else
+# runs (e.g. code that imports ``C`` without ever calling ``configure``, such
+# as tests). ``configure()`` recomputes this from ``mode``/``stream`` once
+# main() runs.
+_enabled = not bool(os.environ.get("NO_COLOR")) and os.environ.get("TERM") != "dumb"
 
 
 class C:
@@ -91,9 +95,12 @@ def configure(mode: str, *, stream: object) -> None:
     ``"never"``. ``NO_COLOR`` in the environment always wins over ``mode``,
     including over ``--color=always`` — the no-color.org convention treats
     the env var as an unconditional opt-out, not merely a different default.
+    ``TERM=dumb`` wins the same way, for the same reason ``NO_COLOR`` does:
+    the terminal has told us it cannot render colour, and ``always`` is an
+    override of autodetection, not of the terminal's own declaration.
     """
     global _enabled
-    if os.environ.get("NO_COLOR"):
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
         _enabled = False
     elif mode == "always":
         _enabled = True
