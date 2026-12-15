@@ -46,16 +46,24 @@ much text was cut. ``[+N more chars]`` does not violate that rule — it
 *keeps* it, by stating exactly what was removed, while the untruncated value
 still lives in ``findings.csv``. Do not "fix" this back to a bare ellipsis.
 
-**No exploit command ever reaches this payload.** User decision
-(2026-09-15): the client PDF carries no commands at all.
-``queries/exploit_commands.py`` is the only place ``impacket-``/``bloodyAD``
-strings are produced, and it puts them exclusively in
-``Finding.extra["exploit_commands"]``. :func:`_finding_view` below is a
-whitelist of the fields it copies out of a ``Finding`` — ``extra`` is not
-among them, so nothing placed there can reach the JSON, regardless of what
-key it is filed under. That is pinned here, at the payload, because the
-repo's text sweeps run over generated *text* artefacts and cannot inspect a
-compiled PDF.
+**Exploit commands reach this payload only as bhqc rendered them.**
+Supersedes the 2026-09-15 decision that no command ever reach the client
+PDF: an operator who armed ``--exploit-commands`` handed the customer a
+document saying so in its metadata while Appendix A silently carried
+none of the commands they armed the run for, so the customer could not
+validate those findings from the deliverable they were given. The
+guarantee is now provenance, not absence. ``queries/exploit_commands.py``
+is the only place ``impacket-``/``bloodyAD`` strings are produced, and it
+puts them exclusively in ``Finding.extra["exploit_commands"]`` from
+allow-listed operands. :func:`_finding_view` below is a whitelist of the
+fields it copies out of a ``Finding`` — ``extra`` as a whole is still not
+among them; the one sliced exception is that single key, copied only
+when bhqc itself put usable commands there, so nothing placed under any
+other ``extra`` key can reach the JSON regardless of what it contains.
+An unarmed run produces findings with no such key, so its payload is
+exactly what it was before the key existed. That is pinned here, at the
+payload, because the repo's text sweeps run over generated *text*
+artefacts and cannot inspect a compiled PDF.
 
 **Document metadata (``doc``) is an open bag, not three named parameters.**
 Later tasks add cover-page fields (classification, document status, the
@@ -641,17 +649,19 @@ class _Abridged:
 _RECORD_FIELDS = ("source", "target", "domain", "detail")
 
 
-def _finding_view(f: Finding, tally: _Abridged) -> dict[str, str]:
+def _finding_view(f: Finding, tally: _Abridged) -> dict[str, object]:
     """The client-safe view of one finding.
 
     A whitelist, not a blacklist: only these SIX fields are ever copied out
     of a :class:`Finding` (``severity``, ``title``, ``source``, ``target``,
     ``domain``, ``detail``), and every one of them goes through
-    :func:`_cap_field`. ``extra`` — the one field capable of carrying an
-    exploit command — is deliberately absent. The dict below carries two
-    further keys, ``tier`` and ``query``, and NEITHER of them is a copied
-    field: see the next paragraph. This docstring is the stated basis of the
-    no-exploit-commands guarantee, so it counts what it actually copies.
+    :func:`_cap_field`. ``extra`` as a whole is absent — with one sliced
+    exception: bhqc's own rendered ``exploit_commands`` list, copied only
+    when present and usable (see the module docstring's provenance rule).
+    The dict below carries two further keys, ``tier`` and ``query``, and
+    NEITHER of them is a copied field: see the next paragraph. This
+    docstring is the stated basis of the exploit-command provenance rule,
+    so it counts what it actually copies.
 
     **Only the four of them the page DRAWS go through ``tally.cap``**
     (:data:`_RECORD_FIELDS`). Every one of the six is capped; the other two,
@@ -680,7 +690,7 @@ def _finding_view(f: Finding, tally: _Abridged) -> dict[str, str]:
     :data:`~utils.findings.TYPE_BY_TITLE`, never an AD-derived value — and it
     is capped like everything else.
     """
-    return {
+    view: dict[str, object] = {
         "severity": _cap_field(f.severity),
         "tier": severity_tier(f.severity),
         "query": _cap_field(type_id_of(f)),
@@ -696,6 +706,26 @@ def _finding_view(f: Finding, tally: _Abridged) -> dict[str, str]:
         "domain": tally.cap(f.domain, _APPENDIX_CELL_CAP),
         "detail": tally.cap(f.detail, _APPENDIX_CELL_CAP),
     }
+    # The one sliced exception to "no extra": bhqc's own rendered commands,
+    # and only as a validated list of strings. Platforms alternate by the
+    # catalogue's pairing invariant (even Kali, odd Windows). Capped far
+    # above any command the renderer can mint (operands are bounded at 253
+    # characters each) and deliberately NOT through ``tally``: the
+    # abridgement sentence counts the four record fields and the captions,
+    # so a command cut here would otherwise inflate a number whose wording
+    # does not mention it — and at this cap the cut is not reachable.
+    from queries.exploit_commands import EXPLOIT_COMMANDS_KEY
+
+    raw = (f.extra or {}).get(EXPLOIT_COMMANDS_KEY)
+    if isinstance(raw, list) and raw and all(isinstance(c, str) for c in raw):
+        view["exploit_commands"] = [
+            {
+                "platform": "kali" if index % 2 == 0 else "windows",
+                "command": _cap_field(command, 4096),
+            }
+            for index, command in enumerate(raw)
+        ]
+    return view
 
 
 def _empty_tier_ledger() -> dict[str, int]:
@@ -1288,7 +1318,7 @@ def build_payload(
         raise ValueError(f"budget_stop must be one of {sorted(BUDGET_STOPS)}, not {budget_stop!r}")
     requested = requested_caps if requested_caps is not None else caps
     tiers: dict[str, dict[str, int]] = {tier: _empty_tier_ledger() for tier in SEVERITY_ORDER}
-    printed_findings: list[dict[str, str]] = []
+    printed_findings: list[dict[str, object]] = []
     all_blocks: list[dict[str, Any]] = []
     withheld_blocks: list[dict[str, Any]] = []
     dropped = 0

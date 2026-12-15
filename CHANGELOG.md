@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-15
+
+### Added
+
+- Windows (PowerShell) exploit commands beside every Kali line: each catalogued invocation now emits as a Kali/Windows pair (`impacket-*`/`bloodyad` on POSIX shells; `python -m impacket.examples.*`/`bloodyAD` in PowerShell), with identical arguments. The operand allow-list is unchanged — the single refusal of `'` serves both single-quoted shells — and `cmd.exe` lines are still never emitted.
+- Catalogue entries for `constrained_delegation` (one `getST` pair per recorded allowed SPN) and `laps` (the bloodyAD `ms-Mcs-AdmPwd` read, final hop of a path only).
+
+### Changed
+
+- Armed runs now render the exact commands in every artifact: `report.md` (fenced `sh`/`powershell` validation blocks), `report.html` (literal `exploit-cmd` spans), `report.sarif` (`properties.exploit_commands`) and `report.pdf` (Appendix A, Kali/Windows-labelled) join `report.json`, `findings.csv` and `report.txt` as paste-faithful renderings. Previously MD/HTML were display-only (escaped/`\uXXXX`-garbled) and SARIF/PDF carried no commands at all. Unarmed reports are unchanged: no key is attached, no block is drawn, and no fingerprint moves.
+
 ## [1.0.4] - 2026-12-14
 
 ### Added

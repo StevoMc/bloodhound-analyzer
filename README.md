@@ -16,8 +16,8 @@ reports and CLI here have diverged from it since.
 
 ## Version provenance
 
-`1.0.4` is a compatibility label, not a freshness marker: the authoritative build
-identity is the git commit SHA. A local `v1.0.4` tag marks the commit that
+`1.1.0` is a compatibility label, not a freshness marker: the authoritative build
+identity is the git commit SHA. A local `v1.1.0` tag marks the commit that
 implements it. See [VERSION_POLICY.md](VERSION_POLICY.md) and verify the checkout
 with `./scripts/verify-version.sh`.
 
@@ -468,12 +468,18 @@ An unarmed one is unchanged, marker included.
 bhqc -b bolt://neo4j:7687 -u neo4j -p "$PW" --exploit-commands -r json -r txt
 ```
 
-**The commands are for POSIX `sh` / `bash` / `zsh`, and only those.** No
-PowerShell and no `cmd.exe` line is emitted, and that is a refusal rather than a
-gap: PowerShell doubles a literal `'` inside a single-quoted string and
-`cmd.exe` expands `%VAR%` inside one, so a single string cannot be
-simultaneously safe in all three and a "portable" spelling would be safe in
-none.
+**Every command comes as a pair: Kali (POSIX `sh` / `bash` / `zsh`) and
+Windows (PowerShell).** The Kali line uses the Debian package spellings
+(`impacket-secretsdump`, lowercase `bloodyad`); its Windows pair runs the
+same tool with identical arguments the PowerShell way (`python -m
+impacket.examples.secretsdump`, capitalised `bloodyAD`). Both shells treat
+a single-quoted string literally — POSIX preserves every character and
+PowerShell expands nothing inside single quotes — so the operand rule
+below, which refuses `'`, makes the same quoted operand safe in both.
+`cmd.exe` lines are still never emitted: `cmd.exe` expands `%VAR%` inside
+single quotes, so no spelling in it can be made safe this way, and the
+Windows line is PowerShell or it is nothing. In the emitted list the
+pairs alternate, Kali first, then Windows, per tool.
 
 **bhqc never runs any of them.** They are text in a report. Authorisation for
 anything you paste into a shell is yours, and the scope of an engagement is not
@@ -492,12 +498,13 @@ question from consent, and the answer is not "nothing":
   credentials interleave in one file. The prefix is therefore scoped by the
   domain (`'<domain>-ntds'`) rather than the bare `ntds` it used to be — change
   it to something engagement-specific and run it from a directory you control.
-* the other four print credential material to **stdout**, which means your
+* the other commands print credential material to **stdout**, which means your
   shell history, any `tmux` logging, and any `script`/asciinema capture of the
   session. Treat the transcript as loot.
 
 Every value read off the graph — a sAMAccountName, a domain, an objectid — is
-wrapped in POSIX single quotes *in the template itself*, so there is no quoting
+wrapped in single quotes *in the template itself* (in both spellings of the
+pair), so there is no quoting
 code to get wrong, and it must clear an allow-list before it is emitted at all —
 six rules: non-empty, at most 253 characters, `str.isprintable()`, no `'`,
 no `"` or `\`, and no leading `-`. `isprintable()` is the load-bearing rule and
@@ -536,8 +543,10 @@ answer a different reader:
   not something you can check before running it.
 
 Everything else — a space, `$(id)`, a backtick, `|`, `&`, `>`, `;` — is
-admitted and inert, because inside single quotes POSIX preserves every
-character literally and `'` is the only one that can end the string.
+admitted and inert, because inside single quotes POSIX and PowerShell both
+preserve every character literally and `'` is the only one that can end the
+string (PowerShell would escape it by doubling, which is why it is refused
+rather than doubled: the same operand list serves both shells).
 
 Six is the count of the rules *every* operand clears. Two slots are narrowed
 further, each by the grammar of the field it lands in rather than by anything
@@ -582,8 +591,10 @@ naming an account that may not exist is worse than none.
 
 **The catalogue is deliberately partial.** An entry exists only where a
 well-known, publicly documented invocation genuinely follows from what the
-finding records — `asrep_roast`, `spn_privileges`, `dcsync` and
-`read_gmsa_password` today. Every other registered
+finding records — `asrep_roast`, `spn_privileges`, `dcsync`,
+`read_gmsa_password`, `constrained_delegation` (one `getST` pair per
+recorded allowed SPN) and `laps` (the bloodyAD read, final hop of the path
+only) today. Every other registered
 detection names its reason in `NO_EXPLOIT_COMMAND` in
 `queries/exploit_commands.py`, and a test sweeps both directions off the live
 registry, so a detection added later fails the suite until someone decides
@@ -591,7 +602,7 @@ which of the two it belongs in. "There is no entry" and "we decided there
 should be none" are different states and only one of them is a decision.
 
 An UPPERCASE word in a command (`DC_HOST`, `DC_IP`, `OPERATOR_USER`,
-`OPERATOR_PASSWORD`, `ACCOUNT_PASSWORD`) is a placeholder the graph cannot
+`OPERATOR_PASSWORD`, `ACCOUNT_PASSWORD`, `IMPERSONATE_USER`) is a placeholder the graph cannot
 fill, left in plain sight so a command is obviously incomplete rather than
 subtly wrong. **No placeholder is a prefix of another**, which is a property of
 the set and the reason `OPERATOR` was renamed: the natural way to use these is
@@ -613,36 +624,45 @@ layouts the arguments are unchanged and only the program name differs:
 | `pip` / `pipx` | `GetNPUsers.py`, `GetUserSPNs.py`, `secretsdump.py` | `bloodyad` or `bloodyAD` (both declared) |
 | Upstream git clone | `examples/GetNPUsers.py`, … | `bloodyAD.py` in the clone |
 
+**On Windows (PowerShell)** the paired line spells the same tools as
+`python -m impacket.examples.GetNPUsers`, `python -m
+impacket.examples.GetUserSPNs`, `python -m impacket.examples.secretsdump`
+and `python -m impacket.examples.getST` — the module paths a pip-installed
+impacket provides on any OS — and `bloodyAD` capitalised, the console
+script its Windows install registers. Arguments are identical to the Kali
+line; only the program name differs, exactly as between the Kali layouts
+above.
+
 The name is **not** resolved at render time, deliberately: that would make a
 report's content depend on the `PATH` of the machine that wrote it rather than
 on the directory it describes, so two operators would get different
 `report.json` from one graph and `--baseline` would compare across the
 difference.
 
-**Three artifacts are paste sources, and four are not.** A command copied
+**Six artifacts are paste sources, and one is not.** A command copied
 out of the wrong one is not a broken command — it is a *different* command,
 naming an account that does not exist or, in one case this project shipped and
 then fixed, running something the operator never read. Which is which:
 
 | Artifact | How to read a command out of it |
 | --- | --- |
-| `report.json` | **Paste source.** Decode as JSON: `findings[].extra.exploit_commands` is a list of strings. This is the canonical form; every other artifact is a rendering of it. |
+| `report.json` | **Paste source.** Decode as JSON: `findings[].extra.exploit_commands` is a list of strings, Kali/Windows pairs in that order. This is the canonical form; every other artifact is a rendering of it. |
 | `findings.csv` | **Paste source.** Decode the `extra_json` cell as JSON, then read the same key. Not as text — the cell is a JSON document. An `-r all` run also writes one `findings/<query>.csv` per detection that has findings; each carries the identical cell, and the sweep below reads every one of them, not just the roll-up. |
 | `report.txt` | **Paste source.** Copy the text between the quotes of the `extra={exploit_commands=[…]}` cell. |
-| `report.md` | **Display only.** The Markdown escaper backslash-escapes `(`, `)`, `[`, `]` and `!` so a name cannot forge a link or a table row — correct as display, wrong as paste. |
-| `report.html` | **Display only.** The Extra cell is `extra` serialised as JSON with `ensure_ascii=True`, so a name holding any non-ASCII character (`Ö`, `Ü`) shows as `\u00d6` on screen. Read the page's `bha-data` JSON, or `report.json`, instead. |
-| `report.sarif` | **No commands at all.** It carries no `extra` block, so there is nothing in it to copy. |
-| `report.pdf` | **No commands at all.** The client deliverable carries no `extra` block; exploit commands are dropped at payload level. |
+| `report.md` | **Paste source.** Read the fenced `sh`/`powershell` validation blocks under the findings table — one fence per command, literal text. |
+| `report.html` | **Paste source.** Copy the command text in the Extra cell's `exploit-cmd` spans on the rendered page; `data-platform` there says Kali or Windows. |
+| `report.sarif` | **Paste source.** Decode as JSON: `runs[0].results[].properties.exploit_commands` is the same list. |
+| `report.pdf` | **Rendered in Appendix A.** Each printed finding carries its commands under Kali/Windows labels; a long command wraps at its spaces, and `report.json`/`findings.csv` hold it whole on one line. |
 
-That table is a test, not a promise, and the three bold markers above are
+That table is a test, not a promise, and the bold markers above are
 where the suite gets the classification from — it is **read out of these
-rows**, not restated in Python. Round 3 restated it, and any one of the three
+rows**, not restated in Python. Round 3 restated it, and any one of the
 rows below the fold could then be re-marked and the suite stayed green. Now
 `test_every_readme_paste_source_yields_the_canonical_command` sweeps a corpus
-of hostile-but-admitted names through every reporter and asserts every row
-marked **Paste source.** is **byte-identical** to the `report.json` reading,
-and `test_the_formats_the_readme_disowns_really_do_lose_the_command` asserts
-every row marked **Display only.** is not — so editing a marker in this table
+of hostile-but-admitted names through every text reporter and asserts every row
+marked **Paste source.** is **byte-identical** to the `report.json` reading.
+The compiled artifact is pinned at its payload instead, because a compiled
+document's bytes cannot be searched for text. Editing a marker in this table
 is a test failure rather than a documentation change, in both directions.
 
 `report.txt` earns its place on that list because of the operand rule above and

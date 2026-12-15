@@ -992,14 +992,46 @@ enumeration is a sample.
     // different statement from "this finding has no target".
     if v != "" { rs += (idtag(tag), idval(v)) }
   }
-  if rs.len() == 0 { return [] }
-  grid(
-    columns: (TAG_W, 1fr),
-    column-gutter: TAG_GAP,
-    row-gutter: 1.5pt,
-    align: (right + top, left + top),
-    ..rs,
-  )
+  // Validation commands (present only on a run armed with
+  // ``--exploit-commands``; the payload key is absent otherwise, so an
+  // unarmed document is unchanged). Drawn BELOW the tagged grid, full
+  // width, as wrapped paragraphs — never as grid lines: a command is
+  // longer than the appendix cell cap and holds spaces, so the one-line
+  // geometry the cap protects cannot hold it, and truncation would hand
+  // the reader a broken command. A wrapped line break falls only where
+  // the command already has a space; the words are exact and in order.
+  let cmds = f.at("exploit_commands", default: ())
+  if rs.len() == 0 and cmds.len() == 0 { return [] }
+  [
+    #if rs.len() > 0 [
+      #grid(
+        columns: (TAG_W, 1fr),
+        column-gutter: TAG_GAP,
+        row-gutter: 1.5pt,
+        align: (right + top, left + top),
+        ..rs,
+      )
+    ]
+    #for c in cmds [
+      // Sized to the line, not the page: a command that fits the text
+      // block on one line copies out of the PDF as itself; one that wraps
+      // gains a line break (at a space, or after a `/`) that a text-layer
+      // copy cannot distinguish from the command's own characters. The
+      // estimate is DejaVu Sans Mono's advance (1233/2048 em) against a
+      // 460pt measure — under the narrowest paper's text block (A4 less
+      // two 2.2cm margins ≈ 471pt) — clamped so short commands keep the
+      // record size and very long ones wrap rather than shrink past
+      // reading. Hyphenation is off so a wrap that does happen lands at a
+      // space instead of inside a word like ``msDS-ManagedPassword``.
+      #let n = str_of("command", c).len()
+      #let sz = calc.max(4pt, calc.min(6.5pt, 460pt / (0.602 * n)))
+      #block(above: 1pt)[
+        #text(size: 6pt, fill: luma(35%), smallcaps(str_of("platform", c)))
+        #linebreak()
+        #text(font: ID_FONT, size: sz, hyphenate: false)[#str_of("command", c)]
+      ]
+    ]
+  ]
 }
 
 #let instance_table(index, b) = {

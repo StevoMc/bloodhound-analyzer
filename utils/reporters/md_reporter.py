@@ -434,7 +434,34 @@ def _toc(findings: tuple[Finding, ...]) -> list[str]:
     return out
 
 
+def _exploit_commands(extra: object) -> list[str]:
+    """The finding's rendered exploit commands, when bhqc attached any.
+
+    Read through the catalogue's own key (lazy import, as the SARIF and PDF
+    reporters already do for the registry) so the spelling cannot drift
+    from the one producer. Anything that is not a list of strings is not a
+    command block and renders nothing — the generic cell below still shows
+    the raw value, escaped as display.
+    """
+    from queries.exploit_commands import EXPLOIT_COMMANDS_KEY
+
+    if not isinstance(extra, dict):
+        return []
+    commands = extra.get(EXPLOIT_COMMANDS_KEY)
+    if not isinstance(commands, list) or not all(isinstance(c, str) for c in commands):
+        return []
+    return commands
+
+
 def _extra_cell(extra: object) -> str:
+    if isinstance(extra, dict) and _exploit_commands(extra):
+        # The commands render verbatim in fenced blocks below the table
+        # (_validation_block); leaving them in this JSON cell too would put
+        # an escaped duplicate beside the exact text and invite copying
+        # the wrong one. Only this key is dropped, only in this reporter.
+        from queries.exploit_commands import EXPLOIT_COMMANDS_KEY
+
+        extra = {k: v for k, v in extra.items() if k != EXPLOIT_COMMANDS_KEY}
     if not extra:
         return ""
     try:
@@ -447,6 +474,41 @@ def _extra_cell(extra: object) -> str:
         # ``str(extra)``: that fallback was ``dict.__repr__``, so a value whose
         # ``__repr__`` raises too killed the run inside the guard itself.
         return render_text(extra)
+
+
+def _validation_block(finding: Finding) -> list[str]:
+    """One finding's exploit commands as fenced code, byte-for-byte.
+
+    Pasted out of the table cell above these were display text: the
+    Markdown escaper rewrites ``(``, ``)``, ``[``, ``]`` and ``!`` wherever
+    they appear, command included. A fenced block is the one Markdown
+    construct whose content is literal, so the command a customer copies
+    from here is the command ``report.json`` holds. The fence is lengthened
+    past any backtick run the command itself carries (operands may contain
+    backticks; they are inert in the shell and must not end the fence
+    here). Platform labels alternate Kali/Windows by the catalogue's
+    pairing invariant (even Kali, odd PowerShell).
+    """
+    commands = _exploit_commands(finding.extra)
+    if not commands:
+        return []
+    lines = [
+        f"**Validation commands for {_esc(finding.source)}** — "
+        "run the Kali (POSIX sh) or the Windows (PowerShell) spelling:",
+        "",
+    ]
+    for index, command in enumerate(commands):
+        longest = 0
+        run = 0
+        for char in command:
+            run = run + 1 if char == "`" else 0
+            longest = max(longest, run)
+        fence = "`" * max(3, longest + 1)
+        label, lang = (
+            ("Kali (POSIX sh)", "sh") if index % 2 == 0 else ("Windows (PowerShell)", "powershell")
+        )
+        lines.extend([label + ":", "", f"{fence}{lang}", command, fence, ""])
+    return lines
 
 
 def _findings_section(report: ReportSummary) -> list[str]:
@@ -479,6 +541,8 @@ def _findings_section(report: ReportSummary) -> list[str]:
                 f"| {_esc(_extra_cell(f.extra))} |"
             )
         lines.append("")
+        for f in items:
+            lines.extend(_validation_block(f))
     return lines
 
 
