@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/normalize_legacy_dump.py SRC DST` — rewrite a legacy SharpHound collection for the current CE ingester: `meta.version < 5` computer files are promoted to the v5 envelope (current CE skips them — v4 props land NULL, v3 computers drop) and integer `Trusts[].TrustDirection`/`TrustType` values from BloodHound.py/nxc are mapped to the SharpHound string names (issues #32, #33). Verified end-to-end 2026-12-29 on a fresh CE stack: v4 props 504/504 (was 0/504) and 40 → 1,049 findings, v3 computers 3/3 (was 0/3), GOAD hosts 21/21 files clean → 320 nodes / 3,425 edges / 180 findings.
+
 ## [1.3.0] - 2026-12-15
 
 ### Added
