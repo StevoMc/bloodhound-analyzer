@@ -48,6 +48,16 @@ updates:
       prefix: "ci"
     labels:
       - "dependencies"
+    groups:
+      # Every codeql-action step must run the same release; separate init and
+      # analyze bumps each fail CodeQL's version consistency check.
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
+      codeql-action-security:
+        applies-to: security-updates
+        patterns:
+          - "github/codeql-action*"
     ignore:
       # Same policy as the uv ecosystem above: major action bumps can change
       # inputs/filesystems wholesale (e.g. setup-uv 5 -> 10) and are reviewed
