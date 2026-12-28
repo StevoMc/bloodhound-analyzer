@@ -383,7 +383,7 @@ class RedactingFormatter(logging.Formatter):
         if record.exc_text:
             clone.exc_text = redact(record.exc_text)
             clone.exc_info = None
-        elif record.exc_info is not None:
+        elif isinstance(record.exc_info, tuple):
             clone.exc_text = redact(self.formatException(record.exc_info))
             clone.exc_info = None
         if record.stack_info:
@@ -471,10 +471,11 @@ class RedactingFilter(logging.Filter):
         """
         if record.exc_text:
             return record.exc_text
-        if record.exc_info is None:
+        exc_info = record.exc_info
+        if not isinstance(exc_info, tuple):
             return None
         try:
-            return "".join(traceback.format_exception(*record.exc_info)).removesuffix("\n")
+            return "".join(traceback.format_exception(*exc_info)).removesuffix("\n")
         except Exception:
             return "<unprintable traceback>"
 
